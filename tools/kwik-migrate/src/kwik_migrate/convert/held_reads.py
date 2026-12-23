@@ -41,6 +41,7 @@ if TYPE_CHECKING:
     from kwik_migrate.convert.analysis import Analysis
     from kwik_migrate.convert.calls import CallEdge
     from kwik_migrate.convert.config import Config
+    from kwik_migrate.convert.loaded import Cause
     from kwik_migrate.convert.scopes import Binding, Scope
     from kwik_migrate.convert.sites import Code, Site
     from kwik_migrate.convert.symbols import FunctionInfo
@@ -104,9 +105,10 @@ class HeldReads:
             reads = [site for site in code.reads if not site.within and site.node.attr.value in self._unloaded]
             yield from self._read(code, reads) if reads else ()
 
-    def is_loaded_again(self, function: FunctionInfo, cause: libcst.Call, read: libcst.Attribute) -> bool:
+    def is_loaded_again(self, function: FunctionInfo, cause: Cause, read: libcst.Attribute) -> bool:
         """Tell whether a request between a call and a read in a function loads what is read: a plain column."""
-        start, end = self._span(function.module, cause)[1], self._span(function.module, read)[0]
+        start = START if cause.function else self._span(function.module, cause.call)[1]
+        end = self._span(function.module, read)[0]
         requests = () if read.attr.value in self._unloaded else self._requests.get(function.name, ())
         return any(start <= at <= end for at in requests)
 

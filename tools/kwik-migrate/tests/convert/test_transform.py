@@ -358,6 +358,18 @@ def test_a_report_that_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
         assert [entry.code for entry in result.entries if entry is not missing] == left
 
 
+@pytest.mark.usefixtures("reports_may_fail")
+def test_a_report_that_fails_for_a_node(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The message has the code that the error is about, and not its tree."""
+
+    def report(*_: object) -> list[Entry]:
+        raise KeyError(libcst.parse_expression("session.expire(\n    book)"))
+
+    monkeypatch.setattr(pipeline, "REPORTS", (report,))
+    [entry] = convert_files(tmp_path, {"src/app/m.py": LOAD}).entries
+    assert entry.message.endswith(" failed with KeyError: Call `session.expire( book)`")
+
+
 def test_every_report_has_its_codes() -> None:
     """What is missing after an error is named by them."""
     assert list(pipeline.CODES_OF) == list(pipeline.REPORTS)

@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pytest
 import sqlalchemy as sa
+from kwik_migrate.convert.held_reads import HeldReads
 from kwik_migrate.convert.objects import LazyRead, ObjectReader, StaleRead
 from kwik_migrate.convert.session_calls import SessionCalls
 from sqlalchemy import orm
@@ -69,10 +70,25 @@ class Book(Columns, Base):
     pages: Mapped[list[Page]] = relationship()
     upper = column_property(func.upper(literal_column("title")))
 """
+CRUD = """
+from kwik.crud import AutoCRUD, UserCtx
+from sqlalchemy.orm import Session
+from app.models import Book
+class Books(AutoCRUD[UserCtx, Book, Book, Book, int]):
+    def forgotten(self, session: Session, key):
+        book = session.get(Book, key)
+        session.expire(book)
+        return book
+    def again(self, session: Session, key):
+        return self.forgotten(session, key)
+books = Books()
+"""
+"""A module of its own, whose methods give a book that they have expired."""
 HEADER = (
     "from fastapi import APIRouter\nfrom sqlalchemy import func, select\n"
     "from sqlalchemy.orm import Session, defaultload, joinedload, selectinload\n"
-    "from vendor import use\nfrom app.models import Book, Card, Draft, Note, Shelf\nrouter = APIRouter()\n"
+    "from vendor import use\nfrom app.crud import books\nfrom app.models import Book, Card, Draft, Note, Shelf\n"
+    "router = APIRouter()\n"
 )
 SEEDS = 4
 FUNCTIONS = 50
@@ -106,6 +122,8 @@ class _Writer:
         row, option = next(self.rows), self.rng.choice(OPTIONS)
         if self.rng.random() < 1 / 4:
             return f"session.get({self.rng.choice(('Draft', 'Note'))}, {row})"
+        if self.rng.random() < 1 / 8:
+            return f"books.{self.rng.choice(('forgotten', 'again'))}(session, {row})"
         found = f"select(Book).where(Book.id == {row})" + (f".options({option})" if option else "")
         return self.rng.choice(
             (
@@ -307,6 +325,10 @@ class _Database:
         scope: dict[str, object] = {
             **self.models, **loaders, "func": sa.func, "select": sa.select, "use": id, "read": read, "assign": assign
         }  # fmt: skip
+        own = CRUD.partition("from app.models import Book\n")[2].replace(
+            "(AutoCRUD[UserCtx, Book, Book, Book, int])", ""
+        )
+        exec(own, scope | {"Session": orm.Session}, scope)  # noqa: S102
         exec(compile(tree, "function", "exec"), scope)  # noqa: S102
         with orm.Session(self.engine, autoflush=False, expire_on_commit=False) as session:
             try:
@@ -333,14 +355,19 @@ def _reported(tmp_path: Path, functions: list[list[str]]) -> list[dict[Read, Laz
         + "".join(f"    {line}\n" for line in lines)
         for number, lines in enumerate(functions)
     )
-    analysis = analyse_(tmp_path, project(tmp_path, {"src/app/m.py": HEADER + source, "src/app/models.py": MODELS}))
-    symbols, reader = analysis.facts.symbols, ObjectReader(SessionCalls(analysis))
+    files = {"src/app/m.py": HEADER + source, "src/app/models.py": MODELS, "src/app/crud.py": CRUD}
+    analysis = analyse_(tmp_path, project(tmp_path, files))
+    symbols, reader, held = analysis.facts.symbols, ObjectReader(SessionCalls(analysis)), HeldReads(analysis)
     found = []
     for number in range(len(functions)):
         info = symbols.functions[f"app.m.function{number}"]
         assert info.name in analysis.in_event_loop
         items = [(symbols.span_of("app.m", item.node), item) for item in reader.read(info)]
         first = info.span.line
+        for item in (one for _, one in items if isinstance(one, StaleRead)):
+            # What removed the value is a call in the function that reads it, wherever the object comes from.
+            assert not held.is_loaded_again(info, item.cause, item.node)
+            assert first < item.cause.line <= first + len(functions[number])
         found.append({(span.end_line - first, span.end_column, item.node.attr.value): item for span, item in items})
     return found
 

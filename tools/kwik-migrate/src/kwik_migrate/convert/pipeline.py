@@ -6,6 +6,8 @@ import warnings
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
+import libcst
+
 from kwik_migrate.convert import (
     celery,
     doubles,
@@ -193,8 +195,14 @@ def _entries_of(
 
 
 def _reason(error: Exception) -> str:
-    """Return what an error says on one line, or how it begins: some have the whole code of a module."""
-    text = " ".join(f"{type(error).__name__}: {error}".split())
+    """
+    Return what an error says on one line, or how it begins: some have the whole code of a module.
+
+    A node of the source, as the key that a ``KeyError`` is about, is its code, and not its tree.
+    """
+    nodes = [one for one in error.args if isinstance(one, libcst.CSTNode)]
+    says = ", ".join(f"{type(one).__name__} `{libcst.Module([]).code_for_node(one)}`" for one in nodes) or error
+    text = " ".join(f"{type(error).__name__}: {says}".split())
     return text if len(text) <= MAX_REASON else f"{text[:MAX_REASON]}..."
 
 

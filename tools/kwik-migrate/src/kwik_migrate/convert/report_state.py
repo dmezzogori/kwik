@@ -462,7 +462,7 @@ class _Rules:
     ) -> Iterator[Entry]:
         """Yield the entry for what a function reads or leaves without a value."""
         match read:
-            case StaleRead() if not (read.may_have or held.is_loaded_again(info, read.cause.call, read.node)):
+            case StaleRead() if not (read.may_have or held.is_loaded_again(info, read.cause, read.node)):
                 yield self._stale_entry(info, read)
             case Expiration() if info.pytest_role is None:
                 yield self._expired_entry(info, read)
@@ -474,9 +474,11 @@ class _Rules:
     def _stale_entry(self, info: FunctionInfo, read: StaleRead) -> Entry:
         module, name = info.module, dotted(read.node.value)
         effect, fix = (FLUSHED, LOAD_FLUSHED) if read.cause.is_flush else (EXPIRED, LOAD_AGAIN)
-        message = STALE.format(self._shown(module, read.node), read.cause.code, read.cause.line, effect)
+        cause = read.cause
+        place = f"{cause.line} of `{cause.function}`" if cause.function else cause.line
+        message = STALE.format(self._shown(module, read.node), cause.code, place, effect)
         line = self._line(module, read.node.attr)
-        session = self._one_session(info, self._sessions_named_in(info, read.cause.call))
+        session = self._one_session(info, set() if cause.function else self._sessions_named_in(info, cause.call))
         call = REFRESH.format(session, name or "...", read.node.attr.value)
         return self._entry("CV037", module, line, message, fix.format(f"await {call}"))
 

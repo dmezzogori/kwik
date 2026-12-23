@@ -23,12 +23,18 @@ Step = tuple[str | None, str]
 
 @dataclass(frozen=True)
 class Cause:
-    """The call that left attributes without a value, with its code and line: a flush, or an expiration."""
+    """
+    The call that left attributes without a value, with its code and line: a flush, or an expiration.
+
+    It is one in the function that reads the object. Where that gets the object from a fixture, no call in it shows
+    that: ``function`` is then the one that has the call.
+    """
 
     call: libcst.Call = field(repr=False, compare=False)
     code: str
     line: int
     is_flush: bool = False
+    function: str = ""
 
 
 @dataclass(frozen=True)

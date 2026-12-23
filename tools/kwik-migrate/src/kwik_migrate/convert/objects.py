@@ -547,13 +547,25 @@ class _Walker(CallReader):
         match symbols.possible_bindings(name, self._scope):
             case _, [Received(function=function, position=position)] if name in symbols.fixture_parameters(function):
                 fixtures = [one and one.function for one in symbols.fixtures_filling(function, name)]
-                given = [self._reader.given_by(one.name, self._depth) if one else NOTHING for one in fixtures]
+                given = [self._given_by_fixture(one.name) if one else NOTHING for one in fixtures]
                 made = entities(NOTHING.union(*given))
                 # No statement gives what a factory makes, so that has no place for options.
                 if made and all(given) and all(one.cls in self._factory_models and one.place is None for one in made):
                     at = self._at(function.parameters[position][1])
                     self.state.values[name] = frozenset(replace(one, at=at) for one in made)
         return self.state.values.get(name, NOTHING)
+
+    def _given_by_fixture(self, name: str) -> Values:
+        """Return what a fixture gives; what it has expired comes with the function that has the call."""
+
+        def of_fixture(one: Entity) -> Entity:
+            if one.expired is None:
+                return one
+            cause = replace(one.expired, function=one.expired.function or name)
+            self._loaded.setdefault(cause, {*self.loads})  # what the test has loaded before it reads the object
+            return replace(one, expired=cause)
+
+        return change(self._reader.given_by(name, self._depth), of_fixture)
 
     def _given(self, node: libcst.BaseExpression) -> Values:
         """Return the object that a function gets from elsewhere, of which its type says the class and nothing else."""

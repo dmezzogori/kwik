@@ -2394,6 +2394,101 @@ def test_an_expired_object_that_the_setup_of_a_class_keeps(tmp_path: Path) -> No
     assert '`await session.refresh(self.book, ["title"])`' in (entry.fix or "")
 
 
+FORGETS = (
+    "from kwik.crud import AutoCRUD, UserCtx\nfrom app.models import Book, Shelf\n"
+    "class BooksCRUD(AutoCRUD[UserCtx, Book, BaseModel, BaseModel, int]):\n"
+    "    def forget(self, key, context: UserCtx):\n        book = context.session.get(Book, key)\n"
+    "        context.session.expire(book)\n        return book\n"
+    "    def forget_all(self, key, context: UserCtx):\n        book = context.session.get(Book, key)\n"
+    "        context.session.expire_all()\n        return book\n"
+    "    def through(self, key, context: UserCtx):\n        return self.forget(key, context)\n"
+    "    def of_shelf(self, key, context: UserCtx):\n        shelf = context.session.get(Shelf, key)\n"
+    "        context.session.expire(shelf)\n        context.session.refresh(shelf, ['books'])\n"
+    "        return shelf.books[0]\nbooks = BooksCRUD()\n"
+    "@router.get('/all')\ndef use_all(ctx: UserCtx):\n    books.forget_all(1, ctx)\n    books.through(1, ctx)\n"
+    "    books.of_shelf(1, ctx)\n"
+)
+"""A CRUD class whose methods give objects that they have expired."""
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "book = books.forget(1, ctx)\nreturn book.title  # CV037",
+        "book = books.forget_all(1, ctx)\nreturn book.title  # CV037",
+        "book = books.through(1, ctx)\nreturn book.title  # CV037",
+        "return books.forget(1, ctx).title  # CV037",
+        "book = books.forget(1, ctx)\nmade(book.title)  # CV037\nreturn book.title",
+        "book = books.forget(1, ctx)\nctx.session.refresh(book)\nreturn book.title",
+        "book = books.forget(1, ctx)\nbook.title = 'x'\nreturn book.title",
+        "for key in (1, 2):\n    made(books.forget(key, ctx).title)  # CV037",
+    ],
+)
+@pytest.mark.parametrize("is_same_file", [True, False])
+def test_an_object_that_a_method_of_a_crud_class_has_expired(tmp_path: Path, body: str, *, is_same_file: bool) -> None:
+    """What reads it names the call that gives it, in its own file, wherever the method expires it."""
+    route = f"{GET}def route(ctx: Context):\n{indent(body, '    ')}\n"
+    if is_same_file:
+        found = check(tmp_path, FORGETS + route, models=MODELS)
+    else:
+        found = check(tmp_path, f"from app.crud import books\n{route}", models=MODELS, crud=FORGETS)
+    source = (tmp_path / "src/app/m.py").read_text().splitlines()
+    for entry in found:
+        [(call, line)] = re.findall(r"is read after `(books\.[^`]*)` on line (\d+), which may have", entry.message)
+        assert call in source[int(line) - 1]
+        assert "await ctx.session.refresh(" in (entry.fix or "")
+
+
+def test_an_object_that_leads_back_to_an_expired_one(tmp_path: Path) -> None:
+    """It comes from another file as well, with what removed its values."""
+    source = (
+        f"from app.crud import books\n{GET}def route(ctx: Context):\n    book = books.of_shelf(1, ctx)\n"
+        "    made(book.title)\n    return book.shelf.name  # CV037\n"
+    )
+    models, pair = MODELS, "    shelf: Mapped[Shelf] = relationship()\n    labels"
+    for old, new in (
+        ("books: Mapped[list['Book']] = relationship()", BACK.format("books", "shelf", "list['Book']")),
+        (pair, f"    {BACK.format('shelf', 'books', 'Shelf')}\n    labels"),
+    ):
+        assert old in models
+        models = models.replace(old, new)
+    [entry] = check(tmp_path, source, models=models, crud=FORGETS)
+    assert "`book.shelf.name` is read after `books.of_shelf(1, ctx)` on line" in entry.message
+
+
+BACK = "{0}: Mapped[{2}] = relationship(back_populates='{1}')"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "book = books.forget(1, admin_context)\nassert book.title  # CV037",
+        "book = books.forget(1, admin_context)\nclient.get('/')\nassert book.title",
+        "book = books.forget(1, admin_context)\nadmin_context.session.get(Book, 1)\nassert book.title",
+        "assert role.name  # CV037",
+        "client.get('/')\nassert role.name",
+        "admin_context.session.get(Role, 1)\nassert role.name",
+        "assert named.name  # CV037",
+    ],
+)
+def test_an_object_that_another_file_has_expired_for_a_test(tmp_path: Path, body: str) -> None:
+    """A method of the application or a fixture did it; a request in between loads the columns again."""
+    conftest = (
+        "import pytest\npytest_plugins = ('kwik.testing.fixtures',)\n"
+        "@pytest.fixture\ndef role(session, role_factory):\n"
+        "    role = role_factory(name='a')\n    session.expire(role)\n    return role\n"
+        "@pytest.fixture\ndef named(role):\n    return role\n"
+    )
+    write(tmp_path / "tests/conftest.py", conftest)
+    used = [name for name in ("client", "admin_context", "role", "named") if re.search(rf"\b{name}\b", body)]
+    tests = f"def test_a({', '.join(used)}):\n{indent(body, '    ')}\n"
+    tests = f"from kwik.models import Role\nfrom app.crud import books\nfrom app.models import Book\n{tests}"
+    source = f"from app.crud import books\n{GET}def route(ctx: Context):\n    return books.forget(1, ctx).id  # CV037\n"
+    *_, entry = check(tmp_path, source, tests, models=MODELS, crud=FORGETS)
+    if "role.name  #" in body or "named.name" in body:
+        assert "is read after `session.expire(role)` on line 6 of `tests.conftest.role`" in entry.message
+
+
 def test_relationships_of_what_the_factories_of_kwik_give(tmp_path: Path) -> None:
     """They load some of them, which the API table names; a factory of the project with such a name is another one."""
     tests = (

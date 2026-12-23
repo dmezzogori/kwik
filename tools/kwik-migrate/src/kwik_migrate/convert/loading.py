@@ -557,11 +557,18 @@ class CallReader(ABC):
             one = self._objects(frozenset({Model(model)}), UNSEEN, node)
             given = many(one) if declared.is_many else one
 
+        # What the method has expired is so since the call, for who reads it here.
+        cause = self._cause(node)
+        self._loaded[cause] = set()
+
         def called(one: Entity) -> Entity:
             cls = one.cls if one.cls or one.via else model
             root = one.via[0].partition(".")[0] if one.via else (cls or "").rpartition(".")[2]
             where = shared if is_shared and root == (model or "").rpartition(".")[2] else place
-            return replace(one, cls=cls, at=at, place=where if one.place == "" else one.place)
+            expired = None if one.expired is None else cause
+            back = None if one.back is None else (one.back[0], called(one.back[1]))
+            place_ = where if one.place == "" else one.place
+            return replace(one, cls=cls, at=at, place=place_, expired=expired, back=back)
 
         return change(given, called)
 
