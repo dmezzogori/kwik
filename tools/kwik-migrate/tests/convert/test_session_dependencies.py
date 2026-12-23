@@ -20,7 +20,7 @@ HEADER = (
 )
 ROUTE = "@router.get('/')\ndef route({}):\n    return 1\n"
 USED = ROUTE.format("got = Depends(dependency)")
-WARNS = "kwik warns about it each time the application starts"
+STOPS = "the application does not start on kwik 2.0"
 
 
 def convert_(tmp_path: Path, source: str, **files: str) -> Project:
@@ -135,7 +135,7 @@ def test_what_a_call_makes_for_a_dependency(tmp_path: Path, source: str, is_used
     for name, code, called in (("allow", ALLOW, "dependency"), ("Allow", GUARD, "__call__")):
         used = f"{ROUTE.format(f"a = Depends(allowed), b = Depends({name}('b'))")}"
         result = convert_(tmp_path / name, f"{code}{source.replace('{}', name)}{used}")
-        assert (is_async(result, called), said(result.entries)) == (not is_used, [("CV021", "review")] * is_used)
+        assert (is_async(result, called), said(result.entries)) == (not is_used, [("CV021", "edit")] * is_used)
 
 
 INNER = (
@@ -157,7 +157,7 @@ INNER_ROUTE = "    @app.get('/')\n    def route(got = Depends(dependency)):\n   
 def test_a_dependency_inside_a_function(tmp_path: Path, body: str, holder: str | None) -> None:
     """What the function around it gives back is not the dependency, unless it says so."""
     result = convert_(tmp_path, f"from fastapi import FastAPI\n{INNER}{body}app = create_app()\nmade(app)\n")
-    assert (is_async(result), said(result.entries)) == (holder is None, [("CV021", "review")] * (holder is not None))
+    assert (is_async(result), said(result.entries)) == (holder is None, [("CV021", "edit")] * (holder is not None))
     assert holder is None or f"`{holder}`, line" in (result.entries[0].fix or "")
 
 
@@ -169,7 +169,7 @@ def test_a_dependency_with_subclasses(tmp_path: Path) -> None:
     text = result.files["src/app/deps.py"]
     assert (text.count("async def __call__("), result.entries) == (source.count("def __call__("), [])
     result = convert_(tmp_path / "b", source.format("return super().__call__(context)"))
-    assert (is_async(result, "__call__"), {*said(result.entries)}) == (False, {("CV021", "review")})
+    assert (is_async(result, "__call__"), {*said(result.entries)}) == (False, {("CV021", "edit")})
 
 
 def test_a_method_that_is_a_dependency(tmp_path: Path) -> None:
@@ -181,7 +181,7 @@ def test_a_method_that_is_a_dependency(tmp_path: Path) -> None:
     result = convert_(tmp_path / "a", source)
     assert (is_async(result, "report"), result.entries) == (True, [])
     result = convert_(tmp_path / "b", f"{source}def show(one):\n    return one.report(1)\n")
-    assert (is_async(result, "report"), said(result.entries)) == (False, [("CV021", "review")])
+    assert (is_async(result, "report"), said(result.entries)) == (False, [("CV021", "edit")])
 
 
 @pytest.mark.parametrize(
@@ -209,13 +209,13 @@ def test_what_kwik_does_not_ask_of_a_dependency(tmp_path: Path, source: str, nam
     ],
 )
 def test_a_dependency_that_code_uses_as_well(tmp_path: Path, other: str) -> None:
-    """It stays as it is for that code, and one entry says what kwik will say of it."""
+    """It stays as it is for that code, and one entry says that the application does not start with it."""
     source = f"def dependency(session: Session):\n    return Report(session)\n{USED}{other}"
     result = convert_(tmp_path, source)
-    assert (is_async(result), said(result.entries)) == (False, [("CV021", "review")])
+    assert (is_async(result), said(result.entries)) == (False, [("CV021", "edit")])
     [entry] = result.entries
     assert "`app.deps.dependency` gets the session of the request and stays `def`" in entry.message
-    assert WARNS in entry.message
+    assert STOPS in entry.message
     assert (entry.fix or "").startswith("make it `async def`, also when it only hands on what it gets")
     assert ("`app.deps.outer`" in (entry.fix or "")) == ("outer" in other)
 
@@ -257,14 +257,14 @@ def test_a_route_that_gets_the_session(tmp_path: Path, where: str) -> None:
 def test_a_route_that_code_uses_as_well(tmp_path: Path, other: str) -> None:
     """It stays as it is for that code, as a dependency does."""
     result = convert_(tmp_path, f"{ROUTE.format('session: Session')}{other}")
-    assert (is_async(result, "route"), said(result.entries)) == (False, [("CV021", "review")])
+    assert (is_async(result, "route"), said(result.entries)) == (False, [("CV021", "edit")])
     assert "`app.deps.route` gets the session of the request and stays `def`" in result.entries[0].message
 
 
 def test_a_route_with_something_around_it(tmp_path: Path) -> None:
     """An unknown decorator may call it without an ``await``."""
     result = convert_(tmp_path, "@router.get('/')\n@deco\ndef route(session: Session):\n    return 1\n")
-    assert (is_async(result, "route"), said(result.entries)) == (False, [("CV021", "review")])
+    assert (is_async(result, "route"), said(result.entries)) == (False, [("CV021", "edit")])
 
 
 def test_a_route_that_blocks(tmp_path: Path) -> None:
@@ -279,7 +279,7 @@ def test_a_dependency_that_a_test_calls(tmp_path: Path) -> None:
     header = "from app.deps import dependency\n"
     called = f"{header}def test_it():\n    assert dependency(None).session is None\n"
     result = convert_(tmp_path / "a", source, tests__test_deps=called)
-    assert (is_async(result), said(result.entries)) == (False, [("CV021", "review")])
+    assert (is_async(result), said(result.entries)) == (False, [("CV021", "edit")])
 
 
 @pytest.mark.parametrize(
@@ -299,7 +299,7 @@ def test_a_dependency_that_a_test_takes_out_of_its_marker(tmp_path: Path, use: s
     )
     test = f"import threading\nimport pytest\nfrom app.deps import MARKED\ndef test_it():\n    {use}\n"
     result = convert_(tmp_path, source, tests__test_deps=test)
-    assert (is_async(result), said(result.entries)) == (False, [("CV021", "review")])
+    assert (is_async(result), said(result.entries)) == (False, [("CV021", "edit")])
 
 
 @pytest.mark.parametrize(
@@ -338,7 +338,7 @@ def test_a_dependency_that_a_test_overrides(tmp_path: Path, use: str) -> None:
 def test_a_dependency_with_something_around_it(tmp_path: Path, source: str) -> None:
     """What calls it is not all in sight, and kwik looks through ``functools.wraps`` and ``partial``."""
     result = convert_(tmp_path, source)
-    assert (is_async(result), said(result.entries)) == (False, [("CV021", "review")])
+    assert (is_async(result), said(result.entries)) == (False, [("CV021", "edit")])
 
 
 def test_a_dependency_that_the_settings_keep_sync(tmp_path: Path) -> None:
@@ -346,7 +346,7 @@ def test_a_dependency_that_the_settings_keep_sync(tmp_path: Path) -> None:
     settings = '[tool.kwik-migrate]\nkeep_sync = ["app.deps:dependency"]\n'
     source = f"def dependency(session: Session):\n    return Report(session)\n{USED}"
     result = convert_files(tmp_path, {"pyproject.toml": settings, "src/app/deps.py": HEADER + source})
-    assert (is_async(result), said(result.entries)) == (False, [("CV021", "review")])
+    assert (is_async(result), said(result.entries)) == (False, [("CV021", "edit")])
 
 
 def test_a_dependency_that_blocks(tmp_path: Path) -> None:
@@ -403,8 +403,8 @@ def test_what_works_on_a_second_database(tmp_path: Path, parameter: str, body: s
         result = convert_(tmp_path / name, f"{OLD}{code[name]}")
         assert not is_async(result, name)
         [entry] = [one for one in result.entries if one.message.startswith(f"`app.deps.{name}` ")]
-        assert said([entry]) == [("CV021", "review")]
-        assert f"as in {work}, which would block the event loop: {WARNS}" in entry.message
+        assert said([entry]) == [("CV021", "edit")]
+        assert f"as in {work}, which would block the event loop: {STOPS}" in entry.message
         assert (entry.fix or "").startswith("keep it `def`, and give it neither the session nor a context of kwik")
         assert "or make it `async def`, and `await run_blocking(...)`" in (entry.fix or "")
 

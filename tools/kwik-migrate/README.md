@@ -323,10 +323,10 @@ match. It rewrites only what it can prove right; the rest is in the report. **It
 `--dry-run` is given, so commit first. What to do before and after it is [above](#a-conversion-step-by-step).
 
 A dependency or a route that gets the session of the request, or a context, becomes `async def` also when it only hands
-it on, since kwik 2.0 names a plain one that gets it from kwik directly in a warning when the application starts. When
-other code of the project uses such a function too, a decorator that the tool does not know changes it, or it works on a
-second database with a sync engine, it stays as it is, and has a `CV021`. One that also queries the session of the
-request becomes `async def` all the same: put its work on the other database in `run_blocking` yourself.
+it on, since an application does not start on kwik 2.0 with a plain one that gets it from kwik directly. When other code
+of the project uses such a function too, a decorator that the tool does not know changes it, or it works on a second
+database with a sync engine, it stays as it is, and has a `CV021` that is an `edit`. One that also queries the session
+of the request becomes `async def` all the same: put its work on the other database in `run_blocking` yourself.
 
 A function that becomes `async def` loses the thread that FastAPI gave it: a call in it that blocks then stops all
 requests. The report names such calls of the libraries that the tool knows (`CV070`). Before the conversion, name others
@@ -474,7 +474,7 @@ Of `convert`; each entry says what it found and, where it can, what to do about 
 | `CV010` | review | conversion | per call | unresolved receiver; method name of a converted function, signature binds |
 | `CV011` | review | conversion | per registration | route, dependency, callback, test or fixture the tool could not follow to its registration |
 | `CV020` | edit | conversion | per function | reached from an async root and a keep-sync root; split by hand |
-| `CV021` | review | conversion | per function | kept sync and uses `Session`; an edit when code gives it an async one, or may do so, or needs one of it |
+| `CV021` | review | conversion | per function | kept sync and uses `Session`; an edit when kwik gives it the one of the request, since the application does not start then, and when code gives it an async one, or may do so, or needs one of it |
 | `CV022` | edit | conversion | per calling function | sync caller of a coroutine (`__main__` block, dispatch table, unrooted caller) |
 | `CV023` | edit | conversion | per call | call misses a parameter added in 2.0 |
 | `CV024` | edit | conversion | per block | `with Session(...)`/`sessionmaker()()` in converted code |

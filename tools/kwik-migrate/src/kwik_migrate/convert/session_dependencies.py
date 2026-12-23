@@ -1,13 +1,13 @@
 """
 The dependencies and routes that get the session of the request from kwik, or a context with it.
 
-kwik 2.0 names each of them that is a plain function in a warning when the application starts, also one that awaits
-nothing and only hands the session on: what is not awaited there fails in silence. It asks this of the functions, and of
-the objects with a ``__call__``, that FastAPI calls; the constructor of a class can be no coroutine function.
+An application does not start on kwik 2.0 with one of them that is a plain function, also when it awaits nothing and
+only hands the session on: what is not awaited there would fail in silence. kwik asks this of the functions, and of the
+objects with a ``__call__``, that FastAPI calls; the constructor of a class can be no coroutine function.
 
 Such a function is converted when it is for FastAPI and nothing else. What calls it would have to await it, and what
-gets it in another way too: for them it stays as it is, and the report says what kwik will say. So does one that works
-on another database with a sync engine, as an older one often has: it has a thread for that, which a coroutine lacks.
+gets it in another way too: for them it stays as it is, and is an edit in the report. One that works on another database
+with a sync engine, as an older application often has, stays too: it has a thread for that, which a coroutine lacks.
 """
 
 from __future__ import annotations
@@ -67,7 +67,7 @@ class OtherUse:
 
 @dataclass(frozen=True)
 class SessionDependencies:
-    """The plain functions that kwik warns about when nothing changes them."""
+    """The plain functions that kwik refuses when nothing changes them."""
 
     others: dict[str, OtherUse | None]
     """Each of them, with the first place in sight that uses it in another way."""

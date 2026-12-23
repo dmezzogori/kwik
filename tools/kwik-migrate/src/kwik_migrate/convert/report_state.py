@@ -93,14 +93,12 @@ AS_SOURCE_OF_EITHER = "`{}` gets an async one as well"
 MAKE_SOURCE_ASYNC = f"make its session an async one, {findings.AT_THE_SOURCE}; or {{}}"
 GIVE_ANOTHER = "give `{}` a session of another function"
 KEEP_APART = "do what `{}` does with this one in a function of its own"
-WARNED = (
-    "`{}` gets the session of the request and stays `def`: kwik warns about it each time the application starts, since "
-    "nothing can be awaited there"
-)
+NOT_STARTED = "the application does not start on kwik 2.0"
+STOPS_START = f"`{{}}` gets the session of the request and stays `def`, where nothing can be awaited: {NOT_STARTED}"
 MAKE_ASYNC = "make it `async def`, also when it only hands on what it gets"
-WARNED_WITH_SYNC = (
+STOPS_START_WITH_SYNC = (
     "`{}` gets the session of the request and stays `def`, since it also works on a sync engine or session, as in {}, "
-    "which would block the event loop: kwik warns about it each time the application starts"
+    f"which would block the event loop: {NOT_STARTED}"
 )
 KEEP_OUT_OF_LOOP = (
     "keep it `def`, and give it neither the session nor a context of kwik (`current_user` of `kwik.dependencies` gives "
@@ -901,11 +899,11 @@ class _Rules:
 
     def _plain_dependencies(self, told: Collection[str]) -> Iterator[Entry]:
         """
-        Yield ``CV021`` for each dependency or route that stays sync and gets the session from kwik, which warns then.
+        Yield ``CV021`` for each dependency or route that stays sync and gets the session from kwik: an edit.
 
         One that has an entry already, or is ``told`` of, has none: what that asks for makes it a coroutine function, or
-        says why it is none. One that works on a sync engine as well is right as it is but for that warning, and as a
-        coroutine function it needs a thread for this work.
+        says why it is none. kwik 2.0 refuses to start with it. One that works on a sync engine as well needs a thread
+        for this work as a coroutine function.
         """
         analysis, facts = self._analysis, self._facts
         told = {*told, *analysis.split_needed}
@@ -913,7 +911,7 @@ class _Rules:
         for name, other in facts.session_dependencies.others.items():
             if name in analysis.to_async or name in told:
                 continue
-            info, message, fix, more = self._symbols.functions[name], WARNED.format(name), MAKE_ASYNC, ""
+            info, message, fix, more = self._symbols.functions[name], STOPS_START.format(name), MAKE_ASYNC, ""
             if other is not None:
                 more = (AWAIT_CALLS if other.is_call else AWAIT_GIVEN).format(other.holder, other.line)
             elif (reason := analysis.sync_only.get(name)) in FIXES:
@@ -922,9 +920,9 @@ class _Rules:
                 fix += more
             else:
                 place = "" if work.caller == name else f" in `{work.caller}`"
-                message = WARNED_WITH_SYNC.format(name, f"`{self._shown(work.module, work.node.func)}`{place}")
+                message = STOPS_START_WITH_SYNC.format(name, f"`{self._shown(work.module, work.node.func)}`{place}")
                 fix = KEEP_OUT_OF_LOOP.format(more)
-            yield self._entry("CV021", info.module, info.span.line, message, fix)
+            yield replace(self._entry("CV021", info.module, info.span.line, message, fix), severity="edit")
 
     def _values_of(self, node: libcst.BaseExpression, scope: Scope) -> Iterator[tuple[str, libcst.BaseExpression]]:
         """Yield what a variable or an attribute is assigned in sight, each with its module."""
