@@ -1,5 +1,6 @@
 """Tests for the project indexer."""
 
+import errno
 from pathlib import Path
 
 import pytest
@@ -174,6 +175,25 @@ def test_what_a_project_imports_tells_whether_src_is_a_package(
     assert src_is_package(tmp_path) == expected
     index = ProjectIndex.build([tmp_path / "src"], root=tmp_path)
     assert "src.app.b" in index.modules if expected else "app.b" in index.modules
+
+
+@pytest.mark.parametrize("name", ["src/stock.py", "src/stock/__init__.py"])
+def test_an_import_from_a_file_that_cannot_be_read(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str) -> None:
+    """The file has its entry, and the others are read."""
+    locked = write(tmp_path / name, "def count(): ...\n")
+    write(tmp_path / "src/m.py", "from stock import count\n")
+    read = Path.read_bytes
+
+    def read_bytes(path: Path) -> bytes:
+        if path == locked:
+            raise PermissionError(errno.EACCES, "Permission denied")
+        return read(path)
+
+    monkeypatch.setattr(Path, "read_bytes", read_bytes)
+    monkeypatch.setattr(Path, "read_text", lambda path, *_, **__: read_bytes(path).decode())
+    index = ProjectIndex.build([tmp_path / "src"], root=tmp_path)
+    assert [(entry.code, entry.path) for entry in index.parse_errors] == [("PARSE", locked)]
+    assert set(index.modules) == {"m"}
 
 
 def test_a_file_in_src_that_has_the_name_of_another_one(tmp_path: Path) -> None:

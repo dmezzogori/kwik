@@ -8,6 +8,7 @@ import os
 import re
 import sys
 from collections import Counter
+from contextlib import suppress
 from dataclasses import dataclass, field
 from functools import cached_property
 from pathlib import Path
@@ -108,7 +109,9 @@ def gives(directory: Path, top: str, names: Iterable[str]) -> bool:
     place = directory / top
     inside = _inside(place)
     file = place / "__init__.py" if place.is_dir() else directory / f"{top}.py"
-    text = file.read_text("utf-8", errors="replace") if file.is_file() else ""
+    text = ""
+    with suppress(OSError):  # it is not there, or the index says that it cannot be read
+        text = file.read_text("utf-8", errors="replace")
     return any(one in inside or re.search(DEFINITION.format(re.escape(one)), text, re.MULTILINE) for one in names)
 
 
