@@ -8,7 +8,7 @@ AutoCRUD gives you a complete, consistent CRUD surface for your models without t
 ## Quick Mental Model {#mental-model}
 
 - Define a small subclass of `AutoCRUD` per model.
-- Pass a `context` (session + user) to every call.
+- Pass a `context` (session + user) to every call, and `await` it: every method that reaches the database is a coroutine.
 - Get stable list endpoints with pagination, sorting, and filters out of the box.
 - Let AutoCRUD set audit fields automatically when a user is available.
 
@@ -18,7 +18,7 @@ AutoCRUD’s type parameters define how it operates:
 
 ```python
 from kwik.crud import AutoCRUD
-from kwik.crud.context import UserCtx, NoUserCtx, Context
+from kwik.crud.context import UserCtx
 
 
 class MyCRUD(AutoCRUD[UserCtx, Model, CreateSchema, UpdateSchema, int]): ...
@@ -31,7 +31,7 @@ class MyCRUD(AutoCRUD[UserCtx, Model, CreateSchema, UpdateSchema, int]): ...
 
 Important:
 - If your model has audit columns (`creator_user_id`, `last_modifier_user_id`), you must use `UserCtx`. AutoCRUD validates this at construction and raises a `ValueError` otherwise.
-- AutoCRUD infers the model type from the generics. If you forget to specify them, it raises `ValueError` explaining what’s missing.
+- AutoCRUD infers the model type from the generics. If you forget to specify them, it raises `ValueError` explaining what’s missing. The constructor takes no arguments: `MyCRUD()`.
 
 ## Context and Audit Fields {#context-audit}
 
@@ -43,8 +43,10 @@ AutoCRUD inspects your model for audit columns:
 Example behavior (simplified):
 
 ```python
-db_obj = crud.create(obj_in=create_schema, context=context)  # sets creator_user_id if available
-db_obj = crud.update(entity_id=42, obj_in=update_schema, context=context)  # sets last_modifier_user_id if available
+# sets creator_user_id if available
+db_obj = await crud.create(obj_in=create_schema, context=context)
+# sets last_modifier_user_id if available
+db_obj = await crud.update(entity_id=42, obj_in=update_schema, context=context)
 ```
 
 ## Listing: Pagination, Sorting, Filters {#listing}
@@ -52,7 +54,7 @@ db_obj = crud.update(entity_id=42, obj_in=update_schema, context=context)  # set
 `get_multi()` implements the standard list flow with validation:
 
 ```python
-count, rows = crud.get_multi(
+count, rows = await crud.get_multi(
     context=context,
     skip=0,
     limit=100,
@@ -68,12 +70,12 @@ Notes:
 
 ```python
 from kwik.dependencies import ListQuery, UserContext
-from kwik.schemas import Paginated, MyProfile
+from kwik.schemas import Paginated
 
 
 @router.get("/", response_model=Paginated[MyProfile])
-def read_items(q: ListQuery, context: UserContext):
-    total, data = crud.get_multi(context=context, **q)
+async def read_items(q: ListQuery, context: UserContext):
+    total, data = await crud.get_multi(context=context, **q)
     return {"total": total, "data": data}
 ```
 
@@ -89,9 +91,11 @@ if sort:
     stmt = sort_query(model=Product, stmt=stmt, sort=sort)
 ```
 
-`sort_query` raises `ValueError` for a field that is not a mapped column of the model. It does not read `list_allowed_fields`, so check those first if you restrict sorting. Before kwik 1.15 the function was the private `kwik.crud.autocrud._sort_query`; that name still works, emits a `DeprecationWarning`, and is removed in kwik 2.0.
+`sort_query` raises `ValueError` for a field that is not a mapped column of the model. It does not read `list_allowed_fields`, so check those first if you restrict sorting.
 
 ## Core Methods {#methods}
+
+All of them are coroutines and take keyword arguments only.
 
 - `get(entity_id, context)` → Model | None: Fetch by id.
 - `get_if_exist(entity_id, context)` → Model: Fetch by id or raise `EntityNotFoundError`.
@@ -100,6 +104,29 @@ if sort:
 - `create_if_not_exist(obj_in, context, filters: dict[str, str], raise_on_error=False)` → Model: Insert or return existing; raises `DuplicatedEntityError` if `raise_on_error=True` and a match exists.
 - `update(entity_id, obj_in, context)` → Model: Update a row; applies `last_modifier_user_id` if available.
 - `delete(entity_id, context)` → Model: Delete and return the deleted object.
+
+`create()` and `update()` flush the row and return it read again from the database, so the values that the database made, such as `id` and `creation_time`, can be read at once. None of the methods commits: the [request does](writing-endpoints.md#dependencies).
+
+## Loading Relationships {#select-options}
+
+An async session loads nothing when an attribute is read, so an object comes with its columns only. Name what else it needs in `select_options`, as SQLAlchemy loader options:
+
+```python
+from sqlalchemy.orm import joinedload
+
+
+class ProductCRUD(AutoCRUD[UserCtx, Product, ProductCreate, ProductUpdate, int]):
+    select_options = (joinedload(Product.creator),)
+```
+
+`get()`, `get_if_exist()`, `get_multi()` and `create_if_not_exist()` read with the options, and `create()` and `update()` return the object with them loaded. The options also load deferred columns (`undefer`).
+
+`update()` reads the object again and unloads every relationship that `select_options` does not name, also one that a query of your own had loaded before. If a response contains it, name it in `select_options`, or load it again after the update with `await context.session.refresh(product, ["creator"])`. An update that replaces a whole collection needs that collection in `select_options` too.
+
+What `get()` does with an object that the session already holds depends on the options:
+
+- Without `select_options` it returns the held object and sends no query.
+- With them it reads the row again. The object then has the current values of the row and the relationships that the options name; others that it had loaded are unloaded. Changes that you made to it are flushed first, so they stay.
 
 ## Allowed Fields for List Queries {#allowed-fields}
 
@@ -119,11 +146,11 @@ Here’s a compact example mirroring the pattern from the home page.
 ```python
 from decimal import Decimal
 from pydantic import BaseModel
-from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from kwik.crud import AutoCRUD
 from kwik.crud.context import UserCtx
-from kwik.models import Base, RecordInfoMixin
+from kwik.models import Base, RecordInfoMixin, User
 
 
 # Model with audit fields (from RecordInfoMixin)
@@ -134,6 +161,8 @@ class Product(Base, RecordInfoMixin):
     name: Mapped[str]
     price: Mapped[Decimal]
     status: Mapped[str]
+
+    creator: Mapped[User] = relationship(foreign_keys="Product.creator_user_id")
 
 
 class ProductCreate(BaseModel):
@@ -152,14 +181,44 @@ class ProductCRUD(AutoCRUD[UserCtx, Product, ProductCreate, ProductUpdate, int])
     list_allowed_fields = {"id", "name", "status"}
 
 
-crud_products = ProductCRUD(Product)
+crud_products = ProductCRUD()
 ```
 
 Use it in routes exactly like the Endpoints guide shows: inject `UserContext`, accept `ListQuery`, return `Paginated[...]` responses, and add `has_permission(...)` where appropriate.
 
+## Overriding Methods {#overriding}
+
+Override a method to add a business rule, and call `super()` for the rest. Keep it a coroutine with the same name and keyword arguments, `context` included, because the other methods call it that way: `update()` and `delete()` fetch the row with `get_if_exist()`, which reads it with `get()`. A rule in `get()` therefore holds for all of them:
+
+```python
+class OwnProductCRUD(ProductCRUD):
+    async def get(self, *, entity_id: int, context: UserCtx) -> Product | None:
+        product = await super().get(entity_id=entity_id, context=context)
+        return product if product is not None and product.creator_user_id == context.user.id else None
+```
+
+`get_multi()` does not go through `get()`: a rule for lists needs an override of its own.
+
+Kwik’s endpoints and dependencies use the instance `crud_users`. To change what they do, replace its class once, when the application is imported:
+
+```python
+from kwik.crud import MaybeUserCtx, crud_users
+from kwik.models import User
+
+
+class AppUserCRUD(type(crud_users)):
+    async def authenticate(self, *, email: str, password: str, context: MaybeUserCtx) -> User:
+        return await super().authenticate(email=email.lower(), password=password, context=context)
+
+
+crud_users.__class__ = AppUserCRUD
+```
+
+Derive the class from that of `crud_users`, so that it keeps every method Kwik calls: besides those above these are `get_by_email`, `authenticate`, `change_password`, `reset_password`, `admin_reset_password`, `has_permissions`, `get_permissions` and `get_roles`. Kwik awaits each and passes `context=`. An override that is a plain function, or that takes no `context`, fails at the first request that needs it.
+
 ## Tips {#tips}
 
 - Mind the two “context” types: routes inject `UserContext` (dependency), while AutoCRUD generics use `UserCtx`/`NoUserCtx` (from `kwik.crud.context`). They’re related but not the same.
-- Override methods to add business rules (e.g., soft‑delete, invariants). Keep signatures consistent and call `super()` when appropriate.
+- Override methods to add business rules (e.g., soft‑delete, invariants), as [shown above](#overriding).
 - If you need conflict‑free create, use `create_if_not_exist` with a filter dict that uniquely identifies the row.
 - Keep list responses predictable: restrict `list_allowed_fields` to business‑meaningful fields.

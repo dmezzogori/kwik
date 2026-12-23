@@ -1,4 +1,46 @@
-# Database connection pool
+---
+title: Database
+description: Async sessions, the connection pool, work after a commit, and database access outside a request
+---
+
+# Database
+
+Kwik talks to PostgreSQL through SQLAlchemy’s asyncio extension and psycopg 3. Endpoints get their session through a [dependency](writing-endpoints.md#dependencies). This page is about what is behind it, and about code that runs outside a request.
+
+## Engine and sessions {#engine-and-sessions}
+
+At startup the application creates one `AsyncEngine` per worker process and puts a session factory into `app.state.SessionLocal`; at shutdown it closes both. The sessions are `KwikAsyncSession` objects, SQLAlchemy’s `AsyncSession` with [callbacks after a commit](#after-commit).
+
+What reaches the database is awaited, what only changes the session is not:
+
+```python
+from sqlalchemy import select
+
+projects = (await session.scalars(select(Project).where(Project.name == "alpha"))).all()
+project = await session.get(Project, 42)
+
+session.add(Project(name="beta", creator_user_id=user.id))
+await session.flush()
+await session.refresh(project, ["creator"])  # loads a relationship
+await session.commit()
+```
+
+- **Nothing is loaded on access.** Reading a relationship or a deferred column that is not loaded raises; the error usually names `MissingGreenlet`. Load it with the query, see [Relationships in responses](writing-endpoints.md#relationships), or with `refresh` as above. `await project.awaitable_attrs.creator` also works for your own models, not for the relationships of Kwik’s models, which are mapped with `lazy="raise"`.
+- **Objects keep what is loaded after a commit** (`expire_on_commit=False`). A rollback expires them.
+- **A session serves one task at a time.** Statements of one session cannot run at once, so do not use a session in `asyncio.gather`; give each task its own.
+
+Code that runs in the application but not in a request, such as a task that the lifespan starts, opens a session with `async_session_scope`:
+
+```python
+from kwik.database import async_session_scope
+
+async with async_session_scope(session=app.state.SessionLocal(), commit=True) as session:
+    ...
+```
+
+With `commit=True` it commits when the block completes; without it nothing is committed. An exception or a cancellation rolls back, and the session is always closed.
+
+## Database connection pool {#database-connection-pool}
 
 Kwik creates one SQLAlchemy engine per worker process, and each engine keeps its own
 connection pool. Three settings size it. Like every setting, they take the `KWIK_` prefix
@@ -10,13 +52,31 @@ in the environment.
 | `POSTGRES_MAX_OVERFLOW` | `KWIK_POSTGRES_MAX_OVERFLOW` | `20` | Extra connections opened under load and closed when returned. |
 | `POSTGRES_POOL_TIMEOUT` | `KWIK_POSTGRES_POOL_TIMEOUT` | `10.0` | Seconds a checkout waits for a free connection before raising `sqlalchemy.exc.TimeoutError`. |
 
+### What the size limits {#pool-size}
+
+A request takes a connection with its first statement and gives it back with the commit,
+before the response is sent. It needs no thread while it waits, so the number of requests
+in progress has no limit of its own: the pool is what limits how many of them use the
+database at the same time. The others wait in line.
+
+- With short statements a few connections are enough. The process runs its Python code on
+  one processor, and that is busy long before the pool is. More worker processes help then,
+  not more connections.
+- With slow statements the pool sets the pace: 30 connections and statements of 0.2 seconds
+  give at most 150 requests per second.
+- A request keeps its connection while it awaits something else, such as an external service
+  or `run_blocking`. Do slow work before the first statement or
+  [after the commit](#after-commit), not between two statements.
+- A [WebSocket](writing-endpoints.md#websockets) or a [stream](writing-endpoints.md#streaming)
+  keeps its connection until it commits.
+
 ## Why the checkout timeout is 10 seconds
 
 When all `POSTGRES_POOL_SIZE + POSTGRES_MAX_OVERFLOW` connections are checked out, the
-next request waits for one to come back. SQLAlchemy's default wait is 30 seconds. For
-those 30 seconds the request holds its worker thread, which makes the starvation worse,
-and then it fails anyway. Most reverse proxies time out sooner, so the client sees a
-gateway timeout rather than the real cause.
+next request waits for one to come back. SQLAlchemy's default wait is 30 seconds. During
+those 30 seconds more requests join the line, and then the request fails anyway. Most
+reverse proxies time out sooner, so the client sees a gateway timeout rather than the real
+cause.
 
 At 10 seconds a starved request fails quickly, and the error names the pool.
 10 seconds is also shorter than the renewal interval of periodic work such as a
@@ -42,3 +102,138 @@ at startup Kwik logs a warning that names the three numbers when the product exc
 Example: with 4 workers and the defaults, the workers can open 4 × 30 = 120 connections.
 That is more than PostgreSQL's default `max_connections` of 100, so lower the overflow
 (for example `POSTGRES_MAX_OVERFLOW=10`, giving 80) or raise the server's limit.
+
+## Work after a commit {#after-commit}
+
+A mail or a task that is sent before the commit may speak of a row that never comes to exist. `after_commit` runs a callback once the transaction has committed:
+
+```python
+from kwik.database import after_commit
+
+
+@projects_router.post("/", response_model=ProjectProfile)
+async def create_project(project_in: ProjectDefinition, context: UserContext) -> Project:
+    project = await crud_projects.create(obj_in=project_in, context=context)
+    after_commit(context.session, announce, project.name)  # `announce` is your function
+    return project
+```
+
+- The callbacks run in the order of their registration, after the commit and before the response is sent. A rollback drops them. The release of a savepoint does not run them.
+- A coroutine function is awaited. Any other function runs in a worker thread, so it may block.
+- An exception in a callback is logged; the other callbacks still run, and the client gets its normal response.
+- Pass plain values, not ORM objects or the session.
+
+A SQLAlchemy listener for `after_commit` on `Session` also fires, but it runs on the event loop, where a blocking call stops every request.
+
+## Timestamps and the time zone {#time-zone}
+
+Every timestamp column of Kwik’s mixins holds UTC without a time zone. The database sets `creation_time` with `now()`, so Kwik assumes that the time zone of the database is UTC, and logs a warning at startup when it is not:
+
+```sql
+ALTER DATABASE my_database SET timezone TO 'UTC';
+```
+
+The application sets `last_modification_time` from its own clock on every update. A connection pooler that refuses startup options, or a database that does not answer in a few seconds, makes the check skip without a warning.
+
+## Tasks and scripts {#tasks-and-scripts}
+
+The tasks of most task queues and the code of a script are not async. An `AsyncRunner` runs coroutine functions for them:
+
+```python
+from kwik.crud import Context
+from kwik.models import User
+from kwik.runner import AsyncRunner
+from kwik.settings import BaseKwikSettings
+
+runner = AsyncRunner(BaseKwikSettings)  # one per application, at module level
+
+
+async def _rename_project(project_id: int, name: str, user_id: int) -> None:
+    async with runner.transaction() as session:
+        context = Context(session=session, user=await session.get_one(User, user_id))
+        await crud_projects.update(entity_id=project_id, obj_in=ProjectUpdate(name=name), context=context)
+
+
+def rename_project(project_id: int, name: str, user_id: int) -> None:  # register this one with the task queue
+    runner.run(_rename_project, project_id, name, user_id)
+```
+
+- The argument of `AsyncRunner` is a function that returns the settings, such as the settings class. It is called at the first transaction and its result is kept.
+- `runner.transaction()` commits when its block completes, unless you pass `commit=False`, and rolls back on an exception. It runs callbacks of `after_commit` too.
+- Each `run` has an event loop, an engine and connections of its own, and closes them at its end. It can be called from several threads at once, not where an event loop already runs: there you await the coroutine function.
+- `run` returns what the coroutine returns. A context variable that the coroutine sets is not visible after it.
+
+For a script, `runner.script(main)` runs `main` and exits with the status it returns:
+
+```python
+async def main() -> int:
+    async with runner.transaction() as session:
+        return 0 if await session.scalar(select(Project).limit(1)) else 1
+
+
+if __name__ == "__main__":
+    runner.script(main)
+```
+
+**Time limits.** When a signal handler raises, as the soft time limit of Celery does, the coroutine is cancelled at its next `await`, its transaction is rolled back, and `run` raises the exception of the handler. The coroutine itself sees a cancellation, so catch the exception around `run`, not inside. Synchronous code is not interrupted before the next `await`: a task with long computations needs a hard limit too. A commit that was already on its way may still take effect, so a retried task can do its work twice.
+
+To test such code, see the [`task_runner` fixture](testing-fixtures.md#task_runner).
+
+## Libraries that call back synchronously {#bridge}
+
+Some libraries take functions from the application and call them synchronously, also from async code. Such a function cannot `await`. Call the library through `kwik.bridge.call_sync`, and its callbacks can use `wait`:
+
+```python
+from kwik.bridge import call_sync, wait
+from kwik.crud import NoUserCtx, crud_users
+
+
+class Hooks:
+    def __init__(self, context: NoUserCtx) -> None:
+        self.context = context
+
+    def is_known(self, email: str) -> bool:  # called by the library
+        return wait(crud_users.get_by_email(email=email, context=self.context)) is not None
+
+
+async def sign_in(email: str, context: NoUserCtx) -> bool:
+    return await call_sync(context.session, library.sign_in, Hooks(context), email)
+```
+
+`kwik.bridge.session()` gives a callback the synchronous view of the same session. The code still runs on the event loop: a blocking call goes to a thread with `wait(run_blocking(fn, ...))`.
+
+## Synchronous sessions {#sync-factories}
+
+`create_engine`, `create_session_factory`, `create_session` and `session_scope` in `kwik.database` make a synchronous engine and its sessions from the same settings. They are for programs that are synchronous themselves, such as Alembic’s `env.py`, or a library that asks for an `Engine`:
+
+```python
+from kwik.database import create_engine, create_session, session_scope
+from kwik.settings import BaseKwikSettings
+from sqlalchemy import func, select
+
+engine = create_engine(BaseKwikSettings())
+with session_scope(session=create_session(engine), commit=True) as session:
+    print(session.scalar(select(func.count(Project.id))))
+```
+
+Do not use them in a coroutine, where they block the event loop. The CRUD classes need an async session, and `Context` refuses a synchronous one. The async counterparts are `create_async_engine`, `create_async_session_factory`, `create_async_session` and `async_session_scope`.
+
+## Watching the engines {#on-engine-created}
+
+`on_engine_created` registers a function that Kwik calls with every engine it creates: that of the application, one per `run` of an `AsyncRunner`, and the synchronous ones. Register it when the application is imported. It is the place for listeners and instrumentation:
+
+```python
+from kwik.database import on_engine_created
+from sqlalchemy import Engine, event
+from sqlalchemy.ext.asyncio import AsyncEngine
+
+
+def watch(engine: Engine | AsyncEngine) -> None:
+    sync_engine = engine.sync_engine if isinstance(engine, AsyncEngine) else engine
+    event.listen(sync_engine, "before_cursor_execute", record_statement)  # your listener
+
+
+on_engine_created(watch)
+```
+
+An instrumentation that takes one engine misses those that come later. OpenTelemetry’s `SQLAlchemyInstrumentor().instrument(engine=...)` is such a one, also when each engine is passed to it: it traces the statements of the first and of no other. `EngineTracer` of `opentelemetry.instrumentation.sqlalchemy.engine`, made for each engine in the callback, traces them all; that package does not document the class, so pin its version.

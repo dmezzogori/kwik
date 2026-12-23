@@ -10,7 +10,10 @@ What you’ll learn:
 - How to declare routes with request/response schemas
 - How to require permissions on endpoints
 - How to use Kwik dependencies (session, context, settings, auth, queries)
+- What `async def` asks of an endpoint, and how to load the relationships of a response
 - How to annotate endpoints and raise framework exceptions cleanly
+
+The examples belong to an application `myapp`. Its models, schemas and CRUD classes are in the [walkthrough](#example-projects).
 
 ## Quick Mental Model {#quick-mental-model}
 
@@ -18,6 +21,7 @@ What you’ll learn:
 - Dependencies: Small, composable helpers that parse queries, provide the DB session, the current user, the CRUD context, and the app settings.
 - Permissions: Declarative access rules enforced via a lightweight dependency.
 - Exceptions: Raise simple Kwik exceptions; they map to HTTP responses automatically.
+- Coroutines: Endpoints are `async def`, and every call that reaches the database is awaited.
 
 
 ## The Router: AuthenticatedRouter {#router}
@@ -43,13 +47,15 @@ Minimal example – a read‑list pattern:
 
 ```python
 from kwik.dependencies import ListQuery, UserContext
-from kwik.schemas import Paginated, ProjectProfile
-from kwik.crud import crud_projects
+from kwik.schemas import Paginated
+
+from myapp.crud import crud_projects
+from myapp.schemas import ProjectProfile
 
 
 @projects_router.get("/", response_model=Paginated[ProjectProfile])
-def read_projects(q: ListQuery, context: UserContext) -> Paginated[ProjectProfile]:
-    total, data = crud_projects.get_multi(context=context, **q)
+async def read_projects(q: ListQuery, context: UserContext) -> Paginated[ProjectProfile]:
+    total, data = await crud_projects.get_multi(context=context, **q)
     return {"total": total, "data": data}
 ```
 
@@ -59,21 +65,89 @@ Notes:
 - Return simple dicts that match the response schema; FastAPI validates/serializes.
 
 
+## Async Endpoints {#async}
+
+All requests of a worker process share one event loop. An endpoint that awaits the database lets the loop serve other requests meanwhile. This asks two things of your code.
+
+**Await every call that reaches the database.** A coroutine that is not awaited does nothing, and as a condition it is always true. This guard lets everyone in:
+
+```python
+from kwik.crud import crud_users
+from kwik.dependencies import UserContext, current_user
+from kwik.exceptions import AccessDeniedError
+from kwik.models import User
+
+
+async def is_member(user: User, context: UserContext) -> bool:
+    return await crud_users.has_roles(user=user, roles=["member"], context=context)
+
+
+async def require_member(user: current_user, context: UserContext) -> None:
+    if not is_member(user, context):  # wrong: a coroutine is true; write `not await is_member(...)`
+        raise AccessDeniedError
+```
+
+These find a missing `await`:
+
+- mypy, with `enable_error_code = ["truthy-bool"]` and `check_untyped_defs = true`: it reports a dropped coroutine as `unused-coroutine` and one in a condition as `truthy-bool`. Kwik ships its types. mypy cannot tell for a value without a type, nor when the coroutine is assigned first and compared with `None` later.
+- The [testing plugin](testing.md#missing-awaits), which fails a test that leaves a coroutine without an `await`.
+- The application at startup: it logs a warning with the names of the endpoints and dependencies that get a session or a context and are not `async def`.
+- Python, with the warning `coroutine '...' was never awaited` on stderr, in production too, once per line of code.
+
+**Do not block the loop.** While `time.sleep()`, a synchronous HTTP client, a large file or a long computation runs inside an `async def`, no request of the process moves on. Use an async library, or give the call to a worker thread with `run_blocking`:
+
+```python
+from fastapi import Response
+from kwik.concurrency import run_blocking
+
+
+@projects_router.get("/{project_id}/summary")
+async def read_project_summary(project_id: int, context: UserContext) -> Response:
+    project = await crud_projects.get_if_exist(entity_id=project_id, context=context)
+    summary = await run_blocking(render_summary, project.name)  # `render_summary` is a plain, slow function
+    return Response(summary, media_type="text/plain")
+```
+
+Give the function plain values. The session and its objects belong to the event loop and must not be used in the thread. Kwik hashes and checks passwords this way.
+
+A plain `def` endpoint still works for what needs no database: FastAPI runs it in a worker thread.
+
+
+## Relationships in Responses {#relationships}
+
+Kwik’s sessions load nothing on their own when an attribute is read. A relationship that a response contains has to be loaded by the query. Name it in the `select_options` of the CRUD class, and every read, `create()` and `update()` of the class loads it:
+
+```python
+from sqlalchemy.orm import joinedload
+
+
+class ProjectCRUD(AutoCRUD[UserCtx, Project, ProjectDefinition, ProjectUpdate, int]):
+    select_options = (joinedload(Project.creator),)
+```
+
+Use `joinedload` for a single object and `selectinload` for a collection. A query of your own takes the same options with `select(...).options(...)`.
+
+Without the option, FastAPI cannot build the response: the request fails with a `ResponseValidationError` that names the field, and the client gets a 500. It can go unnoticed at first: a `creator` that the session already holds, such as the current user, is found without a query. If the endpoint itself calls `ProjectProfile.model_validate(project)`, the client gets a 400 “Invalid request”, because Kwik maps `ValueError` to that and pydantic’s error is one. So an unexpected 400 can mean a relationship that was not loaded.
+
+The relationships of Kwik’s own models (`User.roles`, `Role.permissions`, `Role.users`, `Permission.roles`) raise in the same way until they are loaded. They are for reading only: assigning to them saves nothing, `crud_roles` has the methods for that. Read them through `crud_users.get_roles` and `crud_users.get_permissions`, which count active roles only, and `crud_roles.get_users_with` and `crud_roles.get_permissions_assigned_to`, or load them with an option, for example `selectinload(User.roles).selectinload(Role.permissions)`.
+
+
 ## Requiring Permissions {#permissions}
 
 Kwik adds a tiny permission checker you can attach to any route. You pass one or more permission names; if the current user doesn’t have them, the request is denied.
 
 ```python
-from kwik.core.enum import Permissions
 from kwik.dependencies import has_permission
+
+from myapp.permissions import ProjectPermissions
 
 
 @projects_router.get(
     "/",
     response_model=Paginated[ProjectProfile],
-    dependencies=(has_permission(Permissions.project_read),),
+    dependencies=(has_permission(ProjectPermissions.project_read),),
 )
-def read_projects(q: ListQuery, context: UserContext) -> Paginated[ProjectProfile]: ...
+async def read_projects(q: ListQuery, context: UserContext) -> Paginated[ProjectProfile]: ...
 ```
 
 Multiple permissions can be checked at once:
@@ -81,19 +155,21 @@ Multiple permissions can be checked at once:
 ```python
 @projects_router.post(
     "/{project_id}/archive",
-    dependencies=(has_permission(Permissions.project_update, Permissions.project_read),),
+    dependencies=(has_permission(ProjectPermissions.project_update, ProjectPermissions.project_read),),
 )
-def archive_project(...):
-    ...
+async def archive_project(project_id: int, context: UserContext) -> None: ...
 ```
 
 ## Defining New Permissions {#defining-new-permissions}
 
-System permission names live in `src/kwik/core/enum.py` as the `Permissions` enum. For Projects, you might add:
+The names of Kwik’s own permissions are in `kwik.core.enum.Permissions`. A permission is a name, so an application defines its own in an enum of its own:
 
 ```python
-class Permissions(StrEnum):
-    # ...existing entries
+# myapp/permissions.py
+from kwik.core.enum import PermissionNamesBase
+
+
+class ProjectPermissions(PermissionNamesBase):
     project_create = "project_create"
     project_read = "project_read"
     project_update = "project_update"
@@ -117,13 +193,29 @@ Example:
 from kwik.dependencies import Settings
 
 
-def handler(settings: Settings) -> None:  # access env‑driven config safely
+async def handler(settings: Settings) -> None:  # access env‑driven config safely
     ...
 ```
 
 ### Session
 
-Provides a per‑request SQLAlchemy session with automatic commit/close (`src/kwik/dependencies/session.py`). The commit happens after the endpoint returns and before the response is sent, so a client that acts on the response at once reads the committed write; if the endpoint raises, nothing is committed. Writes made later, while a streaming body is generated or in a background task, are committed when the session closes. Prefer using `UserContext`/`NoUserContext` instead of `Session` directly in handlers.
+Provides a per‑request SQLAlchemy `AsyncSession` with automatic commit/close (`src/kwik/dependencies/session.py`). The commit happens after the endpoint returns and before the response is sent, so a client that acts on the response at once reads the committed write; if the endpoint raises, nothing is committed. Writes made later, while a streaming body is generated or in a background task, are committed when the session closes. Prefer using `UserContext`/`NoUserContext` instead of `Session` directly in handlers.
+
+A statement that may fail goes into a savepoint. PostgreSQL refuses everything after an error until the transaction is rolled back, and a commit after an error that was only caught loses the writes without a word:
+
+```python
+from sqlalchemy.exc import IntegrityError
+
+
+async def create_unless_taken(project_in: ProjectDefinition, context: UserContext) -> Project:
+    try:
+        async with context.session.begin_nested():
+            return await crud_projects.create(obj_in=project_in, context=context)
+    except IntegrityError:
+        raise DuplicatedEntityError from None
+```
+
+`await context.session.rollback()` is the other way, but it undoes the whole request so far and expires what the session has loaded, `context.user` included: reading it afterwards raises `MissingGreenlet`.
 
 ### Context (UserContext / NoUserContext)
 
@@ -135,7 +227,7 @@ Example:
 from kwik.dependencies import UserContext
 
 
-def handler(context: UserContext) -> None: ...
+async def handler(context: UserContext) -> None: ...
 ```
 
 ### Authentication (current_user / current_token)
@@ -151,10 +243,11 @@ Use `user: current_user` when you need ownership/auditing in the handler body.
 Example:
 
 ```python
-from kwik.core.enum import Permissions
 from kwik.dependencies import has_permission
 
-dependencies = (has_permission(Permissions.project_read),)
+from myapp.permissions import ProjectPermissions
+
+dependencies = (has_permission(ProjectPermissions.project_read),)
 ```
 
 ### ListQuery (pagination, sorting, filters)
@@ -195,13 +288,15 @@ Example – update a project:
 
 ```python
 from kwik.dependencies import UserContext
-from kwik.schemas import ProjectProfile, ProjectUpdate
-from kwik.crud import crud_projects
+
+from myapp.crud import crud_projects
+from myapp.models import Project
+from myapp.schemas import ProjectProfile, ProjectUpdate
 
 
 @projects_router.put("/{project_id}", response_model=ProjectProfile)
-def update_project(project_id: int, project_in: ProjectUpdate, context: UserContext) -> Project:
-    return crud_projects.update(entity_id=project_id, obj_in=project_in, context=context)
+async def update_project(project_id: int, project_in: ProjectUpdate, context: UserContext) -> Project:
+    return await crud_projects.update(entity_id=project_id, obj_in=project_in, context=context)
 ```
 
 
@@ -224,77 +319,105 @@ from kwik.exceptions import DuplicatedEntityError
 
 
 @projects_router.post("/", response_model=ProjectProfile)
-def create_project(project_in: ProjectDefinition, context: UserContext) -> Project:
-    existing = crud_projects.get_by_name(name=project_in.name, context=context)
+async def create_project(project_in: ProjectDefinition, context: UserContext) -> Project:
+    existing = await crud_projects.get_by_name(name=project_in.name, context=context)
     if existing is not None:
         raise DuplicatedEntityError
-    return crud_projects.create(obj_in=project_in, context=context)
+    return await crud_projects.create(obj_in=project_in, context=context)
 ```
 
 
 ## Complete Walkthrough: Projects {#example-projects}
 
-Below is a complete “Projects” walkthrough you can adapt in your app. It shows permissions, schemas, CRUD signatures, and the router.
+Below is a complete “Projects” walkthrough you can adapt in your app. It shows permissions, schemas, the CRUD class, and the router.
 
 ```python
-from kwik.core.enum import Permissions
-from kwik.crud import crud_projects
+# myapp/projects.py
 from kwik.dependencies import ListQuery, UserContext, has_permission
 from kwik.exceptions import DuplicatedEntityError
 from kwik.routers import AuthenticatedRouter
-from kwik.schemas import Paginated, ProjectProfile, ProjectDefinition, ProjectUpdate
+from kwik.schemas import Paginated
+
+from myapp.crud import crud_projects
+from myapp.models import Project
+from myapp.permissions import ProjectPermissions
+from myapp.schemas import ProjectDefinition, ProjectProfile, ProjectUpdate
 
 projects_router = AuthenticatedRouter(prefix="/projects")
+
 
 @projects_router.get(
     "/",
     response_model=Paginated[ProjectProfile],
-    dependencies=(has_permission(Permissions.project_read),),
+    dependencies=(has_permission(ProjectPermissions.project_read),),
 )
-def read_projects(q: ListQuery, context: UserContext) -> Paginated[ProjectProfile]:
-    total, data = crud_projects.get_multi(context=context, **q)
+async def read_projects(q: ListQuery, context: UserContext) -> Paginated[ProjectProfile]:
+    total, data = await crud_projects.get_multi(context=context, **q)
     return {"total": total, "data": data}
+
 
 @projects_router.post(
     "/",
     response_model=ProjectProfile,
-    dependencies=(has_permission(Permissions.project_create),),
+    dependencies=(has_permission(ProjectPermissions.project_create),),
 )
-def create_project(project_in: ProjectDefinition, context: UserContext) -> Project:
-    existing = crud_projects.get_by_name(name=project_in.name, context=context)
+async def create_project(project_in: ProjectDefinition, context: UserContext) -> Project:
+    existing = await crud_projects.get_by_name(name=project_in.name, context=context)
     if existing is not None:
         raise DuplicatedEntityError
-    return crud_projects.create(obj_in=project_in, context=context)
+    return await crud_projects.create(obj_in=project_in, context=context)
+
 
 @projects_router.get(
     "/{project_id}",
     response_model=ProjectProfile,
-    dependencies=(has_permission(Permissions.project_read),),
+    dependencies=(has_permission(ProjectPermissions.project_read),),
 )
-def read_project(project_id: int, context: UserContext) -> Project:
-    return crud_projects.get_if_exist(entity_id=project_id, context=context)
+async def read_project(project_id: int, context: UserContext) -> Project:
+    return await crud_projects.get_if_exist(entity_id=project_id, context=context)
+
 
 @projects_router.put(
     "/{project_id}",
     response_model=ProjectProfile,
-    dependencies=(has_permission(Permissions.project_update),),
+    dependencies=(has_permission(ProjectPermissions.project_update),),
 )
-def update_project(project_id: int, project_in: ProjectUpdate, context: UserContext) -> Project:
-    return crud_projects.update(entity_id=project_id, obj_in=project_in, context=context)
- @projects_router.delete(
-     "/{project_id}",
-     response_model=ProjectProfile,
-     dependencies=(has_permission(Permissions.project_delete),),
- )
- def delete_project(project_id: int, context: UserContext) -> Project:
-     return crud_projects.delete(entity_id=project_id, context=context)
+async def update_project(project_id: int, project_in: ProjectUpdate, context: UserContext) -> Project:
+    return await crud_projects.update(entity_id=project_id, obj_in=project_in, context=context)
+
+
+@projects_router.delete(
+    "/{project_id}",
+    response_model=ProjectProfile,
+    dependencies=(has_permission(ProjectPermissions.project_delete),),
+)
+async def delete_project(project_id: int, context: UserContext) -> Project:
+    return await crud_projects.delete(entity_id=project_id, context=context)
 ```
 
-What you’d have around it:
+What you’d have around it, besides the [permissions](#defining-new-permissions):
 
-- Schemas (in `src/kwik/schemas/project.py`):
+- The model (in `myapp/models.py`), with a relationship to the user who created the project:
 
   ```python
+  from kwik.models import Base, RecordInfoMixin, User
+  from sqlalchemy.orm import Mapped, mapped_column, relationship
+
+
+  class Project(Base, RecordInfoMixin):
+      __tablename__ = "projects"
+
+      id: Mapped[int] = mapped_column(primary_key=True)
+      name: Mapped[str] = mapped_column(unique=True)
+      description: Mapped[str | None]
+
+      creator: Mapped[User] = relationship(foreign_keys="Project.creator_user_id")
+  ```
+
+- Schemas (in `myapp/schemas.py`):
+
+  ```python
+  from kwik.schemas import ORMMixin, UserProfile
   from pydantic import BaseModel
 
 
@@ -308,36 +431,31 @@ What you’d have around it:
       description: str | None = None
 
 
-  class ProjectProfile(BaseModel):
-      id: int
+  class ProjectProfile(ORMMixin):  # with `id`
       name: str
       description: str | None = None
+      creator: UserProfile
   ```
 
-- CRUD interface (in `src/kwik/crud/projects.py`):
+- The CRUD class (in `myapp/crud.py`); see [AutoCRUD](autocrud.md):
 
   ```python
-  from kwik.crud.context import Context
+  from kwik.crud import AutoCRUD, UserCtx
+  from sqlalchemy import select
+  from sqlalchemy.orm import joinedload
+
+  from myapp.models import Project
+  from myapp.schemas import ProjectDefinition, ProjectUpdate
 
 
-  def get_multi(
-      *, context: Context, skip: int = 0, limit: int = 100, sort: list[tuple[str, str]] | None = None, **filters
-  ): ...  # return (total, [Project])
+  class ProjectCRUD(AutoCRUD[UserCtx, Project, ProjectDefinition, ProjectUpdate, int]):
+      select_options = (joinedload(Project.creator),)  # `ProjectProfile` contains it
+
+      async def get_by_name(self, *, name: str, context: UserCtx) -> Project | None:
+          return await context.session.scalar(select(Project).where(Project.name == name))
 
 
-  def get_by_name(*, name: str, context: Context): ...  # return Project | None
-
-
-  def create(*, obj_in: ProjectDefinition, context: Context): ...  # return Project
-
-
-  def get_if_exist(*, entity_id: int, context: Context): ...  # return Project (or raise EntityNotFoundError internally)
-
-
-  def update(*, entity_id: int, obj_in: ProjectUpdate, context: Context): ...  # return Project
-
-
-  def delete(*, entity_id: int, context: Context): ...  # return Project
+  crud_projects = ProjectCRUD()
   ```
 
 !!! tip "Use dependencies consistently"
@@ -348,15 +466,82 @@ What you’d have around it:
 
 ## Wire It Into the API {#wiring}
 
-After defining your router (e.g., `projects_router`), include it in the main API router in `src/kwik/api/api.py`:
+After defining your router (e.g., `projects_router`), include it in the main API router and build the application:
 
 ```python
-from .endpoints import projects_router
+# myapp/main.py
+from kwik import Kwik, api_router
+from kwik.settings import BaseKwikSettings
+
+from myapp.projects import projects_router
 
 api_router.include_router(projects_router)
+
+app = Kwik(settings=BaseKwikSettings(), api_router=api_router).app
 ```
 
-That’s it — you now have a fully authenticated, permission‑aware, typed endpoint that plays nicely with Kwik’s patterns.
+That’s it — you now have a fully authenticated, permission‑aware, typed endpoint that plays nicely with Kwik’s patterns. `uvicorn myapp.main:app --reload` starts it.
+
+
+## Streaming Responses {#streaming}
+
+An async generator can read from the request’s session while it produces the body:
+
+```python
+from collections.abc import AsyncGenerator
+
+from fastapi.responses import StreamingResponse
+from sqlalchemy import select
+
+
+@projects_router.get("/export")  # declared before "/{project_id}", which would take the path
+async def export_projects(context: UserContext) -> StreamingResponse:
+    async def lines() -> AsyncGenerator[str, None]:
+        projects = await context.session.stream_scalars(select(Project).order_by(Project.id))
+        async for project in projects:
+            yield f"{project.id};{project.name}\n"
+
+    return StreamingResponse(lines(), media_type="text/csv")
+```
+
+The commit of the request happens before the first line is sent. A body that writes calls `await context.session.commit()` itself for what it has to keep: a client that leaves ends the generator at any point. The session keeps its database connection from the first statement of the body until the stream ends or the body commits.
+
+
+## WebSocket Routes {#websockets}
+
+A WebSocket route can use `Session`, `Settings` and `AuthSessions`. The bearer dependencies, `UserContext` and the routers that require authentication need an HTTP request, so the route is declared on a plain `APIRouter` and authenticates with a token that the client sends:
+
+```python
+from fastapi import APIRouter, WebSocket, status
+from kwik.crud import Context
+from kwik.dependencies import AuthSessions, Session, Settings
+from kwik.exceptions import KwikError
+from kwik.security import authenticate_from_token
+
+sockets_router = APIRouter()
+
+
+@sockets_router.websocket("/projects/count")
+async def count_projects(websocket: WebSocket, session: Session, settings: Settings, store: AuthSessions) -> None:
+    await websocket.accept()
+    token = await websocket.receive_text()
+    try:
+        user = await authenticate_from_token(token=token, settings=settings, session=session, store=store)
+    except KwikError as error:
+        await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason=error.detail)
+        return
+    context = Context(session=session, user=user)
+    await session.commit()  # gives the database connection back while the socket waits
+    async for _message in websocket.iter_text():
+        total, _ = await crud_projects.get_multi(limit=1, context=context)
+        await session.commit()
+        await websocket.send_json({"total": total})
+```
+
+The socket has one session for as long as it is open. Commit or roll back before you wait for the client, or each open socket holds a connection of the pool.
+
+Kwik’s exception handler answers with an HTTP response, which a socket can take only before `accept()`. So catch a `KwikError` after it and close the socket yourself, as above; otherwise the client loses the connection without a reason.
+
 
 ## Overriding built-in routes {#overriding-built-in-routes}
 
@@ -368,7 +553,7 @@ re-declares the route on its own router and builds kwik's routes without it:
 from fastapi import APIRouter
 from kwik.api import build_api_router
 
-from myapp.api.user_overrides import user_overrides_router
+from myapp.user_overrides import user_overrides_router
 
 api_router = APIRouter()
 api_router.include_router(user_overrides_router)  # declares PUT /users/{user_id}/reset-password
@@ -391,3 +576,39 @@ also be withdrawn by excluding it without declaring a replacement.
 that renames or moves a route fails at import time instead of silently bringing back the
 unguarded original. It also raises when a pair would drop a route that serves other
 methods too.
+
+The override can add its rule and leave the rest to kwik's endpoint function, which is a
+coroutine function like your own:
+
+```python
+# myapp/user_overrides.py
+from kwik.api.endpoints.users import admin_reset_password
+from kwik.core.enum import Permissions
+from kwik.dependencies import AuthSessions, Settings, UserContext, current_token, has_permission
+from kwik.exceptions import AccessDeniedError
+from kwik.models import User
+from kwik.routers import AuthenticatedRouter
+from kwik.schemas import AdminPasswordReset, UserProfile
+
+user_overrides_router = AuthenticatedRouter(prefix="/users")
+
+
+@user_overrides_router.put(
+    "/{user_id}/reset-password",
+    response_model=UserProfile,
+    dependencies=(has_permission(Permissions.password_reset),),
+)
+async def reset_password_of_another_user(
+    user_id: int,
+    obj_in: AdminPasswordReset,
+    context: UserContext,
+    settings: Settings,
+    token: current_token,
+    store: AuthSessions,
+) -> User:
+    if user_id == context.user.id:
+        raise AccessDeniedError(detail="Change your own password with PUT /users/me/password")
+    return await admin_reset_password(
+        user_id=user_id, obj_in=obj_in, context=context, settings=settings, token=token, store=store
+    )
+```
