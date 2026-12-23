@@ -4,6 +4,7 @@ from pathlib import Path
 from textwrap import indent
 
 import pytest
+from kwik_migrate.convert.report_calls import report
 
 from .snippets import KWIK, LOAD, READ, ROUTE, awaited, blocked, codes, names, source_analysis, text_at
 
@@ -715,6 +716,41 @@ def test_the_sync_variant_of_a_function_that_is_async_already(tmp_path: Path) ->
     )
     a = source_analysis(tmp_path, source)
     assert [entry.message.split("`")[1] for entry in a.entries] == ["app.m.copied"]
+
+
+ENDING = (
+    "import inspect\nfrom sqlalchemy.ext.asyncio import AsyncSession\ndef guard(fn):\n"
+    "    if inspect.iscoroutinefunction(fn):\n        async def outer(db, *args):\n"
+    "            await db.commit()\n            return await fn(db, *args)\n        return outer\n"
+    "    def inner(db, *args):\n        db.commit()\n        return fn(db, *args)\n    return inner\n"
+)
+
+
+@pytest.mark.parametrize("pair", [ENDING, ENDING.replace("outer", "wrapper").replace("inner", "wrapper")])
+@pytest.mark.parametrize(
+    ("function", "left"),
+    [
+        ("async def load(db: AsyncSession):\n    await db.flush()\n", []),
+        ("async def load(db):\n    await db.flush()\n", []),
+        ("def load(session: Session):\n    session.flush()\n", []),
+        ("async def load(db: AsyncSession):\n    yield await db.scalar(1)\n", [("db.commit()", "CV030")]),
+        ("def load(db: AsyncSession):\n    db.add(1)\n", [("db.commit()", "CV030")]),
+    ],
+)
+def test_the_sync_variant_that_says_nothing_of_its_session(
+    tmp_path: Path, pair: str, function: str, left: list[tuple[str, str]]
+) -> None:
+    """
+    What calls the function gives it nothing, unless it runs: around a function that is no coroutine function.
+
+    That code of the event loop writes the decorator on a function says nothing of its session either.
+    """
+    use = f"{ROUTE}load(session)\n    guard(made)\n"
+    if function.startswith("async") and "yield" not in function:
+        use = use.replace("def ", "async def ").replace("load(", "await load(")
+    a = source_analysis(tmp_path, f"{pair}@guard\n{function}{use}")
+    assert blocked(a) == left
+    assert [entry.code for entry in report(a, a.facts.config)] == [code for _, code in left]
 
 
 def test_the_sync_variant_around_a_function_that_stays_sync(tmp_path: Path) -> None:

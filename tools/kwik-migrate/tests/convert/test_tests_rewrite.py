@@ -441,6 +441,66 @@ def test_patches(tmp_path: Path, patches: str, code: str | None) -> None:
     assert found.files["tests/test_a.py"].endswith(body)
 
 
+BOUND = """
+from functools import partial
+from app.services import Gateway, add_book, already, gateway, one
+from kwik.crud import crud_users
+add = partial(add_book, None)
+again = partial(add)
+send = partial(gateway.send, context=None)
+find = partial(crud_users.get, context=None)
+was = partial(already)
+itself = partial(itself, 1)
+plain = partial(one)
+make = partial(Gateway)
+other = partial(unknown, 1)
+"""
+
+
+@pytest.mark.parametrize(
+    ("patches", "code"),
+    [
+        (
+            """
+            monkeypatch.setattr(bound, "add", lambda: 1)
+            monkeypatch.setattr("app.bound.add", give)
+            patch("app.bound.again", lambda: 1)
+            patch.object(bound, "send", give)
+            patch.object(bound, "find", lambda entity_id: 1)
+            bound.add = give
+            """,
+            "CV051",
+        ),
+        (
+            """
+            patch("app.bound.add")
+            patch("app.bound.add", side_effect=give)
+            monkeypatch.setattr(bound, "add", give_async)
+            monkeypatch.setattr(bound, "add", AsyncMock(return_value=1))
+            monkeypatch.setattr(bound, "add", functools.partial(give_async))
+            monkeypatch.setattr(bound, "add", lambda: crud_users.get(entity_id=1, context=None))
+            monkeypatch.setattr(bound, "was", lambda: 1)
+            monkeypatch.setattr(bound, "plain", lambda: 1)
+            monkeypatch.setattr(bound, "make", lambda: 1)
+            monkeypatch.setattr(bound, "make", MagicMock())
+            monkeypatch.setattr(bound, "other", lambda: 1)
+            monkeypatch.setattr(bound, "itself", lambda: 1)
+            monkeypatch.setattr(services, "add_book", bound.add)
+            """,
+            None,
+        ),
+    ],
+)
+def test_what_takes_the_place_of_a_partial(tmp_path: Path, patches: str, code: str | None) -> None:
+    """It gives what the function gives that it calls, so it needs what that one needs in its place."""
+    lines = dedent(patches).strip().splitlines()
+    source = f"{PATCHES.lstrip()}from app import bound\ndef test_a(monkeypatch):\n"
+    source += "".join(f"    {line}\n" for line in lines)
+    files = APP | {"src/app/bound.py": BOUND, "tests/test_a.py": source}
+    found = of_tests(convert_files(tmp_path, {name: dedent(text).lstrip() for name, text in files.items()}))
+    assert entries_at(found, "test_a", source) == ({} if code is None else dict.fromkeys(lines, code))
+
+
 CHECK_IMPORT = "check that it does: then "
 IMPORT_OF = "is an import of `{}`, and the API table does not say whether that module still has it in 2.0"
 USES = "in 2.0 the async code of kwik uses `{}` in its place, so that module may not have it any more"

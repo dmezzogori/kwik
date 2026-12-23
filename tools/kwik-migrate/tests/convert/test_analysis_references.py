@@ -9,6 +9,7 @@ from textwrap import indent
 import pytest
 from kwik_migrate.convert.analysis import Analysis, analyse
 from kwik_migrate.convert.config import Config
+from kwik_migrate.convert.unresolved import UnresolvedCalls
 
 from tests.conftest import write
 
@@ -963,6 +964,49 @@ def test_a_function_in_an_object(tmp_path: Path, cls: str, read: str) -> None:
         "spec.", "LOAD." if "the" in read else "spec."
     )
     assert codes(source_analysis(tmp_path, f"{start}{asked}")) == []
+
+
+@pytest.mark.parametrize(
+    ("calls", "ends"),
+    [
+        (["{}()"], ""),
+        (["{}()", "made(1, {}())"], "; the same goes for `app.m.f1` in line {}"),
+        (
+            ["{}()", "return [{}()]", "x = {}(); {}()"],
+            "; the same goes for `app.m.f1` in line {} and `app.m.f2` in line {}",
+        ),
+        (["{}()"] * 4, "; the same goes for `app.m.f1` in line {}, `app.m.f2` in line {} and `app.m.f3` in line {}"),
+        (
+            ["{}()"] * 6,
+            "; the same goes for `app.m.f1` in line {}, `app.m.f2` in line {}, `app.m.f3` in line {} and 2 more",
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    ("kept", "read"),
+    [
+        (f"{LOAD}{SPEC}LOAD = Spec(load)\n", "LOAD.handler"),
+        (f"{LOAD}{SPEC}LOAD = Spec(partial(load))\n", "LOAD.handler"),
+        (f"async def load():\n    return await {KWIK}\n{SPEC}LOAD = Spec(load)\n", "LOAD.handler"),
+        (f"async def load():\n    return await {KWIK}\nbound = partial(load)\n", "bound"),
+    ],
+)
+def test_each_call_of_a_function_that_is_kept(
+    tmp_path: Path, kept: str, read: str, calls: list[str], ends: str
+) -> None:
+    """The entry names those that do not await it: none of them has one of its own."""
+    awaits = "async def right():\n    await READ()\nasync def asks():\n    if asyncio.iscoroutinefunction(READ):\n"
+    awaits += "        return await READ()\n    return READ()\n"
+    drops = "".join(f"def f{number}():\n    {call.replace('{}', 'READ')}\n" for number, call in enumerate(calls))
+    source = f"{kept}{awaits}{drops}".replace("READ", read)
+    a = source_analysis(tmp_path, source)
+    [entry] = a.entries
+    lines = [number for number, line in enumerate((HEADER + source).splitlines(), 1) if line.startswith("def f")]
+    first, *others = (number + 1 for number in lines)
+    assert entry.message.endswith(
+        f"`app.m.f0` calls it from there without awaiting, in line {first}{ends.format(*others)}"
+    )
+    assert not [one for one in UnresolvedCalls(a).found if one.called.site.caller.startswith("app.m.f")]
 
 
 @pytest.mark.parametrize(

@@ -84,9 +84,9 @@ class Stack:
     """What has to change."""
     wrappers: list[Around] = field(default_factory=list)
     """The wrappers of the project that run, with all calls of the function in them; they may be right as they are."""
-    running: set[str] = field(default_factory=set)
+    running: set[RawFunction] = field(default_factory=set)
     """The wrappers that run."""
-    others: set[str] = field(default_factory=set)
+    others: set[RawFunction] = field(default_factory=set)
     """The sync variants that a decorator does not choose; one that is there twice may still choose it once."""
     unknown: list[Site[libcst.BaseExpression]] = field(default_factory=list)
     """The decorators of which it is not known what they give."""
@@ -103,7 +103,12 @@ class Stack:
 
     @property
     def idle(self) -> set[str]:
-        """The sync variants that only run around a function that is not a coroutine function."""
+        """The names of the sync variants that only run around a function that is not a coroutine function."""
+        return {raw.name for raw in self.others} - {raw.name for raw in self.running}
+
+    @property
+    def left_out(self) -> set[RawFunction]:
+        """These variants themselves, also one that has the name of the variant that runs."""
         return self.others - self.running
 
 
@@ -384,8 +389,8 @@ class Decorators:
             # A sync variant that was chosen because of the one below goes when that one does.
             plain = plain if is_async[one] or below is not None else raw
         idle = [one.wrapper for one in wrappers if not is_async[one] and one not in running]
-        stack.others |= {raw.name for raw in idle if raw is not None}
-        stack.running |= {one.wrapper.name for one in running if one.wrapper is not None}
+        stack.others |= {raw for raw in idle if raw is not None}
+        stack.running |= {one.wrapper for one in running if one.wrapper is not None}
         stack.kinds, stack.plain = frozenset(kinds), plain
         return True
 

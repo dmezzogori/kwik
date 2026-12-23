@@ -156,6 +156,7 @@ class UntypedReader:
         rewritten: AbstractSet[CallSite],
         pinned: AbstractSet[str],
         *,
+        converted: AbstractSet[str] = frozenset(),
         reported: AbstractSet[CallSite] = frozenset(),
         handlers: Iterable[str] = (),
         elsewhere: Mapping[libcst.CSTNode, Mapping[str, libcst.Call]] = MappingProxyType({}),
@@ -166,13 +167,14 @@ class UntypedReader:
 
         An object is async when the factories it comes from are ``rewritten``, unless a closure of a ``pinned``
         function takes it from there. The call of a session factory is none that is rewritten: what it gives is async
-        when the session factory is. The calls that are ``reported`` have a finding, which covers what is done with it.
+        when the session factory is. The functions that are ``converted`` become coroutine functions. The calls that are
+        ``reported`` have a finding, which covers what is done with it.
         SQLAlchemy calls the event ``handlers``: one that is defined in a function sees the variables of it.
         ``elsewhere`` has the functions that calls find where they are kept, as ``Facts.called_elsewhere`` says it, and
         ``makers`` the classes that calls find so, as ``Tables.made_elsewhere`` does.
         """
         self._symbols = symbols
-        self._rewritten, self._reported, self._pinned = rewritten, reported, pinned
+        self._rewritten, self._reported, self._pinned, self._converted = rewritten, reported, pinned, converted
         self._uses = uses
         self._code = graph.code
         self._overrides = graph.overrides
@@ -415,7 +417,7 @@ class UntypedReader:
         Yield the functions that a call may run, each with the call as that function gets it.
 
         The object may be of a class that overrides the method, and a decorator may have a wrapper in its place, which
-        gets the object as its first argument.
+        gets the object as its first argument. The one for plain functions does not run around a coroutine function.
         """
         for name in dict.fromkeys(name for one in callees for name in (one, *self._overrides.get(one, ()))):
             for function in self._symbols.definitions_of(name, rebound=True):
@@ -423,9 +425,13 @@ class UntypedReader:
             info = self._symbols.functions[name]
             is_method = info.scope.receiver == "instance" and isinstance(call.func, libcst.Attribute)
             first = [libcst.Arg(call.func.value)] if is_method and isinstance(call.func, libcst.Attribute) else []
-            for wrapper in self._wrappers.get(name, ()):
+            wrappers = self._wrappers.get(name, ())
+            is_coroutine = info.is_async or name in self._converted
+            left_out = self._uses.decorators.of(info).left_out if wrappers and is_coroutine else ()
+            for wrapper in wrappers:
                 for function in self._symbols.definitions_of(wrapper, rebound=True):
-                    yield function, call.with_changes(args=[*first, *call.args]) if first else call
+                    if function not in left_out:
+                        yield function, call.with_changes(args=[*first, *call.args]) if first else call
 
     def _run_from(self, call: libcst.CSTNode) -> Iterator[tuple[RawFunction, libcst.Call]]:
         """Yield the functions that a call finds where they are kept, in the same way."""

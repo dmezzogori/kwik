@@ -15,6 +15,7 @@ import libcst
 from kwik_migrate.convert import names, signatures
 from kwik_migrate.convert.called import find_called
 from kwik_migrate.convert.callers import find_callers, given_away
+from kwik_migrate.convert.contexts import VARIANT
 from kwik_migrate.convert.coroutines import Coroutines
 from kwik_migrate.convert.hidden_names import HiddenNames, root_of
 from kwik_migrate.convert.inference import PROPERTIES
@@ -605,10 +606,13 @@ class UnresolvedCalls:
         Tell whether a session in some code is an async one, when nothing is known of it.
 
         It is in a function that is a coroutine, now or after the conversion, in a ``def`` that the event loop runs, and
-        in one that is defined in either, unless SQLAlchemy runs that with the sync session.
+        in one that is defined in either, unless SQLAlchemy runs that with the sync session, or it is the variant of an
+        ``async def`` next to it for sync code. That may have the name of the other one.
         """
-        facts, caller = self._facts, called.site.caller
+        facts, caller, owner = self._facts, called.site.caller, called.site.owner
         if called.outer.node in facts.uses.in_run_sync:
+            return False
+        if isinstance(owner, FunctionInfo) and not owner.is_async and facts.sync_only.get(caller) == VARIANT:
             return False
         while caller not in facts.outside:
             if caller in self._in_loop:

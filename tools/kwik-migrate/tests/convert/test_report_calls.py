@@ -2497,6 +2497,17 @@ def test_methods_of_what_the_project_defines(tmp_path: Path) -> None:
         ("async def f(x):\n    x.commit()\n", ["x.commit"]),
         ("async def f(x):\n    def g():\n        x.commit()\n", ["x.commit"]),
         ("async def f(x):\n    await x.commit()\n", []),
+        ("class A:\n    x = made()\n    x.session.commit()\n", []),
+        ("async def f(x):\n    class A:\n        x.commit()\n", ["x.commit"]),
+        # A decorator has a variant of its wrapper for sync code.
+        (
+            (
+                "def deco(fn):\n    async def outer(x):\n        await x.commit()\n"
+                "    def inner(x):\n        x.commit()\n"
+                f"    return outer if asyncio.iscoroutinefunction(fn) else inner\n{ROUTE}deco(unknown)\n"
+            ),
+            [],
+        ),
         # The event loop runs it, although nothing converts it, unless a caller gives it a sync session.
         (f"{F}x.commit()\n{ROUTE}f(unknown)\n", ["x.commit"]),
         (f"{F}x.commit()\n{ROUTE}f(unknown)\n    f(Session(eng))\n", []),

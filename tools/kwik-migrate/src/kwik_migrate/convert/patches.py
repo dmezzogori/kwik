@@ -14,6 +14,8 @@ method, and whatever ``return_value``, ``side_effect``, ``wraps``, ``autospec`` 
   looks at what a test brings for it, and at what a test does with the result of an ``AsyncMock``;
 - what is patched is not there any more, or cannot be found.
 
+A variable that is a ``partial`` of a coroutine function is one as well.
+
 What replaces a function that stays sync, or something of another library, needs nothing.
 """
 
@@ -257,6 +259,8 @@ class Patches:
         """The calls that put something in the place of what neither the project has, nor kwik or SQLAlchemy."""
         self.followed = {one.call for one in self._graph.passed_on if self.is_coroutine(one.function)}
         """What gets a function of a fixture that gives a coroutine: the analysis finds its calls, or reports it."""
+        self._partials: dict[Binding, _Coroutine | None] = {}
+        """What the variables call that are read already, with ``partial``."""
         self._patched: dict[str, dict[str, libcst.CSTNode]] = {}
         """The coroutines that something takes the place of, by the function, class or module that says so."""
         self._patched_in: dict[str, dict[str, libcst.CSTNode]] = {}
@@ -773,12 +777,35 @@ class Patches:
         bindings = symbols.variable_bindings(symbols.resolve(target, scope))
         if not bindings and isinstance(target, libcst.Name):
             _, bindings = symbols.possible_bindings(target.value, scope)
+        if len(bindings) == 1 and (called := self._called_by_partial(bindings[0], one)) is not None:
+            return called
         if bindings:
             is_settled = not any(map(self._may_have_coroutines, bindings))
         else:  # nothing says what it is an attribute of, but it is no coroutine when none has its name
             is_open = one.path is not None or isinstance(target, libcst.Name)
             is_settled = not is_open and not any(target.attr.value in found for found in self._coroutines_of.values())
         return SETTLED if is_settled else _Unfit(NOT_FOUND.format(one.text), CHECK_PATH)
+
+    def _called_by_partial(self, binding: Binding, one: _Replaced) -> _Coroutine | None:
+        """
+        Return the coroutine function that a variable calls with ``partial``, which gives what that gives.
+
+        It has the name of the variable: the function itself still runs where something else calls it.
+        """
+        if binding not in self._partials:
+            self._partials[binding] = None  # for one that is made of itself
+            match binding:
+                case Assigned(
+                    value=libcst.Call(
+                        func=func, args=[libcst.Arg(value=libcst.Name() | libcst.Attribute() as function), *_]
+                    ),
+                    scope=scope,
+                ) if self._symbols.resolve(func, scope) == names.PARTIAL:
+                    what = self._what(replace(one, target=function, scope=scope, path=None))
+                    if isinstance(what, _Coroutine) and one.target is not None:
+                        name = self._symbols.resolve(one.target, one.scope) or code_of(one.target)
+                        self._partials[binding] = what._replace(name=name)
+        return self._partials[binding]
 
     def _may_have_coroutines(self, binding: Binding) -> bool:
         """Tell whether a variable may hold an object that the code of the project makes."""

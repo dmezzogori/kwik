@@ -76,6 +76,8 @@ class Kept:
     attribute: str = ""
     is_dropped: bool = False
     """With ``unknown``: what uses the attribute calls it there, and does not await that."""
+    more: tuple[Site[libcst.Call], ...] = ()
+    """With ``called`` and ``passed``: the other calls from there that are not awaited, in the order of the source."""
 
 
 class References:
@@ -476,9 +478,9 @@ class References:
         sites = self._calls_of(nodes)
         asking = {name for node in nodes for name in self.tables.asked_by(node)}
         in_way = {site.caller for site in sites if is_run(site)} & asking if asking else asking
-        lost = next((site for site in sites if not is_run(site) and site.caller not in in_way), None)
-        if lost is not None:
-            return Kept("called", lost.caller, lost.module, lost.node)
+        lost = [site for site in sites if not is_run(site) and site.caller not in in_way]
+        if lost:
+            return Kept("called", lost[0].caller, lost[0].module, lost[0].node, more=(*lost[1:],))
         first = next(iter(sites), None)
         gone = min(
             (gone for node in nodes if (gone := self.tables.given_away(node, without=in_way)) is not None),

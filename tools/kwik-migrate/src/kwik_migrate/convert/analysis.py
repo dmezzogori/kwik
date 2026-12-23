@@ -2053,6 +2053,7 @@ class _Outcome:
             facts.uses,
             self.rewritten,
             only_sync,
+            converted=self.converted,
             reported=self.causes.keys(),
             handlers=self._event_handlers,
             elsewhere=facts.called_elsewhere if elsewhere is None else elsewhere,
@@ -3251,12 +3252,20 @@ class _Outcome:
         return not is_new and kept.handling in {"given", "unknown"}
 
     def _why_kept(self, kept: Kept, texts: Mapping[str, str], *, is_new: bool) -> tuple[str, str]:
-        """Return the code and the reason of a finding for a function that a table or an object has."""
+        """
+        Return the code and the reason of a finding for a function that a table or an object has.
+
+        That of an object names the other calls too. A table has one for all of its functions, which may differ there.
+        """
         if kept.handling == "alone" or kept.node is None:
             return _unseen(is_new=is_new), findings.IN_TABLE_ALONE
         line = self.facts.symbols.span_of(kept.module, kept.node).line
         code = "CV022" if kept.handling in {"called", "threaded"} else "CV011"
-        return code, texts[kept.handling].format(kept.holder, line, kept.attribute)
+        reason = texts[kept.handling].format(kept.holder, line, kept.attribute)
+        if texts is findings.KEPT_IN_OBJECT:
+            others = ((one.caller, self.facts.symbols.span_of(one.module, one.node).line) for one in kept.more)
+            reason += findings.the_same_for([one for one in dict.fromkeys(others) if one != (kept.holder, line)])
+        return code, reason
 
     def _place_received(self, reference: ValueReference) -> bool:
         """

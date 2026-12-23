@@ -112,6 +112,8 @@ KEPT_IN_OBJECT = {
     "passed": "it is kept: `{}` calls it from there in line {}, and what gets its coroutine there must await it",
     "unknown": "it is kept: " + KEPT_IN_TABLE["unknown"],
 }
+THE_SAME = "; the same goes for {}"
+"""What is said after it of the other calls that are not right there: they have no entry of their own."""
 HANDLED = {
     "called": "`{}`, which gets it, calls it without awaiting it",
     "threaded": "`{}`, which gets it, runs it in a thread, where nothing awaits it",
@@ -406,6 +408,13 @@ def listed(parts: Sequence[str]) -> str:
     """Return the ends of a sentence as one."""
     *others, last = parts
     return f"{', '.join(others)} and {last}" if others else last
+
+
+def the_same_for(places: Sequence[tuple[str, int]]) -> str:
+    """Return the end of a sentence for more calls: the first of them, each by the code around it and its line."""
+    shown = [f"`{holder}` in line {line}" for holder, line in places[:MANY]]
+    left = [f"{len(places) - MANY} more"] if len(places) > MANY else []
+    return THE_SAME.format(listed([*shown, *left])) if places else ""
 
 
 def shortened(node: libcst.CSTNode) -> str:

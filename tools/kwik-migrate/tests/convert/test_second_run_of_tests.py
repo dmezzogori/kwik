@@ -162,6 +162,16 @@ STEPS: dict[str, tuple[str, str, dict[str, str]]] = {
         f"def fake(context):\n    return 1\n{REPLACES.format('fake')}",
         {"def fake": "async def fake"},
     ),
+    "a lambda in the place of a `partial` of a coroutine": (
+        "",
+        (
+            "from app import bound\ndef test_a(monkeypatch):\n"
+            "    monkeypatch.setattr(bound, 'add', lambda: 1)  # CV051e CV051e -\n"
+            "    monkeypatch.setattr(bound, 'plain', lambda: 1)\n"
+            "    monkeypatch.setattr(bound, 'make', lambda: 1)\n"
+        ),
+        {"lambda: 1)  # CV051": "AsyncMock(return_value=1))  # CV051"},
+    ),
     "a plain mock for two functions": (
         "",
         (
@@ -340,6 +350,11 @@ A comment has the codes of the entries of its line in the first run, in a second
 OTHERS = APP | {
     "src/app/kept.py": "from sqlalchemy.orm import Session\ndef total(s: Session):\n    return s.scalar(1)\n",
     "src/app/scopes.py": SCOPES,
+    "src/app/bound.py": (
+        "from functools import partial\nfrom app import services\nfrom app.shelves import Shelves\n"
+        "def one(n):\n    return n\nadd = partial(services.add_book, None)\nplain = partial(one, 1)\n"
+        "make = partial(Shelves, None)\n"
+    ),
     "src/app/counting.py": (
         "from fastapi import APIRouter\nfrom sqlalchemy.orm import Session\nrouter = APIRouter()\n"
         "def one(session: Session):\n    return session.scalar(1)\ndef two(session: Session):\n"
