@@ -564,6 +564,56 @@ def test_a_thread_that_calls_without_a_new_parameter(tmp_path: Path, given: str,
         assert done.codes == ["CV023"] * count
 
 
+OVERRIDE = (
+    "from kwik.crud.users import _CRUDUsers\nfrom vendor import more\nclass Users(_CRUDUsers):\n"
+    "    def has_roles(self, {}):\n        return user\n    def other(self, *, user): ...\nusers = Users()\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("parameters", "given", "is_reported"),
+    [
+        # The override has to take it, and then the call has to give it.
+        ("*, user, roles", "user=1, roles=2", True),
+        ("*, user, roles, context", "user=1, roles=2", True),
+        ("user, roles, context", "1, 2", True),
+        ("user, roles, context", "1, 2, ctx", False),
+        ("user, roles, context", "*more", False),
+        ("*, user, roles, context", "user=1, roles=2, context=ctx", False),
+        ("*, user, roles, context=None", "user=1, roles=2", False),
+        ("*, user, **others", "user=1, roles=2", False),
+    ],
+)
+def test_a_call_of_an_override_without_a_new_parameter(
+    tmp_path: Path, parameters: str, given: str, *, is_reported: bool
+) -> None:
+    """What takes the place of a method of kwik takes the parameter too, unless a call may leave it out there."""
+    call = f"async def f(ctx):\n    users.other(user=1)\n    return users.has_roles({given})\n"
+    source = OVERRIDE.format(parameters) + call
+    found = [entry for entry in convert_files(tmp_path, {"src/app/m.py": source}).entries if entry.code == "CV023"]
+    assert [entry.line for entry in found] == [10] * is_reported
+    assert all(
+        "`app.m.Users.has_roles` takes `context` in 2.0, as `kwik.crud.users._CRUDUsers.has_roles` does"
+        in entry.message
+        for entry in found
+    )
+
+
+@pytest.mark.parametrize(
+    ("call", "count"),
+    [
+        ("Users.has_roles(users, 1, 2)", 1),
+        ("Users.has_roles(users, 1, 2, ctx)", 0),
+        ("Users.has_roles(self=users, user=1, roles=2, context=ctx)", 0),
+        ("Users.has_roles(*more)", 0),
+    ],
+)
+def test_a_call_of_an_override_on_its_class(tmp_path: Path, call: str, count: int) -> None:
+    """The first argument is the object then, and no parameter of the call."""
+    source = f"{OVERRIDE.format('user, roles, context')}async def f(ctx):\n    return {call}\n"
+    assert convert_files(tmp_path, {"src/app/m.py": source}).codes.count("CV023") == count
+
+
 def test_a_class_with_a_new_parameter(tmp_path: Path) -> None:
     """The table says which of them a call may leave out."""
     row = symbol_row(

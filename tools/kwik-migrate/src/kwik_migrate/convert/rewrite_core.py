@@ -23,11 +23,13 @@ from kwik_migrate.convert.brackets import Listed
 from kwik_migrate.convert.calls import CallGraph
 from kwik_migrate.convert.class_checks import classes_named
 from kwik_migrate.convert.codes import entry
+from kwik_migrate.convert.families import overridden_in_kwik
 from kwik_migrate.convert.inference import without_subscript
 from kwik_migrate.convert.loops import in_its_place
 from kwik_migrate.convert.mentions import NameReader
 from kwik_migrate.convert.resolve import Resolved, resolve_call
 from kwik_migrate.convert.scopes import Imported
+from kwik_migrate.convert.signatures import of_function
 from kwik_migrate.convert.symbols import ClassInfo, FunctionInfo
 from kwik_migrate.convert.transform import Hook
 from kwik_migrate.convert.type_names import type_names
@@ -404,6 +406,7 @@ def report(analysis: Analysis, config: Config) -> list[Entry]:  # noqa: ARG001
     """
     Return an entry for each call of a function of kwik that lacks a parameter added in 2.0, converted or not.
 
+    So has one of a method in the place of such a function, which has to take the parameter as well.
     A call that a thread makes counts as one: it takes the place of the thread.
     ``**kwargs`` does not count as giving it: what fills the mapping was written before the parameter was there.
     """
@@ -412,15 +415,38 @@ def report(analysis: Analysis, config: Config) -> list[Entry]:  # noqa: ARG001
     for site in CallGraph.build(symbols).code.calls:
         call = call_in_thread(site.node, site.scope, symbols) or site.node
         target = resolve_call(call, module=site.module, function=site.owner, symbols=symbols, manifest=manifest)
-        is_kwik = isinstance(target, Resolved) and target.kind == "kwik"
-        symbol = manifest.symbols.get(target.target) if is_kwik else None
-        if symbol is None or site.is_quoted:
+        if not isinstance(target, Resolved) or site.is_quoted:
+            continue
+        info = None if target.kind == "kwik" else symbols.functions.get(target.target)
+        name = target.target if target.kind == "kwik" else info and overridden_in_kwik(info, symbols, manifest)
+        symbol = manifest.symbols.get(name) if name else None
+        if symbol is None:
             continue
         given = {*symbol.optional_params, *(keyword_of(arg) for arg in call.args)}
+        given |= set() if info is None else _given_to_override(info, call, symbol.added_params, site.scope, symbols)
         if lacking := [name for name in symbol.added_params if name not in given]:
             listed = " and ".join(f"`{name}`" for name in lacking)
             line = symbols.span_of(site.module, site.node).line
-            message = f"`{symbol.name}` takes {listed} in 2.0, which this call does not give"
+            takes = f"`{symbol.name}` takes {listed} in 2.0"
+            if info is not None:
+                takes = f"`{info.name}` takes {listed} in 2.0, as `{symbol.name}` does"
             fix = f"pass {listed}, as the other calls of kwik in the same code do"
+            message = f"{takes}, which this call does not give"
             found.append(entry("CV023", symbols.index.modules[site.module].path, line, message, fix))
     return found
+
+
+def _given_to_override(
+    info: FunctionInfo, call: libcst.Call, added: Sequence[str], scope: Scope, symbols: SymbolIndex
+) -> set[str]:
+    """Return what a call gives a method of the project by its place, and those ``added`` that it may leave out."""
+    parameters, func = of_function(info), call.func
+    if info.scope.receiver == "instance" and isinstance(func, libcst.Attribute):
+        is_unbound = symbols.reads_class(func.value, scope) and symbols.super_class(func.value, scope) is None
+        parameters = info.parameters if is_unbound else parameters  # its first argument is the object
+    is_open = any(one.kind == "var_keyword" for one in parameters)
+    has_default = {one.name: one.has_default for one in parameters}
+    places = [one.name for one in parameters if one.kind.startswith("positional")]
+    if all(arg.star != "*" for arg in call.args):
+        places = places[: sum(arg.keyword is None and not arg.star for arg in call.args)]
+    return {*places, *(name for name in added if has_default.get(name, is_open))}

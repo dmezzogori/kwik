@@ -27,7 +27,7 @@ if TYPE_CHECKING:
     from kwik_migrate.convert.roots import Roots
     from kwik_migrate.convert.scopes import Scope
     from kwik_migrate.convert.sites import Site
-    from kwik_migrate.convert.symbols import SymbolIndex
+    from kwik_migrate.convert.symbols import FunctionInfo, SymbolIndex
 
 
 @dataclass(frozen=True)
@@ -93,6 +93,13 @@ def given_to_kwik(symbols: SymbolIndex, manifest: Manifest, stores: Iterable[str
     return found
 
 
+def overridden_in_kwik(info: FunctionInfo, symbols: SymbolIndex, manifest: Manifest) -> str | None:
+    """Return the coroutine of kwik that a method of the project takes the place of, None when there is none."""
+    behind = () if info.class_name is None else symbols.order_behind(info.class_name)
+    found = (f"{base}.{info.node.name.value}" for base in behind if base not in symbols.classes)
+    return next(filter(manifest.is_coroutine, found), None)
+
+
 def find_forced(
     symbols: SymbolIndex,
     manifest: Manifest,
@@ -116,20 +123,14 @@ def find_forced(
     first: dict[str, str] = {name: name for name in symbols.functions if manifest.is_coroutine(name)}
     missing: list[MissingParameters] = []
     for name, info in symbols.functions.items():
-        if info.class_name is None:
+        if (overridden := overridden_in_kwik(info, symbols, manifest)) is None:
             continue
-        method = info.node.name.value
-        for base in symbols.order_behind(info.class_name):
-            overridden = f"{base}.{method}"
-            if base in symbols.classes or not manifest.is_coroutine(overridden):
-                continue
-            first.setdefault(name, overridden)
-            given = {parameter.name for parameter in info.parameters}
-            is_open = any(parameter.kind == "var_keyword" for parameter in info.parameters)
-            lacking = tuple(param for param in manifest.added_params(overridden) if param not in given)
-            if lacking and not is_open:
-                missing.append(MissingParameters(name, overridden, lacking))
-            break  # the one it takes the place of
+        first.setdefault(name, overridden)
+        given = {parameter.name for parameter in info.parameters}
+        is_open = any(parameter.kind == "var_keyword" for parameter in info.parameters)
+        lacking = tuple(param for param in manifest.added_params(overridden) if param not in given)
+        if lacking and not is_open:
+            missing.append(MissingParameters(name, overridden, lacking))
     first = {**awaited, **first}
     unfit = {
         name: next((m for m in families.of(name) if counts(m, name) and _gives_no_coroutine(m, symbols)), None)
