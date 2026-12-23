@@ -9,12 +9,15 @@ an ``IdentityAwareTestClient`` awaits them (``OwnApps.may_stay``).
 An override is right when all it gives is an async session once the project is converted, or a mock with the class of
 one as its ``spec`` (``OwnApps.is_right``). On the application of kwik's client none may be left when the test ends
 (``OwnApps.left_in_client``).
+
+Not seen is what goes through a variable: ``given = app.dependency_overrides`` and ``given[_get_session] = ...``, or
+``state = app.state`` and ``state.SessionLocal = ...``.
 """
 
 from __future__ import annotations
 
 from functools import cached_property
-from itertools import takewhile
+from itertools import dropwhile, takewhile
 from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
 import libcst
@@ -38,6 +41,11 @@ if TYPE_CHECKING:
 APPS = (names.FASTAPI, names.STARLETTE, names.KWIK)
 STATE, FACTORY = names.APP_SESSION_FACTORY
 SETS_FACTORY = m.Attribute(value=m.Attribute(attr=m.Name(STATE)), attr=m.Name(FACTORY))
+IS_FACTORY = m.MatchIfTrue(lambda text: text.strip("'\"") == FACTORY)
+SETS_FACTORY_BY_NAME = m.Call(
+    args=[m.Arg(m.Attribute(attr=m.Name(STATE))), m.Arg(m.SimpleString(IS_FACTORY)), m.AtLeastN(n=1)]
+)
+"""``setattr(app.state, "SessionLocal", ...)``, also of ``monkeypatch``, and ``patch.object``."""
 MONKEYPATCH = "monkeypatch"
 BY_MONKEYPATCH = m.Call(func=m.Attribute(value=m.Name(MONKEYPATCH), attr=m.Name("setitem")))
 BY_PATCH = m.Call(func=m.Attribute(attr=m.Name("dict")))
@@ -118,25 +126,44 @@ class OwnApps:
 
     @cached_property
     def left_in_client(self) -> set[libcst.CSTNode]:
-        """The overrides on the application of kwik's client that nothing there takes out again, which it refuses."""
+        """
+        The overrides on the application of kwik's client that nothing there takes out again, which it refuses.
+
+        One that the tests do not make is that of the client, under whatever name.
+        """
         is_of_client = self._graph.clients.is_app_of_client
         return {
             one.at.node
             for one in self._overrides()
-            if is_of_client(one.app, one.at.scope) and not self._is_taken_out(one)
+            if is_of_client(one.app, one.at.scope) or not self._made_for(one.app, one.at.scope)
+            if not self._is_taken_out(one)
         }
 
     def _is_taken_out(self, one: _Overridden) -> bool:
-        """Tell whether what overrides a dependency, or the function around it, takes it out before the client ends."""
+        """
+        Tell whether what overrides a dependency, or the function around it, takes it out before the client ends.
+
+        Only what comes after the override does. Not seen are ``dependency_overrides = {}`` and what a finalizer calls.
+        """
         owner, scope, graph = one.at.owner, one.at.scope, self._graph
         if m.matches(one.node, BY_PATCH) or not isinstance(owner, FunctionInfo):
             return m.matches(one.node, BY_PATCH)
         if m.matches(one.node, BY_MONKEYPATCH):  # pytest takes down last what it sets up first
             before = [*takewhile(lambda name: name != MONKEYPATCH, graph.requests(owner.name))]
             return any(it.kwik == names.CLIENT for name in before for it in graph.set_up_for(name, owner.name))
-        name, body = self._symbols.resolve(one.dependency, scope), owner.node.body
-        keys = [cast("libcst.BaseExpression", found["key"]) for found in m.extractall(body, TAKES_OUT)]
-        return bool(m.findall(body, CLEARS)) or any(self._symbols.resolve(key, scope) == name for key in keys)
+        name, here = self._symbols.resolve(one.dependency, scope), m.MatchIfTrue(lambda node: node is one.node)
+        found = m.findall(owner.node.body, CLEARS | TAKES_OUT | here)
+        after = [*dropwhile(lambda node: node is not one.node, found)][1:]
+        taking = [node for node in after if self._is_on_same(node, one)]
+        keys = [cast("libcst.BaseExpression", at["key"]) for node in taking if (at := m.extract(node, TAKES_OUT))]
+        is_clear = any(m.matches(node, CLEARS) for node in taking)
+        return is_clear or any(self._symbols.resolve(key, scope) == name for key in keys)
+
+    def _is_on_same(self, node: libcst.CSTNode, one: _Overridden) -> bool:
+        """Tell whether something takes an override out of the application that it is on, as far as that is known."""
+        scope, apps = one.at.scope, [libcst.ensure_type(at, libcst.Attribute).value for at in m.findall(node, OF_APP)]
+        own = self._made_for(one.app, scope)
+        return any(self._made_for(app, scope) == own for app in apps)
 
     # -- clients that are made by hand -------------------------------------------------------------------------
 
@@ -203,6 +230,11 @@ class OwnApps:
                     state = libcst.ensure_type(libcst.ensure_type(target, libcst.Attribute).value, libcst.Attribute)
                     found |= self._made_for(state.value, site.scope)
                     setting.add(site.caller)
+        for call, site in self._sites.items():
+            if m.matches(call, SETS_FACTORY_BY_NAME):
+                state = libcst.ensure_type(call.args[0].value, libcst.Attribute)
+                found |= self._made_for(state.value, site.scope)
+                setting.add(site.caller)
         for call, site in self._sites.items():
             lifespan = argument(call, None, "lifespan")
             if lifespan is not None and any(one.name in setting for one in self._graph.things(lifespan, site.scope)):

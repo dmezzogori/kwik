@@ -643,8 +643,9 @@ class _Reader(CallableReader):
             return super()._parameter(function, position, frames, seen)
         if (function, position) in seen:
             return []
-        seen.add((function, position))
-        return [thing for fixture in self.filling(function, name) for thing in self._value_of(fixture, seen)]
+        # Whoever reads it next gets the same: ``make(client)`` and ``make(own)`` call one function.
+        inside = {*seen, (function, position)}
+        return [thing for fixture in self.filling(function, name) for thing in self._value_of(fixture, inside)]
 
     def _result(self, call: libcst.Call, scope: Scope, frames: tuple[_Frame, ...], seen: set[object]) -> list[Thing]:
         if call in self.known:

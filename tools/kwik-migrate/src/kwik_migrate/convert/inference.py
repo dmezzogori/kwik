@@ -1570,7 +1570,8 @@ class Inference:
         Return the class that all the definitions of a function give, which may be ``Self``.
 
         For a method without an annotation what each subclass has in its place counts, also by another base or as a
-        variable: nothing says that it gives the same. It may be ``called`` by another name than its own.
+        variable: nothing says that it gives the same. It may be ``called`` by another name than its own. What a class
+        has under a name by ``store = _store`` or ``partialmethod(...)`` gives nothing here, also in the class itself.
         """
 
         def compute() -> str | None:

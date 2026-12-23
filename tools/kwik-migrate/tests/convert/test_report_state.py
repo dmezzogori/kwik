@@ -2842,6 +2842,11 @@ def test_attribute_read_after_expire(tmp_path: Path, body: str) -> None:
         ),
         "session.expire(given, ['shelf'])\ngiven = session.get(Book, 1, options=[joinedload(Book.shelf)])",
         "session.expire(given, ['labels'])\nreturn session.scalars(select(Book)).one()",
+        "session.expire(given, ['labels'])\nsession.get(Book, given.id)",
+        "session.expire(given, ['labels'])\ngiven = session.get(Book, 1)",
+        # Another object of the class.
+        "session.expire(given, ['labels'])  # CV037\nsession.get(Book, 2)",
+        "session.expire(given, ['labels'])  # CV037\nother = session.get(Book, 2)\nmade(other)",
         "session.expire(given, ['shelf'])  # CV037\nreturn session.scalar(select(Book))",
         "session.expire(given, ['shelf'])  # CV037\nreturn session.scalar(select(Shelf))",
         (
@@ -2908,6 +2913,10 @@ def test_message_on_a_relationship_that_a_function_expires(tmp_path: Path) -> No
         ),
         "book = session.get(Book, 1)\nfor name in ('id',):\n    name = given\n    getattr(book, name)  # CV038",
         "book = session.get(Book, 1)\nreturn [getattr(book, name) for name in ('id', given)]  # CV038",
+        # Filled by the function.
+        "book = session.get(Book, 1)\nown = []\nown.append('shelf')\nreturn [getattr(book, n) for n in own]  # CV038",
+        "book = session.get(Book, 1)\nown = {'id'}\nown.add(given)\nreturn [getattr(book, n) for n in own]  # CV038",
+        "book = session.get(Book, 1)\nown = []\nmade(own.count)\nreturn [getattr(book, n) for n in own]",
     ],
 )
 def test_attribute_whose_name_is_not_written_out(tmp_path: Path, body: str) -> None:

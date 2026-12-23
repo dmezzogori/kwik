@@ -14,7 +14,7 @@ from functools import partial, reduce
 from typing import TYPE_CHECKING
 
 import libcst
-from libcst.matchers import Attribute, Name, findall, matches
+from libcst.matchers import Assign, Attribute, Call, Name, OneOf, Return, findall, matches
 
 from kwik_migrate.convert import names
 from kwik_migrate.convert.inference import _string, _strings, argument, is_none
@@ -364,13 +364,24 @@ class CallReader(ABC):
         for (name, attribute), (_, cls) in [*self._expired.items()]:
             loading = [one for one in models if isinstance(one, Model) and self._reader.is_related(one.cls or "", cls)]
             is_eager = self._models.lazy(cls, attribute) is None
-            if loading and (is_eager or loads.cover(cls, attribute, self._reader.is_related)):
+            is_loaded = is_eager or loads.cover(cls, attribute, self._reader.is_related)
+            if loading and is_loaded and self._may_be(name, node):
                 del self._expired[name, attribute]
         return frozenset(
             Entity(model.cls, at, loads, None if model.is_alias else place)
             for model in models
             if isinstance(model, Model)
         )
+
+    def _may_be(self, name: str, node: libcst.Call) -> bool:
+        """Tell whether a call may load the object of a name: it uses it, gives its value to it, or is returned."""
+        raw = self._symbols.raw_functions.get(self._scope)
+        if raw is None or name.partition(".")[0] in {one.value for one in findall(node, Name())}:
+            return True
+        for one in findall(raw.node.body, OneOf(Assign(), Return())):
+            if one.value is not None and any(inner is node for inner in findall(one.value, Call())):
+                return isinstance(one, libcst.Return) or name in {dotted(target.target) for target in one.targets}
+        return False
 
     def _rows(self, node: libcst.Call, values: Values) -> Iterator[Rows]:
         """Yield what a session gives that runs each statement among some values: any other value may be one."""
@@ -712,12 +723,18 @@ class CallReader(ABC):
                 return set() if held.value in COLUMNS else None
             case libcst.Call(func=libcst.Name(value=name), args=[libcst.Arg(value=inner)]) if name in SAME_ITEMS:
                 return self._strings_in(inner, scope, depth)
-            case libcst.Name(value=name) if depth < MAX_DEPTH:
+            case libcst.Name(value=name) if depth < MAX_DEPTH and not self._is_filled(name):
                 bindings = self._symbols.variable_bindings(self._symbols.resolve(node, scope))
                 match bindings or self._symbols.possible_bindings(name, scope)[1]:
                     case [Assigned(value=value, scope=at)] if value is not None:
                         return self._strings_in(value, at, depth + 1)
         return None
+
+    def _is_filled(self, name: str) -> bool:
+        """Tell whether the function puts something into a collection that it has under a name."""
+        raw = self._symbols.raw_functions.get(self._scope)
+        fills = Attribute(value=Name(name), attr=OneOf(*map(Name, sorted(FILLS))))
+        return raw is not None and bool(findall(raw.node.body, fills))
 
 
 def dotted(node: libcst.BaseExpression | None) -> str:

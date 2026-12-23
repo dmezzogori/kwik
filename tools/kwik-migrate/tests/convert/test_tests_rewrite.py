@@ -1711,6 +1711,10 @@ def bound(session): return with_session(session)
         ("own.state.SessionLocal = made\n    TestClient(own)", "edit"),
         ("small.state.SessionLocal = made\n    TestClient(small)", "edit"),
         ("k = built(router)\n    k.app.state.SessionLocal = made\n    TestClient(k.app)", "edit"),
+        ("monkeypatch.setattr(own.state, 'SessionLocal', made, raising=False)\n    TestClient(own)", "edit"),
+        ("setattr(own.state, 'SessionLocal', made)\n    TestClient(own)", "edit"),
+        ("with patch.object(own.state, 'SessionLocal', made, create=True): TestClient(own)", "edit"),
+        ("monkeypatch.setattr(own.state, 'settings', made)\n    TestClient(own)", "review"),
         ("TestClient(with_factory())", "edit"),
         ("TestClient(FastAPI(lifespan=lifespan))", "edit"),
         ("own.state.settings = made\n    TestClient(own)", "review"),
@@ -1729,8 +1733,8 @@ def test_a_client_of_an_application_of_the_tests(tmp_path: Path, body: str, seve
     """It works as it is, unless its requests have to share the session of the test, or something awaits them."""
     main = "from fastapi import FastAPI\napp = FastAPI()\ndef make_app(): return FastAPI()\n"
     requested = ("session", "small", "bound", "kwik_app", "unknown", "user_factory", "client", "seeded", "engine")
-    names = [name for name in (*requested, "admin_context") if re.search(rf"\b{name}\b", body)]
-    source = f"{OWN_APPS.lstrip()}def test_a({', '.join(names)}):\n    {body}\n"
+    names = [name for name in (*requested, "admin_context", "monkeypatch") if re.search(rf"\b{name}\b", body)]
+    source = f"{OWN_APPS.lstrip()}from unittest.mock import patch\ndef test_a({', '.join(names)}):\n    {body}\n"
     files = APP | {"src/app/main.py": main, "tests/test_a.py": source}
     found = of_tests(convert_files(tmp_path, {name: dedent(text).lstrip() for name, text in files.items()}))
     [entry] = [one for one in found.entries if one.code == "CV061"]
@@ -2313,10 +2317,49 @@ def test_overrides_of_the_session(tmp_path: Path, override: str, is_reported: bo
     assert [source.splitlines()[one.line - 1].strip() for one in entries] == [line] * is_reported
 
 
+SAME = """
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+pytest_plugins = ("kwik.testing.fixtures",)
+@pytest.fixture
+def make():
+    def same(c): return c
+    return same
+@pytest.fixture
+def also():
+    def same(c): return c
+    return same
+@pytest.fixture
+def own(): return TestClient(FastAPI())
+"""
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "is_awaited"),
+    [
+        ("make(client)", "make(client)", True),
+        ("make(client)", "make(own)", False),
+        ("make(own)", "make(client)", False),
+        ("make(client)", "also(own)", False),
+        ("also(own)", "make(client)", False),
+        ("make(client)", "also(client)", True),
+    ],
+)
+def test_a_name_that_gets_two_clients(tmp_path: Path, first: str, second: str, is_awaited: bool) -> None:  # noqa: FBT001
+    """Its requests are awaited when both are kwik's, and it has an entry when one is a sync client."""
+    get = "    assert api.get('/').json()\n"
+    test = f"def test_a(client, make, also, own):\n    api = {first}\n{get}    api = {second}\n{get}"
+    found = converted(tmp_path, conftest=SAME.lstrip(), test_a=test)
+    assert found.files["tests/test_a.py"].count("await api.get('/')") == (2 if is_awaited else 0)
+    assert ("CV061", "edit") in {(one.code, one.severity) for one in found.entries} or is_awaited
+
+
 GIVE = "dependency_overrides[_get_session] = lambda: session"
 LEFT_IN_CLIENT = f"""
 from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
+from app.main import app as served
 from sqlalchemy.ext.asyncio import AsyncSession
 {OVERRIDES}
 @pytest.fixture
@@ -2325,7 +2368,9 @@ fake = MagicMock(spec=AsyncSession)
 """
 
 
-@pytest.mark.parametrize(("given", "is_reported"), [("kwik_app.app", True), ("it=client.app", True), ("app", False)])
+@pytest.mark.parametrize(
+    ("given", "is_reported"), [("kwik_app.app", True), ("it=client.app", True), ("served", True), ("app", False)]
+)
 def test_an_override_that_a_helper_leaves(tmp_path: Path, given: str, is_reported: bool) -> None:  # noqa: FBT001
     """It is on the application of the client when some test gives the helper that."""
     source = (
@@ -2346,8 +2391,13 @@ def test_an_override_that_a_helper_leaves(tmp_path: Path, given: str, is_reporte
         ("kwik_app.app.dependency_overrides = {_get_session: lambda: session}", True),
         ("kwik_app.app.dependency_overrides.update({_get_session: lambda: session})", True),
         ("kwik_app.app.dependency_overrides[_get_session] = lambda: fake", True),
+        # One that the tests do not make is that of the client, whatever name it has.
+        (f"served.{GIVE}", True),
+        (f"kwik_app.app.dependency_overrides.clear()\n    kwik_app.app.{GIVE}", True),
+        (f"kwik_app.app.{GIVE}\n    app.dependency_overrides.clear()", True),
         # It is not on the application of the client, or it does not stay there.
         (f"app.{GIVE}", False),
+        (f"served.{GIVE}\n    client.get('/')\n    served.dependency_overrides.clear()", False),
         (f"kwik_app.app.{GIVE}\n    kwik_app.app.dependency_overrides.clear()", False),
         (f"kwik_app.app.{GIVE}\n    kwik_app.app.dependency_overrides.pop(_get_session, None)", False),
         (f"kwik_app.app.{GIVE}\n    del kwik_app.app.dependency_overrides[_get_session]", False),
