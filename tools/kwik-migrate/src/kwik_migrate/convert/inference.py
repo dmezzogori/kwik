@@ -487,13 +487,18 @@ class Inference:
         return frozenset(found)
 
     def annotated_items(
-        self, annotation: libcst.BaseExpression, scope: Scope, *, is_form: Callable[[str], bool] = is_container
+        self,
+        annotation: libcst.BaseExpression,
+        scope: Scope,
+        *,
+        is_form: Callable[[str], bool] = is_container,
+        classes: list[tuple[libcst.BaseExpression, Scope]] | None = None,
     ) -> tuple[list[tuple[libcst.BaseExpression, Scope]], bool]:
         """
         Return the annotations of the items when one is that of a container, also through an alias; else none.
 
         The second value tells whether they are those of the items of a tuple, each in its place. ``is_form`` tells
-        which generic types count, by their names.
+        which generic types count, by their names. What names a class beside them is added to ``classes``.
         """
         found: list[tuple[libcst.BaseExpression, Scope]] = []
         is_fixed = True
@@ -521,14 +526,22 @@ class Inference:
                     bindings = [] if name in seen else self.variable_bindings(name)
                     seen.add(name)
                     pending += [(b.value, b.scope) for b in bindings if isinstance(b, Assigned | TypeAliased)]
+                    if classes is not None and not bindings:
+                        classes.append((current, at))
         return found, is_fixed
 
     def annotated_given(
         self, annotation: libcst.BaseExpression, scope: Scope
-    ) -> tuple[libcst.BaseExpression, Scope] | None:
-        """Return the annotation of what a plain ``with`` gives when one is that of a context manager, else None."""
-        found, _ = self.annotated_items(annotation, scope, is_form=names.CONTEXT_MANAGER_TYPES.__contains__)
-        return found[0] if found else None
+    ) -> tuple[tuple[libcst.BaseExpression, Scope] | None, list[tuple[libcst.BaseExpression, Scope]]]:
+        """
+        Return the annotation of what a plain ``with`` gives when one is that of a context manager, else None.
+
+        The second value has the classes that the object may be of instead.
+        """
+        classes: list[tuple[libcst.BaseExpression, Scope]] = []
+        is_form = names.CONTEXT_MANAGER_TYPES.__contains__
+        found, _ = self.annotated_items(annotation, scope, is_form=is_form, classes=classes)
+        return found[0] if found else None, classes
 
     def annotated_result(self, function: RawFunction) -> str | None:
         """Return the class in the return annotation of a function, or in the iterator that a generator gives."""

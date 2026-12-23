@@ -898,7 +898,8 @@ class _Finder:
         """
         Return what ``with`` enters, by its value and by what the calls in sight give the functions around it.
 
-        An annotation says the same for every call, and one of them may contradict it.
+        An annotation says the same for every call, and one of them may contradict it. When it allows a session and a
+        context manager, the plain ``with`` is right if all of the calls give something that this enters.
         """
         origins = self._symbols.origins
         value = origins.value(node, scope)
@@ -906,16 +907,20 @@ class _Finder:
             isinstance(node, libcst.Call) and origins.value(node.func, scope).kind != names.SESSIONMAKER
         ):
             return value.entered
-        found, around = set(value.entered), scope
+        given: list[frozenset[WithKind | None]] = []
+        around: Scope | None = scope
         while around is not None:
             function = self._symbols.raw_functions.get(around)
             # An item of a container that is annotated does not say that the callers give it.
             is_given = not value.conditions or (function and GivenByCallers(function.name) in value.conditions)
             if function is not None and is_given:
-                for given in self._given_by_calls(function):
-                    found |= self._ways_into(origins.value_for(node, scope, given))
+                given += [
+                    self._ways_into(origins.value_for(node, scope, one)) for one in self._given_by_calls(function)
+                ]
             around = around.parent
-        return frozenset(found)
+        found = frozenset().union(*given)
+        is_settled = len(value.entered) > 1 and bool(given) and all(given) and found.isdisjoint(NEED_ASYNC_WITH)
+        return found if is_settled else found | value.entered
 
     def _ways_into(self, value: Value) -> frozenset[WithKind | None]:
         """Return what ``with`` enters for a value that a call gives, nothing when that is not known."""

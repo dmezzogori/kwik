@@ -428,10 +428,10 @@ class Origins:
         One that is made of itself, as in ``JSON = dict[str, "JSON"] | str``, has no end: it is read ``depth`` deep.
         """
         found = []
-        items, is_fixed, managed = [], False, None
+        items, is_fixed, managed, others = [], False, None, []
         if annotation is not None and depth:
             items, is_fixed = self._symbols.annotated_items(annotation, scope)
-            managed = None if items else self._symbols.annotated_given(annotation, scope)
+            managed, others = (None, []) if items else self._symbols.annotated_given(annotation, scope)
         for item, at in items if managed is None else [managed]:
             inner = self._declared_items(item, at, depth - 1)
             type_ = self._followed(self._symbols.annotated_type(item, at))
@@ -440,7 +440,8 @@ class Origins:
         if not is_known:
             return None
         if managed is not None:
-            return found[0].inside("sync")
+            itself = [self._declared(PLAIN, self._followed(self._symbols.annotated_type(*one))) for one in others]
+            return unite([found[0].inside("sync"), *(one for one in itself if one.state != State.PLAIN)])
         return pack(found) if is_fixed else contain(found)
 
     def _with_items(self, value: Value, annotation: libcst.BaseExpression | None, scope: Scope) -> Value:

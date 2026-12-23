@@ -529,6 +529,8 @@ class UntypedReader:
         for item in self._entered.get(scope, ()):
             if (item.node, "enter") in self._known or item.node in self._settled:
                 continue
+            if len(self._symbols.origins.value(item.node, scope).entered) > 1:
+                continue  # an annotation allows a context manager too, and the calls in sight all give one
             is_call = isinstance(item.node, libcst.Call)
             if is_call and self._value(item.node.func, scope, given).kind != names.SESSIONMAKER:
                 continue  # what a method gives is read with the calls, and a function may give a context manager

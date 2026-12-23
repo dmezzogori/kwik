@@ -254,6 +254,27 @@ UNKNOWN = {
         *with_("opened(session)"),
         before=WRAPS.format(CALLS.format("args = [lent(args[0])]\n        return function(*args, **kwargs)")) + OPENED,
     ),
+    "a decorator that changes what it gets by name": in_function(
+        *with_("opened(session=session)"),
+        before=WRAPS.format(
+            CALLS.format("kwargs['session'] = lent(kwargs['session'])\n        return function(*args, **kwargs)")
+        )
+        + OPENED,
+    ),
+    "a decorator that updates what it gets by name": in_function(
+        *with_("opened(session=session)"),
+        before=WRAPS.format(
+            CALLS.format("kwargs.update(session=lent(session))\n        return function(*args, **kwargs)").replace(
+                "*args", "session, *args"
+            )
+        )
+        + OPENED,
+    ),
+    "a decorator that gives it under another name": in_function(
+        *with_("opened(session, lent(session))"),
+        before=WRAPS.format("def inner(session, held):\n        return function(held=session, session=held)")
+        + OPENED.replace("session: Session", "session, held"),
+    ),
     "a wrapper under a decorator that is not known": in_function(
         *with_("opened(session)"),
         before=WRAPS.format(f"@vendor.as_manager\n    {CALLS.format('return function(*args, **kwargs)')}") + OPENED,
@@ -302,6 +323,15 @@ SESSIONS = {
         *with_("make(session)"),
         before=WRAPS.format(CALLS.format("found = function(*args, **kwargs)\n        print(1)\n        return found"))
         + MAKE,
+    ),
+    "a decorator that gives it by its own name": in_function(
+        *with_("make(session)"),
+        before=WRAPS.format("def inner(session, *, other=1):\n        return function(session=session, other=other)")
+        + MAKE.replace("session: Session", "session: Session, other"),
+    ),
+    "a decorator that takes an option for itself": in_function(
+        *with_("make(session)"),
+        before=WRAPS.format(CALLS.format("kwargs.pop('debug', None)\n        return function(*args, **kwargs)")) + MAKE,
     ),
     "a decorator that registers it": in_function(
         *with_("make(session)"),
@@ -446,6 +476,57 @@ def test_an_annotation_that_a_call_contradicts(tmp_path: Path, way: str) -> None
     [entry] = [entry for entry in found.entries if entry.severity == "review"]
     assert "has a plain `with`, and what it enters is an async session itself or a context manager" in entry.message
     assert f"{IMPORTS}{CONTRADICTED[way]}".splitlines()[entry.line - 1].strip() == entered(CONTRADICTED[way])[-1]
+
+
+EITHER = "Session | AbstractContextManager[Session]"
+SETTLES_NOTHING = {
+    "no call": given(EITHER, "session.scalar(1)"),
+    "in the other order": given("AbstractContextManager[Session] | Session | None", "session.scalar(1)"),
+    "an alias": given(
+        "Held", "session.scalar(1)", before=f"Own = Session\nHeld = Own | {EITHER.partition(' | ')[2]}\n"
+    ),
+    "of an attribute": in_function("session.scalar(1)", before=AS_ATTRIBUTE.format(EITHER) + ENTERS_ATTRIBUTE),
+    "in a list": in_function("session.scalar(1)", before=f"def use(several: list[{EITHER}]):\n{ENTERS_EACH}"),
+    "a call with what is not known": given(EITHER, "use(vendor.opened(session))"),
+    "calls with a context manager and with what is not known": given(
+        EITHER, "use(lent(session))", "use(vendor.opened(session))"
+    ),
+    "a session": given(EITHER, "use(session)"),
+    "both": given(EITHER, "use(session)", "use(lent(session))"),
+}
+"""An annotation that allows a session and a context manager, with calls that do not show that it is the second."""
+
+
+@pytest.mark.parametrize("way", SETTLES_NOTHING)
+def test_an_annotation_that_allows_both(tmp_path: Path, way: str) -> None:
+    """The ``with`` is not rewritten, and has an entry to look at."""
+    found = convert_ways(tmp_path, m=SETTLES_NOTHING[way])
+    assert entered(found.files["src/app/m.py"]) == entered(SETTLES_NOTHING[way])
+    [entry] = [entry for entry in found.entries if entry.code == "CV022"]
+    assert entry.severity == "review"
+    assert entry.message.endswith("or a context manager that gives one, and nothing settles which")
+
+
+SETTLED = {
+    "a context manager": given(EITHER, "use(lent(session))"),
+    "nullcontext as well": given(EITHER, "use(lent(session))", "use(nullcontext(session))"),
+    "through another function": given(EITHER, "between(lent(session))", before="def between(one):\n    use(one)\n"),
+    "in a function of the function": in_function(
+        "use(lent(session))",
+        before=(
+            f"def use(held: {EITHER}):\n    def inner():\n        with held as s:\n            s.scalar(1)\n"
+            "    inner()\n"
+        ),
+    ),
+}
+
+
+@pytest.mark.parametrize("way", SETTLED)
+def test_an_annotation_that_allows_both_with_calls_that_settle_it(tmp_path: Path, way: str) -> None:
+    """The plain ``with`` is right for all that the calls give."""
+    found = convert_ways(tmp_path, m=SETTLED[way])
+    assert entered(found.files["src/app/m.py"]) == entered(SETTLED[way])
+    assert found.codes == []
 
 
 NOT_CONTRADICTED = {
@@ -660,3 +741,23 @@ def test_what_a_context_manager_of_a_fixture_gives(tmp_path: Path, returns: str)
     assert entered(found.files["tests/test_m.py"]) == ["with first as own:", "async with own as s:"]
     assert entered(found.files["tests/conftest.py"]) == ["with first as s:"]
     assert found.codes == []
+
+
+AWAITS = {
+    "after its yield": "    yield session\n    session.flush()\n",
+    "before it": "    session.flush()\n    yield session\n",
+    "of a session of its own": "    with lent(session) as own:\n        yield own\n        own.commit()\n",
+}
+
+
+@pytest.mark.parametrize("way", AWAITS)
+def test_a_fixture_that_is_a_context_manager_and_would_await(tmp_path: Path, way: str) -> None:
+    """``contextmanager`` cannot enter an async generator, so the fixture stays, with an entry that says what to do."""
+    fixture = f"{FIXTURE}@contextmanager\ndef held(session):\n{AWAITS[way]}"
+    test = "def test_a(held):\n    with held as s:\n        assert s.scalar(1)\n"
+    found = convert_test(tmp_path, test, fixture)
+    assert found.files["tests/conftest.py"].endswith(fixture)
+    [entry] = found.entries
+    assert (entry.code, entry.severity) == ("CV030", "edit")
+    assert entry.message.endswith("and cannot await it: it is a fixture that gives a plain context manager")
+    assert entry.fix == "make it an `@asynccontextmanager`, which `async with` enters"

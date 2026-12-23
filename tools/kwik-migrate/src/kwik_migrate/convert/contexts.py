@@ -34,6 +34,7 @@ SQLALCHEMY = "function that SQLAlchemy calls"
 EVENT_HANDLER = "event handler of SQLAlchemy"
 CACHED = "function whose result a cache keeps"
 GENERATOR = "generator that is neither a dependency nor a fixture"
+MANAGED = "fixture that gives a plain context manager"
 DELEGATING = "generator with `yield from` or a returned value, which an async one cannot have"
 VARIANT = "sync variant of a function that is also defined as async"
 WRAPPER = "wrapper of a decorator, which may be around functions that stay sync too"
@@ -208,7 +209,11 @@ def _of_generator(info: FunctionInfo, symbols: SymbolIndex, roots: Roots) -> str
         return GENERATOR
     delegates = _Delegates()
     info.node.body.visit(delegates)
-    return DELEGATING if delegates.found or symbols.raw_functions[info.scope].returned else None
+    if delegates.found or symbols.raw_functions[info.scope].returned:
+        return DELEGATING
+    # pytest does not read the generator then: ``with`` in the test does.
+    is_managed = names.CONTEXT_MANAGER in info.decorators and FIXTURE in roots.async_reasons[info.name]
+    return MANAGED if is_managed else None
 
 
 class _Delegates(libcst.CSTVisitor):

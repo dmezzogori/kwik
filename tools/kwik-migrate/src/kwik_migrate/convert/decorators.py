@@ -135,12 +135,17 @@ def gives_the_same(decorator: libcst.BaseExpression, scope: Scope, symbols: Symb
 
 
 def _only_calls(given: Given, symbols: SymbolIndex) -> bool:
-    """Tell whether a wrapper calls the function with what it gets itself, and gives nothing but the result."""
+    """
+    Tell whether a wrapper calls the function with what it gets itself, and gives nothing but the result.
+
+    One that adds something to its ``kwargs`` before does more, and so does one that gives a parameter another name.
+    """
     if (raw := given.wrapper) is None:
         return True
     bindings = raw.scope.bindings
     own = [(STARS.get(kind, ""), param.name.value) for kind, param in raw.parameters]
-    is_plain = not raw.is_generator and given.name not in bindings and all(len(bindings[name]) == 1 for _, name in own)
+    is_same = all(len(bindings[name]) == 1 and name not in raw.scope.added for _, name in own)
+    is_plain = is_same and not raw.is_generator and given.name not in bindings
     if not is_plain or not all(is_transparent(one, symbols) for one in symbols.function_of[raw.scope].decorators):
         return False
     values = []
@@ -152,6 +157,7 @@ def _only_calls(given: Given, symbols: SymbolIndex) -> bool:
         isinstance(one, libcst.Call)
         and _is_parameter(one.func, given.name)
         and [(arg.star, getattr(arg.value, "value", None)) for arg in one.args] == own
+        and all(arg.keyword is None or arg.keyword.value == name for arg, (_, name) in zip(one.args, own, strict=True))
         for one in calls
     )
 
