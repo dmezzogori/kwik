@@ -284,7 +284,7 @@ def test_code_on_the_sync_side_of_a_shared_engine(tmp_path: Path) -> None:
 
 
 def test_listeners_of_code_that_stays_sync(tmp_path: Path) -> None:
-    """A script that is kept sync has a sync session: its functions have an entry each, and what is in them none."""
+    """A script that is kept sync has a sync session: there is nothing to say of its functions, or of what is there."""
     source = (
         "from sqlalchemy import create_engine, event\nfrom sqlalchemy.orm import Session\n"
         "def install(session: Session):\n    event.listen(session, 'after_commit', print)\n    session.begin_nested()\n"
@@ -294,8 +294,7 @@ def test_listeners_of_code_that_stays_sync(tmp_path: Path) -> None:
     settings = '[tool.kwik-migrate]\nkeep_sync = ["app.m"]\n'
     project = convert_files(tmp_path, {"pyproject.toml": settings, "src/app/m.py": source})
     assert project.result.sources == {}
-    assert [entry.message.split("`")[1] for entry in project.entries] == ["app.m.install", "app.m.main"]
-    assert project.codes == ["CV021", "CV021"]
+    assert project.entries == []
 
 
 LEFT = [
@@ -1316,6 +1315,47 @@ def test_questions_of_tests(tmp_path: Path) -> None:
 
 ASKS = "`{}` asks for the class `{}` of an object that may be an `{}`: other code runs then"
 AS_WELL = "ask for `{0}` as well, or for it alone when the object is always async"
+
+ALIAS = (
+    "from typing import Annotated\nfrom fastapi import APIRouter, Depends, Request\n"
+    "from sqlalchemy.orm import Session\nrouter = APIRouter()\ndef get_db(request: Request):\n"
+    "    with request.app.state.SessionLocal() as session:\n        yield session\n"
+    "Db = Annotated[Session, Depends(get_db)]\n"
+    "def kind(session: Db):\n    return isinstance(session, Session)\n"
+    "def through(session: Db):\n    return kind(session)\n"
+    "class Holder:\n    def __init__(self, session: Db):\n        self.session = session\n"
+    "    def kind(self):\n        return isinstance(self.session, Session)\nclass Own(Holder): ...\n"
+    "@router.get('/')\ndef route(session: Db):\n    session.flush()\n    return through(session), Own(session).kind()\n"
+)
+"""Functions and a class whose session has the type of a dependency, and which nothing makes coroutines."""
+MAKES = "from kwik.database import create_engine, create_session\nfrom app.m import Holder, Own, kind, through\n"
+
+
+@pytest.mark.parametrize(
+    ("call", "asked"),
+    [
+        ("kind(session)", ["app.m.kind"]),
+        ("through(session)", ["app.m.kind"]),
+        ("Holder(session).kind()", ["app.m.Holder.kind"]),
+        ("Own(session)", ["app.m.Holder.kind"]),
+        ("kind(session), Holder(session)", ["app.m.kind", "app.m.Holder.kind"]),
+        ("print(session)", []),
+    ],
+)
+@pytest.mark.parametrize("place", ["script", "test"])
+def test_the_class_of_an_object_that_a_dependency_gives_and_sync_code_too(
+    tmp_path: Path, place: str, call: str, asked: list[str]
+) -> None:
+    """The type of the parameter says that it is async, and code that gives it a sync one says otherwise."""
+    script = f"{MAKES}def main():\n    session = create_session(create_engine('x'))\n    {call}\n"
+    test = f"{MAKES}def test_a(sync_session):\n    session = sync_session\n    {call}\n"
+    files = {"src/app/m.py": ALIAS, "pyproject.toml": '[tool.kwik-migrate]\nkeep_sync = ["app.kept"]\n'}
+    files |= {"src/app/kept.py": script} if place == "script" else {"tests/test_m.py": test}
+    found = convert_files(tmp_path, files)
+    entries = [entry.message for entry in found.entries if entry.code == "CV033"]
+    assert entries == [ASKS.format(name, "Session", "AsyncSession") for name in asked]
+    left = found.files["src/app/m.py"].count(", Session)")
+    assert left == len(asked)
 
 
 @pytest.mark.parametrize(

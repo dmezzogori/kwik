@@ -633,6 +633,10 @@ class _Rules:
         One that makes a ``Context`` with a sync session has a ``CV027`` in its place, whatever it does with the
         session, also in the tests: 2.0 refuses that.
 
+        There is no entry for what the setting ``keep_sync`` names, when no session of async code comes to it: whoever
+        wrote the setting knows that it stays sync. A context has none but an async one in 2.0, so one that takes a
+        context keeps its entry.
+
         Not seen: a function that only makes a session, or passes one on, to code that is reported itself or that is
         not in the project; code of a module or class; engines and connections; a session that nothing in the function
         shows to be one; and the async session of an object whose method the bridge runs, as in
@@ -658,8 +662,12 @@ class _Rules:
             if fix.endswith(NOTHING_TO_DO) and info.name in self._asked_to_change and not uses[-1].is_refused:
                 continue
             is_sure = info.name in self._analysis.out_of_sight or fix == findings.IN_STORE
+            has_context = any(self._symbols.is_subclass(one.type or "", names.CONTEXT) for one in info.parameters)
+            is_refused = any(use.is_refused for use in uses)
+            if self._config.matches_keep_sync(info.name) and not (is_async or is_sure or has_context or is_refused):
+                continue
             code, says = "CV021", f"uses a session, as in `{uses[0].text}`"
-            if any(use.is_refused for use in uses):
+            if is_refused:
                 code, says = "CV027", REFUSED
                 fix = OTHER_OBJECT if fix.endswith(NOTHING_TO_DO) else f"{fix}; {OTHER_OBJECT}"
             message = f"`{info.name}` stays sync and {says}: {reason}"

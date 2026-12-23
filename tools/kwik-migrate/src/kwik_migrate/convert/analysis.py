@@ -2612,8 +2612,9 @@ class _Outcome:
         Record the calls of parameters that are given an async session and that nothing awaits.
 
         A function that one of them certainly gets, and that becomes a coroutine, has the finding instead: the same
-        ``await`` is missing. In a function that an earlier run made ``async def``, and that only a task leads to which
-        is left, the entry of the task says what to do about the call.
+        ``await`` is missing. So has a table that the call takes the function from, as ``parametrize`` gives them. In a
+        function that an earlier run made ``async def``, and that only a task leads to which is left, the entry of the
+        task says what to do about the call.
         """
         # What an earlier run made a coroutine function has its entry in the lambda that calls it.
         already = (use for use in self.facts.uses.uses if use.target in self.facts.asynchronous)
@@ -2623,7 +2624,8 @@ class _Outcome:
             if given is not None and given[0].handling == "called" and given[2] is not None:
                 self.called_there.add((given[1].name, given[2]))
         for site, parameter, function in self._called_parameters:
-            if site.caller in self.facts.of_left_tasks or (function, parameter) in self.called_there:
+            is_told = (function, parameter) in self.called_there or site.node in self.of_kept
+            if site.caller in self.facts.of_left_tasks or is_told:
                 continue
             place, reason = _at(self.facts, site), findings.CALLS_WITH_ASYNC.format(parameter)
             blocked = Blocked(place, parameter, site.caller, "CV011", reason, fix=findings.MAKE_IT_ASYNC)

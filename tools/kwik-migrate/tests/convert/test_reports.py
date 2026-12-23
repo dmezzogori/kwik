@@ -56,7 +56,7 @@ KEPT = f"@on('a')\n{FETCH}"
 """Decorators that keep a function in a table, alone or in an object, for code that drops it; and one they keep."""
 HOLDS = "def main():\n    Holder()\n"
 """Code of the sync side that makes such an object."""
-TOTAL = "def total(session: Session):  # CV021\n    return session.scalar(1)\n"
+TOTAL = "def total(session: Session):\n    return session.scalar(1)\n"
 """A function that stays sync, which tests give a session."""
 FIXTURE = "@pytest.fixture\ndef "
 FACTORY = f"{FIXTURE}make(admin_context):\n    def _make():\n        return {KWIK}\n    return _make\n"
@@ -363,7 +363,7 @@ MEETINGS = [
     Meeting(
         "CV030",
         "",
-        kept="def old(s: Session):  # CV021\n    s.scalar(1)\n",
+        kept="def old(s: Session):\n    s.scalar(1)\n",
         test=(
             "def test_left(session):  # CV054\n    old(session)\n    made(list(map(session.scalar, 'ab')))\n"
             "    threading.Thread(target=session.commit).start()\n    t = session.begin_nested()\n    t.commit()\n"
@@ -632,7 +632,7 @@ MEETINGS = [
             f"{SHARED_BY}def made_of(e):\n    return create_session(e)  # CV020\n"
             "async def f():\n    with made_of(shared) as s:\n        s.scalar(1)\n"
         ),
-        kept="def main():  # CV021\n    with made_of(eng) as s:\n        s.scalar(1)\n",
+        kept="def main():\n    with made_of(eng) as s:\n        s.scalar(1)\n",
     ),
     # -- beside a function that is a value: its entry is about what calls it from where it is kept
     Meeting("CV010", f"{REGISTRY}{KEPT}{ROUTE}fetch = HANDLERS['a']\n    fetch(ctx)\n"),
@@ -867,13 +867,13 @@ MEETINGS = [
     Meeting(
         "CV082",
         "",
-        kept="def of_context(ctx):  # CV021\n    ctx.session.scalar(1)\n",
+        kept="def of_context(ctx):\n    ctx.session.scalar(1)\n",
         test=f"{FIXTURE}regular_user(session):  # CV027\n    {OWN_CONTEXT}\n    return 1\n",
     ),
     Meeting(
         "CV027",
         "",
-        kept="def of_context(ctx):  # CV021\n    ctx.session.scalar(1)\n",
+        kept="def of_context(ctx):\n    ctx.session.scalar(1)\n",
         test=(
             f"{FIXTURE}admin_user(session):  # CV081\n    session.flush()\n    of_context(session)\n"
             f"    {OWN_CONTEXT}\n    return 1\n"
@@ -882,7 +882,7 @@ MEETINGS = [
     Meeting(
         "CV083",
         "",
-        kept="def of_context(ctx):  # CV021\n    ctx.session.scalar(1)\n",
+        kept="def of_context(ctx):\n    ctx.session.scalar(1)\n",
         test=f"def test_a(engine):  # CV027\n    made(engine, Book)\n    {OWN_CONTEXT}\n",
     ),
     Meeting(

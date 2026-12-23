@@ -275,6 +275,17 @@ STEPS: dict[str, tuple[str, str, dict[str, str]]] = {
             ("pytest.deprecated_call(shelves.add, 1)", "pytest.deprecated_call()", "shelves.add(1)"),
         )
     },
+    "a table of functions that a test gets one by one": (
+        "",
+        (
+            "from app.counting import one, two\nCASES = [(one, 1), pytest.param(two, 2, id='b')]  # CV022e CV022e -\n"
+            "@pytest.mark.parametrize('function', [one, two])  # CV022e CV022e -\n"
+            "def test_a(session, function):\n    assert function(session)\n"
+            "@pytest.mark.parametrize(('function', 'expected'), CASES)\n"
+            "def test_b(session, function, expected):\n    assert function(session) == expected\n"
+        ),
+        {"def test_": "async def test_", "assert function(session)": "assert await function(session)"},
+    ),
     "what a method of an object of the class raises": (
         PLUGIN,
         (
@@ -328,6 +339,12 @@ A comment has the codes of the entries of its line in the first run, in a second
 OTHERS = APP | {
     "src/app/kept.py": "from sqlalchemy.orm import Session\ndef total(s: Session):\n    return s.scalar(1)\n",
     "src/app/scopes.py": SCOPES,
+    "src/app/counting.py": (
+        "from fastapi import APIRouter\nfrom sqlalchemy.orm import Session\nrouter = APIRouter()\n"
+        "def one(session: Session):\n    return session.scalar(1)\ndef two(session: Session):\n"
+        "    return session.scalar(2)\n@router.get('/')\ndef route(session: Session):\n"
+        "    return one(session), two(session)\n"
+    ),
     "src/app/shelves.py": (
         "from app.crud import crud_books\nfrom kwik.crud import UserCtx\nclass Shelves:\n"
         "    def __init__(self, context: UserCtx):\n        self.context = context\n    def add(self, book):\n"
@@ -422,6 +439,35 @@ def test_what_tests_call_of_what_somebody_made_a_coroutine(tmp_path: Path, name:
         assert [one for one in entries if one[0] == "test_m"] == said(tmp_path, 0)
     write_files(tmp_path, {TEST_FILE: f"{start}{HANDS_ON}".replace("CALLED", name)})
     assert [one for one in run(tmp_path)[1] if one[0] == "test_m"] == []
+
+
+RESULTS = (
+    "from sqlalchemy import select\nfrom app.repo import Repository\n"
+    "def rows(session):\n    return session.scalars(select(1)).all()  # CV022e CV022e\n"
+    "def of_unknown(thing):\n    return thing.all()  # CV010r CV010r\n"
+    "def test_a(session):\n    assert session.scalars(select(1)).all() == []\n"
+    "    assert session.execute(select(1)).scalars().all() == []\n"
+    "    assert session.execute(select(1)).unique().scalars().all() == []\n"
+    "    found = session.scalars(select(1))\n    assert found.all() == rows(session)\n"
+    "    assert of_unknown(1) == Repository(session).all()\n"
+    "    assert Repository(session).execute(1).all()  # CV010r CV010r\n"
+)
+
+
+def test_the_result_of_a_statement_next_to_a_repository(tmp_path: Path) -> None:
+    """The ``all`` of what a session gives is no coroutine, although a class of the project has one of that name."""
+    repo = (
+        "from fastapi import APIRouter, Depends\nfrom sqlalchemy import select\nfrom sqlalchemy.orm import Session\n"
+        "router = APIRouter()\nclass Repository:\n    def __init__(self, session: Session):\n"
+        "        self.session = session\n    def all(self):\n        return self.session.scalars(select(1)).all()\n"
+        "    def execute(self, number):\n        self.session.flush()\n        return made(number)\n"
+        "@router.get('/')\ndef route(session: Session):\n    Repository(session).execute(1)\n"
+        "    return Repository(session).all()\n"
+    )
+    write_files(tmp_path, OTHERS | {"src/app/repo.py": repo, CONFTEST: PLUGIN, TEST_FILE: RESULTS})
+    for number in range(2):
+        _, entries = run(tmp_path)
+        assert [one for one in entries if one[0] in {"repo", "test_m"}] == said(tmp_path, number)
 
 
 RUNNING = """from kwik.database import create_engine, create_session, session_scope

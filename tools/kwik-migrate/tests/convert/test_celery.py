@@ -1669,9 +1669,8 @@ def test_a_task_that_the_configuration_keeps_sync(tmp_path: Path) -> None:
     )
     converted = convert_files(tmp_path, SUPPORT | {"pyproject.toml": config, "src/app/tasks.py": source})
     assert converted.files["src/app/tasks.py"] == source
-    first, second = converted.entries
-    assert (first.code, "`app.tasks.t` uses `kwik.crud" in first.message) == ("CV022", True)
-    assert (second.code, "`app.tasks.u` stays sync and uses a session" in second.message) == ("CV021", True)
+    [entry] = converted.entries
+    assert (entry.code, "`app.tasks.t` uses `kwik.crud" in entry.message) == ("CV022", True)
 
 
 # -- the code around a task ------------------------------------------------------------------------------------
@@ -1985,7 +1984,7 @@ def test_calls_that_a_split_task_may_have(tmp_path: Path, name: str) -> None:
     }
     converted = convert_files(tmp_path, SUPPORT | files)
     assert converted.files["src/app/kept.py"] == kept
-    assert [(entry.code, entry.path.name) for entry in converted.entries] == [("CV021", "kept.py")]
+    assert converted.entries == []
     assert "return runner.run(_t_body, x)" in converted.files["src/app/tasks.py"]
 
 

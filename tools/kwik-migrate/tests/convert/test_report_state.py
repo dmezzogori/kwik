@@ -360,9 +360,10 @@ def test_query_on_a_session_that_becomes_async(tmp_path: Path, source: str) -> N
 
 
 def test_query_in_a_function_that_stays_sync(tmp_path: Path) -> None:
-    """In code of the sync side the query still works, and the function is reported as one that stays sync."""
-    kept = "def main(session: Session):  # CV021\n    return session.query(1).all()\n"
-    check(tmp_path, "from app.kept import main\n", kept=kept)
+    """In code of the sync side the query still works, and a function that no setting names is reported as such."""
+    kept = "def main(session: Session):\n    return session.query(1).all()\n"
+    table = "def one(session: Session):  # CV021\n    return session.query(1).all()\n"
+    check(tmp_path, "from app.kept import main\n", kept=kept, table=table)
 
 
 def test_query_on_what_code_that_stays_sync_shares(tmp_path: Path) -> None:
@@ -432,9 +433,9 @@ BODIES = [
 
 @pytest.mark.parametrize("body", BODIES)
 def test_function_that_stays_sync_and_uses_a_session(tmp_path: Path, body: str) -> None:
-    """A function kept sync is reported once when it does with a session what an async one would await."""
-    kept = f"def main(session: Session):  # CV021\n    {body}\n    session.flush()\n"
-    check(tmp_path, "", kept=kept, table=f"def one(session: Session):  # CV021\n    {body}\n")
+    """It is reported once when it does with a session what an async one would await, unless a setting names it."""
+    kept = f"def main(session: Session):\n    {body}\n    session.flush()\n"
+    check(tmp_path, "", kept=kept, table=f"def one(session: Session):  # CV021\n    {body}\n    session.flush()\n")
 
 
 @pytest.mark.parametrize(
@@ -746,7 +747,7 @@ def test_message_on_a_function_that_stays_sync(tmp_path: Path, source: str, reas
         "ROOT": "add it to `async_roots` when async code runs it: its session needs no change while it stays sync",
         "NOTHING": "its session needs no change while it stays sync",
     }
-    kept = "" if "CV021" in source else "def main(session: Session):  # CV021\n    session.scalar(1)\n"
+    kept = "" if "CV021" in source else "def main(ctx: Context):  # CV021\n    ctx.session.scalar(1)\n"
     [entry] = check(tmp_path, source, kept=kept)
     assert entry.message.endswith(f": {reason}")
     assert entry.fix == fixes[fix]
@@ -917,8 +918,8 @@ def test_session_of_a_factory_on_an_engine_that_became_async(tmp_path: Path, mad
 def test_async_engine_beside_a_session_on_a_sync_one(tmp_path: Path, use: str) -> None:
     """What else gets the engine says nothing of the session."""
     body = f"    {use}\n    with create_session(eng) as session:\n        session.scalar(1)\n"
-    found = second_run(tmp_path, kept=f"from app.m import engine\ndef main():\n{body}")
-    assert found["kept"].fix == "its session needs no change while it stays sync"
+    found = second_run(tmp_path, own=f"from app.m import engine\ndef main():\n{body}")
+    assert (found["own"].fix or "").endswith("its session needs no change while it stays sync")
 
 
 SCRIPT = "def main():\n    with create_session(eng) as session:\n        {}\nif __name__ == '__main__':\n    main()\n"
@@ -2279,7 +2280,7 @@ def test_objects_of_a_crud_class_for_a_model_of_kwik(tmp_path: Path) -> None:
         "from app.kept_crud import roles\ndef main(session: Session):\n    return roles.find(session).users  # CV045\n"
     )
     tool = '[tool.kwik-migrate]\nkeep_sync = ["app.kept", "app.kept_crud"]\n'
-    find = "    def find(self, session: Session):  # CV021\n        return session.scalar(select(Role))\n"
+    find = "    def find(self, session: Session):\n        return session.scalar(select(Role))\n"
     kept_crud = crud.replace("    name = 'roles'\n", find)
     check(tmp_path, source, tool=tool, crud=crud, kept=kept, kept_crud=kept_crud)
 
@@ -3260,7 +3261,7 @@ def test_project_with_every_kind_of_entry(tmp_path: Path) -> None:
         "client = fixtures.WorkerClient  # CV080\n"
     )
     kept = (
-        "from app.models import Book\ndef main():  # CV021\n    with create_session(create_engine()) as session:\n"
+        "from app.models import Book\ndef main():\n    with create_session(create_engine()) as session:\n"
         "        book = session.get(Book, 1)\n        session.expire(book)\n        print(book.title, book.shelf)\n"
     )
     tests = (

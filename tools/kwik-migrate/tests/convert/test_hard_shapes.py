@@ -41,8 +41,6 @@ ENTRIES = [
     ("src/app/perm_override.py:6: CV023 [edit]", SAME),
     # An import that the first run adds moves it.
     ("src/app/query_helpers.py:7: CV039 [edit]", "src/app/query_helpers.py:8: CV039 [edit]"),
-    ("src/app/tools/report_cli.py:9: CV021 [review]", SAME),
-    ("src/app/tools/report_cli.py:13: CV021 [review]", SAME),
     # These ask to look at what the conversion has made of them, which nothing shows afterwards.
     ("tests/conftest.py:20: CV081 [edit]", ""),
     ("tests/conftest.py:27: CV081 [edit]", ""),
@@ -276,5 +274,5 @@ def test_what_the_command_prints(tmp_path: Path, capsys: pytest.CaptureFixture[s
     assert all(line.startswith("    fix: ") for line in lines[1::2])
     assert printed.err.splitlines()[0] == (
         "functions_converted=17 awaits_inserted_src=15 cv010=0 conversion_edit_src=13 prepare_edit=1 blocking_edit=1"
-        " test_edit=2 review=3 info=0 uncalled=0 not_converted=0 failed_reports=0"
+        " test_edit=2 review=1 info=0 uncalled=0 not_converted=0 failed_reports=0"
     )

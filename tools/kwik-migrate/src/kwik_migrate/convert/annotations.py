@@ -22,7 +22,7 @@ from kwik_migrate.convert import names
 from kwik_migrate.convert.inference import without_subscript
 from kwik_migrate.convert.origins import OTHERS
 from kwik_migrate.convert.roots import EXTERNAL_OVERRIDE
-from kwik_migrate.convert.scopes import Assigned
+from kwik_migrate.convert.scopes import Assigned, Received
 from kwik_migrate.convert.symbols import FunctionInfo
 from kwik_migrate.convert.type_names import all_type_names
 from kwik_migrate.convert.uses import CallSite, handed_to
@@ -200,15 +200,50 @@ class Annotations:
         origins, symbols = self._facts.symbols.origins, self._facts.symbols
         is_open = holder in self._shared or holder in self._running & self._reported or holder in self._elsewhere
         is_open = is_open or self._is_given_outside(holder)
-        value = origins.value(subject, scope) if is_open else self._variable(subject, scope, holder)
+        # The type of a dependency says that a parameter is async, and a call may give it a sync one all the same.
+        is_run = holder in self._running or holder in self._shared
+        is_both = is_run and self._is_given(subject, scope) and self._is_given_sync(holder)
+        value = origins.value(subject, scope) if is_open or is_both else self._variable(subject, scope, holder)
         kinds = {None, cls, *UNSETTLED}
         is_other = value is None or value.kind not in kinds or value.state in {State.NONE, State.SYNC}
         if is_other or (value.kind is None and symbols.type_of(subject, scope) not in names.ANY_OBJECT):
             return False
         is_known = value.state == State.ASYNC and value.kind == cls
-        if is_known and (not is_open or self._facts.uses.sites_of(value)):
+        if is_known and not is_both and (not is_open or self._facts.uses.sites_of(value)):
             return self._is_async(value, holder)
         return None if self._has_something_async else False
+
+    @staticmethod
+    def _is_given(subject: libcst.BaseExpression, scope: Scope) -> bool:
+        """Tell whether an object is a parameter of a function, or an attribute of one, as of ``self``."""
+        while isinstance(subject, libcst.Attribute):
+            subject = subject.value
+        bindings = scope.bindings.get(subject.value, ()) if isinstance(subject, libcst.Name) else ()
+        return any(isinstance(one, Received) for one in bindings)
+
+    def _is_given_sync(self, function: str) -> bool:
+        """Tell whether the sync side leads to a function, or gives the object of a method what it has."""
+        info, symbols = self._facts.symbols.functions.get(function), self._facts.symbols
+        classes = [] if info is None or info.class_name is None else [info.class_name]
+        makers = [symbols.find_method(cls, "__init__") for one in classes for cls in (one, *symbols.subclasses(one))]
+        return not (self._shared | self._given_sync).isdisjoint({function, *makers})
+
+    @cached_property
+    def _given_sync(self) -> set[str]:
+        """The functions that a call gives a sync session, engine or connection, and those that they give it to."""
+        facts, symbols = self._facts, self._facts.symbols
+        found = {edge.callee for edge in facts.edges if edge.node in facts.uses.sync_calls}
+        passing = [
+            edge
+            for edge in facts.edges
+            if isinstance(edge.node, libcst.Call)
+            for scope in (symbols.scope_named(edge.caller, edge.module),)
+            for arg in edge.node.args
+            if self._is_given(arg.value, scope) and symbols.origins.value(arg.value, scope).state == State.ASYNC
+        ]
+        while more := {edge.callee for edge in passing if edge.caller in found} - found:
+            found |= more
+        return found
 
     def _is_given_outside(self, function: str) -> bool:
         """

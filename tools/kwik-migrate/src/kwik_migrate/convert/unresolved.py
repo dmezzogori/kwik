@@ -22,6 +22,7 @@ from kwik_migrate.convert.receivers import ReceiverReader
 from kwik_migrate.convert.resolve import Resolved, resolve_call
 from kwik_migrate.convert.scopes import LOCALS, Defined, Entered, Imported
 from kwik_migrate.convert.symbols import FunctionInfo
+from kwik_migrate.convert.sync_objects import value_behind
 from kwik_migrate.convert.uses import CallSite
 
 if TYPE_CHECKING:
@@ -46,6 +47,8 @@ STORE_NAMES = ("store", "sessions")
 """How the names of what holds a store of auth sessions end."""
 SESSION = "AsyncSession"
 """The class of a session in the API table, and in the names of the coroutines that a call may give."""
+RUN_STATEMENTS = frozenset({"execute", "scalars"})
+"""The methods of a session that give a result, which is read without awaiting anything."""
 CLOSING = frozenset({"close", "flush"})
 """The methods of a session that files, clients and many other objects have as well."""
 SESSION_NAMES = ("session", "sess", "db")
@@ -430,11 +433,29 @@ class UnresolvedCalls:
             holders = self.reader.read(func.value, site.scope)
             if holders and not any(self.reader.may_be_of_project(thing, method) for thing in holders):
                 return []
+            if self._is_result(func.value, site):
+                return []
         callees = self.reader.read(func, site.scope)
         named = {thing.name for thing in callees if thing.kind == "function"}
         if not callees or any(self._may_be_function(thing, method) for thing in callees):
             return fitting
         return [name for name in fitting if name in named]
+
+    def _is_result(self, node: libcst.BaseExpression, site: Site[libcst.Call]) -> bool:
+        """
+        Tell whether an expression is what a session gives for a statement, or a part of that.
+
+        The call of the session is awaited, now or once converted, or it has an entry: what comes after it has none.
+        """
+        value = value_behind(node, site.scope, self._symbols)
+        value = value.expression if isinstance(value, libcst.Await) else value
+        if not isinstance(value, libcst.Call) or not isinstance(value.func, libcst.Attribute):
+            return False
+        place = CallSite(site.module, *astuple(self._symbols.span_of(site.module, value)))
+        is_told = value in self._code.awaited or place in self._explained
+        if not is_told or value.func.attr.value not in RUN_STATEMENTS:
+            return self._is_result(value.func.value, site)
+        return not any(thing.kind == "function" for thing in self.reader.read(value.func, site.scope))
 
     def _is_variable(self, node: libcst.BaseExpression, scope: Scope) -> bool:
         """Tell whether an expression is the name of a variable, and of no function or import."""
