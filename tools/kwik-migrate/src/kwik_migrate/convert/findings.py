@@ -280,7 +280,10 @@ CALLED_BY = "`{}` calls it without awaiting it"
 WRITE_WITH = "write `with {}:` and `await` the call in it"
 IN_ASYNC_TEST = ", in an `async def` test"
 AWAIT_PASSED_ON = "call it in the test and await that, or await what it gives where it is called from there"
-AWAIT_RESULT = "`await` what a call of the value returns"
+AWAIT_RESULT = (
+    "`await` what a call of the value returns, in an `async def` test that has these fixtures set up already, by "
+    "`@pytest.mark.usefixtures(...)`: `getfixturevalue` cannot set up there what needs a session"
+)
 AWAIT_ASKED = (
     "when the fixture is async, request it by a parameter or with `@pytest.mark.usefixtures(...)`; when it gives a "
     "coroutine function, await what a call of the value returns"

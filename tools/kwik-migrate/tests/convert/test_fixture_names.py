@@ -123,11 +123,14 @@ def test_names_that_are_not_in_sight(tmp_path: Path, given: str) -> None:
 
 @pytest.mark.parametrize("given", ['"name", ["make_book"]', '"name", ["number", "make_book"]'])
 def test_names_of_a_fixture_that_gives_a_function(tmp_path: Path, given: str) -> None:
-    """They are in sight and can be set up: only what calls the function is not known."""
+    """They are in sight: only what calls the function is not known, and whether something else sets them up."""
     code, message, fix = entry_of(tmp_path, TEST.format(given, ASKED)) or ("", "", "")
     assert code == "CV011"
     assert "gives a coroutine function, and nothing in sight shows what calls that" in message
-    assert fix == "`await` what a call of the value returns"
+    assert fix.startswith(
+        "`await` what a call of the value returns, in an `async def` test that has these fixtures set up"
+    )
+    assert "by `@pytest.mark.usefixtures(...)`" in fix
 
 
 def test_names_of_an_async_fixture_and_of_one_that_gives_a_function(tmp_path: Path) -> None:
@@ -205,3 +208,35 @@ def test_a_name_that_an_inner_function_has_too(tmp_path: Path, inner: str, code:
     found = of_tests(convert_files(tmp_path, APP | {"tests/conftest.py": CONFTEST, "tests/test_m.py": source}))
     assert [entry.code for entry in found.entries] == [code]
     assert ("await request" in found.files["tests/test_m.py"]) == (code == "CV052")
+
+
+HANDED_ON = "@pytest.fixture\ndef own(session): return session\n"
+SESSIONS = {
+    "a variable": ("s = request.getfixturevalue('session')\n    s.flush()", True),
+    "the call itself": ("request.getfixturevalue('session').flush()", True),
+    "a fixture that gives it": ("s = request.getfixturevalue('own')\n    s.flush()", True),
+    "a loop over names": ("for name in ['session', 'own']:\n        request.getfixturevalue(name).flush()", True),
+    "a connection": ("e = request.getfixturevalue('engine')\n    with e.connect() as c:\n        c.commit()", True),
+    "what works with either": ("s = request.getfixturevalue('session')\n    s.add(1)", False),
+    "a sync one": ("s = request.getfixturevalue('sync_session')\n    s.flush()", False),
+}
+
+
+@pytest.mark.parametrize("way", SESSIONS)
+def test_a_session_that_a_test_asks_for_by_name(tmp_path: Path, way: str) -> None:
+    """What the test does with it is awaited, as with a parameter, and the entry says how to have it set up."""
+    body, is_async = SESSIONS[way]
+    test = f"{IMPORTS}{HANDED_ON}def test_a(request):\n    {body}\n"
+    found = of_tests(convert_files(tmp_path, APP | {"tests/test_m.py": test}))
+    assert ("async def test_a(" in found.files["tests/test_m.py"]) == is_async
+    assert ("await " in found.files["tests/test_m.py"]) == is_async
+    assert [entry.code for entry in found.entries] == ["CV052"] * is_async
+
+
+def test_a_session_by_name_that_is_set_up(tmp_path: Path) -> None:
+    """There is nothing left to do, whether it is written for 1.x or for 2.0."""
+    test = f"{IMPORTS}def test_a(request, session):\n    request.getfixturevalue('session').flush()\n"
+    done = "async def test_b(request, session):\n    await request.getfixturevalue('session').flush()\n"
+    found = of_tests(convert_files(tmp_path, APP | {"tests/test_m.py": test + done}))
+    assert found.files["tests/test_m.py"].endswith(done.replace("test_b", "test_a") + done)
+    assert found.entries == []

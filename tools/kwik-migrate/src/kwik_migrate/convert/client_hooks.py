@@ -3,6 +3,9 @@ The event hooks that a test gives kwik's client: ``client.event_hooks["request"]
 
 The client is an async one in 2.0 and awaits what each hook gives, so a plain function fails every request. A hook that
 nothing is known of is one to look at. ``given_hooks`` finds what a statement puts there.
+
+Not seen are ``patch.dict(client.event_hooks, ...)``, ``patch.object(client, "event_hooks", ...)``, and ``setattr`` with
+the name of the attribute in a constant.
 """
 
 from __future__ import annotations

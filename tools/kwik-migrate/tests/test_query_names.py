@@ -96,6 +96,10 @@ def codes_of(tmp_path: Path, source: str, paths: tuple[str, ...] = ("src",)) -> 
         ("from app.models import isbn as tables", "tables.EAN"),
         ("import app.models", "app.models.ISBN"),
         ("import app.models as models", "models.ISBN"),
+        ("import app.models as M", "M.ISBN"),
+        ("import app.models as Models", "Models.ISBN"),
+        ("from app import models as M", "M.ISBN"),
+        ("from app.models import isbn as M", "M.EAN"),
     ],
 )
 def test_a_model_with_a_name_in_capitals(tmp_path: Path, imports: str, name: str) -> None:

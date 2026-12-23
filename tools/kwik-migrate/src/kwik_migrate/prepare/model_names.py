@@ -116,9 +116,10 @@ class ModelNames:
         if not module or name in inside:
             return ["unknown"]
         inside |= {name}
+        unread: _Definition = "unknown" if self._module(name) is None else "other"  # a module is no class
         if self._module(module) is None:
             # What a class or an object has is no class that is known.
-            return ["unknown" if one == "unknown" else "other" for one in self._definitions(module, inside)]
+            return [unread if one == "unknown" else "other" for one in self._definitions(module, inside)]
         found = list[_Definition]()
         for read in self._binding(module, own):
             for assignment in read.scope.assignments[own]:
@@ -132,7 +133,7 @@ class ModelNames:
                     found += [one for other in names for one in self._definitions(other, inside)]
                 else:
                     found.append("other")
-        return found or ["unknown"]
+        return found or [unread]
 
     def _binding(self, module: str, own: str) -> Iterator[_Module]:
         """Yield the modules that give a name its value: the one itself, or else those of its star imports."""

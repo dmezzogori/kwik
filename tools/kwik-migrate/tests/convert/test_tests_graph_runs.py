@@ -787,8 +787,8 @@ OUT_OF_THE_ORIGINS = {
 }
 """What a test may do with its session on the way to code that stays sync, by a name, with the fixtures it needs."""
 CERTAIN = {
-    *("context", "item", "listed", "loop", "made", "mapped", "own_item", "own_value", "star", "stars", "unpacked"),
-    *("untyped", "value", "whole_dict", "whole_list", "whole_tuple"),
+    *("by_name", "context", "item", "listed", "loop", "made", "mapped", "own_item", "own_value", "star", "stars"),
+    *("unpacked", "untyped", "value", "whole_dict", "whole_list", "whole_tuple"),
 }
 """Those of them that are followed; for the others it is not known what the code gets."""
 GIVE_ALONG = (

@@ -36,7 +36,7 @@ from kwik_migrate.convert.inference import (
     is_none,
     without_subscript,
 )
-from kwik_migrate.convert.scopes import Assigned, Defined, Derived, Entered, Imported, Received
+from kwik_migrate.convert.scopes import GET_FIXTURE, Assigned, Defined, Derived, Entered, Imported, Received
 from kwik_migrate.convert.solver import Solver
 from kwik_migrate.convert.values import (
     ANYTHING,
@@ -724,6 +724,17 @@ class Origins:
         made = next((MANAGERS[one] for one in decorators if one in MANAGERS), None)
         return found if made is None else found.inside(made)
 
+    def _asked_by_name(self, call: libcst.Call, scope: Scope) -> Value | None:
+        """Return what ``getfixturevalue`` gives a test or fixture, None for other calls and names not in sight."""
+        is_asking = isinstance(call.func, libcst.Attribute) and call.func.attr.value == GET_FIXTURE
+        function = self._symbols.raw_functions.get(scope) if is_asking else None
+        if function is None:
+            return None
+        symbols, asked = self._symbols, self._symbols.names_asked(function, call) or ()
+        filling = {name: symbols.fixtures_filling(function, name) for name in asked}
+        filling = {name: found or [symbols.kwik_fixture_at(name, function)] for name, found in filling.items()}
+        return unite(self._given_by(one, name) for name, found in filling.items() for one in found) if asked else None
+
     def _given_by_kwik(self, fixture: str) -> Value:
         """Return the value of a fixture of kwik, by its name in the API table."""
         if fixture in names.SYNC_FIXTURES:
@@ -932,7 +943,8 @@ class Origins:
             return hold(self._values((arg.value for arg in call.args), scope, given))
         if (maker := self._type(func, scope)) is not None:
             return self._from_maker(call, maker, scope, given)
-        if (taken := self._collected(call, callee, scope, given)) is not None:
+        taken = self._collected(call, callee, scope, given)
+        if (taken := taken or self._asked_by_name(call, scope)) is not None:
             return taken
         if type_ is not None and self._is_async(type_) and callee not in self._symbols.functions:
             holder = PLAIN if callee in {type_, *self._symbols.classes} else self._holder(call, scope, given)

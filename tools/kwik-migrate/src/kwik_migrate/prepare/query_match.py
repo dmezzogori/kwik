@@ -174,7 +174,9 @@ class _Matcher(libcst.CSTVisitor):
             return None
         node = assignment.node
         if isinstance(node, libcst.ClassDef | libcst.Import | libcst.ImportFrom):
-            is_class = isinstance(node, libcst.ClassDef) or _is_class_name(assignment.name)
+            # ``import app.models as M`` gives a module, whatever its name looks like.
+            is_import = isinstance(node, libcst.ImportFrom) and _is_class_name(assignment.name)
+            is_class = isinstance(node, libcst.ClassDef) or is_import
             return self._entity(libcst.Name(assignment.name), assignment.scope, is_class=is_class)
         if not isinstance(node, libcst.Name):
             return None
