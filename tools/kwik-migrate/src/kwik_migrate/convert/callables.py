@@ -180,11 +180,17 @@ class CallableReader:
         if not bindings and isinstance(expression, libcst.Name):
             _, bindings = self._symbols.possible_bindings(expression.value, scope)
         elif not bindings and (holder := self._type(expression.value, scope)):
-            given = self._symbols.attribute_bindings(holder, expression.attr.value)
-            bindings = self._valued([binding for binding, _ in given], holder)
+            bindings = self._attribute(holder, expression.attr.value)
+            # What is a base of other classes may use what only these set.
+            family = () if bindings else self._symbols.family(holder)
+            bindings = bindings or [one for cls in family for one in self._attribute(cls, expression.attr.value)]
         if bindings and not all(isinstance(binding, Imported) for binding in bindings):
             return [thing for binding in bindings for thing in self._bound(binding, frames, seen)]
         return [Thing("outside", name) if name and self.is_outside(name) else UNKNOWN]
+
+    def _attribute(self, cls: str, name: str) -> list[Binding]:
+        """Return what may give an attribute of the objects of a class its value."""
+        return self._valued([binding for binding, _ in self._symbols.attribute_bindings(cls, name)], cls)
 
     def _valued(self, bindings: Sequence[Binding], cls: str) -> list[Binding]:
         """Return the bindings that may give an attribute of a class its value; one that only declares it is none."""

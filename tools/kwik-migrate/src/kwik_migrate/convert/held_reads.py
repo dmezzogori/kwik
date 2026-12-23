@@ -5,7 +5,8 @@ After each request kwik's client reads the columns of the objects that the sessi
 relationship or deferred column that was loaded is unloaded then, unless its mapping loads it with the object, and
 reading it would need a query that nothing awaits. An object counts when it was bound before a request, comes from
 something that uses the session, and is read after the request in the same function. A call that leads to a request is
-one too.
+one too. The object may be an item of a tuple that is written out where it is unpacked, or in an attribute of an object
+of the tests, as ``setup`` sets them: then all that other functions give that attribute has to be such an object.
 
 Nothing is said here of an object that a test adds or changes and does not flush before a request: the client of 2.0
 fails the test at once then, names the objects and says what to do.
@@ -22,15 +23,15 @@ import libcst.matchers as m
 
 from kwik_migrate.convert import names
 from kwik_migrate.convert.codes import entry
-from kwik_migrate.convert.inference import argument
+from kwik_migrate.convert.inference import argument, is_none
 from kwik_migrate.convert.models import DYNAMIC, models_of
-from kwik_migrate.convert.patches import is_covered
-from kwik_migrate.convert.scopes import Assigned, Received
+from kwik_migrate.convert.patches import code_of, is_covered
+from kwik_migrate.convert.scopes import Assigned, Derived, Received
 from kwik_migrate.convert.tests_graph import graph_of
 from kwik_migrate.convert.uses import CallSite
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Iterator
+    from collections.abc import Iterable, Iterator, Sequence
 
     from kwik_migrate.convert.analysis import Analysis
     from kwik_migrate.convert.calls import CallEdge
@@ -100,13 +101,13 @@ class _HeldReads:
                 requests.setdefault(site.caller, []).append(self._span(site.module, site.node)[1])
         written = {target for target, _ in code.stored}
         for site in reads:
-            name, (place, _) = site.node.value, self._span(site.module, site.node)
+            holder, (place, _) = site.node.value, self._span(site.module, site.node)
             before = [end for end in requests.get(site.caller, ()) if end <= place]
             self.is_property = False
-            if before and isinstance(name, libcst.Name) and site.node not in written:
+            if before and isinstance(holder, libcst.Name | libcst.Attribute) and site.node not in written:
                 last = max(before)
-                if self._is_held(site, name, last, place):
-                    yield site, name.value, last
+                if self._is_held(site, holder, last, place):
+                    yield site, code_of(holder), last
 
     @cached_property
     def _sending(self) -> set[libcst.CSTNode]:
@@ -133,26 +134,42 @@ class _HeldReads:
 
     # -- the object --------------------------------------------------------------------------------------------
 
-    def _is_held(self, site: Site[libcst.Attribute], name: libcst.Name, request: Place, read: Place) -> bool:
-        """Tell whether the session holds what a name is bound to since before a request, and nothing loads it again."""
-        binder, bindings = self._symbols.possible_bindings(name.value, site.scope)
-        if binder is not site.scope or self._is_loaded(site, name.value, request, read):
-            return False
-        latest: tuple[Place, Binding] | None = None
-        for binding in bindings:
+    def _is_held(
+        self, site: Site[libcst.Attribute], holder: libcst.Name | libcst.Attribute, request: Place, read: Place
+    ) -> bool:
+        """Tell whether the session holds what a name or attribute has since before a request, and nothing loads it."""
+        name, found = code_of(holder), list[tuple[Place, Assigned | Received]]()
+        bindings = () if self._is_loaded(site, name, request, read) else self._bindings(holder, site.scope)
+        for one in map(_as_assigned, bindings):
             at = (0, 0)
-            if isinstance(binding, Assigned) and binding.value is not None:
-                _, at = self._span(site.module, binding.value)
-            elif not isinstance(binding, Received):
+            if isinstance(one, Assigned) and one.value is not None:
+                at = self._span(site.module, one.value)[1] if one.scope is site.scope else at
+            elif not isinstance(one, Received):
                 return False
-            if at <= read and (latest is None or at >= latest[0]):
-                latest = (at, binding)
-        if latest is None or latest[0] > request:
-            return False
-        binding, attribute = latest[1], site.node.attr.value
+            if at <= read:
+                found.append((at, one))
+        last = max((at for at, _ in found), default=read)
+        return last <= request and all(self._gives_held_object(one, holder, site) for at, one in found if at == last)
+
+    def _bindings(self, holder: libcst.Name | libcst.Attribute, scope: Scope) -> Sequence[Binding]:
+        """Return what gives a variable of a function, or an attribute of an object of a known class, its value."""
+        if isinstance(holder, libcst.Name):
+            binder, bindings = self._symbols.possible_bindings(holder.value, scope)
+            return bindings if binder is scope else ()
+        cls = self._symbols.type_of(holder.value, scope)
+        given = () if cls is None else self._symbols.attribute_bindings(cls, holder.attr.value)
+        return [
+            one for one, _ in given if not isinstance(one, Assigned) or not (one.value is None or is_none(one.value))
+        ]
+
+    def _gives_held_object(
+        self, binding: Assigned | Received, holder: libcst.Name | libcst.Attribute, site: Site[libcst.Attribute]
+    ) -> bool:
+        """Tell whether what a name or attribute gets is an object that the session holds."""
+        attribute = site.node.attr.value
         if isinstance(binding, Assigned) and binding.value is not None:
-            return self._gives_held(binding.value, binding.scope, attribute, name.value)
-        fixtures = self._graph.behind(name, site.scope)
+            return self._gives_held(binding.value, binding.scope, attribute, code_of(holder))
+        fixtures = self._graph.behind(holder, site.scope)
         return bool(fixtures) and all(self._is_held_fixture(one, attribute) for one in fixtures)
 
     def _is_held_fixture(self, fixture: Fixture | None, attribute: str) -> bool:
@@ -169,7 +186,7 @@ class _HeldReads:
             value = value.expression
         if isinstance(value, libcst.Name):
             _, bindings = self._symbols.possible_bindings(value.value, scope)
-            made = bindings[0] if len(bindings) == 1 else None
+            made = _as_assigned(bindings[0]) if len(bindings) == 1 else None
             if isinstance(made, Assigned) and made.value is not None:
                 return self._gives_held(made.value, made.scope, attribute, value.value)
             fixtures = self._graph.behind(value, scope) if isinstance(made, Received) else ()
@@ -185,10 +202,10 @@ class _HeldReads:
         return place in self._analysis.await_sites or value in self._analysis.facts.graph.code.awaited
 
     def _is_added(self, variable: str, scope: Scope) -> bool:
-        """Tell whether a function adds what a variable holds to a session."""
+        """Tell whether a function adds what a variable or an attribute has to a session."""
         added = m.Call(
             func=m.Attribute(attr=m.Name(value="add") | m.Name(value="add_all")),
-            args=[m.Arg(value=m.MatchIfTrue(lambda node: bool(m.findall(node, m.Name(value=variable)))))],
+            args=[m.Arg(value=m.MatchIfTrue(lambda node: any(code_of(one) == variable for one in _names_in(node))))],
         )
         raw = self._symbols.raw_functions.get(scope)
         return raw is not None and bool(m.findall(raw.node.body, added))
@@ -204,7 +221,7 @@ class _HeldReads:
             loads = listed is not None and bool(
                 m.findall(listed, m.SimpleString(value=m.MatchIfTrue(lambda text: text[1:-1] == site.node.attr.value)))
             )
-            if isinstance(given, libcst.Name) and given.value == variable and loads:
+            if given is not None and code_of(given) == variable and loads:
                 return True
         return False
 
@@ -232,3 +249,20 @@ class _HeldReads:
 def _runs_there(within: Iterable[libcst.BaseExpression]) -> bool:
     """Tell whether code in these lambdas and comprehensions runs where it is written."""
     return not any(isinstance(one, libcst.Lambda | libcst.GeneratorExp) for one in within)
+
+
+def _as_assigned(binding: Binding) -> Binding:
+    """Return an item of a tuple that is written out where it is unpacked as what is assigned to the name for it."""
+    if not isinstance(binding, Derived) or not binding.path or binding.is_rest:
+        return binding
+    value = binding.source
+    for index in binding.path:
+        elements = value.elements if isinstance(value, libcst.Tuple | libcst.List) else ()
+        if index is None or any(isinstance(one, libcst.StarredElement) for one in elements) or index >= len(elements):
+            return binding
+        value = elements[index].value
+    return Assigned(value, binding.scope)
+
+
+def _names_in(node: libcst.CSTNode) -> Sequence[libcst.CSTNode]:
+    return m.findall(node, m.Name() | m.Attribute())

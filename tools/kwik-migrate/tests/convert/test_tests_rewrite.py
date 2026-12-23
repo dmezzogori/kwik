@@ -1137,6 +1137,10 @@ def both(client): return client, 1
             both[0].get("/"); print(both)
             given = give(client); given[0].get("/")
             kept = Kept(client); kept.client.get("/"); Kept(kept.client).client.get("/")
+            ident, number = identity, 1; ident.get_as(None, "/")
+            users = identity, 1; users[0].get_as(None, "/")
+            number, (_, made) = 1, (2, IdentityAwareTestClient(client)); made.get_as(None, "/")
+            user[0].get_as(None, "/"); by, number = user; by.get_as(None, "/")
             assert other.get("/") and mine.get("/")
             mocked = MagicMock(spec=TestClient)
             """,
@@ -1205,8 +1209,8 @@ def test_uses_of_the_client(tmp_path: Path, uses: str, code: str | None) -> None
     source = (
         f"{CLIENT_USES.lstrip()}@pytest.fixture\ndef identity(client): return IdentityAwareTestClient(client)\n"
         '@pytest.fixture\ndef anonymous(client): return client.sibling(client_address=("a", 1))\n'
-        "@pytest.fixture\ndef nothing(): ...\n"
-        f"def test_a(client, unknown, mine, identity, anonymous, nothing, both):\n{body}"
+        "@pytest.fixture\ndef nothing(): ...\n@pytest.fixture\ndef user(identity): return identity, 1\n"
+        f"def test_a(client, unknown, mine, identity, anonymous, nothing, both, user):\n{body}"
     )
     found = converted(tmp_path, test_a=source)
     at = entries_at(found, "test_a", source)
@@ -1683,6 +1687,55 @@ def test_reads_after_a_request(tmp_path: Path, made: str, read: str, is_reported
         "def make(): return Book(title='a')\n"
         "def test_a(client, session, admin_context, user_factory, role_factory, regular_user):\n"
         f"    one = {made}\n    client.get('/')\n    {read}\n"
+    )
+    found = converted(tmp_path, test_a=source)
+    assert entries_at(found, "test_a", source) == ({read: "CV053"} if is_reported else {})
+
+
+CREATED = "crud_books.create(obj_in=1, context=admin_context)"
+
+
+@pytest.mark.parametrize(
+    ("setup", "before", "read", "is_reported"),
+    [
+        # A tuple that is taken apart where it is written.
+        ("...", "role, user = role_factory(), user_factory()", "user.roles", True),
+        ("...", "[number, (one, _)] = 1, (user_factory(), 2)", "one.roles", True),
+        ("...", "one, other = role_factory(), 1", "one.permissions", True),
+        ("...", "one, other = regular_user, user_factory()", "one.roles", False),
+        ("...", "first, *one = 1, user_factory()", "one.roles", False),
+        ("...", "one = user_factory(); one, _ = regular_user, 1", "one.roles", False),
+        ("...", "...", "role, user = role_factory(), user_factory(); user.roles", False),
+        # An attribute that another function sets.
+        (f"self.one = {CREATED}", "...", "self.one.pages", True),
+        (f"self.one, self.other = {CREATED}, 1", "...", "self.one.pages", True),
+        (f"self.one = None; self.one = {CREATED}", "...", "self.one.pages", True),
+        ("self.one = Book(title='a'); session.add(self.one)", "...", "self.one.pages", True),
+        ("one = Book(title='a'); session.add(one); self.one = one", "...", "self.one.pages", True),
+        (f"self.one = {CREATED}", "...", "session.refresh(one, ['pages']); self.one.pages", True),
+        (f"self.one = {CREATED}", "...", "session.refresh(self.one, ['pages']); self.one.pages", False),
+        (f"self.one = {CREATED}", "...", f"self.one = {CREATED}; self.one.title", False),
+        (f"self.one = {CREATED}", "self.one = regular_user", "self.one.roles", False),
+        ("self.one = Book(title='a')", "...", "self.one.pages", False),
+        ("self.one = regular_user; self.one = user_factory()", "...", "self.one.roles", False),
+        ("self.one = None", "...", "self.one.pages", False),
+    ],
+)
+def test_reads_after_a_request_of_what_is_kept(
+    tmp_path: Path,
+    setup: str,
+    before: str,
+    read: str,
+    is_reported: bool,  # noqa: FBT001
+) -> None:
+    """An object may be an item of a tuple, or in an attribute that ``setup`` gives it, for certain."""
+    fixtures = "client, session, admin_context, user_factory, role_factory, regular_user"
+    source = (
+        "import pytest\nfrom app.crud import crud_books\nfrom app.models import Book\n"
+        "class Base:\n    one: Book\n    @pytest.fixture(autouse=True)\n"
+        f"    def setup(self, {fixtures}): {setup}\n"
+        f"class TestIn(Base):\n    def test_a(self, {fixtures}, one):\n"
+        f"        {before}\n        client.get('/')\n        {read}\n"
     )
     found = converted(tmp_path, test_a=source)
     assert entries_at(found, "test_a", source) == ({read: "CV053"} if is_reported else {})

@@ -1254,10 +1254,24 @@ def test_objects_that_the_session_holds(tmp_path: Path) -> None:
                     book = make_book()
                     client.get("/")
                     assert book.pages == []
+                def test_unpacked(client, make_book, session):
+                    one, other = make_book(), make_book()
+                    client.get("/")
+                    assert one.id == 2 and other.pages == []
+                class TestIn:
+                    @pytest.fixture(autouse=True)
+                    def setup(self, client, book, session):
+                        self.client, self.book, self.session = client, book, session
+                    def test_kept(self):
+                        self.client.get("/")
+                        assert self.book.pages == []
             """
         },
         dict.fromkeys(
-            ["test_fixture", "test_deferred", "test_added", "test_made", "test_as_a_user", "test_through_a_helper"],
+            [
+                *("test_fixture", "test_deferred", "test_added", "test_made", "test_as_a_user"),
+                *("test_through_a_helper", "test_unpacked", "test_kept"),
+            ],
             "CV053",
         ),
         {
@@ -1284,6 +1298,10 @@ def test_objects_that_the_session_holds(tmp_path: Path) -> None:
             "test_made(client, make_book)": "test_made(client, make_book, session)",
             "test_through_a_helper(client, book)": "test_through_a_helper(client, book, session)",
             "    await send(client)\n": '    await send(client)\n    await session.refresh(book, ["pages"])\n',
+            "    assert one.id == 2 and": '    await session.refresh(other, ["pages"])\n    assert one.id == 2 and',
+            "        assert self.book": (
+                '        await self.session.refresh(self.book, ["pages"])\n        assert self.book'
+            ),
             "test_as_a_user(client, book)": "test_as_a_user(client, book, session)",
             """get_as(None, "/")
 """: """get_as(None, "/")
@@ -1316,14 +1334,19 @@ def test_a_fixture_that_passes_the_client_on(tmp_path: Path, gives: str) -> None
 
 
 def test_a_fixture_that_gives_the_client_in_a_tuple(tmp_path: Path) -> None:
-    """What takes an item of the tuple gets kwik's client."""
+    """What takes an item of the tuple gets kwik's client, or the one that sends its requests as a user."""
     check(
         tmp_path,
         {
             "tests/test_a.py": """
                 import pytest
+                from kwik.testing import IdentityAwareTestClient
                 @pytest.fixture
                 def both(client): return client, 1
+                @pytest.fixture
+                def api(client): return IdentityAwareTestClient(client)
+                @pytest.fixture
+                def as_admin(api): return api, "admin"
                 def test_unpacked(both):
                     c, _ = both
                     assert c.get("/").json() == "index"
@@ -1335,6 +1358,15 @@ def test_a_fixture_that_gives_the_client_in_a_tuple(tmp_path: Path) -> None:
                     @pytest.fixture(autouse=True)
                     def setup(self, client, session): self.client, self.session = client, session
                     def test_attribute(self): assert self.client.get("/").json() == "index"
+                def test_a_user(as_admin):
+                    api, admin = as_admin
+                    assert api.get_as(admin, "/").json() == "index"
+                def read(ident): return ident.get_as(None, "/").json()
+                def test_a_user_of_a_helper(as_admin): assert read(as_admin[0]) == "index"
+                class TestAsAUser:
+                    @pytest.fixture(autouse=True)
+                    def setup(self, api, session): self.api, self.admin = api, "admin"
+                    def test_attribute_of_a_user(self): assert self.api.get_as(self.admin, "/").json() == "index"
             """
         },
         {"test_given": "CV011"},
@@ -1344,6 +1376,42 @@ def test_a_fixture_that_gives_the_client_in_a_tuple(tmp_path: Path) -> None:
             '("/").json() * number\n    assert fetch(*both)': '("/")).json() * number\n    assert (await fetch(*both))',
         },
     )
+
+
+def test_a_client_that_a_subclass_sets(tmp_path: Path) -> None:
+    """A base class or a mixin of the tests has helpers for it, and may say that it is there."""
+    out = check(
+        tmp_path,
+        {
+            "tests/base.py": """
+                from fastapi.testclient import TestClient
+                class Base:
+                    client: TestClient
+                    def fetch(self, path="/"): return self.client.get(path).json()
+                class Mixin:
+                    def send(self): return self.client.post("/").json()
+                class Users:
+                    def read(self): return self.identity.get_as(None, "/").json()
+            """,
+            "tests/test_a.py": """
+                import pytest
+                from kwik.testing import IdentityAwareTestClient
+                from tests.base import Base, Mixin, Users
+                class TestOne(Base):
+                    @pytest.fixture(autouse=True)
+                    def setup(self, client): self.client = client
+                    def test_one(self): assert self.fetch() == "index"
+                class WithClient(Mixin, Users):
+                    @pytest.fixture(autouse=True)
+                    def setup(self, client): self.client, self.identity = client, IdentityAwareTestClient(client)
+                class TestTwo(WithClient):
+                    def test_two(self): assert self.send() == "changed" and self.read() == "index"
+            """,
+        },
+        {},
+        {},
+    )["tests/base.py"]
+    assert "    client: TestClient\n" in out
 
 
 SYNC_CODE = {

@@ -132,10 +132,20 @@ class Clients:
     def _classes_as_a_user(self, expression: libcst.BaseExpression, scope: Scope) -> set[str]:
         """Return the classes of an expression that is an ``IdentityAwareTestClient``, none for any other."""
         things = self._reader.read(expression, scope)
+        if any(one.kind == "unknown" for one in things):
+            # An item of a tuple is found only while the value of a fixture stands for itself.
+            behind = self._reader.values_behind(expression, scope)
+            things = [thing for one in behind for thing in self._given_by_fixture(one)]
         is_one = all(
-            one.kind == "instance" and self._symbols.is_subclass(one.name, names.IDENTITY_CLIENT) for one in things
+            one.kind in {"instance", "made"} and self._symbols.is_subclass(one.name, names.IDENTITY_CLIENT)
+            for one in things
         )
         return {one.name for one in things} if is_one else set()
+
+    def _given_by_fixture(self, thing: Thing) -> list[Thing]:
+        """Return what a fixture of the project gives when a thing stands for one, and otherwise the thing itself."""
+        fixture = self._reader.found[thing.name] if thing.kind == "fixture" else None
+        return [thing] if fixture is None or fixture.function is None else self._reader.given_by(fixture.function)
 
     def _are_clients(self, expression: libcst.BaseExpression, scope: Scope) -> list[bool]:
         """Return for each value of an expression whether it is kwik's client."""
