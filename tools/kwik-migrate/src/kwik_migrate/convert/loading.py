@@ -17,6 +17,7 @@ import libcst
 from libcst.matchers import Assign, Attribute, Call, Name, OneOf, Return, findall, matches
 
 from kwik_migrate.convert import names
+from kwik_migrate.convert.held_reads import as_assigned
 from kwik_migrate.convert.inference import _string, _strings, argument, is_none
 from kwik_migrate.convert.loaded import (
     ITEMS,
@@ -53,7 +54,7 @@ from kwik_migrate.convert.session_calls import shown
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Iterator, Sequence
 
-    from kwik_migrate.convert.loaded import Step, Value, Values
+    from kwik_migrate.convert.loaded import Key, Step, Value, Values
     from kwik_migrate.convert.objects import ObjectReader
     from kwik_migrate.convert.scopes import Scope
 
@@ -94,6 +95,10 @@ RESULTS: dict[str, Callable[[Rows], Values]] = {
 }
 """What the methods of a session that run a statement take from its rows."""
 CREATE = "create"
+BY_KEY = SESSION_GETS | {"get_if_exist"}
+"""The methods of sessions and of CRUD classes that get one object by its primary key."""
+KEY = "id"
+"""The name of the primary key, by which the CRUD classes of kwik get an object."""
 CRUD_ONE = frozenset({"get", "get_if_exist", CREATE, "create_if_not_exist", "update"})
 CRUD_MANY = "get_multi"
 SHARED = (
@@ -144,10 +149,12 @@ class CallReader(ABC):
         self._expired: dict[tuple[str, str], tuple[libcst.Call, str]] = {}
         """The relationships that were expired by their names, by that of the object: the call, and its class."""
         self._is_test = scope.module in reader.symbols.test_modules
-        self.loads: set[str] = set()
-        """The classes of what the function loads, also through others that it calls."""
-        self._loaded: dict[Cause, set[str]] = {}
-        """The classes of what a test loads after each expiration, which may be the objects that this one expired."""
+        self.loads: set[tuple[str, frozenset[Key]]] = set()
+        """The classes of what the function loads, also through others that it calls, with what tells which object."""
+        self._loaded: dict[Cause, set[tuple[str, frozenset[Key]]]] = {}
+        """The same of what a test loads after each expiration, which may be the objects that this one expired."""
+        self._got_by: dict[Key, frozenset[Key]] = {}
+        """What tells which object it was that the function got by its primary key."""
         self._deleted: set[str] = set()
         """The names that a test gives to a method ``delete``: an expiration leaves what is no longer in the session."""
         self._named: dict[str, libcst.BaseExpression] = {}
@@ -360,7 +367,9 @@ class CallReader(ABC):
         """Return an object of each of some models."""
         at = self._at(node)
         if not (isinstance(node.func, libcst.Attribute) and node.func.attr.value == CREATE):
-            self._note_loaded({model.cls for model in models if isinstance(model, Model) and model.cls is not None})
+            key = self._got_by[at, place, ()] = self._key_of(node) if self._is_test else frozenset()
+            classes = {model.cls for model in models if isinstance(model, Model) and model.cls is not None}
+            self._note_loaded(classes, key)
         for (name, attribute), (_, cls) in [*self._expired.items()]:
             loading = [one for one in models if isinstance(one, Model) and self._reader.is_related(one.cls or "", cls)]
             is_eager = self._models.lazy(cls, attribute) is None
@@ -427,19 +436,48 @@ class CallReader(ABC):
                 state.tracks[name] = Track(expired=cause)
         state.noted, state.expired = frozenset(), cause
 
-    def _note_loaded(self, classes: set[str]) -> None:
-        self.loads |= classes
-        for loaded in self._loaded.values() if self._is_test else ():
-            loaded.update(classes)
+    def _key_of(self, node: libcst.Call) -> frozenset[Key]:
+        """
+        Return what tells which object a call gets by its primary key: the object with that ``id``, or a number or text.
 
-    def _may_have_loaded(self, cause: Cause, cls: str | None, attribute: str) -> bool:
+        It is empty for any other key, as one that a test is given, and for any other call: these may get every object.
+        """
+        method = node.func.attr.value if isinstance(node.func, libcst.Attribute) else ""
+        key = (argument(node, None, "entity_id") or argument(node, 1, "ident")) if method in BY_KEY else None
+        if isinstance(key, libcst.Name):
+            match [as_assigned(binding) for binding in self._scope.bindings.get(key.value, ())]:
+                case [Assigned(value=value)]:
+                    key = value
+        match key:
+            case libcst.Attribute(value=holder, attr=libcst.Name(value=attribute)) if attribute == KEY:
+                found = keys_in(self.value(holder))
+                return frozenset(found).union(*(self._got_by.get(one, ()) for one in found))
+            case libcst.Integer() | libcst.SimpleString():
+                return frozenset({repr(key.evaluated_value)})
+        return frozenset()
+
+    def _note_loaded(self, classes: set[str], key: frozenset[Key] = frozenset()) -> None:
+        found = {(cls, key) for cls in classes}
+        self.loads |= found
+        for loaded in self._loaded.values() if self._is_test else ():
+            loaded.update(found)
+
+    def _may_have_loaded(self, cause: Cause, cls: str | None, attribute: str, objects: Iterable[Entity]) -> bool:
         """
         Tell whether a test got an object of a class since an expiration, which has an attribute with a value then.
 
-        It may be the same object, which the session loads again; a relationship takes a loader option for that.
+        It may be the same as one of some ``objects``, which the session loads again, unless its key is that of another
+        object, or another number than theirs; a relationship takes a loader option for that.
         """
         loaded = self._loaded.get(cause, ()) if cls is not None and self._models.lazy(cls, attribute) is None else ()
-        return any(self._reader.is_related(one, cls or "") for one in loaded)
+        own = {key for one in objects for key in (one.key, *self._got_by.get(one.key, ()))}
+        is_numbered = any(isinstance(one, str) for one in own)
+
+        def may_be(key: frozenset[Key]) -> bool:
+            is_open = not key or not own or (not is_numbered and all(isinstance(one, str) for one in key))
+            return is_open or not key.isdisjoint(own)
+
+        return any(self._reader.is_related(one, cls or "") and may_be(key) for one, key in loaded)
 
     def _reload(self, node: libcst.Call, given: dict[libcst.CSTNode, Values], *, is_refresh: bool) -> None:
         """Read ``refresh(x)`` or ``expire(x)``, of some attributes or of all."""

@@ -162,7 +162,7 @@ class ObjectReader:
                 walker = _Walker(self, info.scope, depth + 1, receiver)
                 walker.run_function(info.node)
                 values = walker.returned | (walker.yielded if info.pytest_role == "fixture" else NOTHING)
-                self._loads.setdefault((function, depth), set()).update(walker.loads)
+                self._loads.setdefault((function, depth), set()).update(cls for cls, _ in walker.loads)
             self._gives[key] = values
         return self._gives[key]
 
@@ -700,7 +700,7 @@ class _Walker(CallReader):
         found: LazyRead | StaleRead | None
         if (cause := self._stale(node, name, left)) is not None:
             classes = {one.cls for one in left} or self._classes_under(name)
-            found = StaleRead(node, cause, any(self._may_have_loaded(cause, cls, attribute) for cls in classes))
+            found = StaleRead(node, cause, any(self._may_have_loaded(cause, cls, attribute, left) for cls in classes))
         else:
             found = self._lazy(node, left, method)
         if found is not None:

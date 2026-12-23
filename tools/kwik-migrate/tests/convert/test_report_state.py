@@ -2324,6 +2324,9 @@ IN_TESTS = (
     "@pytest.fixture\ndef created(create):\n    return create('a')\n"
 )
 """Fixtures of a project that give objects whose class no annotation names."""
+GET_ONE = "books.get(entity_id=1, context=admin_context)"
+GET_KEY = GET_ONE.replace("1", "key")
+GET_NEW = GET_ONE.replace("1", "new.id")
 
 
 @pytest.mark.parametrize(
@@ -2365,6 +2368,39 @@ IN_TESTS = (
         "session.expire_all()\nbooks.create(obj_in=1, context=admin_context)\nassert book.title  # CV037",
         "session.expire_all()\nsession.get(Shelf, 1)\nassert book.title  # CV037",
         "session.expire_all()\nsession.scalars(select(Book.title)).all()\nassert book.title  # CV037",
+        # Nor by a load of another object, by the ``id`` of that or by another number.
+        *(
+            f"{before}\nassert one.title != other.title  # CV037"
+            for before in (
+                f"one = {GET_ONE}\nsession.expire(one)\nother = {GET_ONE.replace('1', '2')}",
+                "one = session.get(Book, 'a')\nsession.expire_all()\nother = session.get_one(Book, 'b')",
+                f"one, new = book, book_factory()\nsession.expire(one)\nother = {GET_NEW}",
+                f"one, new = book_factory(), book_factory()\nkey = new.id\nsession.expire_all()\nother = {GET_KEY}",
+                f"one, _, key = book, 1, stock[1].id\nsession.expire_all()\nother = {GET_KEY}",
+                f"new = {GET_ONE}\none, key = session.get(Book, 2), new.id\nsession.expire_all()\nother = {GET_KEY}",
+            )
+        ),
+        # But by one with its own, whatever name that has, and by one that may have it.
+        *(
+            f"{before}\nassert one.title"
+            for before in (
+                f"one = {GET_ONE}\nsession.expire(one)\nsession.get(Book, 1)",
+                f"key = 1\none = {GET_KEY}\nsession.expire_all()\n{GET_ONE}",
+                f"one = {GET_KEY}\nsession.expire_all()\n{GET_KEY}",
+                f"one = new = book_factory()\nkey = new.id\nsession.expire_all()\n{GET_KEY}",
+                f"one = book_factory()\nkey, _ = one.id, 1\nsession.expire_all()\n{GET_KEY}",
+                f"new = {GET_ONE}\none, key = session.get(Book, 1), new.id\nsession.expire_all()\n{GET_KEY}",
+                f"new = book_factory()\nkey = new.id\none = {GET_NEW}\nsession.expire_all()\n{GET_KEY}",
+                f"one = {GET_ONE}\nfor key in (1, 2):\n    session.expire_all()\n    {GET_KEY}",
+                f"one = {GET_ONE}\nkey = 2\nkey = made()\nsession.expire_all()\n{GET_KEY}",
+                f"one = {GET_ONE}\nsession.expire_all()\nsession.get(Book, made(2))",
+                f"one = {GET_ONE}\nkey = shelf.name\nsession.expire_all()\n{GET_KEY}",
+                (
+                    "found = [book_factory(x) for x in 'ab']\nkeys = [x.id for x in found]\nsession.expire_all()\n"
+                    f"for key in keys:\n    {GET_KEY}\none = found[0]"
+                ),
+            )
+        ),
     ],
 )
 def test_an_object_of_a_fixture_that_is_expired(tmp_path: Path, body: str) -> None:
