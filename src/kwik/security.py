@@ -64,18 +64,34 @@ __all__ = [
 ]
 
 
+def _is_reset_token(claims: dict[str, object]) -> bool:
+    """
+    Return whether the claims of a decoded token are those of a password reset token.
+
+    One without ``typ`` may come from kwik 1.18, whose reset tokens have none and are valid for 48 hours. The only
+    other tokens without it are the access tokens that belong to no session, and each of those carries
+    ``kwik_impersonate``, which a reset token never does.
+    """
+    if "typ" not in claims:
+        return "kwik_impersonate" not in claims
+    return claims["typ"] == "reset"
+
+
 async def verify_password_reset_token(token: str, settings: BaseKwikSettings, context: MaybeUserCtx) -> str | None:
     """
     Verify a password reset token against the user's current password hash.
 
-    Decodes the token, looks up the user by the ``sub`` email claim, and returns
-    the email only when the user exists, is active, and the ``pwd`` fingerprint
-    matches a freshly recomputed fingerprint of the current ``hashed_password``.
-    Returns ``None`` on any JWT error, unknown/inactive user, or mismatch.
+    Decodes the token, which has to be a reset token, looks up the user by the ``sub`` email
+    claim, and returns the email only when the user exists, is active, and the ``pwd``
+    fingerprint matches a freshly recomputed fingerprint of the current ``hashed_password``.
+    Returns ``None`` on any JWT error, another kind of token, unknown/inactive user, or mismatch.
     """
     try:
         decoded_token = jwt.decode(token, settings.SECRET_KEY, algorithms=[ALGORITHM])
     except jwt.PyJWTError:
+        return None
+
+    if not _is_reset_token(decoded_token):
         return None
 
     email = decoded_token.get("sub")

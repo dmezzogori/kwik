@@ -24,6 +24,7 @@ from kwik.security import (
     decode_token,
     generate_password_reset_token,
     get_password_hash,
+    password_fingerprint,
     verify_password,
     verify_password_reset_token,
 )
@@ -45,10 +46,11 @@ GRACE_SECONDS = 30
 
 
 def test_generate_password_reset_token(settings: BaseKwikSettings) -> None:
-    """Token embeds sub/exp/nbf and a pwd fingerprint of the current hash."""
+    """Token embeds its type, sub/exp/nbf and a pwd fingerprint of the current hash."""
     token = generate_password_reset_token(email=EMAIL, settings=settings, password_hash=PASSWORD_HASH)
     assert isinstance(token, str)
     decoded_token = jwt.decode(token, settings.SECRET_KEY, algorithms=[ALGORITHM])
+    assert decoded_token["typ"] == "reset"
     assert decoded_token["sub"] == EMAIL
     assert "exp" in decoded_token
     assert "nbf" in decoded_token
@@ -75,6 +77,34 @@ async def test_verify_password_reset_token_roundtrip(settings: BaseKwikSettings,
     user = await _make_user(no_user_context, email=email, password="initial-pass-123")
     token = generate_password_reset_token(email=email, settings=settings, password_hash=user.hashed_password)
     assert await verify_password_reset_token(token, settings=settings, context=no_user_context) == email
+
+
+@pytest.mark.parametrize(
+    ("claims", "accepted"),
+    [
+        pytest.param({"typ": "reset"}, True, id="reset"),
+        pytest.param({}, True, id="reset of 1.18"),
+        pytest.param({"typ": "access", "sid": SESSION_ID, "kwik_impersonate": ""}, False, id="access"),
+        pytest.param({"kwik_impersonate": ""}, False, id="access without a session"),
+        pytest.param({"typ": "refresh", "sid": SESSION_ID, "jti": TOKEN_ID}, False, id="refresh"),
+        pytest.param({"typ": "other"}, False, id="unknown"),
+    ],
+)
+async def test_verify_password_reset_token_takes_no_other_kind_of_token(
+    settings: BaseKwikSettings, no_user_context: NoUserCtx, claims: dict[str, str], *, accepted: bool
+) -> None:
+    """The type decides, also when everything else fits; without one, the claim that every access token has does."""
+    email = f"kind-{uuid.uuid4().hex}@example.com"
+    user = await _make_user(no_user_context, email=email, password="initial-pass-123")
+    token = jwt.encode(
+        {"exp": EXPIRES_AT, "sub": email, "pwd": password_fingerprint(user.hashed_password), **claims},
+        settings.SECRET_KEY,
+        algorithm=ALGORITHM,
+    )
+
+    verified = await verify_password_reset_token(token, settings=settings, context=no_user_context)
+
+    assert verified == (email if accepted else None)
 
 
 async def test_verify_password_reset_token_rejected_after_change(
@@ -252,6 +282,14 @@ def test_decode_token_rejects_other_type(settings: BaseKwikSettings) -> None:
         decode_token(token=access, settings=settings, token_type="refresh")
     with pytest.raises(TokenValidationError):
         decode_token(token=refresh, settings=settings)
+
+
+@pytest.mark.parametrize("token_type", ["access", "refresh"])
+def test_decode_token_rejects_a_reset_token(settings: BaseKwikSettings, token_type: str) -> None:
+    """A reset token is neither an access nor a refresh token."""
+    reset = generate_password_reset_token(email=EMAIL, settings=settings, password_hash=PASSWORD_HASH)
+    with pytest.raises(TokenValidationError):
+        decode_token(token=reset, settings=settings, token_type=token_type)
 
 
 def test_decode_token_accepts_1_13_payload(settings: BaseKwikSettings) -> None:

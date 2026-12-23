@@ -215,7 +215,8 @@ def generate_password_reset_token(*, email: str, settings: BaseKwikSettings, pas
     Generate a self-invalidating JWT password reset token.
 
     Embeds a fingerprint ("pwd") of the user's current hashed password so the
-    token stops verifying once the password changes.
+    token stops verifying once the password changes. Its type ("typ") is "reset", so
+    that no other token passes for one, nor it for another.
     """
     delta = timedelta(hours=48)  # Default 48 hours for password reset token
     now = datetime.now(tz=UTC)
@@ -223,7 +224,7 @@ def generate_password_reset_token(*, email: str, settings: BaseKwikSettings, pas
     exp = expires.timestamp()
     fingerprint = password_fingerprint(password_hash)
     return jwt.encode(
-        {"exp": exp, "nbf": now, "sub": email, "pwd": fingerprint},
+        {"typ": "reset", "exp": exp, "nbf": now, "sub": email, "pwd": fingerprint},
         settings.SECRET_KEY,
         algorithm=ALGORITHM,
     )
