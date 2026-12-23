@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 from sqlalchemy import text
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, OperationalError
 
 from kwik.database import create_async_engine, create_engine
 from kwik.runner import AsyncRunner
@@ -27,6 +27,8 @@ INSERT = text("INSERT INTO people (email, hash, name) VALUES (:email, :hash, :na
 # The rows whose insertion fails at the last one, with what PostgreSQL says of the error.
 DUPLICATE = ([ROW, ROW], "duplicate key value violates unique constraint")
 MISSING_NAME = ([WITHOUT_NAME], 'null value in column "name"')
+DEADLOCK_DETAIL = "Process 1 waits for ShareLock on transaction 2"
+DEADLOCK = text(f"DO $$ BEGIN RAISE deadlock_detected USING DETAIL = '{DEADLOCK_DETAIL}'; END $$")
 
 
 def told(error: BaseException) -> str:
@@ -103,6 +105,17 @@ async def test_the_setting_shows_the_parameters(
 
     assert PASSWORD_HASH in str(caught.value)
     assert EMAIL in str(caught.value.orig)
+
+
+async def test_the_detail_of_a_deadlock_stays(settings: BaseKwikSettings) -> None:
+    """It names processes and no values, and nothing else says who waited for whom."""
+    engine = create_async_engine(with_parameters(settings, hidden=True))
+    try:
+        async with engine.connect() as connection:
+            with pytest.raises(OperationalError, match=DEADLOCK_DETAIL):
+                await connection.execute(DEADLOCK)
+    finally:
+        await engine.dispose()
 
 
 def test_the_engine_of_a_runner_hides_them_too(settings: BaseKwikSettings) -> None:

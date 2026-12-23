@@ -48,12 +48,10 @@ class _KwikDefault:
     """
 
 
-_KWIK_DEFAULT: Final = _KwikDefault()
-
-
 def _is_given(settings: BaseSettings, name: str) -> bool:
-    """Return whether the field, one marked with `_KWIK_DEFAULT`, has its value from an input or from a subclass."""
-    return name in settings.model_fields_set or _KWIK_DEFAULT not in type(settings).model_fields[name].metadata
+    """Return whether the field, one marked with `_KwikDefault`, has its value from an input or from a subclass."""
+    has_kwik_default = any(isinstance(item, _KwikDefault) for item in type(settings).model_fields[name].metadata)
+    return name in settings.model_fields_set or not has_kwik_default
 
 
 def _plain(value: object) -> object:
@@ -89,7 +87,7 @@ class ServerSettings(BaseSettings):
     # graceful shutdown is derived from it (KwikUvicornWorker).
     BACKEND_GRACEFUL_TIMEOUT: PositiveInt = 30
     # On in development unless given; always off in production and with several workers.
-    HOTRELOAD: Annotated[bool, _KWIK_DEFAULT] = False
+    HOTRELOAD: Annotated[bool, _KwikDefault()] = False
     LOG_LEVEL: LOG_LEVELS = "INFO"
 
     @field_validator("BACKEND_WORKERS")
@@ -142,7 +140,7 @@ class BaseKwikSettings(ServerSettings, UploadSettings):
     SECRET_KEY: str = _GENERATED_SECRET_KEY
     # 7 days without an auth session store. With one, whose sessions a refresh renews, a token lives
     # SESSION_ACCESS_TOKEN_EXPIRE_MINUTES unless a value is given here, also when that is the default.
-    ACCESS_TOKEN_EXPIRE_MINUTES: Annotated[PositiveInt, _KWIK_DEFAULT] = 10_080
+    ACCESS_TOKEN_EXPIRE_MINUTES: Annotated[PositiveInt, _KwikDefault()] = 10_080
     REFRESH_TOKEN_EXPIRE_MINUTES: PositiveInt = 43_200  # 30 days
     # Seconds during which a just-rotated refresh token is still accepted (lost-response retries).
     REFRESH_REUSE_GRACE_SECONDS: NonNegativeInt = 30

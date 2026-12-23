@@ -50,6 +50,8 @@ if TYPE_CHECKING:
 _POOL_RECYCLE_SECONDS = 3600
 # What stands in the text of an error in place of what PostgreSQL says of the row.
 _HIDDEN_VALUES = "(hidden, see POSTGRES_HIDE_PARAMETERS)"
+# The class of the SQLSTATE codes of deadlocks and serialization failures.
+_TRANSACTION_ROLLBACK = "40"
 _PENDING_KEY = "kwik_after_commit"
 _READY_KEY = "kwik_after_commit_ready"
 _END_KEY = "kwik_after_commit_end"
@@ -132,11 +134,12 @@ def _hide_row_values(context: ExceptionContext) -> None:
     Take the detail and the context that PostgreSQL adds to an error out of its text.
 
     They quote values, which `hide_parameters` leaves there: "Key (email)=(...) already exists", or the whole row that
-    violates a constraint. Code that needs them finds them in ``error.orig.diag``.
+    violates a constraint. Code that needs them finds them in ``error.orig.diag``. For a deadlock and a serialization
+    failure they say which processes and tables were involved, so there they stay.
     """
     diagnostics = getattr(context.original_exception, "diag", None)
-    if diagnostics is None:
-        # No error of psycopg.
+    # An error of another library than psycopg has none.
+    if diagnostics is None or (diagnostics.sqlstate or "").startswith(_TRANSACTION_ROLLBACK):
         return
     for quoted in filter(None, (diagnostics.message_detail, diagnostics.context)):
         for error in filter(None, (context.original_exception, context.sqlalchemy_exception)):
