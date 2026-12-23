@@ -279,6 +279,66 @@ def test_objects_that_hold_no_lock_while_something_awaits(tmp_path: Path, source
     check(tmp_path, source)
 
 
+UOW = (
+    "{lock}class Uow:\n    def __init__(self, session: AsyncSession):\n        self.session = session\n"
+    "    async def __aenter__(self):\n        {enter}\n        return self\n"
+    "    async def __aexit__(self, *_):\n        {leave}\n    async def number(self):\n"
+    "        return await self.session.scalar(1)\n    def add(self, x):\n        self.session.add(x)\n"
+)
+UOW_ROUTE = (
+    "@router.get('/')\nasync def route(session: AsyncSession):\n    async with Uow(session) as uow:\n        {}\n"
+)
+TAKE, COMMIT = "LOCK.acquire()  # CV073", "await self.session.commit()\n        LOCK.release()"
+
+
+@pytest.mark.parametrize("lock", [LOCK, LOCK.replace("Lock", "RLock")])
+@pytest.mark.parametrize(
+    ("enter", "leave", "block", "where"),
+    [
+        (TAKE, "LOCK.release()", "return await uow.number()", "around the block of `app.m.route`, which awaits"),
+        (TAKE, COMMIT, "uow.add(1)", "around the `await` in line {} of `app.m.Uow.__aexit__`"),
+        (TAKE, COMMIT, "return await uow.number()", "around the block of `app.m.route`, which awaits"),
+        (
+            f"{TAKE}\n        await self.session.flush()",
+            "LOCK.release()",
+            "uow.add(1)",
+            "around the `await` in line {}",
+        ),
+    ],
+)
+@pytest.mark.parametrize("start", ["async with", "with"])
+def test_a_lock_between_the_start_and_the_end_of_async_with(  # noqa: PLR0913, PLR0917
+    tmp_path: Path, lock: str, enter: str, leave: str, block: str, where: str, start: str
+) -> None:
+    """
+    The object has the lock while the block runs, and until it gives it back: the advice for ``with`` leads there.
+
+    The conversion that writes the ``async with`` says so already.
+    """
+    source = UOW.format(lock=lock, enter=enter, leave=leave) + UOW_ROUTE.format(block).replace("async with", start)
+    [entry] = check(tmp_path, source)
+    awaits = (IMPORTS + source).splitlines()
+    line = next((n for n, text in enumerate(awaits, 1) if "commit()" in text or "flush()" in text), 0)
+    assert f"`app.m.Uow.__aenter__` holds `LOCK`, a `threading.{lock[17:-3]}`" in entry.message
+    assert where.format(line) in entry.message
+    assert (entry.fix or "").startswith("make it an `asyncio.Lock`, once, in line ")
+    assert "or with `await LOCK.acquire()`" in (entry.fix or "")
+
+
+@pytest.mark.parametrize(
+    ("lock", "enter", "leave", "block"),
+    [
+        ("LOCK = asyncio.Lock()\n", "await LOCK.acquire()", COMMIT, "return await uow.number()"),
+        (LOCK, "LOCK.acquire()", "LOCK.release()\n        await self.session.commit()", "uow.add(1)"),
+        (LOCK, "LOCK.acquire()\n        LOCK.release()", COMMIT, "return await uow.number()"),
+        (LOCK, "await self.session.flush()\n        LOCK.acquire()", "LOCK.release()", "uow.add(1)"),
+    ],
+)
+def test_a_lock_that_async_with_may_have(tmp_path: Path, lock: str, enter: str, leave: str, block: str) -> None:
+    """It is one of ``asyncio``, or nothing awaits as long as it is taken."""
+    check(tmp_path, UOW.format(lock=lock, enter=enter, leave=leave) + UOW_ROUTE.format(block))
+
+
 @pytest.mark.parametrize("holder", ["request.app.state", "router.state"])
 def test_a_lock_in_the_state_of_the_application(tmp_path: Path, holder: str) -> None:
     """Nothing shows what the object is, and the name of what is in its state does."""

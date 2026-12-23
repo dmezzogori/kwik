@@ -9,8 +9,8 @@ that takes it stops the thread, and with it the event loop, so nothing ever gets
 an ``RLock`` again, so that one lets the next request in and protects nothing. There is one entry for each ``with`` that
 has such a lock and an ``await`` in its block, also where a dependency or a context manager yields while it holds one;
 and one for ``lock.acquire()`` with an ``await`` or such a ``yield`` before the last ``lock.release()`` of the same
-function, or that ``__enter__`` leaves for ``__exit__``. The lock may be that of a module, a class or an object, one of
-those in a dictionary, or one in the ``state`` of the application.
+function, or that ``__enter__`` leaves for ``__exit__``, and ``__aenter__`` for ``__aexit__``. The lock may be that of a
+module, a class or an object, one of those in a dictionary, or one in the ``state`` of the application.
 
 **CV074** is for ``threading.local()``, or an object of a class with that base, in a variable of a module, a class or an
 object: one entry for each that code of the event loop reads or sets. A request finds there what another one has set.
@@ -22,7 +22,7 @@ anything for a lock whose block awaits nothing: no other request runs meanwhile.
 **What is not seen**, and so not reported:
 
 - a lock that one function acquires and another one releases, such as the start and the end of a request in a
-  middleware, but for ``__enter__`` and ``__exit__``; and one under an object that nothing shows to be a lock;
+  middleware, but for the methods that ``with`` calls; and one under an object that nothing shows to be a lock;
 - an ``Event``, a ``Barrier`` or a ``Queue`` whose ``wait()``, ``get()`` or ``join()`` stops the event loop, and the
   locks of ``multiprocessing``, of a library or of a file;
 - a value per thread that another object has by then (``local = self._local``), or that a function is given, and one
@@ -72,6 +72,7 @@ OF_STATE = re.compile(r"\.state\.\w+$")
 MAKES_EACH = {"collections.defaultdict": 0, "dataclasses.field": None}
 """What makes a lock later, by the function that it is given, with the position of that."""
 ACQUIRE, RELEASE = "acquire", "release"
+ASYNC_ENTER, ASYNC_EXIT = "__aenter__", "__aexit__"
 
 HOLDS = "`{}` holds `{}`, a `{}`, around {}: "
 STOPS = "the next request that takes it stops the event loop, which then never gets back to release it"
@@ -80,6 +81,7 @@ REENTRANT = frozenset({"threading.RLock", "threading.Condition"})
 """The locks that a thread which holds them can take again; a ``Condition`` has an ``RLock`` inside."""
 AROUND = {
     "await": "the `await` in line {}",
+    "exit": "the `await` in line {} of `{}`",
     "yield": "the `yield` in line {}, and the request goes on from there",
     "block": "the block of `{}`, which awaits in line {}",
 }
@@ -309,24 +311,44 @@ class _Locks:
                 end = place
             elif end != _begin(start):
                 break
-        if end == _begin(start):
+        is_left = end == _begin(start)
+        if is_left and site.owner.node.name.value != ASYNC_ENTER:
             return self._around_entered(site)
         pauses = self._pauses(site, [site.owner.node.body], with_yields=True)
         places = {node: _begin(self._span(module, node)) for node in pauses}
-        between = [node for node, place in places.items() if _begin(start) < place < end]
+        between = [node for node, place in places.items() if _begin(start) < place and (is_left or place < end)]
         if not between:
-            return None
+            return (self._around_entered(site) or self._around_exit(site, holder)) if is_left else None
         if not self._analysis.can_await(site.owner):
             return self._around_entered(site)
         return self._told(module, min(between, key=places.__getitem__))
 
+    def _around_exit(self, site: Site[libcst.Call], holder: libcst.BaseExpression) -> str | None:
+        """Return what ``__aexit__`` awaits before it releases, for the last time, the lock of ``__aenter__``."""
+        info = self._symbols.functions.get(self._symbols.find_method(site.caller.rpartition(".")[0], ASYNC_EXIT) or "")
+        calls = [call for call in self._code.calls if info is not None and call.owner is info]
+        released = [
+            _begin(self._span(call.module, call.node))
+            for call in calls
+            if isinstance(func := call.node.func, libcst.Attribute)
+            if func.attr.value == RELEASE and func.value.deep_equals(holder)
+        ]
+        if info is None or not released or not self._entered_by.get(site.caller):
+            return None
+        lines = [self._span(info.module, pause) for pause in self._pauses(calls[0], [info.node.body])]
+        return next((AROUND["exit"].format(one.line, info.name) for one in lines if _begin(one) < max(released)), None)
+
     @cached_property
     def _entered_by(self) -> dict[str, list[Site[libcst.BaseExpression]]]:
-        """Where a plain ``with`` enters what each context manager of the project gives, or by each ``__enter__``."""
+        """Where ``with`` enters what each context manager of the project gives, or an object by each method for it."""
         found: dict[str, list[Site[libcst.BaseExpression]]] = {}
-        for site in filter(self._counts, self._code.entered):
+        for site in self._code.entered:
+            if site.is_quoted or site.module in self._facts.test_modules:
+                continue
             cls = self._symbols.type_of(site.node, site.scope)
-            entries = [self._symbols.find_method(cls, names.PLAIN_ENTER)] if cls is not None else []
+            is_async = site.node in self._code.awaited or site.node in self._awaited
+            method = ASYNC_ENTER if is_async else names.PLAIN_ENTER
+            entries = [self._symbols.find_method(cls, method)] if cls is not None else []
             if isinstance(site.node, libcst.Call):
                 entries += [info.name for info in self._symbols.functions_behind(site.node.func, site.scope)]
             for name in filter(None, entries):
