@@ -119,7 +119,8 @@ uv run --project ../kwik/tools/kwik-migrate kwik-migrate
 
    Raise the kwik dependency to 2.0, run the import sorter and the formatter of the project (the tool does not sort the
    imports that it adds), and set `asyncio_mode = "auto"` and `asyncio_default_fixture_loop_scope = "session"` in the
-   pytest configuration, which the tests need on 2.0.
+   pytest configuration, which the tests need on 2.0. Take `-p no:warnings` out of it: kwik's plugin refuses to run with
+   that, since it could not see a forgotten `await`.
 
 4. **Go through the `edit` entries of the first report.** This shows each of them with its fix:
 
@@ -224,6 +225,10 @@ uv run --project ../kwik/tools/kwik-migrate kwik-migrate
    tasks and its scripts once.
 
    A report without an `edit` is where the tests begin. It does not say that the application works.
+
+   kwik 2.0 gives its types to type checkers, which kwik 1.x did not. In functions with annotations,
+   `mypy --enable-error-code truthy-bool src` names the calls of kwik whose `await` is missing, also in code that no test
+   runs, and in an `if`, where a coroutine is always true.
 
    Two errors do not name their cause. FastAPI raises a `ResponseValidationError` with `get_attribute_error` when the
    response model of a route reads what is not loaded, and gives the name of the field alone: look for it in the list of

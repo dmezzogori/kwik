@@ -20,6 +20,8 @@ asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "session"
 ```
 
+It also refuses `-p no:warnings` and `-p no:unraisableexception`, with which a test that forgets an `await` would pass.
+
 ## How to read the table
 
 The **2.0** column gives the fate of a name:
