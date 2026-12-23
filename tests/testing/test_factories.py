@@ -23,6 +23,7 @@ if TYPE_CHECKING:
 DEFAULT_PASSWORD = "testpassword123"
 ADMIN_ROLE = "admin"
 ONE_ASSIGNMENT = 1
+CALLS = 3
 # The admin of the plugin, who has the role already, and the one that the factory adds.
 ADMINS = 2
 # An admin has a role with every built-in permission. With statements for each of those it takes more than fifty.
@@ -197,6 +198,15 @@ class TestRoleFactory:
         assert _role.name == "test_role"
         assert _role.is_active is True
 
+    async def test_role_factory_without_a_name_works_again(self, role_factory: RoleFactory) -> None:
+        """The first role has the default name, and each later one a name that no role has."""
+        await role_factory(name="test_role_2")
+
+        names = [(await role_factory()).name for _ in range(CALLS)]
+
+        assert names[0] == "test_role"
+        assert len({*names, "test_role_2"}) == CALLS + 1
+
     async def test_role_factory_custom_parameters(
         self,
         role_factory: RoleFactory,
@@ -250,6 +260,15 @@ class TestPermissionFactory:
         _permission = await permission_factory()
 
         assert _permission.name == "test_permission"
+
+    async def test_permission_factory_without_a_name_works_again(self, permission_factory: PermissionFactory) -> None:
+        """The first permission has the default name, and each later one a name that no permission has."""
+        await permission_factory(name="test_permission_2")
+
+        names = [(await permission_factory()).name for _ in range(CALLS)]
+
+        assert names[0] == "test_permission"
+        assert len({*names, "test_permission_2"}) == CALLS + 1
 
     async def test_permission_factory_custom_name(
         self,

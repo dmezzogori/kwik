@@ -20,25 +20,41 @@ Example usage:
 
 from __future__ import annotations
 
+from itertools import count
 from typing import TYPE_CHECKING, Any
 
 import pytest
+from sqlalchemy import select
 
 from kwik.crud import Context, crud_permissions, crud_roles, crud_users
+from kwik.models import Permission, Role
 from kwik.schemas import PermissionDefinition, RoleDefinition, UserRegistration
 from kwik.testing.seed import ADMIN_ROLE, add_admin_role, load_role, load_user
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Coroutine
 
+    from sqlalchemy.ext.asyncio import AsyncSession
+
     from kwik.crud import UserCtx
-    from kwik.models import Permission, Role, User
+    from kwik.models import User
 
 __all__ = ["permission_factory", "role_factory", "user_factory"]
 
 type UserFactory = Callable[..., Coroutine[Any, Any, User]]
 type RoleFactory = Callable[..., Coroutine[Any, Any, Role]]
 type PermissionFactory = Callable[..., Coroutine[Any, Any, Permission]]
+
+# The number in the second name that a factory makes up.
+_SECOND = 2
+
+
+async def _free_name(session: AsyncSession, model: type[Role | Permission], default: str) -> str:
+    """Return `default`, or where a row of `model` has it, `default` with the first number from two on that is free."""
+    taken = set(await session.scalars(select(model.name).where(model.name.startswith(default, autoescape=True))))
+    if default not in taken:
+        return default
+    return next(name for number in count(_SECOND) if (name := f"{default}_{number}") not in taken)
 
 
 @pytest.fixture
@@ -106,8 +122,9 @@ def role_factory(admin_context: UserCtx) -> RoleFactory:
     """
     Return an async factory of test roles, created through ``crud_roles`` in the session of `admin_context`.
 
-    The role holds a permission for each name in ``permissions``, created when there is none of the name. The name of
-    the role must be a new one, as ``crud_roles.create`` asks.
+    The role holds a permission for each name in ``permissions``, created when there is none of the name. Its ``name``
+    must be a new one, as ``crud_roles.create`` asks. Without it the first role is ``test_role``, and later ones are
+    ``test_role_2`` and so on.
 
     Example:
         async def test_role_creation(role_factory):
@@ -118,11 +135,13 @@ def role_factory(admin_context: UserCtx) -> RoleFactory:
 
     async def _create_role(
         *,
-        name: str = "test_role",
+        name: str | None = None,
         is_active: bool = True,
         permissions: list[str] | None = None,
     ) -> Role:
         """Create a test role with the specified parameters."""
+        if name is None:
+            name = await _free_name(admin_context.session, Role, "test_role")
         names = dict.fromkeys(permissions or [])  # each name once, in order
         held = [
             await crud_permissions.create_if_not_exist(
@@ -143,6 +162,9 @@ def permission_factory(admin_context: UserCtx) -> PermissionFactory:
     """
     Return an async factory of test permissions, created through ``crud_permissions`` in the session of `admin_context`.
 
+    The ``name`` must be a new one, as ``crud_permissions.create`` asks. Without it the first permission is
+    ``test_permission``, and later ones are ``test_permission_2`` and so on.
+
     Example:
         async def test_permission_creation(permission_factory):
             permission = await permission_factory(name="posts:read")
@@ -150,8 +172,10 @@ def permission_factory(admin_context: UserCtx) -> PermissionFactory:
 
     """
 
-    async def _create_permission(*, name: str = "test_permission") -> Permission:
+    async def _create_permission(*, name: str | None = None) -> Permission:
         """Create a test permission with the specified name."""
+        if name is None:
+            name = await _free_name(admin_context.session, Permission, "test_permission")
         return await crud_permissions.create(obj_in=PermissionDefinition(name=name), context=admin_context)
 
     return _create_permission

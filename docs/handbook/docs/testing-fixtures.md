@@ -288,7 +288,7 @@ async def test_user_creation(user_factory):
 
 Creates a `Role` and assigns optional permissions. A permission that exists is used, others are created. The name of the role must be a new one: names are unique, and `admin` exists with `admin_user`.
 
-- `name: str = "test_role"`
+- `name: str | None = None` (defaults to `"test_role"`, and for the next roles without a name to `"test_role_2"` and so on)
 - `is_active: bool = True`
 - `permissions: list[str] | None = None`
 
@@ -305,7 +305,7 @@ async def test_role_factory(role_factory):
 
 Creates a `Permission` by name, which must be a new one.
 
-- `name: str = "test_permission"`
+- `name: str | None = None` (defaults to `"test_permission"`, and for the next ones to `"test_permission_2"` and so on)
 
 Example:
 

@@ -899,7 +899,9 @@ async def test_read_shelf(client: KwikClient, shelf: Shelf, admin_user: User) ->
 - A mock of a function that is a coroutine now has to be an `AsyncMock`.
 - Names are [unique](#tables) in tests too. `role_factory`, `permission_factory` and `Scenario().with_role(...)` raise
   `DuplicatedEntityError` for a name that exists, also for `admin`, the role of `admin_user`, which the admins of
-  `user_factory(admin=True)` and of a scenario share now. The `permissions` of a role may exist, and are used again.
+  `user_factory(admin=True)` and of a scenario share now. A note of the error names the model and the constraint. The
+  `permissions` of a role may exist, and are used again. Without a name the factories go on working: the first role is
+  `test_role` as before, later ones are `test_role_2` and so on, and the same holds for `test_permission`.
 
 If you override a fixture of kwik, look up its row under [Fixtures](#fixtures). The report names each override (`CV081`,
 `CV082`). `engine` is an `AsyncEngine` now and no longer creates the tables: `kwik_schema` does. So an override of
