@@ -25,11 +25,51 @@ if BOOKS:
 else:
     TWICE = None
 """
+REGISTRY = """
+import enum
+from enum import Enum
+from types import SimpleNamespace
+from typing import ClassVar
+from sqlalchemy.orm import aliased
+from app.models.isbn import EAN, ISBN
+class MODELS(Enum):
+    BOOK = ISBN
+    Book = EAN
+class Models(enum.Enum):
+    BOOK = ISBN
+    Book = EAN
+class Kinds(Models): ...
+class NAMES:
+    BOOK = ISBN
+    Title = ISBN.title
+class Names:
+    BOOK = ISBN
+    Title = ISBN.title
+    Typed: ClassVar = ISBN
+    class Inner(Enum):
+        BOOK = ISBN
+class Others(Names): ...
+class Mapped: ...  # by ``registry.map_imperatively``, elsewhere
+SPACE = SimpleNamespace(Book=ISBN)
+Space = SimpleNamespace(Book=ISBN)
+Title = ISBN.title
+Alias = aliased(ISBN)
+Same = ISBN
+KEPT = Models
+Kept = Models
+try:
+    from vendor import Fast
+except ImportError:
+    Fast = None
+"""
 FILES = {
+    "src/app/models/registry.py": REGISTRY,
     "src/app/models/__init__.py": "from app.models.isbn import BOOKS, ISBN\nfrom .isbn import EAN as GTIN\n",
     "src/app/models/isbn.py": MODELS,
     "src/app/models/every.py": "from .isbn import *\n",
     "src/app/models/circle.py": "from app.models.circle import LOOP\n",
+    "src/app/models/one.py": "from app.models.two import *\nfrom app.models.registry import *\n",
+    "src/app/models/two.py": "from app.models.one import *\n",
 }
 TRANSLATED = "session.execute(select({}).filter({}.shelf_id == 1)).scalars().unique().all()"
 
@@ -94,6 +134,62 @@ def test_other_names_in_capitals(tmp_path: Path, imports: str, name: str) -> Non
     codes, new = codes_of(tmp_path, source)
     assert codes == ["QY012"]
     assert new == source
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        *("MODELS.BOOK.value", "MODELS.Book.value", "Models.BOOK.value", "Models.Book.value", "Kinds.BOOK.value"),
+        *("NAMES.BOOK", "NAMES.Title", "Names.BOOK", "Names.Title", "Names.Typed", "Names.Inner.BOOK.value"),
+        *("Others.BOOK", "SPACE.Book", "Space.Book", "Title", "KEPT.BOOK.value", "Kept.Book.value"),
+    ],
+)
+def test_a_class_or_constant_with_models_in_it(tmp_path: Path, name: str) -> None:
+    """An enum and a namespace are no models, however they are named: what they have may be a model or a column."""
+    leading, dot, rest = name.partition(".")
+    sources = {
+        name: f"from app.models.registry import {leading}\n",
+        f"Own{dot}{rest}": f"from app.models.registry import {leading} as Own\n",
+        f"registry.{name}": "from app.models import registry\n",
+        f"app.models.registry.{name}": "import app.models.registry\n",
+        f"two.{name}": "from app.models import two\n",
+    }
+    for shown, imports in sources.items():
+        source = f"{imports}def read(session):\n    return session.query({shown}).all()\n"
+        codes, new = codes_of(tmp_path, source)
+        assert (shown, codes, new) == (shown, ["QY012"], source)
+
+
+@pytest.mark.parametrize("name", ["MODELS.BOOK.value", "Models.Book.value", "NAMES.BOOK", "Names.BOOK", "Space.Book"])
+def test_such_a_class_in_the_module_of_the_query(tmp_path: Path, name: str) -> None:
+    """It is read there as in any other module."""
+    source = f"{REGISTRY.lstrip()}def read(session):\n    return session.query({name}).all()\n"
+    assert codes_of(tmp_path, source) == (["QY012"], source)
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [
+        "    Own = Names\n    return session.query(Own.BOOK).all()\n",
+        "    class Own(Enum): BOOK = ISBN\n    return session.query(Own.BOOK.value).all()\n",
+    ],
+)
+def test_such_a_class_with_a_name_in_a_function(tmp_path: Path, lines: str) -> None:
+    """Only modules are read, so an attribute of a name that a function gives itself is not known to be a column."""
+    imports = "from enum import Enum\nfrom app.models import ISBN\nfrom app.models.registry import Names\n"
+    source = f"{imports}def read(session):\n{lines}"
+    assert codes_of(tmp_path, source) == (["QY012"], source)
+
+
+@pytest.mark.parametrize(
+    ("name", "entity"),
+    [("Mapped", True), ("Mapped.title", False), ("Alias", True), ("Same", True), ("Same.title", False), ("Fast", True)],
+)
+def test_other_names_that_lead_to_a_model(tmp_path: Path, name: str, entity: bool) -> None:  # noqa: FBT001
+    """A class that is mapped elsewhere, an alias and another name of a model are as the model itself."""
+    source = f"from app.models import registry\ndef read(session):\n    return session.query(registry.{name}).all()\n"
+    codes, new = codes_of(tmp_path, source)
+    assert (codes, ".scalars()" in new) == (["QY001"], entity)
 
 
 def test_a_class_outside_the_files_of_the_run(tmp_path: Path) -> None:

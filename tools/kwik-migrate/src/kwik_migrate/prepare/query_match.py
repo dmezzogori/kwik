@@ -10,6 +10,7 @@ import libcst.matchers as m
 from libcst.metadata import (
     Assignment,
     FunctionScope,
+    GlobalScope,
     ParentNodeProvider,
     PositionProvider,
     Scope,
@@ -173,7 +174,7 @@ class _Matcher(libcst.CSTVisitor):
         node = assignment.node
         if isinstance(node, libcst.ClassDef | libcst.Import | libcst.ImportFrom):
             is_class = isinstance(node, libcst.ClassDef) or _is_class_name(assignment.name)
-            return "entity" if is_class or self.models.is_model(self._imported(assignment)) else None
+            return self._entity(libcst.Name(assignment.name), assignment.scope, is_class=is_class)
         if not isinstance(node, libcst.Name):
             return None
         parent = self.parents.get(node)
@@ -184,15 +185,16 @@ class _Matcher(libcst.CSTVisitor):
             return self._classify(parent.value)
         return None
 
-    def _imported(self, assignment: BaseAssignment) -> str:
-        """Return the dotted name of what an import binds, or nothing."""
-        return self.models.imported(assignment, self.path) or ""
+    def _entity(self, name: libcst.BaseExpression, scope: Scope | None, *, is_class: bool) -> Argument | None:
+        """Classify a name by the files of the run or, where these say nothing, by whether it looks like a class."""
+        is_model = None if scope is None else self.models.is_model(self.models.dotted(name, scope, self.path))
+        return "entity" if is_model or (is_model is None and is_class) else None
 
     def _classify_name(self, name: libcst.Name) -> Argument | None:
         scope = self.scopes.get(name)
         assignments = list(scope[name.value]) if scope is not None else []
-        if not assignments:
-            return "entity" if _is_class_name(name.value) else None
+        if scope is None or not assignments:
+            return self._entity(name, scope, is_class=_is_class_name(name.value))
         key = f"{id(scope)}:{name.value}"
         if key in self._resolving:
             return None
@@ -216,26 +218,29 @@ class _Matcher(libcst.CSTVisitor):
         attr = expr.attr.value
         if _is_dunder(attr):
             return None
-        receiver = self._classify(expr.value)
+        leading = _leading_name(expr)
+        receiver, scope = self._classify(expr.value), self.scopes.get(leading)
         if receiver == "entity":
-            return "column"  # an attribute of a mapped class is a column, however it is capitalised
+            # an attribute of a mapped class is a column, however it is capitalised
+            is_constant = scope is not None and self.models.is_constant(self.models.dotted(expr, scope, self.path))
+            return None if is_constant or self._is_of_function(leading) else "column"
         if receiver == "column":
             return None if _is_upper(attr) else "column"
         # a module-like receiver: a CapWords attribute is taken as a mapped class, as a CapWords name is, and any other
         # one when the files of the run say so
-        is_class = self._is_module_like(expr.value) and (_is_class_name(attr) or self._is_model_of_module(expr))
-        return "entity" if is_class else None
+        is_module = self._is_module_like(expr.value)
+        return self._entity(expr, scope, is_class=_is_class_name(attr)) if is_module else None
 
-    def _is_model_of_module(self, expr: libcst.Attribute) -> bool:
-        """Tell whether a dotted name that starts from an import is a model in the files of the run."""
-        leading, steps = expr, list[str]()
-        while isinstance(leading, libcst.Attribute):
-            steps.insert(0, leading.attr.value)
-            leading = leading.value
-        scope = self.scopes.get(leading)
-        assignments = list(scope[leading.value]) if scope is not None and isinstance(leading, libcst.Name) else []
-        paths = {".".join([self._imported(one), *steps]) for one in assignments}
-        return bool(paths) and all(map(self.models.is_model, paths))
+    def _is_of_function(self, name: libcst.Name | None) -> bool:
+        """Tell whether a function gives a name its value, and not by an import: the files do not show what it is."""
+        scope = self.scopes.get(name)
+        assignments = [] if scope is None or name is None else list(scope[name.value])
+        return any(
+            isinstance(a, Assignment)
+            and not isinstance(a.scope, GlobalScope)
+            and not isinstance(a.node, libcst.Import | libcst.ImportFrom)
+            for a in assignments
+        )
 
     def _is_module_like(self, receiver: libcst.BaseExpression) -> bool:
         """Tell whether ``receiver`` is a dotted name whose first name is only imported or not bound at all."""

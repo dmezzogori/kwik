@@ -476,10 +476,12 @@ Of the `prepare` commands:
   exercise them (`LZ011`). Neither does it see deferred columns that are made in the first three ways, in the type of an
   `Annotated`, by a method, or by a function that gives the column a name before it returns it. One that a statement
   after the class gives it is in the list when both are in one module, and `convert` has no entry for what reads it.
-- CapWords names that are imported or not defined in the module are assumed to be mapped classes. An imported name in
-  capitals (`ISBN`) is one when `prepare query` also gets the file that defines it, and it is a class with a base class
-  there; so give the command all of `src`. Otherwise it is undecidable (`QY012`), as `BOOKS = Table(...)` is. An
-  attribute of a mapped class (`Book.Id`, `Book.Shelf_ID`) is a column whatever its capitalisation. An attribute of a
+- CapWords names that are imported or not defined in the module are assumed to be mapped classes, unless `prepare query`
+  also gets the file that defines the name and finds something else there, as an enum of models or `Title = Book.title`:
+  those are undecidable (`QY012`), as `BOOKS = Table(...)` is. An imported name in capitals (`ISBN`) is a mapped class
+  only when that file shows it: a class with a base, a metaclass or a decorator that may map it, or another name for one.
+  So give the command all of `src`. An attribute of a mapped class (`Book.Id`, `Book.Shelf_ID`) is a column whatever
+  its capitalisation; what a plain class assigns itself (`class Models: BOOK = Book`) is `QY012`. An attribute of a
   module is decided as an imported name is (`models.Book`, `models.ISBN`). A name counts as a module only when it is
   imported or not bound at all: a parameter (including `self` and `cls`), a loop target or a name assigned from
   anything but a class is not (`obj.Id`, `self.Model`, `Book = get_model(); Book.Id` are `QY012`).

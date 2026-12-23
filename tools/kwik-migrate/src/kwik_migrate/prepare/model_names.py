@@ -1,25 +1,51 @@
 """
-The models in the files that ``prepare query`` gets, for names that do not show by themselves that they are classes.
+The models in the files that ``prepare query`` gets, by the names that queries have for them.
 
-``ISBN`` may be a model or a constant with a table. It is a model when the module that defines it has a class of that
-name with a base. A module is read when a query names something in it, and the others are not.
+``ISBN`` may be a model or a constant with a table, and ``Models`` a model or an enum of models, whose members give
+models where the attributes of a model give columns. The class tells: SQLAlchemy maps it through a base, a metaclass or
+a decorator that is not of Python. A plain class is not known to be a model, since ``map_imperatively`` may map it
+anywhere; what it assigns itself is no column in any case. A module is read when a query names something in it, and the
+others are not.
 """
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+import sys
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Literal, cast
 
 import libcst
-from libcst.helpers import get_absolute_module_from_package_for_import
-from libcst.metadata import MetadataWrapper, ScopeProvider
+import libcst.matchers as m
+from libcst.helpers import get_absolute_module_from_package_for_import, get_full_name_for_node
+from libcst.metadata import BuiltinAssignment, MetadataWrapper, ScopeProvider
 
 from kwik_migrate.index import module_name
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Iterable, Iterator, Mapping
     from pathlib import Path
 
     from libcst.metadata import BaseAssignment, Scope
+
+ENUM = "enum."
+MAPS_NOTHING = sys.stdlib_module_names | {"pydantic", "pydantic_settings", "typing_extensions"}
+"""The packages whose classes and decorators make no model."""
+ALIASED = m.Name("aliased") | m.Attribute(attr=m.Name("aliased"))
+CONSTANT = m.Name("None") | m.Name("True") | m.Name("False")
+
+
+@dataclass(frozen=True, eq=False)
+class _Module:
+    """A module that was read: its names, its star imports, and the values that it gives to single names."""
+
+    path: Path
+    scope: Scope
+    stars: list[libcst.ImportFrom]
+    values: Mapping[libcst.CSTNode, libcst.BaseExpression]
+
+
+_Definition = tuple[libcst.ClassDef, _Module] | Literal["other", "unknown"]
+"""What a name stands for: a class with its module, something else, or what the files do not define."""
 
 
 class ModelNames:
@@ -32,7 +58,7 @@ class ModelNames:
         for path in files:
             name = self._module_of(path)
             self._files[name] = None if name in self._files else path
-        self._read: dict[str, tuple[Scope, list[libcst.ImportFrom]] | None] = {}
+        self._read: dict[str, _Module | None] = {}
 
     def _module_of(self, path: Path) -> str:
         return module_name(path, self._root or path.parent)
@@ -57,27 +83,93 @@ class ModelNames:
         package = module if path.name == "__init__.py" else module.rpartition(".")[0]
         return get_absolute_module_from_package_for_import(package, node)
 
-    def is_model(self, name: str, inside: frozenset[str] = frozenset()) -> bool:
-        """Tell whether a dotted name leads to a class with a base, where it is or where it is imported from."""
-        module, _, own = name.rpartition(".")
-        path, read = self._files.get(module), self._names_in(module)
-        if path is None or read is None or name in inside:
-            return False
-        scope, stars = read
-        around, found = inside | {name}, list(scope.assignments[own])
-        if not found:
-            return any(self.is_model(f"{self._source_of(star, path)}.{own}", around) for star in stars)
-        for one in found:
-            node, source = getattr(one, "node", None), self.imported(one, path)
-            is_class = isinstance(node, libcst.ClassDef) and bool(node.bases)
-            if not is_class and (source is None or not self.is_model(source, around)):
-                return False
-        return True
+    def dotted(self, expression: libcst.BaseExpression, scope: Scope, path: Path) -> list[str]:
+        """Return the dotted names that an expression in the file ``path`` may have, by the imports it starts from."""
+        leading, dot, rest = (get_full_name_for_node(expression) or "").partition(".")
+        assignments = [*scope[leading]]
+        is_builtin = any(isinstance(one, BuiltinAssignment) for one in assignments)
+        own = f"{'builtins' if is_builtin else self._module_of(path)}.{leading}"
+        return sorted(
+            f"{name}{dot}{rest}" for name in {self.imported(one, path) or own for one in assignments} or {own}
+        )
 
-    def _names_in(self, module: str) -> tuple[Scope, list[libcst.ImportFrom]] | None:
-        """Return the scope of a module and its star imports, None when there is no file that can be read."""
-        if module not in self._read:
-            path, self._read[module] = self._files.get(module), None
+    def is_model(self, names: Iterable[str]) -> bool | None:
+        """Tell whether dotted names, those of one expression, lead to a model; None when the files do not show it."""
+        answers = [
+            self._is_mapped(*one) if isinstance(one, tuple) else {"other": False}.get(one)
+            for name in names
+            for one in self._definitions(name)
+        ]
+        return False if False in answers else None if None in answers else True
+
+    def is_constant(self, names: Iterable[str]) -> bool:
+        """Tell whether one of some dotted names is what a class that is not known to be a model assigns itself."""
+        for cls, _, own in (name.rpartition(".") for name in names):
+            found = [one for one in self._definitions(cls) if isinstance(one, tuple) and not self._is_mapped(*one)]
+            if any(own in _assigned_in(node) for one in found for node in self._lineage(*one)[0]):
+                return True
+        return False
+
+    def _definitions(self, name: str, inside: frozenset[str] = frozenset()) -> list[_Definition]:
+        """Return what a dotted name stands for, also through imports, other names and ``aliased(...)``."""
+        module, _, own = name.rpartition(".")
+        if not module or name in inside:
+            return ["unknown"]
+        inside |= {name}
+        if self._module(module) is None:
+            # What a class or an object has is no class that is known.
+            return ["unknown" if one == "unknown" else "other" for one in self._definitions(module, inside)]
+        found = list[_Definition]()
+        for read in self._binding(module, own):
+            for assignment in read.scope.assignments[own]:
+                node = cast("libcst.CSTNode", getattr(assignment, "node", None))
+                if isinstance(node, libcst.ClassDef):
+                    found.append((node, read))
+                elif isinstance(node, libcst.Import | libcst.ImportFrom):
+                    found += self._definitions(self.imported(assignment, read.path) or "", inside)
+                elif node in read.values:
+                    names = self.dotted(read.values[node], read.scope, read.path)
+                    found += [one for other in names for one in self._definitions(other, inside)]
+                else:
+                    found.append("other")
+        return found or ["unknown"]
+
+    def _binding(self, module: str, own: str) -> Iterator[_Module]:
+        """Yield the modules that give a name its value: the one itself, or else those of its star imports."""
+        pending = [module]
+        for name in pending:  # it grows
+            read = self._module(name)
+            if read is not None and read.scope.assignments[own]:
+                yield read
+            elif read is not None:
+                sources = [self._source_of(star, read.path) for star in read.stars]
+                pending += [source for source in sources if source is not None and source not in pending]
+
+    def _is_mapped(self, node: libcst.ClassDef, module: _Module) -> bool | None:
+        """Tell whether a class is a model: never an enum, and None for one that nothing maps where it is."""
+        _, others = self._lineage(node, module)
+        if any(one.startswith(ENUM) for one in others):
+            return False
+        return any(one.partition(".")[0] not in MAPS_NOTHING for one in others) or None
+
+    def _lineage(self, node: libcst.ClassDef, module: _Module) -> tuple[list[libcst.ClassDef], set[str]]:
+        """Return a class with its bases in the files, and the names of the other bases, metaclasses and decorators."""
+        classes, others = [(node, module)], set[str]()
+        for cls, at in classes:  # it grows
+            makers = [base.value for base in cls.bases] + [one.decorator for one in cls.decorators]
+            makers += [one.value for one in cls.keywords if one.keyword and one.keyword.value == "metaclass"]
+            for name in (name for maker in makers for name in self.dotted(maker, at.scope, at.path)):
+                for one in self._definitions(name):
+                    if isinstance(one, str):
+                        others.add(name)
+                    elif one not in classes:
+                        classes.append(one)
+        return [cls for cls, _ in classes], others
+
+    def _module(self, name: str) -> _Module | None:
+        """Return a module of the run, None when there is no file that can be read."""
+        if name not in self._read:
+            path, self._read[name] = self._files.get(name), None
             if path is not None:
                 try:
                     wrapper = MetadataWrapper(libcst.parse_module(path.read_bytes()))
@@ -87,5 +179,36 @@ class ModelNames:
                 imports = [part for line in lines for part in line.body if isinstance(part, libcst.ImportFrom)]
                 scope = wrapper.resolve(ScopeProvider)[wrapper.module]
                 stars = [one for one in imports if isinstance(one.names, libcst.ImportStar)]
-                self._read[module] = None if scope is None else (scope, stars)
-        return self._read[module]
+                if scope is not None:
+                    self._read[name] = _Module(path, scope, stars, dict(_values_in(wrapper.module)))
+        return self._read[name]
+
+
+def _values_in(module: libcst.Module) -> Iterator[tuple[libcst.CSTNode, libcst.BaseExpression]]:
+    """Yield the names that a module assigns another name to, or ``aliased(...)`` of one, each with that."""
+    for node in m.findall(module, m.Assign() | m.AnnAssign()):
+        value = cast("libcst.Assign | libcst.AnnAssign", node).value
+        if isinstance(value, libcst.Call) and value.args and m.matches(value.func, ALIASED):
+            value = value.args[0].value
+        if isinstance(value, libcst.Name | libcst.Attribute):
+            targets = [node.target] if isinstance(node, libcst.AnnAssign) else [one.target for one in node.targets]
+            yield from ((target, value) for target in targets)
+
+
+def _assigned_in(node: libcst.ClassDef) -> set[str]:
+    """
+    Return the names that a class assigns itself, and those of the classes in it.
+
+    A field with a default (``title: str = ""``) is none, but for what has another name: ``BOOK: ClassVar = Book``.
+    """
+    found = set[str]()
+    for line in node.body.body:
+        for part in line.body if isinstance(line, libcst.SimpleStatementLine) else [line]:
+            match part:
+                case libcst.ClassDef(name=name):
+                    found.add(name.value)
+                case libcst.Assign(targets=targets):
+                    found |= {one.target.value for one in targets if isinstance(one.target, libcst.Name)}
+                case libcst.AnnAssign(target=libcst.Name(value=own), value=libcst.Name() | libcst.Attribute() as value):
+                    found |= set() if m.matches(value, CONSTANT) else {own}
+    return found
