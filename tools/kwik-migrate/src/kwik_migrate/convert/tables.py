@@ -111,9 +111,12 @@ class Tables:
         graph: CallGraph,
         handled_by: Callable[[libcst.Call, libcst.BaseExpression, Scope], str | None],
         others: Sequence[ValueReference] = (),
+        unsure: Sequence[ValueReference] = (),
     ) -> None:
         """
         Read the code of ``graph``; ``others`` name functions that are not of the project.
+
+        So do those that are ``unsure``, methods of objects of which nothing says what they are.
 
         ``handled_by`` tells what a function of the project does with one that a call gives it: whether it awaits it, or
         only looks at it.
@@ -125,8 +128,9 @@ class Tables:
         self._awaited: dict[libcst.BaseExpression, Gone] = {}
         """Where a function of the project gets one from a table and awaits it, by the name that puts it there."""
         self._solver: Solver[Things] = Solver(NOTHING, _all)
-        references = (*graph.references, *others)
+        references = (*graph.references, *others, *unsure)
         self._named = {reference.node: reference.module for reference in references}
+        self._unsure = {reference.node for reference in unsure}
         self._put: dict[object, list[Assigned]] = {}
         """What code puts in the table that a variable or attribute is, each time as a table with that alone."""
         self._filling: set[libcst.Call] = set()
@@ -151,7 +155,7 @@ class Tables:
         """The reads of such an attribute where no type says what the object is, each with its scope."""
         self._reads_of: dict[str, list[libcst.Attribute]] | None = None
         self._related_to: dict[str, list[str]] = {}
-        self._loose: dict[str, Gone | None] = {}
+        self._loose: dict[str, list[Gone]] = {}
         self._known: dict[str, list[tuple[Gone, set[str | None]]]] = {}
         self._had: dict[Gone | Things, set[libcst.BaseExpression]] = {}
         self._stars: dict[tuple[libcst.Call, str], libcst.Tuple | libcst.Dict] = {}
@@ -351,7 +355,7 @@ class Tables:
         holders = sorted(one for one in self._holders.get(name, ()) if one[1] not in inside)
         related = {base for cls, _ in holders if cls in self._symbols.classes for base in self._related(cls)}
         for attribute in dict.fromkeys(attribute for _, attribute in holders):
-            if (gone := self._loose_read(attribute) or self._lost_read(attribute, related, name)) is not None:
+            if (gone := self._loose_read(attribute, name) or self._lost_read(attribute, related, name)) is not None:
                 return gone, attribute
         given = [gone for cls in related if (gone := self._given_objects.get(cls)) is not None]
         calls = [call for one in self._names_of(name) if one in self._objects for call in self._objects[one][1]]
@@ -366,13 +370,17 @@ class Tables:
             found.setdefault(read.node.attr.value, []).append(Gone(read.scope, read.node, None))
         return {name: sorted(reads, key=self._place) for name, reads in found.items()}
 
-    def _loose_read(self, attribute: str) -> Gone | None:
-        """Return the first read of an attribute where it is not known what the object is, also by ``getattr``."""
+    def _loose_read(self, attribute: str, name: libcst.BaseExpression) -> Gone | None:
+        """
+        Return the first read of an attribute where it is not known what the object is, also by ``getattr``.
+
+        ``self.commit = session.commit`` reads another object where it names the function.
+        """
         if attribute not in self._loose:
             reads = self._by_attribute.get(attribute, ())
-            found = (one for one in reads if self._is_loose(one.node.value, one.scope))  # type: ignore[attr-defined]
-            self._loose[attribute] = next(found, None) or self._read_by_name.get(attribute)
-        return self._loose[attribute]
+            self._loose[attribute] = [one for one in reads if self._is_loose(one.node.value, one.scope)]  # type: ignore[attr-defined]
+        found = (one for one in self._loose[attribute] if one.node is not name)
+        return next(found, None) or self._read_by_name.get(attribute)
 
     @cached_property
     def _read_by_name(self) -> dict[str, Gone]:
@@ -659,7 +667,11 @@ class Tables:
         elif classes := self._classes_of_unknown(node, holders, scope):
             for one in sorted(classes):
                 found |= self._solver.solve((one, name), partial(self._of_objects, one, name))
-        elif name in self._read_as and node not in self._named and self.is_unknown(node.value, scope):
+        elif (
+            name in self._read_as
+            and (node not in self._named or node in self._unsure)
+            and self.is_unknown(node.value, scope)
+        ):
             self._unknown[node] = scope
             found |= {Thing(node, scope)}
         return found | _all(map(self._bound, bindings))

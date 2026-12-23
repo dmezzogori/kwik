@@ -2052,6 +2052,9 @@ class _Outcome:
                 continue
             uses.append(use)
         self._place_untyped_uses(uses, only_async=only_async, by_name=others)
+        for reference in sorted(reader.named.values(), key=_place_of):
+            if not self._is_looked_at(reference):
+                self._place_method_value(reference)
 
     def _place_untyped_uses(
         self, uses: Iterable[UntypedUse], *, only_async: AbstractSet[str], by_name: Collection[UntypedUse]

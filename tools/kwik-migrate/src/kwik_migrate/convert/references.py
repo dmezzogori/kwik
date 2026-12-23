@@ -79,11 +79,22 @@ class Kept:
 class References:
     """Reads what the functions that are named are used for."""
 
-    def __init__(self, symbols: SymbolIndex, graph: CallGraph, others: Sequence[ValueReference] = ()) -> None:
-        """Read the references of ``graph``, and ``others`` to functions that are not of the project."""
+    def __init__(
+        self,
+        symbols: SymbolIndex,
+        graph: CallGraph,
+        others: Sequence[ValueReference] = (),
+        unsure: Sequence[ValueReference] = (),
+    ) -> None:
+        """
+        Read the references of ``graph``, and ``others`` to functions that are not of the project.
+
+        Those that are ``unsure`` name a method of an object of which nothing says what it is.
+        """
         self._symbols = symbols
         self._graph = graph
         self._more = others
+        self._unsure = unsure
         self._handled: dict[tuple[RawFunction, str], Handling] = {}
         self._others: dict[tuple[str, str | None], list[RawFunction]] = {}
         self._sites: dict[tuple[libcst.BaseExpression, ...], list[Site[libcst.Call]]] = {}
@@ -393,7 +404,7 @@ class References:
     @cached_property
     def tables(self) -> Tables:
         """What the tables and objects of the project are used for."""
-        return Tables(self._symbols, self._graph, self._handled_by, self._more)
+        return Tables(self._symbols, self._graph, self._handled_by, self._more, self._unsure)
 
     def kept(self, reference: ValueReference, is_run: Callable[[Site[libcst.Call]], bool]) -> Kept:
         """
@@ -423,7 +434,9 @@ class References:
         found = self._kept(nodes, is_run, own)
         attributes = dict.fromkeys(name for node in nodes for name in self.tables.attributes_with(node))
         for attribute in attributes if found.handling in {"awaited", "alone"} else ():
-            other = self._kept(self.tables.unknown_reads(attribute), is_run)
+            # ``self.commit = session.commit`` reads another object where it names the function.
+            reads = [read for read in self.tables.unknown_reads(attribute) if read not in nodes]
+            other = self._kept(reads, is_run)
             if other.node is not None and not other.handling == found.handling == "awaited":
                 return replace(other, handling="unknown", attribute=attribute)
         return found

@@ -233,6 +233,8 @@ class Uses:
     """
     values: tuple[tuple[Use, ValueReference], ...] = field(repr=False)
     """The coroutines of kwik and of sessions that are named and not called, each with the place that does so."""
+    unsure: tuple[ValueReference, ...] = field(repr=False)
+    """The same for methods with the name of one of a session, an engine or a connection, of an unknown object."""
     entered: frozenset[libcst.CSTNode] = field(repr=False)
     """What ``async with`` enters in the source, with each part of it that may give the value."""
     symbols: SymbolIndex = field(repr=False)
@@ -292,6 +294,7 @@ def find_uses(
         tuple(finder.returned),
         tuple(finder.begun),
         tuple(finder.values),
+        tuple(finder.unsure),
         frozenset(
             part for item in graph.code.entered if item.node in graph.code.awaited for part in parts_of(item.node)
         ),
@@ -334,6 +337,7 @@ class _Finder:
         self.returned: list[Use] = []
         self.begun: list[Use] = []
         self.values: list[tuple[Use, ValueReference]] = []
+        self.unsure: list[ValueReference] = []
         self._offloaded: set[libcst.CSTNode] = set()
         self._readers: dict[libcst.CSTNode, str] = {}
         self._callbacks: set[libcst.CSTNode] = set()
@@ -562,6 +566,11 @@ class _Finder:
         if not is_method and not self._symbols.manifest.is_coroutine(name or ""):
             return
         found = self._resolved(replace(site, node=libcst.Call(site.node)))
+        if found is None and isinstance(site.node, libcst.Attribute):
+            method = site.node.attr.value
+            known = (method_of(owner, method, self._symbols.manifest) for owner in CONVERTED_OWNERS.values())
+            if any(one is not None and one.awaitable for one in known):
+                self.unsure.append(reference_to(method, site, how, call, self._code, self._symbols))
         if found is None or (found.kind == "kwik" and not self._symbols.manifest.is_coroutine(found.target)):
             return
         if found.kind not in {"kwik", "session_awaitable"}:

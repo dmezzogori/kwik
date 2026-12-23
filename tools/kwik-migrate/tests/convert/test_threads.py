@@ -433,6 +433,75 @@ def test_a_method_that_is_given_to_what_awaits_it(tmp_path: Path, body: str) -> 
     assert (project.files["src/app/m.py"], project.entries) == (source, [])
 
 
+OWN = "class Own:\n    def __init__(self, {}):\n        self.get = partial(s.scalar, 1)\n        self.end = s.commit\n"
+OF_UNKNOWN = [
+    (
+        "get = partial(s.scalar, 1)\n    return get()",
+        "CV022",
+        "in `app.m.go` it is kept: `app.m.go` calls it from there",
+    ),
+    ("{'c': s.commit}['c']()", "CV022", "in `app.m.go` a table has it: `app.m.go` calls what is in it"),
+    ("return call(partial(s.scalar, 1))", "CV022", "`app.m.call`, which gets it, calls it without awaiting it"),
+    ("return list(map(s.scalar, 'ab'))", "CV030", "to what calls it without awaiting it"),
+    ("return partial(s.scalar, 1)", "CV011", "in `app.m.go` it is named here and not called"),
+    ("return Own(s).get()", "CV022", "in `app.m.Own.__init__` it is kept: `app.m.go` calls it from there"),
+]
+
+
+@pytest.mark.parametrize("parameter", ["s", "s: Session"])
+@pytest.mark.parametrize(("body", "code", "message"), OF_UNKNOWN)
+def test_a_method_of_an_object_that_only_the_calls_show(
+    tmp_path: Path, parameter: str, body: str, code: str, message: str
+) -> None:
+    """It has the entry that it has with a type, also in the next run."""
+    before = f"{CALLS}{OWN.format(parameter)}def go({parameter}):\n    {body}\n"
+    _, project = convert_function(tmp_path / "first", "return go(session)", before)
+    for entries in (
+        project.entries,
+        convert_files(tmp_path / "second", {"pyproject.toml": ""} | project.files).entries,
+    ):
+        assert [entry.code for entry in entries if "`app.m.go`" in entry.message] == [code]
+        assert any(message in entry.message for entry in entries)
+
+
+@pytest.mark.parametrize("parameter", ["s", "s: AsyncSession"])
+@pytest.mark.parametrize(
+    "body",
+    [
+        "get = partial(s.scalar, 1)\n    return await get()",
+        "end = s.commit if s else s.rollback\n    await end()",
+        "await {'c': s.commit}['c']()",
+        "return await wait(s.commit)",
+        "own = Own(s)\n    await own.end()\n    return await own.get()",
+        "return callable(s.commit) and s.commit is not made and {s.commit: 1}",
+        "made.add_task(s.commit)",
+        "get = {'a': 1}.get\n    return get('a')",
+    ],
+)
+def test_a_method_of_an_object_that_only_the_calls_show_and_that_is_awaited(
+    tmp_path: Path, parameter: str, body: str
+) -> None:
+    """Right code of 2.0 has no entry, with a type or without one."""
+    header = HEADER.replace("create_engine", "create_async_engine").partition("def used")[0]
+    before = f"{header}{CALLS}{OWN.format(parameter)}async def go({parameter}):\n    {body}\n"
+    source = f"{before}@router.get('/')\nasync def f(session: AsyncSession):\n    return await go(session)\n"
+    project = convert_files(tmp_path, {"pyproject.toml": "", "src/app/m.py": source})
+    assert (project.files["src/app/m.py"], project.entries) == (source, [])
+
+
+def test_a_method_in_a_variable_of_an_object_that_only_the_calls_show(tmp_path: Path) -> None:
+    """With a type the call gets an ``await``, and here it has an entry."""
+    [(text, code, _, fix)] = records(tmp_path, "go(session)", "def go(s):\n    end = s.commit\n    end()\n")
+    assert (text, code) == ("s.commit", "CV022")
+    assert "await what is called from there" in (fix or "")
+
+
+def test_a_method_that_no_call_shows_to_be_of_a_session(tmp_path: Path) -> None:
+    """Of a helper that nothing calls, and of one that gets something else, nothing is said."""
+    before = "def go(s):\n    end = s.commit\n    end()\ndef other(s):\n    return partial(s.scalar, 1)\n"
+    assert records(tmp_path, "go(made)", before) == []
+
+
 @pytest.mark.parametrize(
     "body", ["threading.Thread(target=s.commit).start()", "made(map(s.scalar, 'ab'))", "do = [s.commit]\n    do[0]()"]
 )

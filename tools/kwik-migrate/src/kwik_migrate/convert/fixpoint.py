@@ -442,7 +442,8 @@ class Facts:
     @cached_property
     def references(self) -> References:
         """What reads the uses of functions that are named and not called."""
-        return References(self.symbols, self.graph, [reference for _, reference in self.uses.values])
+        others = [reference for _, reference in self.uses.values]
+        return References(self.symbols, self.graph, others, self.uses.unsure)
 
     @cached_property
     def registries(self) -> Registries:

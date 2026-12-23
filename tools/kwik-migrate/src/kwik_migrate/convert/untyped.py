@@ -31,7 +31,7 @@ if TYPE_CHECKING:
     from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
     from collections.abc import Set as AbstractSet
 
-    from kwik_migrate.convert.calls import CallGraph
+    from kwik_migrate.convert.calls import CallGraph, ValueReference
     from kwik_migrate.convert.origins import Given
     from kwik_migrate.convert.scopes import RawFunction, Scope
     from kwik_migrate.convert.sites import Site
@@ -175,6 +175,12 @@ class UntypedReader:
         for item in graph.code.entered:
             self._entered.setdefault(item.scope, []).append(item)
             self._read_with(item)
+        self._methods: dict[Scope, list[ValueReference]] = {}
+        for reference in uses.unsure:
+            scope = symbols.scope_named(reference.holder, reference.module)
+            self._methods.setdefault(scope, []).append(reference)
+        self.named: dict[libcst.CSTNode, ValueReference] = {}
+        """The methods of async objects that are named and not called, each as a reference to that of the object."""
         self._known = {(use.code.node, use.form) for use in (*uses.uses, *uses.listeners)}
         self._named = {reference.function for reference in graph.references if reference not in handed}
         self._named |= {name for found in elsewhere.values() for name in found}
@@ -226,6 +232,7 @@ class UntypedReader:
             else:
                 self.in_handlers.setdefault(function.name, handler)
                 self.async_uses.update(self._async_calls(function.scope, values))
+            self._read_named(function.scope, values)
             for use in self._uses_in(function.scope, values):
                 found.setdefault((use.site, use.target, not use.is_mixed), use)
             pending += self._reached_from(function.scope, values, handler)
@@ -396,6 +403,15 @@ class UntypedReader:
             return PLAIN if cls is None or not origins.may_have_session(cls) else origins.object_of(cls)
         return replace(value, conditions=frozenset(), given=inner or None, item=item)
 
+    def _read_named(self, scope: Scope, given: Given) -> None:
+        """Note the coroutines of async objects that the code of a function names, for something else to call."""
+        for reference in self._methods.get(scope, ()):
+            func = libcst.ensure_type(reference.node, libcst.Attribute)
+            holder = self._value(func.value, scope, given)
+            method = awaitable_name(func.attr.value, holder.kind, self._symbols, is_entered=False)
+            if method is not None and (holder.state == State.ASYNC or is_mixed(holder)):
+                self.named[func] = replace(reference, function=method)
+
     def _uses_in(self, scope: Scope, given: Given) -> Iterator[UntypedUse]:  # noqa: C901, PLR0912
         for site in self._calls.get(scope, ()):
             # A call of a factory is replaced, so what kwik does in its own is of no matter.
@@ -421,6 +437,7 @@ class UntypedReader:
                 if target is None and (site.node in self._code.statements or self._is_begun_by_with(site)):
                     target = awaitable_name(func.attr.value, holder.kind, self._symbols, is_entered=True)
                 if target is not None:
+                    self.named.pop(func, None)  # a thread runs it, as this one says
                     yield UntypedUse(self._at(site), site, target, is_mixed(holder))
         for item in self._entered.get(scope, ()):
             if (item.node, "enter") in self._known or item.node in self._settled:
