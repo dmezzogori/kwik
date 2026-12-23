@@ -22,7 +22,6 @@ from kwik.core import BCRYPT_MAX_PASSWORD_BYTES
 from kwik.core.password_policy import configure_password_policy, password_min_length  # noqa: F401
 from kwik.exceptions.base import TokenValidationError
 from kwik.exceptions.users import PasswordTooLongError
-from kwik.settings import _access_token_minutes
 
 if TYPE_CHECKING:
     from kwik.settings import BaseKwikSettings
@@ -55,8 +54,8 @@ def create_token(  # noqa: PLR0913
     With ``session_id`` the token also carries ``sid`` and ``typ``, and the response reports
     ``expires_in`` in seconds.
 
-    The token lives for ``ACCESS_TOKEN_EXPIRE_MINUTES``. Unless the application gives a value, that
-    is 15 minutes with a ``session_id`` and seven days without. ``expires_at`` replaces this expiry;
+    The token lives for ``SESSION_ACCESS_TOKEN_EXPIRE_MINUTES`` with a ``session_id`` and for
+    ``ACCESS_TOKEN_EXPIRE_MINUTES`` without. ``expires_at`` replaces this expiry;
     the impersonation endpoints pass the expiry of the token they were called with, so
     impersonating and stopping never extends a token's life. ``password_hash`` is the stored
     hash of the *acting* account (the impersonator under impersonation); when given, the token
@@ -67,7 +66,8 @@ def create_token(  # noqa: PLR0913
     the permission ``impersonification``, whichever route makes the token: kwik refuses each
     request with it otherwise.
     """
-    minutes = _access_token_minutes(settings, has_session=session_id is not None)
+    has_session = session_id is not None
+    minutes = settings.SESSION_ACCESS_TOKEN_EXPIRE_MINUTES if has_session else settings.ACCESS_TOKEN_EXPIRE_MINUTES
     claims: dict[str, object] = {
         "exp": expires_at or datetime.now(UTC) + timedelta(minutes=minutes),
         "sub": str(user_id),

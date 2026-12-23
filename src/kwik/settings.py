@@ -9,9 +9,11 @@ from __future__ import annotations
 import json
 import re
 import secrets
-from typing import Annotated, Final, Literal, Self
+from typing import Annotated, Any, Final, Literal, Self
 
 from pydantic import (
+    AliasChoices,
+    AliasPath,
     AnyHttpUrl,
     EmailStr,
     Field,
@@ -36,22 +38,28 @@ SECRET_KEY_MIN_BYTES: Final[int] = 32
 """Shortest SECRET_KEY accepted in production: HS256 needs a key of at least 256 bits (RFC 7518)."""
 
 
-SESSION_ACCESS_TOKEN_EXPIRE_MINUTES: Final[int] = 15
-"""How long an access token of an auth session lives when nothing gives ``ACCESS_TOKEN_EXPIRE_MINUTES``."""
+# The default of a field whose value kwik derives when nobody gives one, neither an input nor a class of settings. A
+# validator puts a value in its place, so no reader of the settings finds it.
+_NOT_GIVEN: Final[Any] = None
+
+_ACCESS_TOKEN_MINUTES: Final[int] = 10_080  # 7 days
+_SESSION_ACCESS_TOKEN_MINUTES: Final[int] = 15
+
+_DATABASE_PARTS: Final[tuple[str, ...]] = tuple(
+    f"POSTGRES_{part}" for part in ("USER", "PASSWORD", "SERVER", "PORT", "DB")
+)
 
 
-class _KwikDefault:
-    """
-    Marks a field whose default means that nothing was given, although it is a value that could be given.
-
-    A class that declares the field again, to give another default or the same one, loses the mark.
-    """
+def _derive(settings: BaseSettings, name: str, value: object) -> None:
+    """Set a field to the value that kwik derives for it, also when the class of the settings is frozen."""
+    object.__setattr__(settings, name, value)
 
 
-def _is_given(settings: BaseSettings, name: str) -> bool:
-    """Return whether the field, one marked with `_KwikDefault`, has its value from an input or from a subclass."""
-    has_kwik_default = any(isinstance(item, _KwikDefault) for item in type(settings).model_fields[name].metadata)
-    return name in settings.model_fields_set or not has_kwik_default
+def _input_keys(cls: type[BaseSettings], name: str) -> list[str | int]:
+    """Return the keys under which the input of a class of settings can have the value of a field, an alias first."""
+    alias = cls.model_fields[name].validation_alias
+    choices = alias.choices if isinstance(alias, AliasChoices) else [alias or name]
+    return [*(choice.path[0] if isinstance(choice, AliasPath) else choice for choice in choices), name]
 
 
 def _plain(value: object) -> object:
@@ -87,7 +95,7 @@ class ServerSettings(BaseSettings):
     # graceful shutdown is derived from it (KwikUvicornWorker).
     BACKEND_GRACEFUL_TIMEOUT: PositiveInt = 30
     # On in development unless given; always off in production and with several workers.
-    HOTRELOAD: Annotated[bool, _KwikDefault()] = False
+    HOTRELOAD: bool = Field(default=_NOT_GIVEN, validate_default=False)
     LOG_LEVEL: LOG_LEVELS = "INFO"
 
     @field_validator("BACKEND_WORKERS")
@@ -97,14 +105,12 @@ class ServerSettings(BaseSettings):
         return v or 1
 
     @model_validator(mode="after")
-    def derive_hotreload(self) -> Self:
+    def resolve_hotreload(self) -> Self:
         """Turn HOTRELOAD off with several workers or outside development, and on otherwise unless it is given."""
         if self.BACKEND_WORKERS > 1 or self.APP_ENV != "development":
-            hotreload = False
-        else:
-            hotreload = self.HOTRELOAD if _is_given(self, "HOTRELOAD") else True
-        if hotreload is not self.HOTRELOAD:
-            self.HOTRELOAD = hotreload
+            _derive(self, "HOTRELOAD", value=False)
+        elif self.HOTRELOAD is _NOT_GIVEN:
+            _derive(self, "HOTRELOAD", value=True)
         return self
 
     model_config = _KWIK_SETTINGS_CONFIG
@@ -138,9 +144,11 @@ class BaseKwikSettings(ServerSettings, UploadSettings):
     # Security settings
     # Required in production, at least SECRET_KEY_MIN_BYTES bytes; generated per process otherwise.
     SECRET_KEY: str = _GENERATED_SECRET_KEY
-    # 7 days without an auth session store. With one, whose sessions a refresh renews, a token lives
-    # SESSION_ACCESS_TOKEN_EXPIRE_MINUTES unless a value is given here, also when that is the default.
-    ACCESS_TOKEN_EXPIRE_MINUTES: Annotated[PositiveInt, _KwikDefault()] = 10_080
+    # How long an access token without an auth session lives; 7 days unless given.
+    ACCESS_TOKEN_EXPIRE_MINUTES: PositiveInt = Field(default=_NOT_GIVEN, validate_default=False)
+    # The same for a token of an auth session, which a refresh renews. Unless given it is the value given for
+    # ACCESS_TOKEN_EXPIRE_MINUTES, and 15 if that is not given either.
+    SESSION_ACCESS_TOKEN_EXPIRE_MINUTES: PositiveInt = Field(default=_NOT_GIVEN, validate_default=False)
     REFRESH_TOKEN_EXPIRE_MINUTES: PositiveInt = 43_200  # 30 days
     # Seconds during which a just-rotated refresh token is still accepted (lost-response retries).
     REFRESH_REUSE_GRACE_SECONDS: NonNegativeInt = 30
@@ -172,6 +180,7 @@ class BaseKwikSettings(ServerSettings, UploadSettings):
     POSTGRES_POOL_TIMEOUT: PositiveFloat = 10.0  # seconds a checkout waits before failing
     # Leave the values of a row (e-mail addresses, password hashes) out of the errors of the database, which are logged.
     POSTGRES_HIDE_PARAMETERS: bool = True
+    # Built from the five fields above that name the database, unless it is given; see `choose_database`.
     SQLALCHEMY_DATABASE_URI: str = ""
 
     # Project settings
@@ -198,30 +207,60 @@ class BaseKwikSettings(ServerSettings, UploadSettings):
             return v
         raise ValueError(v)
 
+    @model_validator(mode="before")
+    @classmethod
+    def choose_database(cls, data: object) -> object:
+        """
+        Decide between the URI and the POSTGRES_* fields that name the database.
+
+        A URI that is given wins, then such a field that is given, then a URI that is the default of the class, then the
+        defaults of the fields. So the environment always wins over a class. An empty URI asks for the built one.
+        """
+        name = "SQLALCHEMY_DATABASE_URI"
+        keys = _input_keys(cls, name)
+        if not isinstance(data, dict) or any(data.get(key) for key in keys):
+            return data
+        field = cls.model_fields[name]
+        has_default = not field.is_required() and (field.default_factory is not None or bool(field.default))
+        has_part = any(key in data for part in _DATABASE_PARTS for key in _input_keys(cls, part))
+        # Asked for in the input, since a class can leave its defaults without validation.
+        return {**data, keys[0]: ""} if has_part or not has_default else data
+
     @field_validator("SQLALCHEMY_DATABASE_URI", mode="before")
     @classmethod
     def build_database_uri(cls, v: object, info: ValidationInfo) -> object:
-        """Build the URI from the POSTGRES_* fields, whatever gave them their values, unless one is given."""
-        parts = [f"POSTGRES_{part}" for part in ("USER", "PASSWORD", "SERVER", "PORT", "DB")]
-        if (isinstance(v, str) and v) or not info.data.keys() >= set(parts):
+        """Build the URI from the POSTGRES_* fields, whatever gave them their values, where it is empty."""
+        if v or not info.data.keys() >= set(_DATABASE_PARTS):
             # A part is missing when its own validation has failed, which is reported then.
             return v
-        user, password, server, port, database = (_plain(info.data[part]) for part in parts)
+        user, password, server, port, database = (_plain(info.data[part]) for part in _DATABASE_PARTS)
         address = f"{server}:{port}" if port else server
         return f"postgresql+psycopg://{user}:{password}@{address}/{database}"
 
     @model_validator(mode="after")
     def switch_debug_off_in_production(self) -> Self:
         """Keep tracebacks out of the responses in production, whatever gives DEBUG its value."""
-        if self.DEBUG and self.APP_ENV != "development":
-            self.DEBUG = False
+        if self.APP_ENV != "development":
+            _derive(self, "DEBUG", value=False)
         return self
 
     @model_validator(mode="after")
     def resolve_expose_docs(self) -> Self:
         """Unless set (by input or by a subclass default), only development serves the API documentation."""
         if self.EXPOSE_DOCS is None:
-            self.EXPOSE_DOCS = self.APP_ENV == "development"
+            _derive(self, "EXPOSE_DOCS", value=self.APP_ENV == "development")
+        return self
+
+    @model_validator(mode="after")
+    def resolve_token_lifetimes(self) -> Self:
+        """Give the two lifetimes of access tokens their values; that of a session takes the other one if given."""
+        lifetime = self.ACCESS_TOKEN_EXPIRE_MINUTES
+        is_given = lifetime is not _NOT_GIVEN
+        if self.SESSION_ACCESS_TOKEN_EXPIRE_MINUTES is _NOT_GIVEN:
+            minutes = lifetime if is_given else _SESSION_ACCESS_TOKEN_MINUTES
+            _derive(self, "SESSION_ACCESS_TOKEN_EXPIRE_MINUTES", minutes)
+        if not is_given:
+            _derive(self, "ACCESS_TOKEN_EXPIRE_MINUTES", _ACCESS_TOKEN_MINUTES)
         return self
 
     @model_validator(mode="after")
@@ -252,13 +291,6 @@ class BaseKwikSettings(ServerSettings, UploadSettings):
         return self
 
     model_config = _KWIK_SETTINGS_CONFIG
-
-
-def _access_token_minutes(settings: BaseKwikSettings, *, has_session: bool) -> int:
-    """Return how long a new access token lives, one of an auth session or one without."""
-    if has_session and not _is_given(settings, "ACCESS_TOKEN_EXPIRE_MINUTES"):
-        return SESSION_ACCESS_TOKEN_EXPIRE_MINUTES
-    return settings.ACCESS_TOKEN_EXPIRE_MINUTES
 
 
 REDACTED = "**********"

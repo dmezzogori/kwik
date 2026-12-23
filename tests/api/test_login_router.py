@@ -24,7 +24,6 @@ from kwik.auth import InMemoryAuthSessionStore, revoke_session
 from kwik.exceptions import InvalidBearerTokenError
 from kwik.schemas import TokenPayload
 from kwik.security import decode_token, generate_password_reset_token, get_password_hash
-from kwik.settings import SESSION_ACCESS_TOKEN_EXPIRE_MINUTES
 
 if TYPE_CHECKING:
     from kwik.database import KwikAsyncSession
@@ -426,7 +425,7 @@ class TestLoginRouter:
         payload = decode_token(token=data["access_token"], settings=settings)
         assert payload.sid is not None
         assert await auth_store.get(payload.sid) is not None
-        assert data["expires_in"] == SESSION_ACCESS_TOKEN_EXPIRE_MINUTES * SECONDS_PER_MINUTE
+        assert data["expires_in"] == settings.SESSION_ACCESS_TOKEN_EXPIRE_MINUTES * SECONDS_PER_MINUTE
         refresh_payload = decode_token(token=data["refresh_token"], settings=settings, token_type="refresh")
         assert refresh_payload.sid == payload.sid
 

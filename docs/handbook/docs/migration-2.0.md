@@ -656,13 +656,18 @@ with something else, say so where you make them: `ApiKey(..., prefix="tbk_")`.
   `HOTRELOAD`. So do defaults for `SQLALCHEMY_DATABASE_URI` and `HOTRELOAD` themselves. Up to 1.18 kwik read only the
   environment and the arguments there and took its own defaults otherwise. If your class has such defaults, look at the
   values that the application starts with.
+- A default for `SQLALCHEMY_DATABASE_URI` counts only if the environment, the `.env` file and the arguments give none of
+  `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_SERVER`, `POSTGRES_PORT` and `POSTGRES_DB`. An application whose
+  environment names the database there stays on the one that it had in 1.x.
+- The validators `BaseKwikSettings.validate_interdependent_fields` and `ServerSettings.derive_hotreload` are gone. A class
+  that calls one of them with `super()` gets an `AttributeError`: remove the call. What your own method does still counts.
 - `ACCESS_TOKEN_EXPIRE_MINUTES` has to be positive and `BACKEND_WORKERS` a number, or the settings raise a
   `ValidationError`. A test that needs an expired token passes `expires_at=` to `create_token`.
-- With an auth session store, an access token lives 15 minutes and not seven days, unless you give
-  `ACCESS_TOKEN_EXPIRE_MINUTES`: in the environment, as an argument, or as a default of your settings class. A client that
-  never calls `/login/refresh` is logged out after 15 minutes, so let it refresh, or give the value. Without a store it
-  stays seven days. The field `ACCESS_TOKEN_EXPIRE_MINUTES` has 10,080 in both cases: read `expires_in` of the answer
-  instead.
+- With an auth session store, an access token lives for `SESSION_ACCESS_TOKEN_EXPIRE_MINUTES`, which is new: 15 minutes
+  and not seven days, or the value of `ACCESS_TOKEN_EXPIRE_MINUTES` if you give that one, in the environment, as an
+  argument, or as a default of your settings class. A client that never calls `/login/refresh` is logged out after 15
+  minutes, so let it refresh, or give a value. Without a store it stays seven days. The value is decided when the settings
+  are made: `model_copy(update=...)` or an assignment to `ACCESS_TOKEN_EXPIRE_MINUTES` does not reach it afterwards.
 - The errors of the database no longer show the values of a row, which went to the log with them. Code that searches the
   text of an `IntegrityError` for a value has to read `error.orig.diag` instead. `POSTGRES_HIDE_PARAMETERS=False` brings
   them back: see [What a database error says](database.md#error-values).

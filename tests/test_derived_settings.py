@@ -5,12 +5,14 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Literal
 
 import pytest
-from pydantic import Field, RedisDsn, SecretStr, ValidationError, field_validator
+from pydantic import AliasChoices, Field, RedisDsn, SecretStr, ValidationError, field_validator
 
 from kwik.settings import REDACTED, SECRET_KEY_MIN_BYTES, BaseKwikSettings, ServerSettings, redacted_settings_dump
 
 if TYPE_CHECKING:
-    from pydantic_settings import BaseSettings
+    from pathlib import Path
+
+    from pydantic_settings import BaseSettings, SettingsConfigDict
 
 STRONG_KEY = "k" * SECRET_KEY_MIN_BYTES
 SEVERAL_WORKERS = 4
@@ -19,6 +21,9 @@ OTHER_URI = "postgresql+psycopg://reader:other@replica:6432/shop"
 GIVEN_URI = "postgresql+psycopg://given:given@given:5432/given"
 KWIK_URI = "postgresql+psycopg://postgres:root@db:5432/db"
 SHOP_URI = "postgresql+psycopg://clerk:s3cret@db.internal:6432/shop"
+WEEK_MINUTES = 10_080
+HOUR_MINUTES = 60
+SESSION_MINUTES = 15
 WORKERS_WARNING = "each of the 4 workers generates its own"
 
 
@@ -27,7 +32,8 @@ def _no_settings_in_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     """Leave the values to the classes of the tests."""
     fields = ("APP_ENV", "BACKEND_WORKERS", "HOTRELOAD", "DEBUG", "SQLALCHEMY_DATABASE_URI", "SECRET_KEY")
     parts = ("USER", "PASSWORD", "SERVER", "PORT", "DB")
-    for name in (*fields, *(f"POSTGRES_{part}" for part in parts)):
+    lifetimes = ("ACCESS_TOKEN_EXPIRE_MINUTES", "SESSION_ACCESS_TOKEN_EXPIRE_MINUTES")
+    for name in (*fields, *lifetimes, *(f"POSTGRES_{part}" for part in parts)):
         monkeypatch.delenv(f"KWIK_{name}", raising=False)
 
 
@@ -69,17 +75,41 @@ class TestDatabaseUri:
 
         assert SHOP_URI.replace("db.internal", "db.test") == ShopSettings().SQLALCHEMY_DATABASE_URI
 
-    def test_a_given_uri_wins(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """From an argument, the environment or, now, the default of a subclass; an empty one is none."""
+    @pytest.mark.parametrize("config", [{}, {"validate_default": False}, {"frozen": True}])
+    def test_what_wins(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, config: SettingsConfigDict) -> None:
+        """A given URI, then a given part, then the URI of the class, then its parts; an empty URI is none."""
 
         class UriSettings(ShopSettings):
             SQLALCHEMY_DATABASE_URI: str = OTHER_URI
 
+            model_config = config
+
+        dotenv = tmp_path / ".env"
+        dotenv.write_text("KWIK_POSTGRES_SERVER=db.test\n")
+
         assert UriSettings().SQLALCHEMY_DATABASE_URI == OTHER_URI
-        assert UriSettings(SQLALCHEMY_DATABASE_URI=GIVEN_URI).SQLALCHEMY_DATABASE_URI == GIVEN_URI
+        assert SHOP_URI == UriSettings(POSTGRES_USER="clerk").SQLALCHEMY_DATABASE_URI
+        assert SHOP_URI.replace("db.internal", "db.test") == UriSettings(_env_file=dotenv).SQLALCHEMY_DATABASE_URI
         assert ShopSettings(SQLALCHEMY_DATABASE_URI="").SQLALCHEMY_DATABASE_URI == SHOP_URI
+        monkeypatch.setenv("KWIK_POSTGRES_SERVER", "db.production")
+        assert SHOP_URI.replace("db.internal", "db.production") == UriSettings().SQLALCHEMY_DATABASE_URI
+        assert UriSettings(SQLALCHEMY_DATABASE_URI=GIVEN_URI).SQLALCHEMY_DATABASE_URI == GIVEN_URI
         monkeypatch.setenv("KWIK_SQLALCHEMY_DATABASE_URI", GIVEN_URI)
         assert UriSettings().SQLALCHEMY_DATABASE_URI == GIVEN_URI
+
+    def test_what_wins_under_other_names(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A class may read the fields from variables with names of their own, or have a secret URI."""
+
+        class AliasSettings(ShopSettings):
+            POSTGRES_SERVER: str = Field("db.internal", validation_alias=AliasChoices("DATABASE_HOST", "PGHOST"))
+            SQLALCHEMY_DATABASE_URI: SecretStr = Field(SecretStr(OTHER_URI), validation_alias="DATABASE_URL")
+
+        assert AliasSettings().SQLALCHEMY_DATABASE_URI.get_secret_value() == OTHER_URI
+        monkeypatch.setenv("PGHOST", "db.test")
+        built = SHOP_URI.replace("db.internal", "db.test")
+        assert AliasSettings().SQLALCHEMY_DATABASE_URI.get_secret_value() == built
+        monkeypatch.setenv("DATABASE_URL", GIVEN_URI)
+        assert AliasSettings().SQLALCHEMY_DATABASE_URI.get_secret_value() == GIVEN_URI
 
     def test_the_final_values_of_the_fields_count(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Whatever gives them: a factory, another name in the environment, a validator, or a secret type."""
@@ -159,15 +189,83 @@ class TestHotreload:
         assert ColdSettings(HOTRELOAD=True).HOTRELOAD is True
 
 
+class TestConfigOfTheClass:
+    """The derived values do not depend on how a class configures pydantic."""
+
+    @pytest.mark.parametrize("config", [{"frozen": True}, {"validate_default": False}])
+    @pytest.mark.parametrize("given", [{}, {"EXPOSE_DOCS": True, "HOTRELOAD": False, "DEBUG": True}])
+    def test_all_of_them(self, config: SettingsConfigDict, given: dict[str, bool]) -> None:
+        """They are those of a class with the configuration of kwik."""
+
+        class ConfiguredSettings(BaseKwikSettings):
+            model_config = config
+
+        class ConfiguredProduction(ProductionSettings):
+            model_config = config
+
+        assert ConfiguredSettings(**given).model_dump() == BaseKwikSettings(**given).model_dump()
+        assert ConfiguredProduction(**given).model_dump() == ProductionSettings(**given).model_dump()
+
+
+class TestTokenLifetimes:
+    """An access token of an auth session has a lifetime of its own."""
+
+    @staticmethod
+    def lifetimes(settings: BaseKwikSettings) -> tuple[int, int]:
+        """Return the minutes of a token without a session and of one with a session."""
+        return settings.ACCESS_TOKEN_EXPIRE_MINUTES, settings.SESSION_ACCESS_TOKEN_EXPIRE_MINUTES
+
+    def test_the_default_of_a_session_is_short(self) -> None:
+        """A refresh renews such a token."""
+        assert self.lifetimes(BaseKwikSettings()) == (WEEK_MINUTES, SESSION_MINUTES)
+
+    @pytest.mark.parametrize("minutes", [HOUR_MINUTES, WEEK_MINUTES])
+    def test_one_that_is_given_counts_for_both(self, monkeypatch: pytest.MonkeyPatch, minutes: int) -> None:
+        """Applications with sessions have set it; so also when it equals the default, or is one of a class."""
+
+        class LifetimeSettings(BaseKwikSettings):
+            ACCESS_TOKEN_EXPIRE_MINUTES: int = minutes
+
+        assert self.lifetimes(LifetimeSettings()) == (minutes, minutes)
+        assert self.lifetimes(BaseKwikSettings(ACCESS_TOKEN_EXPIRE_MINUTES=minutes)) == (minutes, minutes)
+        monkeypatch.setenv("KWIK_ACCESS_TOKEN_EXPIRE_MINUTES", str(minutes))
+        assert self.lifetimes(BaseKwikSettings()) == (minutes, minutes)
+
+    def test_that_of_a_session_wins_when_it_is_given(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Whatever the other one is."""
+
+        class SessionSettings(BaseKwikSettings):
+            SESSION_ACCESS_TOKEN_EXPIRE_MINUTES: int = HOUR_MINUTES
+
+        assert self.lifetimes(SessionSettings()) == (WEEK_MINUTES, HOUR_MINUTES)
+        assert self.lifetimes(SessionSettings(ACCESS_TOKEN_EXPIRE_MINUTES=ONE_WORKER)) == (ONE_WORKER, HOUR_MINUTES)
+        monkeypatch.setenv("KWIK_SESSION_ACCESS_TOKEN_EXPIRE_MINUTES", str(HOUR_MINUTES))
+        assert self.lifetimes(BaseKwikSettings()) == (WEEK_MINUTES, HOUR_MINUTES)
+
+    def test_they_are_plain_numbers(self) -> None:
+        """A dump has them, also the one that is logged, and settings made from it are the same."""
+        settings = BaseKwikSettings()
+
+        assert BaseKwikSettings(**settings.model_dump()) == settings
+        assert BaseKwikSettings.model_validate_json(settings.model_dump_json()) == settings
+        assert redacted_settings_dump(settings)["SESSION_ACCESS_TOKEN_EXPIRE_MINUTES"] == SESSION_MINUTES
+        # Decided once: what changes the other one afterwards does not reach it.
+        changed = settings.model_copy(update={"ACCESS_TOKEN_EXPIRE_MINUTES": HOUR_MINUTES})
+        assert self.lifetimes(changed) == (HOUR_MINUTES, SESSION_MINUTES)
+
+
 class TestRefusedValues:
     """Values that cannot be meant are refused when the settings are made."""
 
     @pytest.mark.parametrize("minutes", ["0", "-5"])
-    def test_an_access_token_lives_for_some_time(self, monkeypatch: pytest.MonkeyPatch, minutes: str) -> None:
+    @pytest.mark.parametrize("name", ["ACCESS_TOKEN_EXPIRE_MINUTES", "SESSION_ACCESS_TOKEN_EXPIRE_MINUTES"])
+    def test_an_access_token_lives_for_some_time(
+        self, monkeypatch: pytest.MonkeyPatch, name: str, minutes: str
+    ) -> None:
         """With another lifetime every token would be born expired."""
-        monkeypatch.setenv("KWIK_ACCESS_TOKEN_EXPIRE_MINUTES", minutes)
+        monkeypatch.setenv(f"KWIK_{name}", minutes)
 
-        with pytest.raises(ValidationError, match="ACCESS_TOKEN_EXPIRE_MINUTES"):
+        with pytest.raises(ValidationError, match=rf"\n{name}\n"):
             BaseKwikSettings()
 
     @pytest.mark.parametrize("workers", ["four", "-2", "2.5"])
