@@ -425,7 +425,8 @@ async def count_books_too(shelf: Shelf) -> int:
 ```
 
 `awaitable_attrs` does not load what is `lazy="raise"`, and so not the four relationships above. `refresh` does, when
-it names them. `refresh(user)` without a name does not, and may even unload them.
+it names them. `refresh(user)` without a name does not, and unloads them if they were loaded later: it brings them
+only when the query that first brought the user into the session had the loader option.
 
 - `user.permissions` reads `user.roles` and the permissions of each active role. The options above load both, and
   `refresh(user, ["roles"])` only the roles. You rarely need either:
@@ -434,6 +435,8 @@ it names them. `refresh(user)` without a name does not, and may even unload them
   where `user.roles` has the inactive ones too.
 - A new object has no relationship loaded once it is flushed, not even an empty one: after `session.add(shelf)` and
   `await session.flush()`, `shelf.books` raises. Load it with `refresh`.
+- The four relationships are for reading only, as in 1.x: `User(..., roles=[role])` or a role that is appended is not
+  saved. Assign with `crud_roles.assign_user` and `assign_permission`.
 - A user that comes through another relationship, such as `ApiKey.user`, has no roles loaded either: chain the option.
 - `session.merge(user)` no longer loads the roles. After `make_transient(user)` without loaded roles, `user.roles` is
   an empty list, without an error.
