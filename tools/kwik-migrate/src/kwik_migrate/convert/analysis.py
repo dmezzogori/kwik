@@ -145,6 +145,7 @@ from kwik_migrate.convert.roots import (
     SEED,
     TEST,
     UNKNOWN_RECEIVER,
+    is_lost_in_unittest,
 )
 from kwik_migrate.convert.scoped_sessions import ScopedSessions
 from kwik_migrate.convert.scopes import LOCALS, Assigned, Entered
@@ -549,6 +550,7 @@ def analyse(
     outcome.place_ends()
     outcome.place_sync_tests_of_factories()
     outcome.place_left()
+    outcome.place_lost_tests()
     outcome.place_entry_points()
     outcome.place_parameters()
     annotations = outcome.annotations()
@@ -1816,6 +1818,14 @@ class _Outcome:
             # A fixture in the place of one of kwik has one entry, which the report of the fixtures makes.
             code = "CV081" if name in self.facts.fixtures.overriding else "CV054"
             self._record(Blocked(site, arrival.function, name, code, reason, fix=fix), ("test", name))
+
+    def place_lost_tests(self) -> None:
+        """Record the coroutines that ``unittest`` runs as tests: they do nothing, and no other entry may say so."""
+        symbols, told = self.facts.symbols, {key for _, key in self.blocked.values()}
+        for name, info in symbols.functions.items():
+            if is_lost_in_unittest(info, symbols) and self._test_key(name) not in told:
+                site, fix = CallSite(info.module, *astuple(info.span)), findings.WRITE_PLAIN
+                self._record(Blocked(site, name, name, "CV054", findings.IN_UNITTEST, fix=fix), ("unittest", name))
 
     def _is_right_as_left(self, test: str, arrival: Arrival) -> bool:
         """

@@ -739,8 +739,8 @@ def test_the_summary_has_its_numbers_in_a_fixed_order(tmp_path: Path) -> None:
     stats = {"src/app/m.py": FileStats(2, 5), "src/app/n.py": FileStats(1, 1), "qa/test_m.py": FileStats(4, 7)}
     summary = hand_made_report(tmp_path, *FOUND, stats=stats).summary()
     assert summary == (
-        "functions_converted=7 awaits_inserted_src=6 cv010=1 conversion_edit_src=2 prepare_edit=2 blocking_edit=1"
-        " test_edit=1 review=3 info=1 uncalled=3 not_converted=1 failed_reports=1"
+        "functions_converted=7 awaits_inserted_src=6 cv010=1 conversion_edit_src=2 conversion_edit_tests=1"
+        " prepare_edit=2 blocking_edit=1 test_edit=1 review=3 info=1 uncalled=3 not_converted=1 failed_reports=1"
     )
 
 

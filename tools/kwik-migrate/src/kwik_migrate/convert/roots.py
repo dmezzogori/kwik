@@ -25,7 +25,7 @@ from kwik_migrate.convert import names
 from kwik_migrate.convert.callables import CallableReader
 from kwik_migrate.convert.calls import CONSTRUCTORS, CallGraph
 from kwik_migrate.convert.hidden_names import HiddenNames
-from kwik_migrate.convert.inference import TYPING, UNITTEST, UNKNOWN, argument, without_subscript
+from kwik_migrate.convert.inference import AWAITING, TYPING, UNITTEST, UNKNOWN, argument, without_subscript
 from kwik_migrate.convert.scopes import LOCALS, Assigned
 from kwik_migrate.convert.symbols import ClassInfo
 
@@ -227,18 +227,28 @@ def find_roots(symbols: SymbolIndex, config: Config, manifest: Manifest) -> Root
     )
 
 
+def is_lost_in_unittest(info: FunctionInfo, symbols: SymbolIndex) -> bool:
+    """Tell whether a function is a coroutine that ``unittest`` runs as a test, and does not await."""
+    is_test = info.is_async and info.node.name.value.startswith("test") and _is_run_by_unittest(info, symbols)
+    return is_test and not is_of_unittest(info.class_name or "", symbols, base=AWAITING)
+
+
 def _is_run_by_unittest(info: FunctionInfo, symbols: SymbolIndex) -> bool:
     """Tell whether a class of ``unittest`` runs a test or fixture, also of a base class: it does not await it."""
     is_test = info.pytest_role is not None or info.node.name.value.startswith("test")
     return is_test and info.class_name is not None and is_of_unittest(info.class_name, symbols)
 
 
-def is_of_unittest(cls: str, symbols: SymbolIndex) -> bool:
-    """Tell whether a class of the project, or one that derives from it, is one of ``unittest``, by the names."""
+def is_of_unittest(cls: str, symbols: SymbolIndex, *, base: str = UNITTEST) -> bool:
+    """
+    Tell whether a class of the project, or one that derives from it, is one of ``unittest``, by the names.
+
+    ``base`` is how the name of the class of ``unittest`` ends: that of any, or of the one that awaits its tests.
+    """
     return any(
-        base not in symbols.classes and base.endswith(UNITTEST)
+        one not in symbols.classes and one.endswith(base)
         for name in (cls, *symbols.subclasses(cls))
-        for base in symbols.order_behind(name)
+        for one in symbols.order_behind(name)
     )
 
 

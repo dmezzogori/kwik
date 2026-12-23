@@ -142,6 +142,8 @@ TEST_MARKS = "pytestmark"
 """The variable of a module or class with the marks of its tests."""
 UNITTEST = "TestCase"
 """How the names of the classes of ``unittest`` end, and of those that other libraries derive from them."""
+AWAITING = "IsolatedAsyncioTestCase"
+"""The one that awaits its tests."""
 PARAMETRIZE = "pytest.mark.parametrize"
 INDIRECT = 2
 """The position of the argument of that mark which names the parameters that fixtures fill."""

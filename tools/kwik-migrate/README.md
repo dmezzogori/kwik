@@ -290,14 +290,16 @@ numbers in one line, with what to run next when files change, with the files tha
 when the report is not complete:
 
 ```text
-functions_converted=18 awaits_inserted_src=11 cv010=0 conversion_edit_src=9 prepare_edit=0
+functions_converted=18 awaits_inserted_src=11 cv010=0 conversion_edit_src=9 conversion_edit_tests=2 prepare_edit=0
 blocking_edit=0 test_edit=0 review=11 info=0 uncalled=0 not_converted=0 failed_reports=0
 ```
 
-`cv010` and the numbers that end in `_src` leave out the tests. The first three show how much the tool resolved: few
-edits together with few conversions mean that it did little, not that little is left to do; look at `async_roots` and
-`stores` then. `uncalled` counts the converted functions that nothing in the project calls or names, such as those that
-only a script outside it runs; they have no entry.
+`cv010` and the numbers that end in `_src` leave out the tests. An edit in the tests counts in `conversion_edit_tests`
+when it is one of the family `conversion`, as a call that nothing awaits there, and in `test_edit` when it is one of the
+family `test`. Nothing is left to edit when the five numbers with `edit` in their name and the last two are 0. The first
+three show how much the tool resolved: few edits together with few conversions mean that it did little, not that little
+is left to do; look at `async_roots` and `stores` then. `uncalled` counts the converted functions that nothing in the
+project calls or names, such as those that only a script outside it runs; they have no entry.
 
 The exit status is 0 when the command ran, whatever it reports, and also when there was nothing to do; 2 for an error of
 use, such as an invalid configuration, and when the report, the diff or a file cannot be written; 130 after Ctrl-C.

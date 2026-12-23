@@ -28,6 +28,7 @@ SCOPE = (
 )
 SCOPES = "from contextlib import asynccontextmanager, contextmanager\n"
 AWAIT_IN_IT = "`await` the call in it"
+BOOK = "`app.services.add_book`"
 RAISED = "`app.services.add_book` becomes a coroutine, and in `tests.test_m.test_a` `pytest.raises`"
 REPLACES = "def test_a(monkeypatch):\n    monkeypatch.setattr(services, 'add_book', {})  # CV051e CV051e -\n"
 
@@ -66,6 +67,28 @@ STEPS: dict[str, tuple[str, str, dict[str, str]]] = {
             "    def test_a(self):\n        self.helper()  # - - CV010e\n"
         ),
         {"(unittest.TestCase)": "", "def helper": "async def helper", "return self.make()": "return await self.make()"},
+    ),
+    "a coroutine in a test of `unittest`": (
+        "",
+        (
+            "import unittest\nclass TestA(unittest.TestCase):\n"
+            "    async def test_a(self):  # CV054e CV054e -\n        services.add_book(None)\n"
+            "    async def helper(self):\n        services.add_book(None)\n"
+            "    def test_b(self):\n        services.add_book(None)  # CV054e CV010e -\n"
+        ),
+        {
+            "(unittest.TestCase)": "",
+            "    def test_b(self):\n        services": "    async def test_b(self):\n        await services",
+        },
+    ),
+    "a test of `unittest` that is awaited": (
+        "",
+        (
+            "import unittest\nclass TestA(unittest.IsolatedAsyncioTestCase):\n"
+            "    async def test_a(self):\n        services.add_book(None)\n"
+            "    def test_b(self):\n        services.add_book(None)  # CV054e CV010e -\n"
+        ),
+        {"    def test_b(self):\n        services": "    async def test_b(self):\n        await services"},
     ),
     "a session of the tests in a test of `unittest`": (
         (
@@ -462,6 +485,58 @@ def test_what_to_write_for_a_function_that_is_expected_to_raise(
 ) -> None:
     """Nothing awaits it in ``pytest.raises(E, function)``, so nothing is raised."""
     write_files(tmp_path, OTHERS | {CONFTEST: PLUGIN, TEST_FILE: IMPORTS + test})
+    result, _ = run(tmp_path)
+    found = [(one.message, one.fix) for one in result.entries if one.path.name == "test_m.py"]
+    assert found == ([] if expected is None else [expected])
+
+
+@pytest.mark.parametrize(
+    ("test", "base", "expected"),
+    [
+        (
+            "async def test_a(self): ...",
+            "TestCase",
+            (
+                "`tests.test_m.TestA.test_a` is a coroutine in a class of `unittest`, which does not await a test",
+                "write it as a plain test function or class, with the fixtures of kwik",
+            ),
+        ),
+        ("async def test_a(self): ...", "IsolatedAsyncioTestCase", None),
+        (
+            "def test_a(self): services.add_book(None)",
+            "TestCase",
+            (
+                "`tests.test_m.TestA.test_a` uses `app.services.add_book`: it becomes async, and the test stays sync",
+                findings.FIX_UNITTEST,
+            ),
+        ),
+        (
+            "def test_a(self): services.add_book(None)",
+            "IsolatedAsyncioTestCase",
+            (
+                "`tests.test_m.TestA.test_a` uses `app.services.add_book`: it becomes async, and the test stays sync",
+                (
+                    "make it an `async def`, which `IsolatedAsyncioTestCase` awaits, in an event loop of its own; as a "
+                    "plain test function or class it runs in the event loop of the fixtures of kwik"
+                ),
+            ),
+        ),
+        (
+            "def test_a(self):\n        def inner(): services.add_book(None)\n        inner()",
+            "TestCase",
+            (
+                f"`tests.test_m.TestA.test_a.<locals>.inner` uses {BOOK}: it becomes async, and the test stays sync",
+                findings.FIX_UNITTEST,
+            ),
+        ),
+    ],
+)
+def test_what_to_do_about_a_test_of_unittest(
+    tmp_path: Path, test: str, base: str, expected: tuple[str, str] | None
+) -> None:
+    """No ``async def`` helps where nothing awaits it."""
+    source = f"{IMPORTS}import unittest\nclass TestA(unittest.{base}):\n    {test}\n"
+    write_files(tmp_path, OTHERS | {CONFTEST: PLUGIN, TEST_FILE: source})
     result, _ = run(tmp_path)
     found = [(one.message, one.fix) for one in result.entries if one.path.name == "test_m.py"]
     assert found == ([] if expected is None else [expected])

@@ -12,7 +12,7 @@ from libcst.metadata import PositionProvider
 
 from kwik_migrate.convert import names
 from kwik_migrate.convert.codes import entry
-from kwik_migrate.convert.inference import argument
+from kwik_migrate.convert.inference import AWAITING, argument
 from kwik_migrate.convert.roots import LAMBDA, OUTSIDE_TESTS, SEED, is_of_unittest
 from kwik_migrate.convert.scopes import LOCALS, Assigned
 from kwik_migrate.convert.scripts import is_in_main, start_in_main
@@ -220,6 +220,12 @@ FIX_UNITTEST = (
     "write it as a plain test function or class, with the fixtures of kwik, since `unittest` does not await a test, or "
     "test a function that stays sync with `sync_session`"
 )
+FIX_ISOLATED = (
+    "make it an `async def`, which `IsolatedAsyncioTestCase` awaits, in an event loop of its own; as a plain test "
+    "function or class it runs in the event loop of the fixtures of kwik"
+)
+IN_UNITTEST = "is a coroutine in a class of `unittest`, which does not await a test"
+WRITE_PLAIN = "write it as a plain test function or class, with the fixtures of kwik"
 CALLED_BY = "`{}` calls it without awaiting it"
 WRITE_WITH = "write `with {}:` and `await` the call in it"
 IN_ASYNC_TEST = ", in an `async def` test"
@@ -308,8 +314,9 @@ MANY = 3
 def fix_test(function: str, symbols: SymbolIndex) -> str:
     """Return what to do about a test that stays sync, or a function in one: no ``async def`` helps in ``unittest``."""
     info = symbols.functions.get(function.partition(f".{LOCALS}.")[0])
-    is_unittest = info is not None and info.class_name is not None and is_of_unittest(info.class_name, symbols)
-    return FIX_UNITTEST if is_unittest else FIX_TEST
+    if info is None or info.class_name is None or not is_of_unittest(info.class_name, symbols):
+        return FIX_TEST
+    return FIX_ISOLATED if is_of_unittest(info.class_name, symbols, base=AWAITING) else FIX_UNITTEST
 
 
 def in_its_place(verb: str, factory: str) -> str:
@@ -447,6 +454,8 @@ class Findings:
                 message = f"`{first.holder}` uses {targets}: {first.reason}"
                 fix = first.fix or fix_test(first.holder, self._facts.symbols)
                 return self._entry("CV054", *place, message, fix)
+            case "unittest":
+                return self._entry("CV054", *place, f"`{first.holder}` {first.reason}", first.fix or "")
             case "model":
                 return self._entry(
                     "CV020", *place, f"`{first.holder}` is made for both: {first.reason}", first.fix or ""

@@ -69,11 +69,13 @@ class ConvertReport(Report):
         """Return what was done and what is left; ``cv010`` and the names that end in ``_src`` leave out the tests."""
         severities = self.counts_by_severity()
         edits = Counter(e.family for e in self._entries if e.severity == "edit")
+        in_sources = self.counts_by_family(only_sources=True).get("conversion", {}).get("edit", 0)
         return {
             "functions_converted": sum(stats.functions_converted for stats in self._stats.values()),
             "awaits_inserted_src": sum(s.awaits_inserted for path, s in self._stats.items() if self.is_source(path)),
             "cv010": sum(e.code == "CV010" and self.is_source(e.path) for e in self._entries),
-            "conversion_edit_src": self.counts_by_family(only_sources=True).get("conversion", {}).get("edit", 0),
+            "conversion_edit_src": in_sources,
+            "conversion_edit_tests": edits["conversion"] - in_sources,
             "prepare_edit": edits["prepare"],
             "blocking_edit": edits["blocking"],
             "test_edit": edits["test"],
