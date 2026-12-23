@@ -390,7 +390,7 @@ def in_jobs(tmp_path: Path, source: str, test: str) -> dict[str, str]:
     files = {name: dedent(text).lstrip() for name, text in (APP | TASKS).items()}
     found = of_tests(convert_files(tmp_path, files | {"src/app/jobs.py": JOBS + source, "tests/test_a.py": test}))
     for entry in found.entries:
-        assert "`await load(...)` in its place" in (entry.fix or "")
+        assert "`await load(...)` in " in (entry.fix or "")
     return entries_at(found, "test_a", test)
 
 
@@ -435,6 +435,22 @@ def test_a_test_that_starts_a_runner(tmp_path: Path) -> None:
     )
     expected = {"runner.run(load, 1)": "CV042", "return runner.run(load, 2)": "CV042", "through(1)": "CV042"}
     assert in_jobs(tmp_path, source, test) == expected
+
+
+def test_what_to_do_with_a_function_that_leads_to_a_runner(tmp_path: Path) -> None:
+    """What the runner runs is no test of such a function, which becomes a coroutine function, but for a task."""
+    source = "def go(x): return runner.run(load, x)\ndef total(): return go(1) + go(2)\n"
+    source += "def report(): return total() + 1\n@queue.task\ndef nightly(): return total()\n"
+    test = "from app.jobs import go, nightly, report\ndef test_a(session):\n    session.flush()\n    go(1)\n"
+    test += "    nightly()\n    report()\n"
+    files = {name: dedent(text).lstrip() for name, text in (APP | TASKS).items()}
+    found = of_tests(convert_files(tmp_path, files | {"src/app/jobs.py": JOBS + source, "tests/test_a.py": test}))
+    in_its_place = "`await load(...)` in its place, in a test with the fixture `task_runner`"
+    of_report = (
+        "make `report` an `async def` function, with `await load(...)` in the place of what starts the runner, and "
+        "await it here, in a test with the fixture `task_runner`"
+    )
+    assert [entry.fix for entry in found.entries] == [in_its_place, in_its_place, of_report]
 
 
 def test_a_helper_that_runs_a_task_with_and_without_a_loop(tmp_path: Path) -> None:

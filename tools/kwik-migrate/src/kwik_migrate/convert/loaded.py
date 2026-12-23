@@ -116,6 +116,10 @@ class Keeping:
     kept_by: str
 
 
+At = tuple[int, int] | tuple[int, int, str]
+"""A line and column, with a mark for what the same code has made in a round of a loop before."""
+EARLIER, UNDONE = "earlier", "undone"
+"""The marks of what is committed, and of what a rollback has undone."""
 Key = str | tuple[object, ...]
 """What tells one object from another: where the function gets it and how, or its name when that is not known."""
 Note = tuple[frozenset[Key], str]
@@ -143,7 +147,7 @@ class Entity:
     """
 
     cls: str | None
-    at: tuple[int, int]
+    at: At
     loads: Loads = field(default_factory=Loads)
     place: str | None = ""
     via: tuple[str, ...] = ()
@@ -474,8 +478,27 @@ class State:
 
     def added(self) -> set[Key]:
         """Return what tells the objects that are added to the session, and written with the next flush."""
-        names = [name for name, track in self.tracks.items() if track.is_added]
-        return set().union(*(keys_in(self.values.get(name, NOTHING)) for name in names))
+        found: set[Key] = set()
+        for name in [name for name, track in self.tracks.items() if track.is_added]:
+            objects = objects_in(self.values.get(name, NOTHING))
+            undone = {one.key for one in objects if one.at[2:] == (UNDONE,)}
+            # A name that has another one as well has these on a path where nothing adds them again.
+            found |= {one.key for one in objects} - undone or undone
+        return found
+
+    def set_apart(self, key: Key, mark: str) -> set[Key]:
+        """Tell the objects with a key, under every name, from what the same code makes next; return their new key."""
+        found: set[Key] = set()
+
+        def marked(one: Entity) -> Entity:
+            if one.key != key:
+                return one
+            other = replace(one, at=(*one.at[:2], mark))
+            found.add(other.key)
+            return other
+
+        self.values.update({name: change(values, marked) for name, values in self.values.items()})
+        return found
 
     def begin(self) -> None:
         """Note that a transaction may begin: a call may use the session."""

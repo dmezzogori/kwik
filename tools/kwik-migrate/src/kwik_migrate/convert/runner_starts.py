@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING
 import libcst
 
 from kwik_migrate.convert import names
-from kwik_migrate.convert.fixpoint import nearest
+from kwik_migrate.convert.fixpoint import nearest, own_stay
 from kwik_migrate.convert.roots import SERVED
 
 if TYPE_CHECKING:
@@ -72,14 +72,15 @@ def given_to_anyio(analysis: Analysis) -> Iterator[CallEdge]:
                 yield edge
 
 
-def for_tests(analysis: Analysis) -> dict[str, str]:
+def for_tests(analysis: Analysis) -> tuple[dict[str, str], frozenset[str]]:
     """
     Return the functions of the application that start a runner when a test calls them, each with what that runs.
 
     One that only calls such a function is among them, unless it runs where a loop does without the test: then it has
-    the entry itself.
+    the entry itself. The second set has these, when nothing keeps them sync.
     """
     facts, found = analysis.facts, with_runner(analysis)
+    starting = frozenset(found)
     apart = facts.asynchronous | served(analysis) if found else frozenset()
     callers: dict[str, set[str]] = {}
     for edge in facts.graph.edges:
@@ -91,4 +92,9 @@ def for_tests(analysis: Analysis) -> dict[str, str]:
         for caller in callers.get(name, set()) - found.keys() - apart:
             found[caller] = found[name]
             pending.append(caller)
-    return {name: run for name, run in found.items() if not facts.is_test_code(name)}
+    leading = frozenset(
+        name
+        for name in found.keys() - starting
+        if not any(own_stay(facts, one, facts.pinned) for one in facts.families.of(name))
+    )
+    return {name: run for name, run in found.items() if not facts.is_test_code(name)}, leading

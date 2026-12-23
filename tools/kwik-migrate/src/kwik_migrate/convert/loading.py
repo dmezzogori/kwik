@@ -21,11 +21,12 @@ from kwik_migrate.convert.held_reads import as_assigned
 from kwik_migrate.convert.inference import _string, _strings, argument, is_none
 from kwik_migrate.convert.kept_rows import ENDS_TRANSACTION, READ_AT_ONCE, kept_by, options_given
 from kwik_migrate.convert.loaded import (
+    EARLIER,
     ITEMS,
     MADE_HERE,
     NAMES,
-    NEW,
     NOTHING,
+    UNDONE,
     UNSEEN,
     Cause,
     Entity,
@@ -205,6 +206,10 @@ class CallReader(ABC):
         """What holds at this point; what comes after a ``return`` is not read."""
         return self._state or State()
 
+    @property
+    @abstractmethod
+    def _is_in_loop(self) -> bool: ...
+
     @abstractmethod
     def value(self, node: libcst.BaseExpression) -> Values:
         """Read an expression, and return what it may give."""
@@ -235,7 +240,8 @@ class CallReader(ABC):
             self._deleted |= {name.value for arg in node.args for name in findall(arg.value, Name())}
         if (session := self._sessions.read(node)) is not None:
             return self._on_session(node, session)
-        self.state.begin()
+        if (self.state.is_idle or self.state.fresh) and self._may_use_session(node):
+            self.state.begin()
         if (connected := self._connection_call(node)) is not None:
             return connected
         if isinstance(func, libcst.Attribute):
@@ -254,6 +260,17 @@ class CallReader(ABC):
                 known = self._method(node, method, holder, given)
                 return self._passed_on(given) if known is None else known
         return self._function_call(node, func)
+
+    def _may_use_session(self, node: libcst.Call) -> bool:
+        """Tell whether a call gets a session, or an object that has one, or is a method of such an object."""
+        symbols, func = self._symbols, node.func
+        for one in (*([func.value] if isinstance(func, libcst.Attribute) else ()), *(arg.value for arg in node.args)):
+            cls = self._type(one) or ""
+            if cls in names.ASYNC_CLASSES or cls in names.ASYNC_CLASSES.values() or self._models.is_crud(cls):
+                return True
+            if symbols.origins.value(one, self._scope).kind == names.SESSION or symbols.origins.may_have_session(cls):
+                return True
+        return False
 
     def _on_session(self, node: libcst.Call, call: SessionCall) -> Values:
         """Return what the call of a method of a session gives."""
@@ -348,9 +365,22 @@ class CallReader(ABC):
         computed = frozenset(name for name, value in given.items() if self._models.is_sql(value, self._scope))
         loads = Loads(is_open=any(arg.star for arg in node.args))
         one = Entity(cls, self._at(node), loads, None, held=frozenset(given), stage="new", computed=computed)
-        self.state.saved -= {one.key}  # another one than the last time that a loop came here
+        self._make_again(one.key)
         self.own.setdefault(one.key, "")
         return one
+
+    def _make_again(self, key: Key) -> None:
+        """Note that code makes an object with a key, which is another one than what it has made and written before."""
+        state = self.state
+        if key in state.saved | state.fresh:
+            earlier = self._set_apart(key, EARLIER)
+            state.saved, state.fresh = (state.saved - {key}) | earlier, state.fresh - {key}
+
+    def _set_apart(self, key: Key, mark: str) -> set[Key]:
+        """Give what the function has made another key, under every name, and return that."""
+        found = self.state.set_apart(key, mark)
+        self.own |= dict.fromkeys(found if key in self.own else (), "")
+        return found
 
     def _relate(self, nodes: Iterable[libcst.CSTNode]) -> None:
         """Note that new objects in ``nodes`` get related to another one, which may fill a relationship of theirs."""
@@ -539,7 +569,7 @@ class CallReader(ABC):
             self._commit()
         elif method == "rollback":
             self._roll_back(node)
-        else:
+        elif method != "refresh" or not state.fresh:  # after a commit it reads what is written, and nothing fails
             state.begin()
         if method in ENDS_TRANSACTION:
             values.pop(name, None)
@@ -586,7 +616,8 @@ class CallReader(ABC):
         )
         if is_created:
             self._created |= keys_in(found)
-            self.state.saved -= keys_in(found)
+            for one in entities(found):
+                self._make_again(one.key)
         return found
 
     def _may_be(self, name: str, node: libcst.Call) -> bool:
@@ -646,12 +677,13 @@ class CallReader(ABC):
 
     def _commit(self) -> None:
         """Note what the function has made and is written now: the next transaction does not undo that."""
-        state = self.state
-        added = {name for name, track in state.tracks.items() if track.is_added}
+        state, added = self.state, self.state.added()
         written = {
-            key
-            for name, values in state.values.items()
-            for key in keys_in(values, MADE_HERE if name in added else MADE_HERE - NEW)
+            one.key
+            for values in state.values.values()
+            for one in objects_in(values)
+            # A refresh loads what is made here, and that is written before.
+            if one.stage == "made" or one.key in (added if one.stage == "new" else self.own)
         }
         state.fresh, state.is_idle = self._created | written, True
 
@@ -667,16 +699,23 @@ class CallReader(ABC):
             return
 
         def is_left(one: Entity) -> bool:
-            is_own = one.stage in MADE_HERE or one.key in self._created or (self._is_test and one.stage == "given")
-            return is_own and one.key not in state.saved
+            is_own = one.stage in MADE_HERE or one.key in self._created or one.key in self.own
+            return (is_own or (self._is_test and one.stage == "given")) and one.key not in state.saved
+
+        def undone(one: Entity) -> Entity:
+            is_mine = one.stage == "made" or one.key in self.own or one.key in self._created
+            return replace(one, stage="new") if is_mine and is_left(one) else one
 
         for name, track in state.tracks.items():
             state.tracks[name] = replace(track, is_added=False)
+        for name, values in state.values.items():
+            state.values[name] = change_some(values, state.saved, lambda one: replace(one, stage="made"))
         self._expire_all(node, is_left)
         for name, values in state.values.items():
-            state.values[name] = change(
-                values, lambda one: replace(one, stage="new") if one.stage == "made" and is_left(one) else one
-            )
+            state.values[name] = change(values, undone)
+        if self._is_in_loop:  # the next round makes other ones
+            for key in {*self._created, *(key for key, parameter in self.own.items() if not parameter)} - state.saved:
+                self._set_apart(key, UNDONE)
         if self._is_test:
             state.expired = None
         state.fresh, state.is_idle = frozenset(), True

@@ -393,6 +393,23 @@ NOTHING_LEFT = [
         "    return go(), View().size\n"
     ),
 ]
+BOOKS = "from kwik.models import Base\nfrom sqlalchemy.orm import Mapped\nclass Book(Base):\n    title: Mapped[str]\n"
+GIVES_BOOK = {
+    "session.get(Book, 1)": "",
+    "found(session)": "def found(session: Session) -> Book:\n    return session.get(Book, 1)\n",
+    "Shop(session).book()": (
+        "class Shop:\n    def __init__(self, session: Session):\n        self.session = session\n"
+        "    def book(self) -> Book | None:\n        return self.session.get(Book, 1)\n"
+    ),
+}
+EXPIRED = [
+    Left(
+        f"{BOOKS}{helper}@router.get('/')\ndef route(session: Session):\n    book = {given}\n    session.{expires}()\n"
+        "    return book.title  # CV037r CV037r\n"
+    )
+    for expires in ("rollback", "expire_all")
+    for given, helper in GIVES_BOOK.items()
+]
 KINDS = {
     "given": GIVEN,
     "table": TABLES,
@@ -403,6 +420,7 @@ KINDS = {
     "generator": GENERATORS,
     "decorator": WRAPPED,
     "event loop": NOTHING_LEFT,
+    "expired": EXPIRED,
 }
 ROWS = [pytest.param(left, id=f"{kind}-{number}") for kind, rows in KINDS.items() for number, left in enumerate(rows)]
 

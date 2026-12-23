@@ -274,6 +274,10 @@ class _Walker(CallReader):
         self._breaks: list[list[State | None]] = []
         self._continues: list[list[State | None]] = []
 
+    @property
+    def _is_in_loop(self) -> bool:
+        return bool(self._breaks)
+
     def left_expired(self) -> list[Expiration]:
         """Return the calls that expire relationships by their names, which are left like that for other code."""
         told = {one.cause.call for one in self.found.values() if isinstance(one, StaleRead | StaleObject)}
@@ -576,7 +580,7 @@ class _Walker(CallReader):
             case libcst.Call():
                 return self._call(node) or self._given(node)
             case libcst.Await(expression=inner):
-                return self.value(inner)
+                return self.value(inner) or self._given(node)
             case libcst.Yield(value=libcst.BaseExpression() as inner):
                 self.yielded |= self.value(inner)
                 return NOTHING

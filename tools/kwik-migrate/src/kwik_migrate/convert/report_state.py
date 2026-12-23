@@ -696,7 +696,7 @@ class _Rules:
         if context:
             name = self._session_in(info, libcst.parse_expression(context))
             return set() if name is None else {name}
-        calls = self._calls_at.get((info.module, *one.at), ())
+        calls = self._calls_at.get((info.module, *one.at[:2]), ())
         return set().union(*(self._sessions_named_in(info, call) for call in calls))
 
     def _sessions_named_in(self, info: FunctionInfo, call: libcst.Call) -> set[str]:

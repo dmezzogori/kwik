@@ -3518,6 +3518,10 @@ def test_attribute_read_after_expire(tmp_path: Path, body: str) -> None:
 
 
 BOOK_ADDED = "book = Book(title='x')\nsession.add(book)\n"
+KEEPS = (
+    "for title in given:\n    book = Book(title=title)\n    session.add(book)\n    try:\n"
+    "        session.commit()\n        {}\n    except ValueError:\n        session.rollback()"
+)
 FAILS = "try:\n    session.flush()\nexcept ValueError:\n    session.rollback()"
 IMPORTS = (
     "for title in given:\n    try:\n        session.add(Book(title=title, shelf_id=shelf.id)){}\n"
@@ -3543,13 +3547,48 @@ IMPORTS = (
         f"shelf = Shelf(name='x')\nsession.add(shelf)\nsession.commit()\n{IMPORTS.format('  # CV037')}",
         f"{BOOK_ADDED}session.commit()\nsession.get(Shelf, 1)\nsession.rollback()\nreturn book.title  # CV037",
         f"{BOOK_ADDED}session.flush()\nsession.commit()\nmade(ctx)\nsession.rollback()\nreturn book.title  # CV037",
+        # So is what a loop has made and kept, once a later row fails.
+        f"done = []\n{KEEPS.format('done.append(book)')}\nreturn [b.title for b in done]  # CV037",
+        f"last = None\n{KEEPS.format('last = book')}\nreturn last and last.title  # CV037",
+        f"done = []\n{KEEPS.format('session.refresh(book); done.append(book)')}\nreturn done[0].title  # CV037",
+        f"last = None\n{KEEPS.format('pass')}\n        return last.title  # CV037\n    last = book",
+        (
+            "done = []\nfor title in given:\n    book = Book(title=title)\n    session.add(book)\n    try:\n"
+            "        session.flush()\n        session.refresh(book)\n        session.commit()\n"
+            "    except ValueError:\n        session.rollback()\n    done.append(book)\nreturn done[0].title  # CV037"
+        ),
+        (
+            "found = [Book(title=title) for title in given]\nsession.add_all(found)\nsession.commit()\n"
+            "session.get(Shelf, 1)\nsession.rollback()\nreturn [b.title for b in found]  # CV037"
+        ),
         # Otherwise it leaves the session, with its values, and loads nothing.
+        *(
+            f"lost = []\n{KEEPS.format('pass')}\n        lost.append(book)\n    {then}\nreturn [b.title for b in lost]"
+            for then in ("pass", "last = book")
+        ),
+        f"last = None\n{KEEPS.format('pass')}\n        return book.title\n    last = book\nreturn last.title",
+        f"done = []\n{KEEPS.format('done.append(book.id)')}\nreturn done",
+        (
+            f"done = []\n{KEEPS.format('done.append(book)')}\n"
+            "for one in done:\n    session.refresh(one)\nreturn done[0].title"
+        ),
         f"{BOOK_ADDED}session.flush()\nsession.rollback()\nreturn book.title, book.labels",
         f"{BOOK_ADDED}session.rollback()\nreturn book.title",
         f"{BOOK_ADDED}{FAILS}\nreturn book.title",
         f"{BOOK_ADDED}try:\n    session.commit()\nexcept ValueError:\n    session.rollback()\nreturn book.title",
         f"{BOOK_ADDED}found = [book]\nsession.flush()\nsession.rollback()\nreturn found[0].title",
         "book = books.create(obj_in=1, context=ctx)\nctx.session.rollback()\nreturn book.title",
+        *(
+            f"{BOOK_ADDED}try:\n    session.commit()\n    {then}\nexcept ValueError:\n    session.rollback()\n"
+            f"    return book.title\nreturn 1"
+            for then in (
+                "session.refresh(book)",
+                "session.refresh(book, ['shelf'])",
+                "log(given)",
+                "log.info(book.title)",
+            )
+        ),
+        f"{BOOK_ADDED}session.flush()\nsession.refresh(book)\nsession.rollback()\nreturn book.title",
         (
             "for title in given:\n    book = Book(title=title)\n    session.add(book)\n    try:\n"
             "        session.commit()\n    except ValueError:\n        session.rollback()\n        made(book.title)"

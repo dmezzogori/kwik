@@ -85,6 +85,10 @@ RUNS_TASK = "`{}` starts an event loop with its runner, and is run here where on
 STARTS_LOOP = "`{}` starts an event loop here, where one runs already"
 AWAIT_BODY = "`await {}(...)` in its place, in a test with the fixture `task_runner`"
 AWAIT_RUN = "await what the runner runs in its place, in a test with the fixture `task_runner`"
+AWAIT_LEADING = (
+    "make `{}` an `async def` function, with {} in the place of what starts the runner, and await it here, in a test "
+    "with the fixture `task_runner`"
+)
 WITHOUT_RUNNER = "`{}` leads to {}, which needs the fixture `task_runner` outside a worker"
 FOR_EACH_TEST = "make it a fixture for each test, without a wider `scope`, and request `task_runner` in it"
 
@@ -317,7 +321,8 @@ class CallsInTests(Hook):
     def _run_in_loop(self, code: Code) -> Iterator[Finding]:
         """Yield the calls that fail where an event loop runs: they set up an async fixture, or start a runner."""
         analysis = self.context.analysis
-        bodies = for_tests(analysis) | bodies_of_tasks(analysis)
+        starting, leading = for_tests(analysis)
+        bodies = starting | bodies_of_tasks(analysis)
         running, reported = _in_loop(analysis), reported_calls(analysis)
         in_loop = [site for site in code.calls if site.caller in running or site.node in analysis.patches.in_loop]
         for site, run in starts_in(in_loop, analysis):
@@ -327,7 +332,7 @@ class CallsInTests(Hook):
             if analysis.listeners.replaced.has(site):
                 continue
             if (task := _started(site, analysis, bodies)) is not None and site.node not in self._graph.task_calls:
-                yield from self._of_task(site, RUNS_TASK.format(task), bodies[task])
+                yield from self._of_task(site, RUNS_TASK.format(task), bodies[task], task if task in leading else "")
             elif not isinstance(func, libcst.Attribute):
                 continue
             elif func.attr.value == GET_FIXTURE:
@@ -338,11 +343,19 @@ class CallsInTests(Hook):
             elif func.attr.value == APPLY and (task := _task_called(site, analysis, APPLY)) in bodies:
                 yield from self._of_task(site, RUNS_TASK.format(task), bodies[task])
 
-    def _of_task(self, site: Site[libcst.Call], message: str, body: str) -> Iterator[Finding]:
-        """Yield what to do about a runner that starts where an event loop runs, by a call that stays."""
+    def _of_task(self, site: Site[libcst.Call], message: str, body: str, leading: str = "") -> Iterator[Finding]:
+        """
+        Yield what to do about a runner that starts where an event loop runs, by a call that stays.
+
+        A function that is only ``leading`` to it is what the test is about, and not the body that the runner runs.
+        """
         if self.context.analysis.is_in_left_test(site.caller):
             return
-        fix = AWAIT_BODY.format(body.rpartition(".")[2]) if body else AWAIT_RUN
+        name = body.rpartition(".")[2]
+        fix = AWAIT_BODY.format(name) if body else AWAIT_RUN
+        if leading:
+            what = f"`await {name}(...)`" if body else "an `await` of what it runs"
+            fix = AWAIT_LEADING.format(leading.rpartition(".")[2], what)
         reason = _why_not_there(site, self.context.analysis)
         fix = fix if reason is None else f"{fix}: {FIXES.get(reason, AWAIT_ELSEWHERE)}"
         yield Finding("CV042", site.node, message, fix)

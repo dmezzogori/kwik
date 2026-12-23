@@ -245,6 +245,10 @@ uv run --project ../kwik/tools/kwik-migrate kwik-migrate
    before, those of `context.user` too, and the next `crud.create(..., context=context)` raises `MissingGreenlet` where
    it reads `context.user.id`. Write `await session.refresh(context.user)` after the rollback.
 
+   Nor what the code reads of an object that it takes out of a dictionary then: with
+   `shelves = {shelf.name: shelf for shelf in ...}`, `shelves[name].id` raises after a rollback. Put the values there
+   that the code needs, as in `{shelf.name: shelf.id for shelf in ...}`, or refresh each object after the rollback.
+
 When the first conversion went wrong in many places, go back to the commit before it, correct the settings or the 1.x
 code, and convert again. The page *Migrating to kwik 2.0* of the kwik handbook lists what changes for each public name.
 
