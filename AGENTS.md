@@ -2,12 +2,12 @@
 
 ## Project Overview
 
-Kwik is a web framework for building modern, batteries-included, RESTful backends with Python 3.12+. It's based on FastAPI and delivers an opinionated, concise, business-oriented API.
+Kwik is a web framework for building modern, batteries-included, RESTful backends with Python 3.12+. It's based on FastAPI, async throughout, and delivers an opinionated, concise, business-oriented API.
 
 **Key Technologies:**
 - Python 3.12+
 - FastAPI for web framework
-- SQLAlchemy 2.1 for ORM
+- SQLAlchemy 2.1 for ORM, with asyncio sessions
 - Pydantic for data validation
 - PostgreSQL support
 
@@ -16,18 +16,22 @@ Kwik is a web framework for building modern, batteries-included, RESTful backend
 ```
 src/kwik/
 ├── api/           # FastAPI routes and endpoints
-├── core/          # Configuration and security
+├── auth/          # Auth sessions: record, store protocol, refresh and revocation
+├── core/          # Enums and password policy
 ├── crud/          # Database operations (Create, Read, Update, Delete)
 ├── dependencies/  # Dependency injection and management
 ├── exceptions/    # Custom exceptions and error handling
 ├── models/        # SQLAlchemy models
 ├── schemas/       # Pydantic schemas for API validation
-├── testing/       # Testing utilities and fixtures
+├── testing/       # Testing utilities and the pytest plugin
 ├── utils/         # Utility functions
-├── applications/  # Application runners (uvicorn, gunicorn)
-├── database.py    # Database connection and session management
+├── applications/  # Application factory and runners (uvicorn, gunicorn)
+├── bridge.py      # Async API for libraries that call back synchronously
+├── concurrency.py # run_blocking: blocking calls in a worker thread
+├── database.py    # Engines, sessions and after_commit
 ├── logging.py     # Logging configuration
 ├── routers.py     # API route class definitions
+├── runner.py      # AsyncRunner: tasks and scripts
 ├── security.py    # Security utilities and authentication
 └── settings.py    # Application settings and configuration
 ```
@@ -72,37 +76,25 @@ uv run pytest --disable-warnings --tb=short
 - **Credentials**: postgres/root (test-only, safe to use)
 - **Container Management**: Automatic startup, readiness checks, and cleanup
 
+- **Event Loop**: Every coroutine test and async fixture runs on one loop per test session; tests are `async def` without a marker
+- **Isolation**: `session` and `client` share one connection that is rolled back after the test; `concurrent_client` works on a clone of the database with real commits
+
 #### Test Structure
 ```
 tests/
-├── conftest.py                          # Pytest configuration and fixtures
-├── api/                                 # API endpoint tests
-│   ├── conftest.py                      # API-specific fixtures
-│   ├── test_login_router.py            # Authentication endpoint tests
-│   ├── test_permissions_router.py      # Permissions API tests
-│   ├── test_roles_router.py            # Roles API tests
-│   └── test_users_router.py            # Users API tests
-├── applications/                        # Application runner tests
-│   └── test_kwik.py                     # Main application tests
-├── crud/                                # CRUD operation tests
-│   ├── test_autocrud_validation.py     # AutoCRUD validation tests
-│   ├── test_crud_permissions.py        # Permission CRUD tests
-│   ├── test_crud_roles.py              # Role CRUD tests
-│   └── test_crud_users.py              # User CRUD tests
-├── dependencies/                        # Dependency injection tests
-│   ├── test_filter_query.py            # Filter query dependency tests
-│   ├── test_session.py                 # Database session dependency tests
-│   └── test_sorting_query.py           # Sorting query dependency tests
-├── security/                            # Security module tests
-│   └── test_security.py                # Security utilities tests
-├── testing/                             # Testing framework tests
-│   ├── conftest.py                      # Testing-specific fixtures
-│   ├── test_client_auth.py             # Test client authentication tests
-│   ├── test_client.py                  # Test client tests
-│   ├── test_factories.py               # Test factory tests
-│   └── test_scenario.py                # Test scenario tests
-└── utils/                               # Test utilities
-    └── test_files.py                    # File utility tests
+├── conftest.py    # The testing plugin and fixtures of this suite
+├── shared.py      # marker_name() and other helpers that tests import
+├── support.py     # Helpers for applications and sessions in tests
+├── api/           # Endpoints of the built-in routers
+├── applications/  # Application factory, runners, time zone check
+├── auth/          # Auth sessions and stores
+├── crud/          # AutoCRUD and the CRUD classes of users, roles, permissions
+├── dependencies/  # Sessions, commits, bearer and API key authentication, list queries
+├── models/        # Models
+├── security/      # Tokens and passwords
+├── testing/       # The testing plugin, clients, scenarios and factories
+├── utils/         # Utility functions
+└── test_*.py      # Database, runner, bridge, concurrency, API table and the repository's scripts
 ```
 
 #### Continuous Integration
@@ -120,6 +112,9 @@ uv run ruff format
 
 # Fix auto-fixable issues
 uv run ruff check --fix
+
+# Find coroutines that are not awaited
+uv run python scripts/check_coroutines.py src tests
 
 # Apply unsafe fixes (use carefully)
 uv run ruff check --fix --unsafe-fixes
@@ -168,14 +163,17 @@ docker compose up
 
 ## Database
 
-- **ORM**: SQLAlchemy 2.1
-- **Database**: PostgreSQL (via psycopg 3, synchronous sessions)
+- **ORM**: SQLAlchemy 2.1, `AsyncSession` (`KwikAsyncSession`)
+- **Database**: PostgreSQL (via psycopg 3)
 - **Migrations**: Alembic
-- **Connection**: Async connection pooling
+- **Loading**: Nothing is loaded on access; name relationships in `select_options` or a loader option
+- **Timestamps**: Naive UTC; the database time zone is assumed to be UTC
 
 ## API Patterns
 
 - Follow FastAPI conventions for route definitions
+- Endpoints, dependencies and CRUD methods are `async def`; await every call that reaches the database
+- No blocking call on the event loop: use `kwik.concurrency.run_blocking`
 - Use Pydantic v2 schemas for request/response validation
 - Implement CRUD operations in `crud/` directory
 - Database models in `models/`
@@ -252,7 +250,6 @@ Kwik releases through GitHub Actions and PyPI trusted publishing: pushing a `vX.
 
 - This is a Python web framework project using FastAPI
 - Focus on maintaining consistency with existing patterns
-- Pay attention to async/await patterns throughout the codebase
 - Database operations should use the established CRUD patterns
 - All new endpoints should include proper Pydantic schemas
 - Follow the existing project structure when adding new features

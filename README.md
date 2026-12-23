@@ -4,9 +4,11 @@
 <img src="docs/handbook/docs/img/logo.png" alt="Kwik Logo" width="400">
 </div>
 
-> **⚠️ Pre-Release Software Warning**
+> **Production Ready**
 > 
-> Kwik v1.0 has been released and is ready for production use. The internal APIs, data structures, and framework interfaces are now stable. While not guaranteed, we strive to maintain backward compatibility following semantic versioning principles.
+> Kwik is ready for production use. The internal APIs, data structures, and framework interfaces are now stable. While not guaranteed, we strive to maintain backward compatibility following semantic versioning principles.
+>
+> An application on kwik 1.x moves with [Migrating to kwik 2.0](https://davide.mezzogori.com/kwik/migration-2.0/).
  
 ---
 
@@ -18,6 +20,8 @@
 
 Fast, batteries-included, business-oriented, opinionated REST APIs framework
 
+Kwik is async throughout: endpoints, dependencies and CRUD operations are coroutines on SQLAlchemy's `AsyncSession`, over PostgreSQL with psycopg 3. The [handbook](https://davide.mezzogori.com/kwik/) starts with a complete example.
+
 
 ## Acknowledgments
 
@@ -26,7 +30,7 @@ Python 3.12+
 Kwik stands on the shoulder of a couple of giants:
 
 * [FastAPI](https://fastapi.tiangolo.com/): for the underlying REST API server.
-* [Pydantic](https://docs.pydantic.dev/1.10/): for the data validation and serialization.
+* [Pydantic](https://docs.pydantic.dev/): for the data validation and serialization.
 * [SQLAlchemy](https://www.sqlalchemy.org/): for the ORM part.
 
 ## Installation
@@ -56,23 +60,20 @@ cd kwik
 uv sync
 
 # Start development server with hot reload
-kwik
+uv run kwik
 ```
 
 ### Testing
 
 ```bash
-# Run all tests with coverage (testcontainers automatically manages PostgreSQL)
-pytest --cov=src/kwik --cov-report=term-missing
-
-# Run tests in parallel (faster)
-pytest -n auto
+# Run all tests in parallel with coverage (testcontainers automatically manages PostgreSQL)
+uv run pytest
 
 # Run specific test file
-pytest tests/crud/test_crud_users.py
+uv run pytest tests/crud/test_crud_users.py
 
-# Run only unit tests (skip integration tests)
-pytest -m "not integration"
+# Run without parallel execution (for debugging)
+uv run pytest -n 0
 ```
 
 **Note**: Tests use testcontainers to automatically manage the PostgreSQL database. No manual database setup required (just docker).
@@ -81,8 +82,11 @@ pytest -m "not integration"
 
 ```bash
 # Run linter and formatter
-ruff check
-ruff format
+uv run ruff check
+uv run ruff format
+
+# Find coroutines that are not awaited
+uv run python scripts/check_coroutines.py
 ```
 
 ### Documentation
@@ -103,9 +107,14 @@ docker compose up
   - `sorting` as comma-separated fields with optional direction, e.g. `?sorting=name:asc,id:desc`
   - `filter_key` and `value` for simple equality filters, e.g. `?filter_key=is_active&value=true`
 - Example endpoint:
-  - `def list_users(q: ListQuery, context: UserContext) -> Paginated[UserProfile]:
-        total, data = crud_users.get_multi(context=context, **q)
-        return {"total": total, "data": data}`
+
+  ```python
+  @router.get("/", response_model=Paginated[UserProfile])
+  async def list_users(q: ListQuery, context: UserContext) -> Paginated[UserProfile]:
+      total, data = await crud_users.get_multi(context=context, **q)
+      return {"total": total, "data": data}
+  ```
+
 - Invalid filter/sort fields return HTTP 400 with a clear message.
 
 ### Contributing
