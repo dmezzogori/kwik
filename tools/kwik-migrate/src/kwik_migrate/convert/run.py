@@ -119,6 +119,8 @@ class Conversion:
     """Their new content."""
     unmatched: tuple[str, ...] = ()
     """What to say of each name in the settings that the project has not."""
+    left_out: tuple[str, ...] = ()
+    """How many files each setting leaves out, and the migrations of Alembic."""
 
 
 def convert_project(root: Path, config: Config) -> Conversion:
@@ -127,4 +129,4 @@ def convert_project(root: Path, config: Config) -> Conversion:
     report = ConvertReport(root, config, result)
     converted = {path: source.encode(result.encodings[path]) for path, source in result.sources.items()}
     diffs = {path: unified_diff(result.parsed[path], data, report.display(path)) for path, data in converted.items()}
-    return Conversion(report, diffs, Rewrites(result.parsed, converted), result.unmatched)
+    return Conversion(report, diffs, Rewrites(result.parsed, converted), result.unmatched, result.left_out)

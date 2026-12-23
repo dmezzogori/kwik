@@ -474,6 +474,25 @@ def test_migrations_and_code_with_a_connection_are_left_out(copy_of: Copy, capsy
     assert not paths & {"src/app/alembic/env.py", "src/app/seed.py"}
 
 
+def test_the_last_lines_count_what_was_left_out(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """A test that nobody converts because of the name of its directory would be missed: the tool reads it."""
+    test = "from sqlalchemy.orm import Session\n\ndef test_dates(session: Session) -> None:\n    session.execute(1)\n"
+    files = {
+        "pyproject.toml": '[tool.kwik-migrate]\nexclude = ["src/app/made/**"]\n',
+        "tests/alembic/test_dates.py": test,
+        "src/app/alembic/env.py": test,
+        "src/app/alembic/versions/1_first.py": test,
+        "src/app/made/client.py": test,
+    }
+    write_files(tmp_path, files)
+    assert cli.main(["convert", str(tmp_path)]) == 0
+    texts = {name: (tmp_path / name).read_text() for name in files}
+    assert {name for name, text in texts.items() if text != files[name]} == {"tests/alembic/test_dates.py"}
+    # With the `__init__.py` of each package.
+    left_out = "4 in src/app/alembic (migrations of Alembic), 2 by `src/app/made/**`"
+    assert f"kwik-migrate: Python files that were left out: {left_out}" in capsys.readouterr().err.splitlines()
+
+
 def test_a_row_of_an_overlay_adds_a_coroutine(tmp_path: Path) -> None:
     """A name that only the overlay knows is awaited."""
     source = "from vendor import fetch\n\ndef load():\n    return fetch()\n"

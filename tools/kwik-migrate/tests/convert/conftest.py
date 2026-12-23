@@ -62,7 +62,7 @@ def symbol_row(name: str, **changes: object) -> str:
 def build(path: Path) -> SymbolIndex:
     """Return the symbols of the project at ``path``: its sources, and its tests when it has some."""
     config = Config.load(path)
-    index = ProjectIndex.build(pipeline.indexed_paths(path, config), root=path, exclude=config.exclude)
+    index = pipeline.index_of(path, config)
     assert index.parse_errors == []
     manifest = Manifest.load(overlays=config.manifest_overlays)
     return SymbolIndex.build(index, manifest, tests_path=config.tests_path)

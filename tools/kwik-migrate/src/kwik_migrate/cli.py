@@ -320,6 +320,8 @@ def _run_convert(args: argparse.Namespace) -> int:
         conversion = convert_project(args.root, config)
         _put_out(args, conversion.report, conversion.diffs, output)
     messages = [*(f"kwik-migrate: {name}" for name in conversion.unmatched), conversion.report.summary()]
+    if conversion.left_out:
+        messages.append(f"kwik-migrate: Python files that were left out: {', '.join(conversion.left_out)}")
     if conversion.diffs:
         messages.append(AFTER_CONVERT)
     messages += [

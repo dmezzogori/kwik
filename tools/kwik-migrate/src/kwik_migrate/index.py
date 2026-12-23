@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import fnmatch
 import os
+from collections import Counter
 from dataclasses import dataclass, field
 from functools import cached_property
 from pathlib import Path
@@ -18,6 +19,8 @@ if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence
 
 DEFAULT_EXCLUDES = frozenset({".venv", "venv", "node_modules", "build", "dist", "site-packages", "__pycache__"})
+ALEMBIC = "alembic"
+"""The directory of the migrations, as the documentation of Alembic calls it."""
 SRC_DIR = "src"
 MIN_SRC_PARTS = 3  # src/<pkg>/<module>.py
 MAX_NESTING = 250
@@ -62,13 +65,26 @@ def _is_default_excluded(part: str) -> bool:
     return part.startswith(".") or part in DEFAULT_EXCLUDES
 
 
-def _matches_globs(parts: tuple[str, ...], globs: Sequence[str]) -> bool:
-    prefixes = ["/".join(parts[: i + 1]) for i in range(len(parts))]
-    return any(fnmatch.fnmatch(prefix, glob) for glob in globs for prefix in prefixes)
+@dataclass(frozen=True)
+class _Excludes:
+    """What the settings leave out: paths that match a pattern, and the migrations of Alembic."""
+
+    globs: Sequence[str] = ()
+    without_migrations: bool = False
+
+    def reason(self, path: Path, parts: tuple[str, ...]) -> str | None:
+        """Return what leaves out ``path``, whose last ``parts`` are those below the root; None when nothing does."""
+        prefixes = ["/".join(parts[: i + 1]) for i in range(len(parts))]
+        if self.without_migrations and ALEMBIC in parts:
+            # A project with several databases has an environment for each of them below ``alembic``.
+            for number, prefix in enumerate(prefixes[parts.index(ALEMBIC) :], parts.index(ALEMBIC) + 1):
+                here = [path, *path.parents][len(parts) - number]
+                if (here / "env.py").is_file() or (here / "versions").is_dir():
+                    return f"in {prefix} (migrations of Alembic)"
+        return next((f"by `{g}`" for g in self.globs if any(fnmatch.fnmatch(p, g) for p in prefixes)), None)
 
 
-def _is_excluded(parts: tuple[str, ...], globs: Sequence[str]) -> bool:
-    return any(_is_default_excluded(p) for p in parts) or _matches_globs(parts, globs)
+READ_ALL = _Excludes()
 
 
 def module_name(path: Path, root: Path) -> str:
@@ -92,6 +108,8 @@ class ProjectIndex:
     modules: dict[str, ModuleInfo] = field(default_factory=dict)
     parse_errors: list[Entry] = field(default_factory=list)
     root: Path | None = None
+    excluded: dict[Path, str] = field(default_factory=dict)
+    """The Python files that the settings leave out, each with what does it."""
 
     def iter_modules(self) -> Iterator[ModuleInfo]:
         """Iterate over the modules, ordered by name."""
@@ -99,13 +117,25 @@ class ProjectIndex:
             yield self.modules[name]
 
     @classmethod
-    def build(cls, paths: Sequence[Path], *, root: Path, exclude: Sequence[str] = ()) -> ProjectIndex:
-        """Parse every Python file under ``paths``, skipping default and ``exclude`` (relative to ``root``) entries."""
+    def build(
+        cls, paths: Sequence[Path], *, root: Path, exclude: Sequence[str] = (), without_migrations: bool = False
+    ) -> ProjectIndex:
+        """
+        Parse every Python file under ``paths``, skipping default and ``exclude`` (relative to ``root``) entries.
+
+        ``without_migrations`` leaves out the environments of Alembic: a directory ``alembic``, or one below it, with
+        an ``env.py`` or a directory ``versions``. Another one is code, whatever its name.
+        """
         root = root.resolve()
         index = cls(root=root)
-        for file in iter_python_files(paths, root=root, exclude=exclude):
+        excludes = _Excludes(exclude, without_migrations=without_migrations)
+        for file in iter_python_files(paths, root=root, excludes=excludes, excluded=index.excluded):
             index._add(file, root)
         return index
+
+    def left_out(self) -> list[str]:
+        """Return how many files each setting leaves out, as ``2 by `app/made/**```, those of the most files first."""
+        return [f"{number} {reason}" for reason, number in Counter(self.excluded.values()).most_common()]
 
     def leave_out_deepest(self) -> bool:
         """
@@ -161,28 +191,48 @@ def _depth(tree: libcst.CSTNode) -> int:
     return depth
 
 
-def iter_python_files(paths: Sequence[Path], *, root: Path, exclude: Sequence[str] = ()) -> Iterator[Path]:
-    """Yield every Python file under ``paths`` once, skipping default and ``exclude`` (relative to ``root``) entries."""
+def iter_python_files(
+    paths: Sequence[Path],
+    *,
+    root: Path,
+    excludes: _Excludes = READ_ALL,
+    excluded: dict[Path, str] | None = None,
+) -> Iterator[Path]:
+    """
+    Yield every Python file under ``paths`` once, skipping default and ``excludes`` (relative to ``root``) entries.
+
+    ``excluded`` gets the files that ``excludes`` leaves out, with the reason.
+    """
     seen: set[Path] = set()
-    for file in _iter_files([p.resolve() for p in paths], root.resolve(), exclude):
+    for file in _iter_files(
+        [p.resolve() for p in paths], root.resolve(), excludes, {} if excluded is None else excluded
+    ):
         resolved = file.resolve()
         if resolved not in seen:
             seen.add(resolved)
             yield file
 
 
-def _iter_files(paths: Sequence[Path], root: Path, exclude: Sequence[str]) -> Iterator[Path]:
+def _iter_files(paths: Sequence[Path], root: Path, excludes: _Excludes, excluded: dict[Path, str]) -> Iterator[Path]:
+    def is_read(path: Path, base: Path) -> bool:
+        """Tell whether a file or directory is read, and note the files of one that the settings leave out."""
+        parts = _relative_parts(path, root, base)
+        if any(_is_default_excluded(part) for part in parts):
+            return False
+        if (reason := excludes.reason(path, parts)) is None:
+            return True
+        excluded.update(dict.fromkeys(_iter_files([path], path, READ_ALL, {}), reason))
+        return False
+
     for base in paths:
         if base.is_file():
-            if base.suffix == ".py" and not _is_excluded(_relative_parts(base, root, base.parent), exclude):
+            if base.suffix == ".py" and is_read(base, base.parent):
                 yield base
             continue
         for dirpath, dirnames, filenames in os.walk(base):
             here = Path(dirpath)
-            dirnames[:] = sorted(
-                d for d in dirnames if not _is_excluded(_relative_parts(here / d, root, base), exclude)
-            )
+            dirnames[:] = sorted(d for d in dirnames if is_read(here / d, base))
             for filename in sorted(filenames):
                 file = here / filename
-                if file.suffix == ".py" and not _is_excluded(_relative_parts(file, root, base), exclude):
+                if file.suffix == ".py" and is_read(file, base):
                     yield file

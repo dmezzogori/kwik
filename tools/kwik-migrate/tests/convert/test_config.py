@@ -4,7 +4,6 @@ from pathlib import Path
 
 import pytest
 from kwik_migrate.convert.config import Config
-from kwik_migrate.index import ProjectIndex
 
 from tests.conftest import write
 
@@ -23,7 +22,6 @@ def test_config_entries_and_overrides(tmp_path: Path) -> None:
     assert cfg.matches_keep_sync("app.tools.report.main")
     assert not cfg.matches_keep_sync("app.toolsx.main")
     assert cfg.matches_async_root("app.handlers.list_things")
-    assert "alembic/**" in cfg.exclude
 
 
 def test_defaults_without_a_pyproject(tmp_path: Path) -> None:
@@ -51,7 +49,7 @@ def test_command_line_lists_extend_and_single_values_replace(tmp_path: Path) -> 
     cfg = Config.load(tmp_path, overrides={"keep_sync": ["app.b"], "runner": "app.b:runner", "tests_path": None})
     assert (cfg.keep_sync, cfg.runner, cfg.tests_path) == (("app.a", "app.b"), "app.b:runner", "specs")
     assert {"app.slow", "time.sleep"} <= set(cfg.blocking_modules)
-    assert {"legacy/**", "alembic/**", "**/alembic/**"} <= set(cfg.exclude)
+    assert cfg.exclude == ("legacy/**",)
 
 
 def test_a_function_entry_names_one_function(tmp_path: Path) -> None:
@@ -79,15 +77,6 @@ def test_an_overlay_named_twice_is_read_once(tmp_path: Path, monkeypatch: pytest
     monkeypatch.chdir(tmp_path)
     cfg = Config.load(tmp_path, overrides={"manifest_overlays": ["extra.toml", tmp_path / "sub/../extra.toml"]})
     assert cfg.manifest_overlays == [tmp_path / "extra.toml"]
-
-
-def test_default_excludes_skip_every_alembic_directory(tmp_path: Path) -> None:
-    """Migration environments are not indexed, at the root or inside a package."""
-    write(tmp_path / "alembic/env.py", "x = 1\n")
-    write(tmp_path / "src/app/alembic/env.py", "x = 1\n")
-    write(tmp_path / "src/app/models.py", "x = 1\n")
-    index = ProjectIndex.build([tmp_path], root=tmp_path, exclude=Config.load(tmp_path).exclude)
-    assert set(index.modules) == {"app.models"}
 
 
 @pytest.mark.parametrize(

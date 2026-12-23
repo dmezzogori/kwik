@@ -111,6 +111,8 @@ class ConvertResult:
     """What each file whose text changes held when it was read."""
     unmatched: tuple[str, ...] = ()
     """What to say of each name in the settings that nothing in the project has."""
+    left_out: tuple[str, ...] = ()
+    """How many files each setting leaves out, and the migrations of Alembic."""
 
 
 def indexed_paths(root: Path, config: Config) -> list[Path]:
@@ -118,6 +120,11 @@ def indexed_paths(root: Path, config: Config) -> list[Path]:
     sources = root / SRC_DIR
     paths = [sources if sources.is_dir() else root, root / config.tests_path, root / ROOT_CONFTEST]
     return [path for path in paths if path.exists()]
+
+
+def index_of(root: Path, config: Config) -> ProjectIndex:
+    """Parse the files that the conversion of a project reads: not those that the settings leave out."""
+    return ProjectIndex.build(indexed_paths(root, config), root=root, exclude=config.exclude, without_migrations=True)
 
 
 def convert(root: Path, config: Config, manifest: Manifest) -> ConvertResult:
@@ -131,7 +138,7 @@ def convert(root: Path, config: Config, manifest: Manifest) -> ConvertResult:
     entry that says why; the others are converted. A report that fails costs its own entries: a ``REPORT`` entry for
     the project says which ones are missing.
     """
-    index = ProjectIndex.build(indexed_paths(root, config), root=root, exclude=config.exclude)
+    index = index_of(root, config)
     while True:
         try:
             return _convert(index, config, manifest, root)
@@ -153,7 +160,8 @@ def _convert(index: ProjectIndex, config: Config, manifest: Manifest, root: Path
         *analysis.entries,
         *tests_graph.joined(found for report in REPORTS for found in _entries_of(report, analysis, config, root)),
     ]
-    result = ConvertResult({}, entries, {}, {}, len(analysis.uncalled), unmatched=unmatched(config, symbols))
+    missing = unmatched(config, symbols)
+    result = ConvertResult({}, entries, {}, {}, len(analysis.uncalled), {}, missing, tuple(index.left_out()))
     for module in index.iter_modules():
         try:
             transformer = ModuleTransformer(analysis, manifest, config, module, HOOKS)

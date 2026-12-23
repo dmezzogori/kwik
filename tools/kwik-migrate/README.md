@@ -269,9 +269,10 @@ match. It rewrites only what it can prove right; the rest is in the report. **It
 A project of 200 files takes about a minute, more on a busy machine, and nothing is printed before the end.
 
 `ROOT` is the directory of the project, with its `pyproject.toml`, which may be empty. The tool reads `ROOT/src` (all of
-`ROOT` without a `src` directory) and the tests, without the migrations of Alembic. Functions with a parameter of the
-type `sqlalchemy.Connection` stay as they are, without an entry. A link to a file outside `ROOT` is followed: that file
-is rewritten.
+`ROOT` without a `src` directory) and the tests, without the migrations of Alembic: a directory `alembic`, or one below
+it, with an `env.py` or a directory `versions`. Another directory of that name is read, such as `tests/alembic` with
+tests of the migrations. Functions with a parameter of the type `sqlalchemy.Connection` stay as they are, without an
+entry. A link to a file outside `ROOT` is followed: that file is rewritten.
 
 A file that cannot be parsed or rewritten has a `PARSE` entry and stays as it is, while the others are converted and
 expect its functions to be converted too. The last lines on standard error name these files, and `not_converted` counts
@@ -337,8 +338,9 @@ the family of each entry: `conversion` (the application), `prepare` (better solv
 commands), `blocking` (calls that block the event loop) or `test`; `PARSE` and `REPORT` have none, and count as
 `none`. It also has the counts per family and severity, `counts_by_family` for the whole project and
 `counts_by_family_src` without the tests, and the numbers of the run under `summary`. Standard error ends with these
-numbers in one line, with what to run next when files change, with the files that were not converted, and with a line
-when the report is not complete:
+numbers in one line, with how many files of these directories the migrations of Alembic and each pattern of `exclude`
+leave out, with what to run next when files change, with the files that were not converted, and with a line when the
+report is not complete:
 
 ```text
 functions_converted=18 awaits_inserted_src=11 cv010=0 conversion_edit_src=9 conversion_edit_tests=2 prepare_edit=0

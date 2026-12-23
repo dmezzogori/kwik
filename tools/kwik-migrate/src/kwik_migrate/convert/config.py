@@ -36,7 +36,6 @@ DEFAULT_BLOCKING_MODULES = (
     "psycopg2",
     "sqlite3",
 )
-DEFAULT_EXCLUDE = ("alembic/**", "**/alembic/**")
 
 STRING_KEYS = ("tests_path", "runner")
 LIST_KEYS = ("keep_sync", "async_roots", "stores", "blocking_modules", "exclude", "manifest_overlays")
@@ -139,7 +138,7 @@ class Config:
     stores: tuple[str, ...] = ()
     runner: str | None = None
     blocking_modules: tuple[str, ...] = DEFAULT_BLOCKING_MODULES
-    exclude: tuple[str, ...] = DEFAULT_EXCLUDE
+    exclude: tuple[str, ...] = ()
     manifest_overlays: list[Path] = field(default_factory=list)
     entry_points: tuple[str, ...] = ()
     """What the scripts and entry points of the project call, as ``module:function``."""
@@ -181,7 +180,7 @@ class Config:
             async_roots=_unique(lists["async_roots"]),
             stores=_unique(lists["stores"]),
             blocking_modules=_unique(DEFAULT_BLOCKING_MODULES, blocking, lists["blocking_modules"]),
-            exclude=_unique(DEFAULT_EXCLUDE, lists["exclude"]),
+            exclude=_unique(lists["exclude"]),
             manifest_overlays=overlays,
             entry_points=_entry_points(data),
             **single,

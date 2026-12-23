@@ -24,6 +24,43 @@ def test_default_excludes(tmp_path: Path) -> None:
     assert set(ProjectIndex.build([tmp_path], root=tmp_path).modules) == {"app"}
 
 
+def test_the_migrations_of_alembic_are_left_out(tmp_path: Path) -> None:
+    """An environment of Alembic is one at the root, inside a package, or one of several below ``alembic``."""
+    environments = ("alembic", "src/app/alembic", "tests/data/alembic/main")
+    for environment in environments:
+        write(tmp_path / environment / "env.py", "x = 1\n")
+        write(tmp_path / environment / "versions/1_first.py", "x = 1\n")
+    write(tmp_path / "old/alembic/versions/1_first.py", "x = 1\n")
+    write(tmp_path / "src/app/models.py", "x = 1\n")
+    # The tests of the project are inside what is read twice.
+    index = ProjectIndex.build([tmp_path, tmp_path / "tests"], root=tmp_path, without_migrations=True)
+    assert set(index.modules) == {"app.models"}
+    where = "2 in {} (migrations of Alembic)"
+    expected = ["1 in old/alembic (migrations of Alembic)", *map(where.format, sorted(environments))]
+    assert sorted(index.left_out()) == sorted(expected)
+
+
+def test_a_directory_is_not_left_out_for_its_name(tmp_path: Path) -> None:
+    """Tests in a directory ``alembic`` are read, and an ``env.py`` or ``versions`` elsewhere is no migration."""
+    names = ("tests/alembic/test_dates.py", "tests/env.py", "src/app/versions/first.py", "src/app/alembic.py")
+    for name in names:
+        write(tmp_path / name, "x = 1\n")
+    index = ProjectIndex.build([tmp_path], root=tmp_path, without_migrations=True)
+    assert set(index.modules) == {"tests.alembic.test_dates", "tests.env", "app.versions.first", "app.alembic"}
+    assert index.left_out() == []
+
+
+def test_what_the_excludes_leave_out_is_counted(tmp_path: Path) -> None:
+    """Each pattern has the number of its Python files, without those that nobody would read."""
+    names = ("app/made/a.py", "app/made/deep/b.py", "app/made/__pycache__/c.py", "app/made/d.txt", "app/old.py")
+    for name in (*names, "app/new.py", ".venv/lib/e.py"):
+        write(tmp_path / name, "x = 1\n")
+    exclude = ["app/made/**", "app/old.py", "app/made/deep/**", "app/gone/**"]
+    index = ProjectIndex.build([tmp_path], root=tmp_path, exclude=exclude)
+    assert set(index.modules) == {"app.new"}
+    assert index.left_out() == ["2 by `app/made/**`", "1 by `app/old.py`"]
+
+
 def test_unparseable_file_is_reported_not_fatal(tmp_path: Path) -> None:
     """A syntax error becomes a PARSE entry and indexing continues."""
     write(tmp_path / "bad.py", "def f(:\n")
