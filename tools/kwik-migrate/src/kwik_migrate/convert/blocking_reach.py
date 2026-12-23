@@ -8,7 +8,9 @@ It is a graph of functions, made from the calls of the project (``graph``) with 
 - a method of an object that no type shows is followed by where the object was made (``BlockingCalls.classes``);
 - a function under a decorator of the project runs where the wrapper runs it, maybe in a thread. When it is not known
   what a decorator does, a call that is awaited does not run the function: a plain one gives nothing to await;
-- a lambda that handles an event has a name of its own.
+- a lambda that handles an event has a name of its own;
+- a method that takes the place of another one runs only for an object that may be of a class with it. What a method
+  calls on its own object keeps the class that the object was first known by.
 
 Every step has its ``Place``, which says what can be given to a thread instead.
 """
@@ -22,15 +24,16 @@ from typing import TYPE_CHECKING
 import libcst
 
 from kwik_migrate.convert import names
-from kwik_migrate.convert.calls import MANAGERS
-from kwik_migrate.convert.inference import PROPERTIES, argument
+from kwik_migrate.convert.calls import CONSTRUCTORS, MANAGERS
+from kwik_migrate.convert.inference import PROPERTIES, argument, without_subscript
 from kwik_migrate.convert.resolve import is_transparent, run_sync_callback
 from kwik_migrate.convert.roots import ALREADY_ASYNC, FIXTURE, KEEP_SYNC, TEST
 from kwik_migrate.convert.scopes import LOCALS, Assigned, Received
+from kwik_migrate.convert.several import SeveralClasses
 from kwik_migrate.convert.symbols import FunctionInfo
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
+    from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 
     from kwik_migrate.convert.analysis import Analysis
     from kwik_migrate.convert.blocking import BlockingCalls
@@ -107,10 +110,25 @@ class Place:
 
 @dataclass(frozen=True, eq=False)
 class Step:
-    """A function that another one runs."""
+    """
+    A function that another one runs.
+
+    ``of`` is the class that the object of a method is known to be of, ``SAME`` for the object of the method that runs
+    it, and empty when neither is known. ``super()`` runs a method that ``is_exact``, whatever class has another one.
+    """
 
     callee: str
     place: Place
+    of: str = ""
+    is_exact: bool = False
+
+
+SAME = "self"
+State = tuple[str, str, bool]
+"""
+A function with the class of its object, empty when that is not known, and whether it runs for such an object: a method
+that another one always takes the place of does not, and only leads to that one.
+"""
 
 
 @dataclass(frozen=True, eq=False)
@@ -124,19 +142,31 @@ class Blocker:
 
 
 def chains_from(
-    starts: Iterable[str], steps: Mapping[str, Sequence[Step]], without: Collection[str]
+    starts: Iterable[str],
+    steps: Mapping[str, Sequence[Step]],
+    without: Collection[str],
+    after: Callable[[State, Step], State | None],
 ) -> dict[str, Chain]:
-    """Return the functions that ``starts`` lead to, each with its shortest chain, the first by name of several."""
-    found: dict[str, Chain] = {name: (name,) for name in starts if name not in without}
-    level = dict(found)
+    """
+    Return the functions that ``starts`` lead to, each with its shortest chain, the first by name of several.
+
+    ``after`` gives the state that a step leads to from another one, None when it is not taken there.
+    """
+    level: dict[State, Chain] = {(name, "", True): (name,) for name in starts if name not in without}
+    found: dict[str, Chain] = {name: chain for (name, *_), chain in level.items()}
+    seen = {*level}
     while level:
-        following: dict[str, Chain] = {}
-        for chain in level.values():
-            for step in steps.get(chain[-1], ()):
-                if step.callee not in found and step.callee not in without:
+        following: dict[State, Chain] = {}
+        for state, chain in level.items():
+            for step in steps.get(state[0], ()):
+                reached = after(state, step)
+                if reached is not None and reached not in seen and step.callee not in without:
                     longer = (*chain, step.callee)
-                    following[step.callee] = min(longer, following.get(step.callee, longer))
-        found |= following
+                    following[reached] = min(longer, following.get(reached, longer))
+        for (name, _, is_run), chain in sorted(following.items(), key=lambda item: item[1]):
+            if is_run:
+                found.setdefault(name, chain)
+        seen |= following.keys()
         level = following
     return found
 
@@ -183,6 +213,8 @@ class Reach:
         """What is given to a function that is known to loop over it, or to ``next``."""
         self.lambdas = {self._name_of(node): site for node, (how, site) in self._given.items() if how == LISTEN}
         """The lambdas that handle an event, by the names they have here, with the call of ``listen``."""
+        self._several = SeveralClasses(symbols, code)
+        self._runs_for: dict[tuple[str, str], bool] = {}
         self.steps: dict[str, list[Step]] = {}
         """What each function runs, without what a thread does."""
         self._add_edges()
@@ -202,7 +234,31 @@ class Reach:
     @cached_property
     def running(self) -> dict[str, Chain]:
         """What async code runs in its own thread, function by function, each with its shortest chain."""
-        return chains_from(self.starts, self.steps, self._facts.excluded | self.blocking.functions)
+        return self.chains(self.starts, self._facts.excluded | self.blocking.functions)
+
+    def chains(self, starts: Iterable[str], without: Collection[str]) -> dict[str, Chain]:
+        """Return what some functions run, each with its shortest chain; those in ``without`` are not entered."""
+        return chains_from(starts, self.steps, without, self._after)
+
+    def _after(self, state: State, step: Step) -> State | None:
+        """Return where a step leads to from a function that runs, or is passed, for an object of some class."""
+        _, cls, is_run = state
+        if step.place.how == "override":
+            return (step.callee, cls, True) if self._has(cls, step.callee) else None
+        if not is_run:
+            return None
+        cls = cls if step.of == SAME or step.place.how == "wrapper" else step.of
+        return step.callee, cls, step.is_exact or self._has(cls, step.callee)
+
+    def _has(self, cls: str, function: str) -> bool:
+        """Tell whether an object known to be of a class may run a method, and not another one in its place."""
+        info = self._symbols.functions[function]
+        if not cls or info.class_name is None:
+            return True
+        if (cls, function) not in self._runs_for:
+            own = {self._symbols.find_method(one, info.node.name.value) for one in self._symbols.family(cls)}
+            self._runs_for[cls, function] = function in own or None in own
+        return self._runs_for[cls, function]
 
     def runs(self, site: Site[libcst.BaseExpression]) -> bool:
         """Tell whether async code runs a place in its own thread, as far as that is known."""
@@ -322,9 +378,30 @@ class Reach:
 
     # -- the steps ---------------------------------------------------------------------------------------------
 
-    def _add(self, located: tuple[str, Place] | None, callee: str) -> None:
+    def _add(self, located: tuple[str, Place] | None, callee: str, of: str = "", *, is_exact: bool = False) -> None:
         if located is not None and callee in self._symbols.functions and callee not in self.tests:
-            self.steps.setdefault(located[0], []).append(Step(callee, located[1]))
+            self.steps.setdefault(located[0], []).append(Step(callee, located[1], of, is_exact))
+
+    def _object_of(self, edge: CallEdge) -> tuple[str, bool]:
+        """Return the class of the object that a call runs a method on, as ``Step`` has it, and whether it is exact."""
+        symbols, scope = self._symbols, self._symbols.scope_named(edge.caller, edge.module)
+        if edge.callee.startswith(f"{edge.caller}.{LOCALS}."):
+            return SAME, False  # a function in the method, which may use its object
+        func = edge.node.func if isinstance(edge.node, libcst.Call) else edge.node
+        if isinstance(edge.node, libcst.Call) and edge.callee.rpartition(".")[2] in CONSTRUCTORS:
+            made = symbols.resolve(without_subscript(func), scope) or ""
+            if made in symbols.classes:
+                return made, False
+        if not isinstance(func, libcst.Attribute):
+            return "", False
+        if symbols.super_class(func.value, scope) is not None:
+            return SAME, True
+        binder = symbols.possible_bindings(func.value.value, scope)[0] if isinstance(func.value, libcst.Name) else None
+        if binder is not None and binder.self_name == func.value.value:  # type: ignore[attr-defined]
+            return SAME, False
+        cls = symbols.type_of(func.value, scope) or ""
+        is_one = self._several.classes(func.value, scope) <= {*symbols.family(cls)}
+        return (cls if cls in symbols.classes and is_one else ""), False
 
     def _is_read_elsewhere(self, node: libcst.CSTNode, callee: str) -> bool:
         """Tell whether a call only makes a generator, for a thread to read."""
@@ -336,7 +413,8 @@ class Reach:
             is_elsewhere = edge.kind == "thread" or self._is_read_elsewhere(edge.node, edge.callee)
             if edge.module not in self._facts.test_modules and not is_elsewhere:
                 how = edge.kind if edge.kind in {"implicit", "run_sync"} else "call"
-                self._add(self._locate(edge, edge.caller, how), edge.callee)
+                of, is_exact = self._object_of(edge)
+                self._add(self._locate(edge, edge.caller, how), edge.callee, of, is_exact=is_exact)
 
     def _add_references(self) -> None:
         """Add the functions that are given to what calls them."""

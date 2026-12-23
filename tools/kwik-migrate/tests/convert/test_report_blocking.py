@@ -608,6 +608,64 @@ def test_override_of_a_module_that_stays_sync(tmp_path: Path) -> None:
     assert entries_of(tmp_path, "", kept=hook + handler) == []
 
 
+CLIENTS = (
+    "class Base:\n    def headers(self):\n        return self._token()\n    def _token(self): ...\n"
+    "class Slow(Base):\n    def _token(self):\n        return requests.get(1)\n"
+    "class Fast(Base):\n    async def _token(self):\n        await asyncio.sleep(0)\n"
+)
+"""Two classes with a method each that one of their base calls on the object."""
+WAY = "a -> Base.headers -> Base._token -> Slow._token"
+HOLDS_ONE = (
+    "class H:\n    def __init__(self, x):\n        self.c = Fast()\n        if x:\n            self.c = Slow()\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        (f"{A}await Fast().headers()\n", []),
+        (f"{A}c = Fast()\n    await c.headers()\n", []),
+        ("async def a(c: Fast):\n    await c.headers()\n", []),
+        (f"{A}Slow().headers()\n", [WAY]),
+        ("async def a(c: Base):\n    c.headers()\n", [WAY]),
+        (f"{A}x.headers()\nasync def b():\n    await a(Slow())\n", [WAY]),
+        (f"async def b():\n    await Fast().headers()\n{A}Slow().headers()\n", [WAY]),
+        (
+            f"{HOLDS_ONE}    def go(self):\n        self.c.headers()\n{A}H(x).go()\n",
+            [WAY.replace("a ->", "a -> H.go ->")],
+        ),
+        # In a function inside a method, through ``super()``, and in the constructor.
+        (
+            (
+                "class In(Fast):\n    def go(self):\n        def inner():\n            return self.headers()\n"
+                f"        return inner()\n{A}await In().go()\n"
+            ),
+            [],
+        ),
+        (
+            f"class Own(Slow):\n    def _token(self):\n        return super()._token()\n{A}Own()._token()\n",
+            ["a -> Own._token -> Slow._token"],
+        ),
+        (
+            f"class New(Slow):\n    def __init__(self):\n        self.headers()\n{A}New()\n",
+            [WAY.replace("a ->", "a -> New.__init__ ->")],
+        ),
+        # The method of the base has another one in its place for each object there is.
+        (f"class Off(Slow):\n    def _token(self): ...\n{A}Off().headers()\n", []),
+    ],
+)
+def test_method_of_another_class_with_the_same_base(tmp_path: Path, source: str, expected: list[str]) -> None:
+    """What a method calls on its own object is the method of the class that the object is known to be of."""
+    assert chains(entries_of(tmp_path, f"{CLIENTS}{source}")) == expected
+
+
+def test_who_else_gets_to_a_method(tmp_path: Path) -> None:
+    """Only what runs it for an object of its class is named."""
+    source = f"{A}Slow().headers()\nasync def b():\n    Slow().headers()\nasync def c():\n    await Fast().headers()\n"
+    [entry] = entries_of(tmp_path, f"{CLIENTS}{source}")
+    assert entry.message.endswith("; also from `app.m.b`")
+
+
 def test_async_def_of_a_module_that_stays_sync(tmp_path: Path) -> None:
     """An ``async def`` of such a module is neither a start nor named, also when a route calls the same function."""
     kept = SLOW + "async def go():\n    slow()\nasync def other():\n    slow()\n"

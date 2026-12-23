@@ -60,7 +60,7 @@ from typing import TYPE_CHECKING
 
 from kwik_migrate.convert.blocking import BlockingCalls, canonical, external_bases, is_below
 from kwik_migrate.convert.blocking_fixes import IN_HANDLER, Fixes
-from kwik_migrate.convert.blocking_reach import LISTEN, Reach, chains_from
+from kwik_migrate.convert.blocking_reach import LISTEN, Reach
 from kwik_migrate.convert.calls import CONSTRUCTORS
 from kwik_migrate.convert.codes import entry
 from kwik_migrate.convert.config import DEFAULT_BLOCKING_MODULES
@@ -185,8 +185,8 @@ class _Report:
     def entries(self) -> list[Entry]:
         """Return the entries, in the order of the source."""
         without = self._facts.excluded | self._blocking.functions
-        steps, running = self._reach.steps, self._reach.running
-        hooks = chains_from(self._hooks, steps, without | self._reach.coroutines | running.keys())
+        running = self._reach.running
+        hooks = self._reach.chains(self._hooks, without | self._reach.coroutines | running.keys())
         found: list[tuple[str, int, int, Entry]] = []
         covered: set[Blocker] = set()
         for handler in self._handlers():
@@ -240,7 +240,7 @@ class _Report:
                 following = set(self._reach.callers.get(name, ())) - seen
                 seen |= following
                 pending += following
-        return sorted(found - set(chain))
+        return sorted(name for name in found - set(chain) if chain[-1] in self._reach.chains([name], ()))
 
     # -- handlers ----------------------------------------------------------------------------------------------
 
@@ -249,7 +249,7 @@ class _Report:
         without = self._reach.coroutines | self._blocking.functions
         found = [
             (blocker, chain[1:])
-            for name, chain in chains_from([start], self._reach.steps, without).items()
+            for name, chain in self._reach.chains([start], without).items()
             for blocker in self._reach.blockers(name)
         ]
         return sorted(found, key=lambda item: (item[0].site.module, *self._place(item[0].site)))

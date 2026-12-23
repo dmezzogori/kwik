@@ -22,7 +22,7 @@ import libcst
 
 from kwik_migrate.convert import names
 from kwik_migrate.convert.blocking import canonical, external_bases, is_below
-from kwik_migrate.convert.blocking_reach import HOW, Place, Step, calls_inside, chains_from
+from kwik_migrate.convert.blocking_reach import HOW, Place, Step, calls_inside
 from kwik_migrate.convert.calls import CONSTRUCTORS
 from kwik_migrate.convert.scopes import Received
 from kwik_migrate.convert.uses import CallSite
@@ -158,7 +158,7 @@ class Fixes:
 
     def _run_with(self, function: str) -> Collection[str]:
         """Return the functions that a thread runs when it is given one, itself included; a coroutine is not run."""
-        return chains_from([function], self._reach.steps, self._reach.coroutines).keys()
+        return self._reach.chains([function], self._reach.coroutines).keys()
 
     def _together(self, function: str, callee: str | None, place: Place) -> str | None:
         """
