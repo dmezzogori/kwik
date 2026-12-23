@@ -20,10 +20,12 @@ import libcst.matchers as m
 
 from kwik_migrate.convert import names
 from kwik_migrate.convert.callables import Thing
+from kwik_migrate.convert.given_hooks import GivenHooks
 from kwik_migrate.convert.inference import argument
 from kwik_migrate.convert.mentions import names_taken
 from kwik_migrate.convert.scopes import Assigned, Received
 from kwik_migrate.convert.sites import Code, Site
+from kwik_migrate.convert.sync_objects import value_behind
 
 if TYPE_CHECKING:
     from collections.abc import Container, Iterable, Iterator, Mapping, Sequence
@@ -41,6 +43,8 @@ AS_A_USER = "_as"
 GETATTR = "builtins.getattr"
 EXECUTOR_METHODS = names.THREAD_CONSUMER_METHODS | {"map"}
 """The methods of an executor that call in another thread what they are given."""
+USED = m.Name() | m.Attribute() | m.Call()
+"""What names a function, or calls one."""
 MADE = m.SaveMatchedNode(m.Call(), "client")
 GIVES_CLIENT = m.SimpleStatementLine([m.Return(MADE) | m.Expr(m.Yield(MADE))])
 ENTERS_CLIENT = m.With(
@@ -93,8 +97,9 @@ class Clients:
         """The requests of what is kwik's client for some callers of a function, and something else for others."""
         self.threads: set[libcst.Call] = set()
         """The calls that start a thread, or give work to one, which sends requests of kwik's client."""
-        self.for_portal = frozenset[libcst.CSTNode]()
-        """The functions that the portal of kwik's client gets, with the calls in a lambda: the portal has the entry."""
+        self.hooks = GivenHooks(symbols, self)
+        self.for_client = frozenset[libcst.CSTNode]()
+        """The functions that kwik's client gets as hooks, or for its portal, and the calls in a lambda there."""
         self.removed: set[str] = set()
         """The functions of the fixtures in the place of ``client`` that kwik's own replaces."""
         self._find_plain(replacing or ())
@@ -106,7 +111,15 @@ class Clients:
         """The calls that send a request and give its response, those that are known without the fixtures included."""
         self.responses |= {site.node for site in calls if self._is_as_a_user(site)}
         reader.known |= dict.fromkeys(self.responses, names.RESPONSE)
-        self.for_portal = frozenset(node for site in calls for node in self._given_to_portal(site))
+        self.for_client = frozenset(node for site in calls for node in self._given_to_portal(site))
+        self.for_client |= {node for found in self.code.values() for node in self._given_as_hooks(found)}
+
+    def _given_as_hooks(self, code: Code) -> Iterator[libcst.CSTNode]:
+        """Yield what names or calls something in the hooks of the client, also behind a variable."""
+        for hook, scope in (one for _, given in self.hooks.read(code) for one in given):
+            yield from m.findall(hook, USED)
+            if isinstance(hook, libcst.Name):
+                yield from m.findall(value_behind(hook, scope, self._symbols), USED)
 
     def _given_to_portal(self, site: Site[libcst.Call]) -> Iterator[libcst.CSTNode]:
         """Yield what names or calls something in the first argument of ``client.portal.call(function)``."""
@@ -115,7 +128,7 @@ class Clients:
                 func=libcst.Attribute(value=libcst.Attribute(value=client, attr=libcst.Name(value="portal"))),
                 args=[given, *_],
             ) if self.is_client(client, site.scope):
-                yield from m.findall(given.value, m.Name() | m.Attribute() | m.Call())
+                yield from m.findall(given.value, USED)
 
     # -- what is kwik's client ---------------------------------------------------------------------------------
 

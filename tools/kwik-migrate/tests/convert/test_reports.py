@@ -1305,6 +1305,15 @@ MEETINGS = [
         LOAD,
         test="def test_a(client):\n    with made():\n        client.portal.call(lambda: load())  # CV061\n",
     ),
+    # A hook that the client cannot await: the function is only named in it.
+    Meeting(
+        "CV011",
+        f"{LOAD}{ROUTE}load()\n",
+        test=(
+            "from unittest.mock import MagicMock\ndef test_a(client):\n"
+            "    client.event_hooks['request'].append(MagicMock(spec=load))  # CV061\n"
+        ),
+    ),
     # A class out of a table that says what it gets: what lacks an annotation, or is not there, is further on.
     Meeting("CV022", f"{EXPORT}{ROUTE}EXPORTS['a'](session).run()\ndef more(db):\n    db.query(Book)  # CV039\n"),
     Meeting(

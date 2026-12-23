@@ -2722,7 +2722,7 @@ class _Outcome:
             is_coroutine = function in self.coroutines or (is_in_task and function in facts.asynchronous)
             if not is_coroutine or (reference.receiver, function) in in_threads:
                 continue
-            if self._is_looked_at(reference) or reference.node in facts.fixtures.for_portal:
+            if self._is_looked_at(reference) or self._is_for_client(reference):
                 continue
             if self._is_given_by_fixture(reference) or self._place_passed(reference):
                 continue
@@ -2749,6 +2749,11 @@ class _Outcome:
         registered = self._place_registered() if with_values else set()
         for name in sorted(self.coroutines - seen - kept) if with_values else ():
             self._place_decorated(name, called, is_registered=name in registered)
+
+    def _is_for_client(self, reference: ValueReference) -> bool:
+        """Tell whether kwik's client gets a function, and nothing in sight drops what a call from there gives."""
+        is_given = reference.node in self.facts.fixtures.for_client
+        return is_given and self._kept(reference).handling in {"alone", "awaited"}
 
     def _is_of_framework(self, function: str) -> bool:
         """Tell whether a registration, or the configuration, makes a function a root: what calls it awaits it."""

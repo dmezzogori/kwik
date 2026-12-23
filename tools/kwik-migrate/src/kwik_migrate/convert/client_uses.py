@@ -23,8 +23,9 @@ import libcst.matchers as m
 from libcst.metadata import ParentNodeProvider
 
 from kwik_migrate.convert import names
-from kwik_migrate.convert.client_hooks import EVENT_HOOKS, ClientHooks
+from kwik_migrate.convert.client_hooks import ClientHooks
 from kwik_migrate.convert.clients import FUNCTION, Finding, scope_of
+from kwik_migrate.convert.given_hooks import EVENT_HOOKS
 from kwik_migrate.convert.inference import argument, is_none
 from kwik_migrate.convert.patches import code_of, is_inside
 from kwik_migrate.convert.sites import Code

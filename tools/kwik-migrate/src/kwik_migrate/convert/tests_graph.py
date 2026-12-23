@@ -828,7 +828,7 @@ class _Builder:
             passed_on=passed_on,
             called_there=self._called_there(passed_on),
             unnamed=self._unnamed(),
-            for_portal=clients.for_portal,
+            for_client=clients.for_client,
             replacing=frozenset(raw.name for raw, use in functions if use != "await_call"),
             overriding=frozenset(one.function.name for one in self._replacing if one.function is not None),
             coroutines=frozenset(one for one in self._coroutines if not self._symbols.functions[one].is_async),

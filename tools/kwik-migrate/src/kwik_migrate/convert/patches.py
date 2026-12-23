@@ -249,12 +249,12 @@ class Patches:
         self._patched: dict[str, dict[str, libcst.CSTNode]] = {}
         """The coroutines that something takes the place of, by the function, class or module that says so."""
         self._patched_in: dict[str, dict[str, libcst.CSTNode]] = {}
-        self.settled: set[libcst.CSTNode] = {*self._graph.clients.for_portal}
+        self.settled: set[libcst.CSTNode] = {*self._graph.clients.for_client}
         """
         The calls and functions of which there is nothing more to say, in what takes the place of something.
 
         What calls a coroutine function awaits what the one in its place gives. Otherwise the patch has an entry, and so
-        has the portal of a client for what it gets.
+        has a client for what its portal gets, or for a hook that it cannot await.
         """
         self.in_loop: set[libcst.CSTNode] = set()
         """The calls of tasks in a lambda that takes the place of a coroutine function."""
@@ -300,7 +300,7 @@ class Patches:
         for site, dependency, value in overrides_in(code, self._symbols):
             coroutines = self._coroutines_given_by(dependency, site.scope)
             given = given_by_override(value, site.scope, self._symbols)
-            is_told = bool(self._coroutines_used_in(value, site.scope))  # a lambda has an entry for that
+            is_told = bool(self.coroutines_used_in(value, site.scope))  # a lambda has an entry for that
             if coroutines and not is_told and given is not None and not is_none(given):
                 self.objects.append((site, f"{code_of(dependency)}()", coroutines, given, False))
 
@@ -856,7 +856,7 @@ class Patches:
         """
         value, scope, given = one.value, one.site.scope, set[libcst.CSTNode]()
         if isinstance(value, libcst.Lambda):
-            given = {value.body} if [value.body] == self._coroutines_used_in(value, scope) else set()
+            given = {value.body} if [value.body] == self.coroutines_used_in(value, scope) else set()
         elif value is not None:
             function = value
             while isinstance(function, libcst.Call) and self._symbols.resolve(function.func, scope) == names.PARTIAL:
@@ -879,9 +879,9 @@ class Patches:
         scope, bodies = one.site.scope, self._bodies
         calls = self._calls_in(one.value, scope)
         self.in_loop |= {site.node for site in calls if self._symbols.resolve(site.node.func, scope) in bodies}
-        return any(site.node in self.in_loop for site in calls) or bool(self._coroutines_used_in(one.value, scope))
+        return any(site.node in self.in_loop for site in calls) or bool(self.coroutines_used_in(one.value, scope))
 
-    def _coroutines_used_in(self, value: libcst.BaseExpression | None, scope: Scope) -> list[libcst.CSTNode]:
+    def coroutines_used_in(self, value: libcst.BaseExpression | None, scope: Scope) -> list[libcst.CSTNode]:
         """Return the calls in a lambda that give a coroutine in 2.0."""
         return [
             site.node

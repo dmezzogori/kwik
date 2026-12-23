@@ -141,6 +141,49 @@ def test_the_hooks_of_the_client(tmp_path: Path, adding: str, severity: str | No
     assert {entry.severity for entry in hooks} == ({severity} if severity else set())
 
 
+@pytest.mark.parametrize(
+    "adding",
+    [
+        'client.event_hooks["request"].append(audit)',
+        'client.event_hooks["request"] = [later, audit]',
+        'client.event_hooks = {"request": [audit]}',
+        'hooks = client.event_hooks["request"]; hooks.append(audit)',
+        'monkeypatch.setitem(client.event_hooks, "request", [audit])',
+        'client.event_hooks["request"].append(partial(audit))',
+        'client.event_hooks["request"].append(lambda request: audit(request))',
+        'client.event_hooks["request"].append(lambda request: crud_books.get(entity_id=1, context=None))',
+        'kept = [audit]; client.event_hooks["request"] = kept',
+        'given = audit; client.event_hooks["request"].append(given)',
+        'client.event_hooks["request"].append(audit); audit(1)',
+    ],
+)
+def test_a_hook_that_becomes_a_coroutine_function(tmp_path: Path, adding: str) -> None:
+    """The client awaits it, so nothing is left to do, neither now nor in a second run."""
+    source = f"{HOOKS.lstrip()}def test_a(client, monkeypatch):\n    {adding}\n"
+    found = converted(tmp_path, test_a=source)
+    assert "async def audit(request): await crud_books.get" in found.files["tests/test_a.py"]
+    assert set(entries_at(found, "test_a", source)) == {"def other(): return TestClient(FastAPI())"}
+
+
+@pytest.mark.parametrize(
+    ("adding", "code"),
+    [
+        # What else gets it, or calls it out of the list, does not await it.
+        ('kept = [audit]; client.event_hooks["request"] = kept; kept[0](1)', "CV022"),
+        ('client.event_hooks["request"].append(audit); unknown(audit)', "CV022"),
+        ('other.event_hooks["request"].append(audit)', "CV022"),
+        # The entry of the hook is enough.
+        ('client.event_hooks["request"].append(MagicMock(spec=audit))', "CV061"),
+    ],
+)
+def test_a_coroutine_function_that_more_than_the_client_gets(tmp_path: Path, adding: str, code: str) -> None:
+    """A hook has one entry, where nothing awaits it."""
+    source = f"{HOOKS.lstrip()}def test_a(client, other, unknown):\n    {adding}\n"
+    at = entries_at(converted(tmp_path, test_a=source), "test_a", source)
+    del at["def other(): return TestClient(FastAPI())"]
+    assert at == {adding: code}
+
+
 def test_what_the_entry_of_a_hook_says(tmp_path: Path) -> None:
     """It names the function to change, which may be behind an object, a parameter or ``partial``."""
     source = f"""{HOOKS.lstrip()}def read(response): seen.append(response.read())
