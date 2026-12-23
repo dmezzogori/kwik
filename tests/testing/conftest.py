@@ -24,6 +24,10 @@ if TYPE_CHECKING:
 
 ROLE_NAME = "kwik-test-role"
 PERMISSION_NAMES = ["kwik-test:read", "kwik-test:write"]
+# With one of these set, pytest does not shorten the messages in its short summary.
+CI_VARIABLES = ("CI", "BUILD_NUMBER")
+# The width that pytest takes where there is no terminal.
+OUTPUT_COLUMNS = "80"
 
 
 @pytest.fixture(scope="session")
@@ -64,6 +68,20 @@ async def role_with_permissions(
 async def admin_headers(client: KwikClient, admin_user: User) -> dict[str, str]:
     """Return the headers of requests as the seeded admin."""
     return await admin_headers_for(client, admin_user)
+
+
+@pytest.fixture
+def pytester(pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch) -> pytest.Pytester:
+    """
+    Return pytest's `pytester`, whose runs print the same on a CI server, and with any `COLUMNS`, as anywhere else.
+
+    There, and in wide lines, the short summary repeats the messages of the errors, so a test that counts lines finds
+    them twice. `pytester` itself turns the colours off.
+    """
+    for name in CI_VARIABLES:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("COLUMNS", OUTPUT_COLUMNS)
+    return pytester
 
 
 @pytest.fixture
