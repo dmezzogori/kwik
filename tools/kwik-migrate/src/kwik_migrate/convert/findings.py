@@ -193,7 +193,10 @@ ANNOTATE_ENGINE = "give the engine a variable of its own, as in `ending: AsyncEn
 AWAIT_PROTOCOL = "await the call, and make the method a coroutine in every class that takes the place of the protocol"
 AWAIT_SEVERAL = "await the call, and make the method a coroutine in every class that may be there"
 AWAIT_HIDDEN = "await the call, once what is between it and the function gives the coroutine"
-ADD_ROOT = 'add it to `async_roots` when what calls it awaits it, or all of its module: `async_roots = ["{}"]`'
+ADD_ROOT = (
+    'add it to `async_roots` when what calls it awaits it, or all of its module: `async_roots = ["{}"]`; or await it '
+    "there, and note this place first, since the setting can take the entry away"
+)
 AWAIT_VALUE = "check that what calls it from there awaits it, or give it a plain function that can do without"
 AWAIT_GIVEN = (
     "await it in `{}`, and give that nothing but coroutine functions then, so no plain lambda and no class; or give "

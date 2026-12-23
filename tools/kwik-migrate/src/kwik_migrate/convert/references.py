@@ -74,6 +74,8 @@ class Kept:
     module: str = ""
     node: libcst.BaseExpression | None = None
     attribute: str = ""
+    is_dropped: bool = False
+    """With ``unknown``: what uses the attribute calls it there, and does not await that."""
 
 
 class References:
@@ -448,7 +450,8 @@ class References:
             reads = [read for read in self.tables.unknown_reads(attribute) if read not in nodes]
             other = self._kept(reads, is_run)
             if other.node is not None and not other.handling == found.handling == "awaited":
-                return replace(other, handling="unknown", attribute=attribute)
+                is_dropped = other.handling in {"called", "threaded"}
+                return replace(other, handling="unknown", attribute=attribute, is_dropped=is_dropped)
         return found
 
     def _kept(

@@ -136,7 +136,7 @@ from kwik_migrate.convert.own_apps import OwnApps
 from kwik_migrate.convert.patches import Patches
 from kwik_migrate.convert.plain_lambdas import plain_lambdas
 from kwik_migrate.convert.raised import find_raised
-from kwik_migrate.convert.references import RIGHT, is_stub
+from kwik_migrate.convert.references import RIGHT, Kept, is_stub
 from kwik_migrate.convert.resolve import CONVERTED_OWNERS, OWNERS, Resolved, resolve_call
 from kwik_migrate.convert.roots import (
     ALREADY_ASYNC,
@@ -185,7 +185,6 @@ if TYPE_CHECKING:
     from kwik_migrate.convert.manifest import Manifest
     from kwik_migrate.convert.origins import Given
     from kwik_migrate.convert.raised import Raised
-    from kwik_migrate.convert.references import Kept
     from kwik_migrate.convert.roots import Roots
     from kwik_migrate.convert.scopes import RawFunction, Scope
     from kwik_migrate.convert.sites import Site
@@ -2857,7 +2856,7 @@ class _Outcome:
             found |= {name} if places else set()
             for place in places:
                 kept = self._read_kept(partial(facts.references.kept_by, place.node), name)
-                if kept.handling == "awaited" or self._is_known(name, kept.handling, is_new=is_new, is_open=is_open):
+                if kept.handling == "awaited" or self._is_known(name, kept, is_new=is_new, is_open=is_open):
                     continue
                 site = CallSite(place.scope.module, *astuple(facts.symbols.span_of(place.scope.module, place.node)))
                 code, reason = "CV011", findings.REGISTERED.format(place.scope.name, "it")
@@ -3070,7 +3069,7 @@ class _Outcome:
             return False
         site = CallSite(reference.module, *astuple(self.facts.symbols.span_of(reference.module, table)))
         code, reason = self._why_kept(kept, findings.KEPT_IN_TABLE, is_new=self._is_new(reference))
-        if self._is_told(reference, kept.handling):
+        if self._is_told(reference, kept):
             return False
         self._note_calls(kept, [reference.node], reference.function)
         fix = self._await_from(kept, site.module)
@@ -3099,7 +3098,7 @@ class _Outcome:
         if kept.handling == "alone" or is_right:
             return False if is_right else None
         code, reason = self._why_kept(kept, findings.KEPT_IN_OBJECT, is_new=self._is_new(reference))
-        if self._is_told(reference, kept.handling):
+        if self._is_told(reference, kept):
             return False
         if _is_default(reference) and kept.node in self.of_kept:
             return True  # the finding of the table names the call
@@ -3108,23 +3107,25 @@ class _Outcome:
         self._record(Blocked(site, reference.function, reference.holder, code, reason, fix=fix), ("value", site))
         return True
 
-    def _is_told(self, reference: ValueReference, handling: str) -> bool:
+    def _is_told(self, reference: ValueReference, kept: Kept) -> bool:
         """Tell the same of a function where it is named."""
         is_new, is_open = self._is_new(reference), self._is_open(reference)
-        return self._is_known(reference.function, handling, is_new=is_new, is_open=is_open)
+        return self._is_known(reference.function, kept, is_new=is_new, is_open=is_open)
 
-    def _is_known(self, function: str, handling: str, *, is_new: bool, is_open: bool) -> bool:
+    def _is_known(self, function: str, kept: Kept, *, is_new: bool, is_open: bool) -> bool:
         """
         Tell whether there is nothing to say again of what may await a function, or may not.
 
         The run that converted it has asked to check that, and nothing here shows whether somebody did. Of an async root
-        it is known that what is not in sight awaits it.
+        it is known that what is not in sight awaits it: a call in sight that may be of it, and drops its coroutine, has
+        its entry all the same.
         """
         if not is_open:
             # What awaits a route or a dependency is the framework, and no other code that gets its coroutine.
             is_set = CONFIGURED in self.facts.roots.async_reasons.get(function, ())
-            return handling not in DROPS and (is_set or handling != "passed")
-        return not is_new and handling in {"given", "unknown"}
+            is_dropped = kept.handling in DROPS or (kept.is_dropped and is_new and is_set)
+            return not is_dropped and (is_set or kept.handling != "passed")
+        return not is_new and kept.handling in {"given", "unknown"}
 
     def _why_kept(self, kept: Kept, texts: Mapping[str, str], *, is_new: bool) -> tuple[str, str]:
         """Return the code and the reason of a finding for a function that a table or an object has."""
@@ -3153,7 +3154,7 @@ class _Outcome:
             return True
         fate = self._fate_of_given_back(reference) if given.handling == "called" else "lost"
         handling = "awaited" if fate == "used" else "passed" if fate == "unknown" else given.handling
-        if handling not in RIGHT and not self._is_told(reference, handling):
+        if handling not in RIGHT and not self._is_told(reference, Kept(handling)):
             is_known = handling not in {"unknown", "passed"}
             reason = findings.HANDLED[handling].format(given.receiver)
             fix = findings.AWAIT_GIVEN.format(given.receiver) if is_known else None
@@ -3186,7 +3187,7 @@ class _Outcome:
         if lost is None:
             return bool(found) and all(kept.handling == "awaited" for kept, _ in found)
         kept, place = lost
-        if not self._is_told(reference, kept.handling):
+        if not self._is_told(reference, kept):
             code, reason = self._why_kept(kept, findings.KEPT_IN_OBJECT, is_new=self._is_new(reference))
             self._note_calls(kept, facts.references.tables.put_in(place.node), function)
             site, fix = _place_of(reference), None if kept.handling == "passed" else findings.AWAIT_ATTRIBUTE

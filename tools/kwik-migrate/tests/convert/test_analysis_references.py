@@ -12,7 +12,7 @@ from kwik_migrate.convert.config import Config
 
 from tests.conftest import write
 
-from .conftest import analyse_, check_invariants, project, roots_of
+from .conftest import analyse_, check_invariants, project, roots_of, write_files
 from .snippets import (
     HEADER,
     KWIK,
@@ -1056,6 +1056,38 @@ def test_an_object_of_which_nothing_says_what_it_is(tmp_path: Path, source: str,
     other = source.format("", call.replace("handler", "prepare")) if "handler" in call else ""
     other += "OWN = made(handler=made)\ndef own():\n    OWN.handler(1)\n"
     assert codes(source_analysis(tmp_path, f"{LOAD}{SPEC}LOAD = Spec(load)\n{KNOWN}{other}")) == []
+
+
+COMMANDS = "def main():\n    parser = made()\n    parser.{}\n    args = parser.parse_args()\n    return {}\n"
+
+
+@pytest.mark.parametrize("setting", ["app.m", "app.m:load"])
+@pytest.mark.parametrize("keep", ["set_defaults(run=load)", "add(Spec(run=load))", "add(Spec(load))"])
+def test_a_root_that_a_call_in_sight_drops(tmp_path: Path, keep: str, setting: str) -> None:
+    """The setting speaks for code that is not in sight: a call that may be of the function keeps its entry."""
+    spec = "class Spec:\n    def __init__(self, run):\n        self.run = run\n"
+
+    def report(name: str, call: str, root: str) -> list[tuple[str, int, bool]]:
+        source = f"{HEADER}{LOAD}{spec}{COMMANDS.format(keep, call)}"
+        path = tmp_path / name
+        write_files(path, {"pyproject.toml": f'[tool.kwik-migrate]\nasync_roots = ["{root}"]\n'})
+        write_files(path, {"src/app/m.py": source})
+        found = analyse_(path, project(path, {}))
+        line = next(n for n, text in enumerate(source.splitlines(), start=1) if keep in text)
+        return [(one.code, one.line - line, "`app.m.main` uses the `run` of" in one.message) for one in found.entries]
+
+    assert report("dropped", "args.run(args)", setting) == [("CV011", 0, True)]
+    assert report("run", "asyncio.run(args.run(args))", setting) == []
+    assert report("without", "args.run(args)", "app.other") == [("CV011", 0, True)]
+
+
+def test_a_function_that_a_helper_registers(tmp_path: Path) -> None:
+    """No call in sight is its own: the entry says to await it where it is called, before the setting ends it."""
+    source = f"{LOAD}def add(name, run):\n    made(name).set_defaults(run=run)\nadd('load', load)\n"
+    [entry] = source_analysis(tmp_path, source).entries
+    assert (entry.code, "`app.m.add` gets it" in entry.message) == ("CV011", True)
+    assert (entry.fix or "").startswith("add it to `async_roots` when what calls it awaits it")
+    assert "await it there" in (entry.fix or "")
 
 
 @pytest.mark.parametrize("use", ["return made(spec.handler)", "return spec.handler", "self.last = spec.handler"])

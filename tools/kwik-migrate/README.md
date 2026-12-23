@@ -67,7 +67,11 @@ uv run --project ../kwik/tools/kwik-migrate kwik-migrate
    - files that cannot be read (`PARSE`), and names in the settings that the tool does not find;
    - what [the settings](#settings) decide: which code stays synchronous and which the event loop runs (`CV020`,
      `CV022`). The fix for a dispatch table has two halves. Its functions that use a session go into `async_roots` now,
-     so that they are converted. The rest, such as the `await` where the table is used, is for step 4;
+     so that they are converted. The rest, such as the `await` where the table is used, is for step 4.
+     Before you add a function to `async_roots`, note the place that its `CV011` or `CV022` names: the setting says that
+     code which the tool cannot see awaits the function, and this can take the entry away. It stays where a call in
+     sight drops the coroutine, or may do so, as `args.run(args)` in a command line. The noted places are for step 4
+     too;
    - the Celery tasks. They need a runner (`CV043`), in a module of its own that the setting `runner` names, such as
      `src/app/jobs/runner.py`. It takes the class or function that gives the tasks their settings:
 
