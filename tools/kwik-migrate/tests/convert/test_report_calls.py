@@ -2149,7 +2149,7 @@ IN_CLASS = "class K{}:\n    {}def x(self, *args):\n        return load()\n"
             "@event.listens_for(Session, 'x')\ndef on(s):\n    load()\n",
             "on",
             "an event handler of SQLAlchemy",
-            "use the session or connection it is given, or await it around the statement it listens to",
+            "call a sync version of it, and give that what the handler is given, `s`",
         ),
         (
             "from sqlalchemy.ext.compiler import compiles\n@compiles(Hook)\ndef f(*args):\n    return load()\n",

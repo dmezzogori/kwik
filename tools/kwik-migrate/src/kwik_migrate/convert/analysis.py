@@ -189,6 +189,12 @@ class Analysis:
     Such an object has no events: the listener belongs on the sync one inside it (``names.SYNC_MEMBERS``). Where only
     some of the calls in sight give an async one, there is a ``CV030`` at the call of the listener, and no row.
     """
+    passed_factories: frozenset[CallSite]
+    """
+    The places where a factory of kwik is a value, as in ``go(create_session)``: each has a ``CV011``.
+
+    Only calls of a factory change, so what other code makes with it stays sync until that entry is followed.
+    """
     split_needed: dict[str, tuple[str, str]]
     """The functions that both sides need: each with an async root and a sync root that lead to it."""
     sync_tests: dict[str, tuple[str, ...]]
@@ -406,6 +412,7 @@ def _analyse(facts: Facts) -> Analysis:
         factory_sites=outcome.factories(of_maker=False),
         maker_calls=outcome.factories(of_maker=True),
         listener_targets=_in_order(outcome.listened),
+        passed_factories=outcome.passed_factories,
         split_needed=dict(sorted(outcome.split.items())),
         sync_tests=outcome.sync_tests(),
         retyped_functions=annotations.functions(),
@@ -430,6 +437,7 @@ def _in_order(sites: Mapping[CallSite, str]) -> dict[CallSite, str]:
     return dict(sorted(sites.items()))
 
 
+ASYNC_ALREADY = frozenset(names.ASYNC_CLASSES.values())
 OF_TESTS = frozenset({"external", "sync"})
 """Why a test stays sync, when it can be corrected there."""
 Key = tuple[str, object]
@@ -456,6 +464,7 @@ class _Outcome:
         """With each, what stands for its finding: all that have the same key are covered by one entry."""
         self.covered: set[CallSite] = set()
         """The calls that are awaited or run, or have a finding, before it is asked what is kept in tables."""
+        self.passed_factories: frozenset[CallSite] = frozenset()
         self.causes: dict[CallSite, tuple[Blocked, Key]] = {}
         """The factories that stay sync, with their findings."""
         self.managers = self._find_managers()
@@ -781,6 +790,9 @@ class _Outcome:
 
     def _place_need(self, code: Site[libcst.CSTNode], site: CallSite, target: str, kind: str) -> None:
         """Record a call that needs a sync object, and gets an async one."""
+        if kind == "consumer" and code.caller in self._handlers:
+            self._place_in_handler(site, target, code.caller)  # it cannot await ``run_sync``
+            return
         # An ``await`` would not help, so it does not matter whether one can stand there.
         found, reason, key = self._finding(code.owner, code.caller, None, module=code.module)
         if found in {"CV022", "CV030"}:
@@ -1141,7 +1153,9 @@ class _Outcome:
             is_open = use.holder in handlers and use.is_of_session and use.place == "body" and use.site not in known
             func = use.code.node.func if isinstance(use.code.node, libcst.Call) else None
             used = [func.value] if isinstance(func, libcst.Attribute) else []
-            if is_open and (is_async(use.takes) or self._has_own_async(use.holder, used, annotations)):
+            # An earlier run made the engine of a module async: nothing says of a use of it that it still becomes so.
+            is_known = any(facts.symbols.type_of(node, use.code.scope) in ASYNC_ALREADY for node in used)
+            if is_open and (is_known or is_async(use.takes) or self._has_own_async(use.holder, used, annotations)):
                 self._place_in_handler(use.site, use.target, use.holder)
         for edge in facts.graph.edges:
             is_open = edge.caller in handlers and edge.callee in facts.reaching and not edge.within
@@ -1621,7 +1635,9 @@ class _Outcome:
         ]
         others = [*report.unfollowed(), *report.missing_parameters(), *report.unfit(), *report.hidden()]
         if self.final.running:
-            others += report.factories_as_values(self._stays)
+            passed = report.factories_as_values(self._stays)
+            self.passed_factories = frozenset(passed)
+            others += passed.values()
         return tuple(sorted(blocked, key=_place)), tuple(sorted({*made.values(), *others}))
 
     def _behind(self, method: str, items: list[Blocked]) -> tuple[list[str], list[Blocked]]:

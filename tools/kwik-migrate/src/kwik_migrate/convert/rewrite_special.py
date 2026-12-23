@@ -6,7 +6,9 @@ for a listener on the async one. Such a listener is put on ``sync_session``, ``s
 where it works as before. One for the end of a transaction is left and reported (``CV072``), because kwik has a function
 for what follows a commit. A listener on the class ``Session`` or ``Engine`` fires for the sync objects inside the async
 ones too, and one on a ``sessionmaker`` or on a class of the project for the sessions made from it, which stay sync:
-they are right as they are. The async classes and session factories have no events, which is a ``CV030``.
+they are right as they are. The async classes and session factories have no events, which is a ``CV030``. The analysis
+says which targets are async (``Analysis.listener_targets``), and has a ``CV030`` of its own at a listener on what only
+some of its callers give an async object, or give another one of its classes.
 
 **Findings** besides these, where the object is async once the project is converted, or certainly sync for ``CV024``:
 
@@ -21,11 +23,13 @@ they are right as they are. The async classes and session factories have no even
   that. But a connection that ``await`` opens where it is made, and a transaction that it begins there, raise in a
   ``with`` that enters them later; and ``closing`` does not await what closes a session;
 - ``CV033``: code that asks whether it has a coroutine function, and gets one that becomes one; or, but in tests,
-  nothing tells which functions it gets. In a project where nothing is converted, no function becomes one.
+  nothing tells which functions it gets. In a project where nothing is converted, no function becomes one. Also each
+  sync class that code asks for, as in ``isinstance(x, Session)``, of an object that may be async, or not
+  (``Analysis.class_questions``).
 
-**What is not seen**: a listener on an object that nothing shows to be an async one, such as the parameter of a helper;
-and ``with x.begun()`` around a transaction that a function returns, when nothing shows what ``x`` is, or when another
-caller enters it with ``async with``. It raises at the first call.
+**What is not seen**: a listener on an object that nothing shows to be an async one; and ``with x.begun()`` around a
+transaction that a function returns, when nothing shows what ``x`` is, or when another caller enters it with ``async
+with``. It raises at the first call.
 """
 
 from __future__ import annotations
@@ -144,6 +148,8 @@ UNTOLD = (
     "nothing tells which functions arrive there: for one that becomes a coroutine function, other code runs than before"
 )
 FIND_ASKED = f"look at what is given there, and for each function that becomes a coroutine one {CHECK_BRANCH}"
+ASKS_FOR_CLASS = "`{}` asks for the class `{}` of an object that may be an `{}`: other code runs then"
+ASK_FOR_ASYNC = "ask for `{}` as well, or for it alone when the object is always async"
 
 
 class SpecialRewrites(Hook):
@@ -166,6 +172,9 @@ class SpecialRewrites(Hook):
         """The places of sync sessions that have their entry."""
         self._questions: dict[libcst.CSTNode, list[tuple[str, libcst.Call, set[str]]]] = {}
         """By what depends on them, the questions for coroutine functions: who asks, and those that it gets."""
+        questions = analysis.class_questions.items()
+        self._classes = {site: cls for site, cls in questions if site.module == context.module.name}
+        """The sync classes that this module asks for, of objects that may be async."""
 
     # -- where the code is -------------------------------------------------------------------------------------
 
@@ -228,7 +237,7 @@ class SpecialRewrites(Hook):
         if target is None:
             return updated
         owner, scope = self.context.owner, self.context.scope
-        cls = listeners.class_of(target, owner, scope)
+        cls = listeners.class_of(target, scope)
         args = [*updated.args]
         if cls is not None:
             place = next(place for place, arg in enumerate(original.args) if arg.value is target)
@@ -240,7 +249,9 @@ class SpecialRewrites(Hook):
             fix = fix.format("the `sync_session` of each session" if cls is None else f"`{self._shown(member)}`")
             self._report_target("CV072", original, target, f"{DOES[function]} {_names(sorted(ends))}", fix)
             return updated
-        if cls is None and (fix := self._without_events(target)) is not None:
+        # What gets an async object from some of its callers has a finding of the analysis at this place.
+        is_reported = self.context.at(original) in self._analysis.reported
+        if cls is None and not is_reported and (fix := self._without_events(target)) is not None:
             listed = _names(sorted(listeners.events_of(original, scope))) or "an event"
             self._report_target("CV030", original, target, f"{DOES[function]} {listed}", fix)
         return updated.with_changes(args=args)
@@ -420,6 +431,21 @@ class SpecialRewrites(Hook):
             branches = (libcst.BaseStatement, libcst.IfExp)
             branch = next(node for node in reversed(self.context.parents) if isinstance(node, branches))
             self._questions.setdefault(branch, []).append((self._caller, call, functions))
+
+    def visit_Name(self, node: libcst.Name) -> None:
+        """Report a sync class that code asks for."""
+        self._note_class(node)
+
+    def visit_Attribute(self, node: libcst.Attribute) -> None:
+        """Report the same, by a longer name."""
+        self._note_class(node)
+
+    def _note_class(self, node: libcst.BaseExpression) -> None:
+        cls = self._classes.get(self.context.at(node)) if self._classes else None
+        if cls is not None:
+            sync, async_ = (name.rpartition(".")[2] for name in (cls, names.ASYNC_CLASSES[cls]))
+            message = ASKS_FOR_CLASS.format(self._caller, sync, async_)
+            self.context.report("CV033", node, message, ASK_FOR_ASYNC.format(async_))
 
     def _becomes_coroutine(self, thing: Thing) -> bool:
         """Tell whether a function is converted, or is one of kwik or of a session that is a coroutine in 2.0."""

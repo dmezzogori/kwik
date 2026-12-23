@@ -14,13 +14,14 @@ what they call: a sync session of their own is what the report of session state 
 from __future__ import annotations
 
 from dataclasses import astuple, dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TypeGuard
 
 import libcst
 
 from kwik_migrate.convert import names
 from kwik_migrate.convert.findings import MIXED, NEEDS_SYNC
 from kwik_migrate.convert.inference import without_subscript
+from kwik_migrate.convert.sync_objects import sync_need
 from kwik_migrate.convert.uses import CallSite
 from kwik_migrate.convert.values import State
 
@@ -53,6 +54,8 @@ class SyncSessions:
         self._analysis, self._facts = analysis, analysis.facts
         self._symbols, self._code = analysis.facts.symbols, analysis.facts.graph.code
         self._flow = analysis.transactions.flow
+        self._given_async = {item.site for item in analysis.blocked if item.reason == NEEDS_SYNC}
+        """The calls that get an async object in the place of a sync one, also when only their callers show it."""
 
     def find(self) -> dict[libcst.Call, SyncSession]:
         """Return each call that has to be changed, with what it makes."""
@@ -60,11 +63,7 @@ class SyncSessions:
         for site in self._code.calls:
             if site.is_quoted or site.module in self._facts.test_modules or not (makers := self._makers(site)):
                 continue
-            on_async = [
-                (node, at)
-                for node, at in makers
-                if any(self._analysis.is_async_value(arg.value, at) for arg in node.args)
-            ]
+            on_async = [(node, at) for node, at in makers if self._gets_async(node, at)]
             is_run = self._analysis.reach.runs(site) or (on_async and site.caller in self._analysis.in_async_code)
             if not is_run or self._is_reported(site, {self._at(at.module, node) for node, at in on_async}):
                 continue
@@ -73,6 +72,10 @@ class SyncSessions:
                 is_factory = node is not site.node
                 found[node] = SyncSession((*users, site.caller), has_async_engine=bool(on_async), is_factory=is_factory)
         return found
+
+    def _gets_async(self, call: libcst.Call, scope: Scope) -> bool:
+        is_async = any(self._analysis.is_async_value(arg.value, scope) for arg in call.args)
+        return is_async or self._at(scope.module, call) in self._given_async
 
     def _at(self, module: str, node: libcst.CSTNode) -> CallSite:
         return CallSite(module, *astuple(self._symbols.span_of(module, node)))
@@ -103,7 +106,16 @@ class SyncSessions:
         ):
             return []
         behind = self._flow.behind((func, scope))
-        return [(call, scope), *((node, at) for node, at in behind if isinstance(node, libcst.Call))]
+        return [(call, scope), *((node, at) for node, at in behind if self._makes_factory(node, at))]
+
+    def _makes_factory(self, node: libcst.CSTNode, scope: Scope) -> TypeGuard[libcst.Call]:
+        """Tell whether a call makes a factory of sync sessions itself, and is not one of a function that does."""
+        if not isinstance(node, libcst.Call):
+            return False
+        need = sync_need(node, scope, self._symbols)
+        name = self._symbols.resolve(without_subscript(node.func), scope) or ""
+        is_of_kwik = names.FACTORY_RESULTS.get(name) == names.SESSIONMAKER
+        return is_of_kwik or (need is not None and need.kind == "maker")
 
     def _is_factory(self, node: libcst.BaseExpression, scope: Scope) -> bool:
         value = self._symbols.origins.value(node, scope)

@@ -168,6 +168,72 @@ def test_listeners_of_modules_and_classes(tmp_path: Path) -> None:
     assert result.entries == []
 
 
+HELPERS = (
+    "from sqlalchemy import Engine, event\nfrom sqlalchemy.orm import Session, sessionmaker\nfrom vendor import x\n"
+)
+"""The imports of a module of helpers, which only the code in sight calls."""
+INSTALLED = [
+    # what every caller gives is async, whatever the helper says of it
+    ("def go(s):\n    {}", "go(session)\n    go(ctx.session)", "s", "'before_flush'", "sync_session"),
+    ("def go(s: Session):\n    {}", "go(session)", "s", "'before_flush'", "sync_session"),
+    ("def go(e: Engine):\n    {}", "go(engine)", "e", "'connect'", "sync_engine"),
+    ("def put(e):\n    {}def go(e: Engine):\n    put(e)\n", "go(engine)", "e", "'connect'", "sync_engine"),
+    (
+        "class go:\n    def __init__(self, e):\n        self.e = e\n    def on(self):\n        {}",
+        "go(engine).on()",
+        "self.e",
+        "'connect'",
+        "sync_engine",
+    ),
+    ("def go(*all_):\n    for s in all_:\n        {}", "go(session, db)", "s", "'before_flush'", "sync_session"),
+    ("def go(s):\n    {}", "go(engine.connect())", "s", "'begin'", "sync_connection"),
+]
+
+
+def with_helper(tmp_path: Path, helper: str, body: str) -> tuple[str, list[tuple[str, str]]]:
+    """Convert a function that calls a helper ``go`` of another module; return that module, and the entries."""
+    others = {"src/app/helpers.py": f"{HELPERS}{helper}"}
+    source = f"{MODULE}from app.helpers import go\n{BEFORE}{body}\n"
+    project = convert_files(tmp_path, {"src/app/m.py": source, **others})
+    return project.files["src/app/helpers.py"], found(project, source, others)
+
+
+@pytest.mark.parametrize(("helper", "body", "target", "event", "member"), INSTALLED)
+def test_listeners_of_helpers(  # noqa: PLR0913
+    *, tmp_path: Path, helper: str, body: str, target: str, event: str, member: str
+) -> None:
+    """A listener is where the analysis says that its target is async, also when only the callers show it."""
+    result, entries = with_helper(tmp_path, helper.format(f"event.listen({target}, {event}, x)\n"), body)
+    assert f"event.listen({target}.{member}, {event}, x)" in result
+    assert entries == []
+
+
+@pytest.mark.parametrize(
+    ("helper", "body", "code"),
+    [
+        # for the end of a commit, kwik has a function when the session is always async
+        ("def go(s):\n    event.listen(s, 'after_commit', x)\n", "go(session)", "CV072"),
+        ("def go(s: Session):\n    event.listen(s, 'after_commit', x)\n", "go(session)", "CV072"),
+        # a target that may be a sync one too has a listener that is right for both, for any event
+        (
+            "def go(s):\n    event.listen(s, 'after_commit', x)\ndef main(old):\n    go(Session(old))\n",
+            "go(session)",
+            "CV030",
+        ),
+        ("def go(e: Engine):\n    event.listen(e, 'connect', x)\n", "go(engine)\n    go(old)", "CV030"),
+        ("def go(f):\n    event.listen(f, 'before_flush', x)\n", "go(factory)", "CV030"),
+        ("def go(s):\n    bind = s.bind\n    event.listen(bind, 'connect', x)\n", "go(session)", "CV030"),
+        ("def go(s: Session):\n    event.listen(s.bind, 'connect', x)\n", "go(session)", "CV030"),
+    ],
+)
+def test_listeners_of_helpers_that_are_left(tmp_path: Path, helper: str, body: str, code: str) -> None:
+    """One entry, at the call of the listener, says what to do."""
+    listener = next(line.strip() for line in helper.splitlines() if "event.listen(" in line)
+    result, entries = with_helper(tmp_path, helper, body)
+    assert listener in result
+    assert entries == [(code, listener)]
+
+
 def test_code_on_the_sync_side_of_a_shared_engine(tmp_path: Path) -> None:
     """A script, a task and a migration get an engine of their own, so what they do with the shared one is left."""
     lines = "event.listen(engine, 'connect', print)\n{0}event.listen(factory, 'x', print)\n{0}factory.begin()\n"
@@ -850,6 +916,36 @@ def test_a_sync_session_on_an_async_engine(tmp_path: Path, body: str, maker: str
     assert last.files["src/app/m.py"].endswith("        await s.scalar(1)\n")
 
 
+@pytest.mark.parametrize("annotation", ["", ": Engine"])
+@pytest.mark.parametrize(
+    ("helper", "body", "made"),
+    [
+        ("def go(e{}):\n    with Session(e) as s:\n        s.scalar(1)\n", "go(engine)", "makes a sync session"),
+        (
+            "def go(e{}):\n    return sessionmaker(e)\n",
+            "with go(engine)() as one:\n        one.scalar(1)",
+            "makes a factory of sync sessions",
+        ),
+        (
+            "class go:\n    def __init__(self, e{}):\n        self.new = sessionmaker(e)\n",
+            "with go(engine).new() as one:\n        one.scalar(1)",
+            "makes a factory of sync sessions",
+        ),
+    ],
+)
+def test_a_sync_session_on_an_engine_that_a_helper_gets(
+    tmp_path: Path, helper: str, body: str, made: str, annotation: str
+) -> None:
+    """It raises there too, so it has the one entry of the others, and no advice that keeps it on that engine."""
+    result, entries = with_helper(tmp_path, helper.format(annotation), body)
+    maker = "sessionmaker(e)" if "sessionmaker" in helper else "Session(e)"
+    assert entries == [("CV024", next(line.strip() for line in helper.splitlines() if maker in line))]
+    assert result.count(maker) == 1
+    [entry] = convert_files(tmp_path, {}).entries
+    assert f"{made} with `{maker}` on an async engine" in entry.message
+    assert "run_blocking" not in (entry.fix or "")
+
+
 def test_a_sync_session_on_an_async_engine_in_a_thread(tmp_path: Path) -> None:
     """It works in no thread either, also when nothing says what runs the code."""
     for number, call in enumerate(("await run_blocking(lambda: {})", "made(lambda: {})")):
@@ -1085,6 +1181,56 @@ def test_questions_of_tests(tmp_path: Path) -> None:
     project = convert_files(tmp_path, {"src/app/m.py": source, "tests/test_it.py": test})
     asked = [entry.message for entry in project.entries if entry.code == "CV033"]
     assert ["`app.m.g` becomes" in message for message in asked] == [True, True]
+
+
+ASKS = "`{}` asks for the class `{}` of an object that may be an `{}`: other code runs then"
+AS_WELL = "ask for `{0}` as well, or for it alone when the object is always async"
+
+
+@pytest.mark.parametrize(
+    ("body", "asked"),
+    [
+        ("return isinstance(o, Session)", [("Session", "AsyncSession")]),
+        ("return isinstance(o, (int, orm.Session))", [("Session", "AsyncSession")]),
+        ("return type(o) is Engine", [("Engine", "AsyncEngine")]),
+        (
+            "match o:\n        case Session():\n            x()\n        case orm.sessionmaker():\n            x()",
+            [("Session", "AsyncSession"), ("sessionmaker", "async_sessionmaker")],
+        ),
+        ("return isinstance(o, KINDS)", [("Session", "AsyncSession")]),
+        ("return isinstance(o, (Session, AsyncSession))", []),
+        ("return isinstance(o, int)", []),
+    ],
+)
+def test_questions_for_a_class(tmp_path: Path, body: str, asked: list[tuple[str, str]]) -> None:
+    """Of an object that may be an async one, the code asks for the sync class: one entry for each class."""
+    source = (
+        f"{MODULE}from sqlalchemy import orm\nKINDS = (Session, int)\ndef go(o):\n    {body}\n{BEFORE}go(session)\n"
+    )
+    project = convert_files(tmp_path, {"src/app/m.py": source})
+    entries = [(entry.code, entry.message, entry.fix) for entry in project.entries]
+    assert entries == [
+        ("CV033", ASKS.format("app.m.go", sync, async_), AS_WELL.format(async_)) for sync, async_ in asked
+    ]
+    assert body in project.files["src/app/m.py"]
+    again = convert_files(tmp_path, {}).entries
+    assert [(entry.code, entry.message, entry.fix) for entry in again] == entries
+
+
+@pytest.mark.parametrize(
+    ("route", "count"),
+    [
+        ("def h(session: Session):\n    go(session)\n", 1),
+        ("def h(session: Db):\n    go(session)\n", 1),
+        ("def h():\n    with factory() as s:\n        go(s)\n", 1),
+        ("def h():\n    go(old)\n", 0),
+    ],
+)
+def test_a_question_in_the_next_run(tmp_path: Path, route: str, count: int) -> None:
+    """What the first run made async is still given to the code that asks, also when no session awaits anything."""
+    imports = MODULE.partition("def used()")[0]
+    files = {"src/app/m.py": f"{imports}def go(o):\n    return isinstance(o, Session)\n{route}"}
+    assert convert_files(tmp_path, files).codes == convert_files(tmp_path, {}).codes == ["CV033"] * count
 
 
 KEEPS = (

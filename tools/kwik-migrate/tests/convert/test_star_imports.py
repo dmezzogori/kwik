@@ -60,6 +60,27 @@ def test_a_library_that_is_not_known(tmp_path: Path, star: str, models: str, pat
     assert found.files["src/app/m.py"] == f"{IMPORTS}{star}{ROUTE}"
 
 
+@pytest.mark.parametrize(
+    "code",
+    [
+        "def route(s: 'Session | None'):\n    s.commit()\n",
+        "def route(e):\n    with create_session(e) as s:\n        s.commit()\n",
+        "def route(e):\n    s = create_session(e)\n    s.commit()\n",
+        "def route(e):\n    s: Session = e.state\n    s.commit()\n",
+        "def route(e):\n    create_session(e).execute(1)\n    crud_users.get(1, context=e)\n",
+    ],
+)
+def test_calls_of_what_a_library_may_hide(tmp_path: Path, code: str) -> None:
+    """The finding at the import covers them, and no advice at a call would help; another object has its own."""
+    imports = f"{IMPORTS}from kwik.database import create_session\n{VENDOR}"
+    files = {"src/app/m.py": f"{imports}{code}def other(x):\n    x.commit()\n"}
+    found = convert_files(tmp_path, files)
+    assert [(entry.code, entry.line) for entry in found.entries] == [
+        ("CV011", imports.count("\n")),
+        ("CV010", files["src/app/m.py"].count("\n")),
+    ]
+
+
 def test_the_finding_of_a_star_import_is_followed(tmp_path: Path) -> None:
     """Above the other imports, it hides none of them."""
     found = convert_below(tmp_path, "", imports=f"{VENDOR}{IMPORTS}")

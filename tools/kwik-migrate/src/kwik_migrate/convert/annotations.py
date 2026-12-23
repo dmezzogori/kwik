@@ -205,7 +205,17 @@ class Annotations:
 
     @cached_property
     def _has_something_async(self) -> bool:
-        return bool(self._rewritten or self.functions())
+        """Tell whether the project has an async session or the like: made by this run or an earlier one, or by kwik."""
+        symbols, calls = self._facts.symbols, self._facts.graph.code.calls
+        return (
+            bool(self._rewritten or self.functions())
+            or any(symbols.resolve(site.node.func, site.scope) in names.ASYNC_MAKERS for site in calls)
+            or any(
+                self.holds_async(libcst.Name(name), scope, scope.name)
+                for scope in symbols.function_of
+                for name in scope.bindings
+            )
+        )
 
     def _variable(self, variable: libcst.BaseExpression, scope: Scope, holder: str) -> Value | None:
         value = self._facts.symbols.origins.value(variable, scope)

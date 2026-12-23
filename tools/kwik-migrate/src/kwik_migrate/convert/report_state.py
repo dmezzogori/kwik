@@ -187,12 +187,20 @@ class _Rules:
 
     @cached_property
     def _told(self) -> set[libcst.CSTNode]:
-        """The session factories of which the special rewrites say what to do."""
-        found = set()
+        """
+        The session factories of which the special rewrites say what to do.
+
+        One that is given to a function which puts a listener on it is one of them.
+        """
+        given = {arg.value for site in self._code.calls for arg in site.node.args}
+        found: set[libcst.CSTNode] = set()
         for site in self._code.calls:
             call, factory = site.node, None
             if self._symbols.resolve(call.func, site.scope) in names.LISTENER_FUNCTIONS:
                 factory = argument(call, 0, "target")
+                if factory is not None and self._place(site.module, call) in self._analysis.reported:
+                    behind = self._analysis.transactions.flow.behind((factory, site.scope))
+                    found |= given.intersection(node for node, _ in behind)
             elif isinstance(call.func, libcst.Attribute) and call in self._analysis.held_managers.reported:
                 factory = call.func.value
             if factory is not None and self._analysis.is_async_value(factory, site.scope):

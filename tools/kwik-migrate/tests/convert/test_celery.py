@@ -2099,7 +2099,28 @@ REPORTED_ELSEWHERE = [
     ("any(db.scalar(n) for n in x)", ["CV034"]),
     ("log(lambda: x.load(1))", ["CV010"]),
     ("def go():\n            return x.load(1)\n        go()", ["CV010"]),
+    # what needs the sync object, or asks for its class
+    ("event.listen(db.bind, 'x', log)", ["CV030"]),
+    ("event.listen(db, 'after_commit', log)", ["CV072"]),
+    ("Base.metadata.create_all(db.get_bind())", ["CV030"]),
+    ("log(isinstance(x, Session))", ["CV033"]),
+    ("log(create_session)", ["CV011"]),
+    ("listens(db)", ["CV072"]),
+    ("Audit(db)", ["CV030"]),
+    ("creates(db)", ["CV030"]),
+    ("asks(db)", ["CV033"]),
+    ("made(create_session)", ["CV011"]),
 ]
+IN_REPO = (
+    "from sqlalchemy import event\nfrom sqlalchemy.orm import Session\nfrom app.models import Base\n"
+    "def listens(s):\n    event.listen(s, 'after_commit', log)\n"
+    "class Audit:\n    def __init__(self, s):\n        self.s = s\n        event.listen(s, 'before_commit', self.on)\n"
+    "    def on(self, s):\n        self.s.scalar(1)\n"
+    "def creates(s):\n    Base.metadata.create_all(s.get_bind())\n"
+    "def asks(s):\n    return isinstance(s, Session)\n"
+    "def made(new):\n    return new(1).scalar(1)\n"
+)
+"""Functions of another module that a task gives its session, or a factory of kwik."""
 REASONS = {
     "CV040": "@queue.task(bind=True)\ndef t(self, x):\n",
     "CV041": f"{ENGINE}\n@queue.task\ndef t(x):\n    asyncio.run(log(1))\n",
@@ -2114,8 +2135,9 @@ REASONS = {
 def test_a_task_that_is_left_has_one_entry(tmp_path: Path, line: str, codes: list[str], code: str) -> None:
     """No report says more of what is in it: once the task is split, what is left to do there has its own entries."""
     body = PLAIN_BODY if code in {"CV040", "CV043"} else PLAIN_BODY.partition("\n")[2]
-    source = f"import asyncio\nfrom app.repo import Repo\n{REASONS[code]}{body}        {line}\n"
-    files = SUPPORT | {"src/app/repo.py": HEADER + UNRESOLVED, "src/app/tasks.py": HEADER + source}
+    source = f"import asyncio\nfrom app.repo import *\n{REASONS[code]}{body}        {line}\n"
+    files = SUPPORT | {"src/app/repo.py": HEADER + IN_REPO + UNRESOLVED, "src/app/tasks.py": HEADER + source}
+    files["src/app/models.py"] = "from kwik.models import Base\n"
     if code == "CV043":
         files["pyproject.toml"] = ""
     left = convert_files(tmp_path / "left", files)
@@ -2125,6 +2147,7 @@ def test_a_task_that_is_left_has_one_entry(tmp_path: Path, line: str, codes: lis
     if code == "CV043":
         split = convert_files(tmp_path / "split", files | left.files | {"pyproject.toml": SUPPORT["pyproject.toml"]})
         assert split.codes == codes
+        assert convert_files(tmp_path / "split", {"pyproject.toml": SUPPORT["pyproject.toml"]}).codes == codes
 
 
 def test_an_object_with_a_session_of_its_own(tmp_path: Path) -> None:

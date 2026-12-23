@@ -156,6 +156,21 @@ MEETINGS = [
         f"async def notify():\n    await asyncio.sleep(0)\ndef f():\n    {KWIK}\n    x = made(notify())  # CV011\n",
         is_lost=True,
     ),
+    # What a factory of kwik makes that is a value: only the async one in its place makes something to await.
+    Meeting(
+        "CV010",
+        (
+            f"{ROUTE}go(create_session_factory)  # CV011\n    session.scalar(1)\ndef go(new):\n    {KWIK}\n"
+            "    with new(eng)() as one:\n        one.commit()\n"
+        ),
+    ),
+    Meeting(
+        "CV010",
+        (
+            f"{ROUTE}go()\n    session.scalar(1)\ndef go(new=create_session_factory):  # CV011\n    {KWIK}\n"
+            "    make = new(eng)\n    one = make()\n    one.commit()\n"
+        ),
+    ),
     # The thread is replaced when the object is known.
     Meeting("CV010", f"{REPO}async def f(x: Repo):\n    await asyncio.to_thread(x.load, 1)\n"),
     Meeting("CV010", f"{REPO}async def f(x):\n    await asyncio.to_thread(x.load, 1)  # CV010\n"),
@@ -288,6 +303,92 @@ MEETINGS = [
             "def on(s):\n    requests.get(1)\n"
         ),
     ),
+    # -- beside what the callers of a helper give it
+    # The listener is on a session that is always async, or on one that may be a sync one too.
+    Meeting(
+        "CV030",
+        (
+            f"{ROUTE}on_commit(session)\n    {KWIK}\n"
+            "def on_commit(s):\n    event.listen(s, 'after_commit', made)  # CV072\n"
+        ),
+    ),
+    Meeting(
+        "CV072",
+        (
+            f"{ROUTE}on_commit(session)\n    {KWIK}\n"
+            "def on_commit(s):\n    event.listen(s, 'after_commit', on)  # CV030\ndef on(s):\n    s.scalar(1)\n"
+        ),
+        kept="def main():\n    on_commit(Session(eng))\n",
+    ),
+    # What a handler calls is in the listener that is replaced too, or uses the session of its object.
+    Meeting(
+        "CV030",
+        (
+            f"{ROUTE}Audit(session)\n    {KWIK}\nclass Audit:\n    def __init__(self, session: Session):\n"
+            "        self.session = session\n        event.listen(session, 'after_commit', self.on)  # CV072\n"
+            "    def on(self, s):\n        self.write()\n    def write(self):\n        self.session.execute(1)\n"
+        ),
+    ),
+    Meeting(
+        "CV070",
+        (
+            f"import requests\n{ROUTE}event.listen(session, 'after_commit', on)  # CV072\n"
+            "def on(s):\n    tell()\ndef tell():\n    requests.get(1)\n"
+        ),
+    ),
+    Meeting(
+        "CV021",
+        (
+            f"{ROUTE}Audit(session)\n    {KWIK}\nclass Audit:\n    def __init__(self, session: Session):\n"
+            "        self.session = session\n        event.listen(session, 'before_commit', self.on)\n"
+            "    def on(self, s):\n        self.write()\n"
+            "    def write(self):\n        self.session.execute(1)  # CV030\n"
+        ),
+    ),
+    # The factory of the application, that a helper has a listener on.
+    Meeting(
+        "CV036",
+        (
+            f"{OF_APP}log(app.state.SessionLocal)\n    {KWIK}\n"
+            "def log(f):\n    event.listen(f, 'before_flush', made)  # CV030\n"
+        ),
+        kept="def main(app):\n    made(app.state.SessionLocal)  # CV036\n",
+    ),
+    # What makes a sync session, or a factory of them, on an engine that a caller gives.
+    Meeting(
+        "CV030",
+        (
+            f"{SHARED_BY}def use(e):\n    with Session(e) as s:  # CV024\n        s.scalar(1)\n"
+            "async def f():\n    use(shared)\n"
+        ),
+    ),
+    Meeting(
+        "CV030",
+        (
+            f"{SHARED_BY}def maker(e):\n    return sessionmaker(e)  # CV024\n"
+            "async def f():\n    with maker(shared)() as s:\n        s.scalar(1)\n"
+        ),
+    ),
+    # A factory that gets engines of both kinds: the sync side has the session that it had.
+    Meeting(
+        "CV021",
+        (
+            f"{SHARED_BY}def made_of(e):\n    return create_session(e)  # CV020\n"
+            "async def f():\n    with made_of(shared) as s:\n        s.scalar(1)\n"
+        ),
+        kept="def main():\n    with made_of(eng) as s:\n        s.scalar(1)\n",
+    ),
+    # A star import that may hide what is imported above it.
+    Meeting("CV010", "from vendor import *  # CV011\nasync def f(s: Session):\n    s.commit()\n"),
+    # The class that code asks for is one thing to look at, and the call of what is not known another one.
+    Meeting(
+        "CV010",
+        (
+            f"{ROUTE}ask(session)\n    {KWIK}\ndef ask(s):\n    if isinstance(s, Session):  # CV033\n"
+            "        s.scalar(1)  # CV022\n"
+        ),
+    ),
+    Meeting("CV033", f"{ROUTE}made(isinstance(session, Session))\n    {KWIK}\n"),
     # -- blocking calls
     Meeting(
         "CV010",
@@ -312,6 +413,7 @@ ALONE = (
     "def f(x):\n    x.load(1)  # CV010\n    made(Depends(lambda: 1))  # CV011\n    made(lambda: load())  # CV030\n"
     "import requests\nasync def g():\n    requests.get(1)  # CV070\n"
     f"{ROUTE}print(session.begin())  # CV032\n    Session(eng)  # CV024\n"
+    "    event.listen(session, 'after_commit', made)  # CV072\n    made(isinstance(made(), Session))  # CV033\n"
 )
 """Code with each entry that is left elsewhere."""
 

@@ -236,11 +236,20 @@ def test_a_session_factory_as_the_target(tmp_path: Path, annotation: str) -> Non
 
 
 def test_a_handler_that_uses_the_engine_of_a_module(tmp_path: Path) -> None:
-    """The finding has the fix of the others."""
+    """The finding has the fix of the others, in the next run as well."""
     handler = "@event.listens_for(engine, 'connect')\ndef write(c, r):\n    engine.connect()\n"
     a = source_analysis(tmp_path, f"{IMPORTS}{handler}{ROUTE}{GOES}")
-    assert blocked(a) == [("engine.connect()", "CV030")]
-    assert "`c`" in (a.blocked[0].fix or "")
+    for found in (a, analyse_(copy_converted(a, tmp_path / "again"))):
+        assert blocked(found) == [("engine.connect()", "CV030")]
+        assert "`c`" in (found.blocked[0].fix or "")
+
+
+def test_a_handler_that_needs_a_sync_engine(tmp_path: Path) -> None:
+    """It cannot await ``run_sync`` either: what it is given is a sync one."""
+    handler = "@event.listens_for(engine, 'connect')\ndef write(c, r):\n    Base.metadata.create_all(engine)\n"
+    a = source_analysis(tmp_path, f"from app.models import Base\n{IMPORTS}{handler}{ROUTE}{GOES}")
+    assert blocked(a) == [("Base.metadata.create_all(engine)", "CV030")]
+    assert "use what the handler is given, `c`" in (a.blocked[0].fix or "")
 
 
 @pytest.mark.parametrize("code", [ON.format("session").strip(), "Base.metadata.create_all(session.connection())"])

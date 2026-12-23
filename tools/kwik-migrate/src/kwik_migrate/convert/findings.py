@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import astuple, replace
 from typing import TYPE_CHECKING
 
 import libcst
@@ -14,7 +14,7 @@ from kwik_migrate.convert.codes import entry
 from kwik_migrate.convert.inference import argument
 from kwik_migrate.convert.roots import LAMBDA
 from kwik_migrate.convert.symbols import ClassInfo
-from kwik_migrate.convert.uses import code_of
+from kwik_migrate.convert.uses import CallSite, code_of
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -26,7 +26,7 @@ if TYPE_CHECKING:
     from kwik_migrate.convert.roots import Unfollowed
     from kwik_migrate.convert.sites import Site
     from kwik_migrate.convert.symbols import FunctionInfo, SymbolIndex
-    from kwik_migrate.convert.uses import CallSite, Part
+    from kwik_migrate.convert.uses import Part
     from kwik_migrate.report import Entry
 
 MADE_HERE = frozenset({"CV011", "CV020", "CV022", "CV031", "CV054"})
@@ -364,8 +364,12 @@ class Findings:
                 "CV011", star.module, line, HIDING.format(star.library, where), NAME_THEM.format(star.library)
             )
 
-    def factories_as_values(self, stays: Callable[[Site[libcst.BaseExpression]], bool]) -> Iterator[Entry]:
-        """Yield an entry for each factory of kwik that is an argument or a default, but in code that ``stays`` sync."""
+    def factories_as_values(self, stays: Callable[[Site[libcst.BaseExpression]], bool]) -> dict[CallSite, Entry]:
+        """
+        Return the places where a factory of kwik is an argument or a default, each with its entry.
+
+        In code that ``stays`` sync, it may be one.
+        """
         symbols, code = self._facts.symbols, self._facts.graph.code
         # A default counts for the function, or the class with the field, that has it.
         owners: dict[libcst.BaseExpression | None, FunctionInfo | ClassInfo | None] = {
@@ -374,6 +378,7 @@ class Findings:
             for _, param in raw.parameters
         }
         owners |= {one.node.value: one.owner for one in code.declared if isinstance(one.owner, ClassInfo)}
+        found = {}
         for site, _, call in code.named:
             name = symbols.resolve(site.node, site.scope) or ""
             if name not in names.ASYNC_FACTORIES or (call is None and site.node not in owners):
@@ -383,8 +388,10 @@ class Findings:
             if is_followed or callee in names.ONLY_LOOKED_AT:
                 continue
             if not stays(replace(site, owner=owners.get(site.node, site.owner))):
-                line = symbols.span_of(site.module, site.node).line
-                yield self._entry("CV011", site.module, line, GIVEN_AWAY.format(name), in_its_place("give", name))
+                place = CallSite(site.module, *astuple(symbols.span_of(site.module, site.node)))
+                fix = in_its_place("give", name)
+                found[place] = self._entry("CV011", site.module, place.line, GIVEN_AWAY.format(name), fix)
+        return found
 
     def unfollowed(self) -> Iterator[Entry]:
         """

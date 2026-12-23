@@ -8,7 +8,7 @@ unless it listens to something else as well.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import astuple, dataclass
 from functools import cached_property
 from typing import TYPE_CHECKING
 
@@ -17,6 +17,7 @@ import libcst
 from kwik_migrate.convert import names
 from kwik_migrate.convert.contexts import EVENT_HANDLER, consumer_of
 from kwik_migrate.convert.inference import argument
+from kwik_migrate.convert.uses import CallSite
 
 if TYPE_CHECKING:
     from kwik_migrate.convert.analysis import Analysis
@@ -49,11 +50,10 @@ class Listeners:
         self._analysis, self._flow = analysis, analysis.transactions.flow
         self._symbols, self._graph = analysis.facts.symbols, analysis.facts.graph
 
-    def class_of(
-        self, target: libcst.BaseExpression, owner: FunctionInfo | ClassInfo | None, scope: Scope
-    ) -> str | None:
-        """Return which async class the target of a listener is of: only here it is decided what gets a sync member."""
-        return self._analysis.async_class(target, owner, scope)
+    def class_of(self, target: libcst.BaseExpression, scope: Scope) -> str | None:
+        """Return which async class the target of a listener is certain to be of, whoever calls the code around it."""
+        span = self._symbols.span_of(scope.module, target)
+        return self._analysis.listener_targets.get(CallSite(scope.module, *astuple(span)))
 
     def events_of(self, call: libcst.Call, scope: Scope) -> frozenset[str]:
         """Return the events that a call of a function for listeners may name."""
@@ -66,12 +66,16 @@ class Listeners:
         target, events = argument(call, 0, "target"), self.events_of(call, scope) & names.AFTER_COMMIT_EVENTS
         if target is None or not events:
             return frozenset()
-        is_session = self.class_of(target, owner, scope) == "AsyncSession"
+        is_session = self.class_of(target, scope) == "AsyncSession"
         return events if is_session or self._analysis.is_async_factory(target, owner, scope) else frozenset()
 
     @cached_property
     def replaced(self) -> Replaced:
-        """The listeners of a commit, without the functions that are given to another event too."""
+        """
+        The listeners of a commit, without the functions that are given to another event too.
+
+        What only their code calls goes where they go.
+        """
         symbols, code = self._symbols, self._graph.code
         adding = {names.EVENT_LISTEN, names.EVENT_DECORATOR}
         calls = frozenset(
@@ -91,4 +95,12 @@ class Listeners:
             if isinstance(node, libcst.Call) and symbols.resolve(node.func, site.scope) == names.EVENT_DECORATOR:
                 added.setdefault(info.name, set()).add(node)
         lambdas = frozenset(argument(call, 2, "fn") for call in calls if isinstance(call, libcst.Call))
-        return Replaced(calls, lambdas - {None}, frozenset(name for name, by in added.items() if by <= calls))
+        functions = {name for name, by in added.items() if by <= calls}
+        callers: dict[str, set[str]] = {}
+        for edge in self._graph.edges:
+            callers.setdefault(edge.callee, set()).add(edge.caller)
+        for reference in self._graph.references:
+            callers.setdefault(reference.function, set()).add("")  # what is given away may be called from anywhere
+        while more := {name for name, by in callers.items() if name not in functions and by <= functions}:
+            functions |= more
+        return Replaced(calls, lambdas - {None}, frozenset(functions))

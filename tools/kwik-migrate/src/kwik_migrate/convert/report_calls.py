@@ -44,7 +44,10 @@ None of these three codes is for what an entry of the special rewrites covers: a
 nothing starts, or which was started and is ended without ``await`` (``CV032``); one that makes a sync session in async
 code (``CV024``); and all in a listener that ``kwik.database.after_commit`` takes the place of (``CV072``). Nor are they
 for a task of Celery that is left as it is, whose entry comes first, or for a sync session of its own that an object
-makes for tasks alone: that may block the event loop of a worker, which has nothing else to do.
+makes for tasks alone: that may block the event loop of a worker, which has nothing else to do. Nor is there a ``CV010``
+for a call on what a star import of a library may hide, by its own name or by that of its class, or on what a factory of
+kwik makes that is a value, as in ``go(create_session)``: the import, or the place of that factory, has the entry
+(``CV011``).
 
 **CV011** is here for a lambda that is registered, as in ``Depends(lambda: settings)``, when no call in it has an entry.
 
