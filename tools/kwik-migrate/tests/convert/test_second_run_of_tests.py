@@ -229,6 +229,52 @@ def test_what_is_wrong_in_tests_until_somebody_corrects_it(tmp_path: Path, kind:
     assert [one for one in entries if one[0] in {"conftest", "test_m"}] == said(tmp_path, 2)
 
 
+RATES = """import asyncio
+import httpx
+async def fetch(code):
+    async with httpx.AsyncClient() as client:
+        return (await client.get(code)).text
+async def wait(seconds):
+    await asyncio.sleep(seconds)
+    return seconds
+async def plain(code):
+    return code
+"""
+
+
+HANDS_ON = """def helper(code):
+    return CALLED(code)  # CV010e
+@pytest.fixture
+def given():
+    return CALLED(1)  # CV010e
+async def test_right():
+    assert await CALLED(1)
+"""
+TAKES_FOR_PLAIN = [
+    "def test_a():\n    assert CALLED(1) == 1  # CV010e\n",
+    """class TestIt(unittest.TestCase):
+    def helper(self, code):
+        return CALLED(code)  # CV010e
+    def test_b(self):
+        self.assertEqual(self.helper(1), 1)
+""",
+]
+
+
+@pytest.mark.parametrize("name", ["fetch", "wait", "plain"])
+@pytest.mark.parametrize("use", TAKES_FOR_PLAIN)
+def test_what_tests_call_of_what_somebody_made_a_coroutine(tmp_path: Path, name: str, use: str) -> None:
+    """They are named whatever it awaits, once one of them takes what it gives for a plain value."""
+    start = f"{IMPORTS}import unittest\nfrom app.rates import {name}\n"
+    test = f"{start}{HANDS_ON}{use}".replace("CALLED", name)
+    write_files(tmp_path, OTHERS | {"src/app/rates.py": RATES, CONFTEST: PLUGIN, TEST_FILE: test})
+    for _ in range(2):
+        _, entries = run(tmp_path)
+        assert [one for one in entries if one[0] == "test_m"] == said(tmp_path, 0)
+    write_files(tmp_path, {TEST_FILE: f"{start}{HANDS_ON}".replace("CALLED", name)})
+    assert [one for one in run(tmp_path)[1] if one[0] == "test_m"] == []
+
+
 RUNNING = """from kwik.database import create_engine, create_session, session_scope
 from app.crud import crud_books
 engine = create_engine('x')

@@ -3292,9 +3292,7 @@ class _Outcome:
         """
         facts, fate = self.facts, self._fate_at(call)
         last = self.fates.given_back_by(call.node, call.module, call.caller) if fate == "returned" else set()
-        is_awaited_once = any(
-            self._is_coroutine(name) or not {*facts.roots.async_reasons.get(name, ())} <= {CONFIGURED} for name in last
-        )
+        is_awaited_once = any(self._is_coroutine(name) or facts.is_last(name) for name in last)
         return fate == "lost" or is_awaited_once or (fate != "used" and self._is_unrooted(function))
 
     def uncalled(self) -> tuple[str, ...]:

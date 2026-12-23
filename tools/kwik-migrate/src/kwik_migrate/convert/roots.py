@@ -48,6 +48,8 @@ EXCEPTION_HANDLER = "exception handler"
 MIDDLEWARE = "middleware"
 EVENT_HANDLER = "startup or shutdown handler"
 BACKGROUND_TASK = "background task"
+DROP_RESULTS = frozenset({ROUTE, WEBSOCKET, LIFESPAN, EXCEPTION_HANDLER, EVENT_HANDLER, BACKGROUND_TASK})
+"""Why the framework calls a function of which no code gets the result: of a plain one, it awaits nothing."""
 CONFIGURED = "async_roots setting"
 TEST = "test"
 FIXTURE = "test fixture"

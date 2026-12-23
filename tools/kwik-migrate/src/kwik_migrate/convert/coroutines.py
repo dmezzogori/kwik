@@ -62,6 +62,23 @@ WRITTEN_OUT = matchers.OneOf(
     *(matchers.Comparison(), matchers.UnaryOperation(operator=matchers.Not())),
 )
 """The expressions that show by themselves that they give nothing to await."""
+OF_COROUTINES = frozenset({"close", "send", "throw", "__await__"})
+"""The attributes that a coroutine has."""
+AS_VALUE = matchers.OneOf(
+    *(matchers.Expr(), matchers.FormattedStringExpression(), matchers.Comparison(), matchers.ComparisonTarget()),
+    *(matchers.BinaryOperation(), matchers.UnaryOperation(), matchers.Subscript()),
+    *(matchers.If(), matchers.While(), matchers.CompIf(), matchers.Assert()),
+)
+"""What an expression is in when code uses it as no coroutine can be used, or drops it."""
+TAKE_VALUES = frozenset(
+    {
+        *(f"builtins.{name}" for name in ("abs", "float", "int", "round", "str")),
+        "decimal.Decimal",
+        "json.dumps",
+        "json.loads",
+    }
+)
+"""Functions that make another value of what they are given."""
 RAISES = matchers.Raise() | matchers.SimpleStatementLine([matchers.ZeroOrMore(), matchers.Raise()])
 """The last statement of a function that gives nothing back, when it has no ``return``."""
 
@@ -122,6 +139,31 @@ class _Fates:
             case libcst.Assign(targets=[libcst.AssignTarget(target=libcst.Name() | libcst.Attribute() as target)]):
                 nodes = self._reads_of(target, parents, scope)
         return any(self._is_reader(parents[one], one, parents, scope) for one in nodes)
+
+    def is_read_as_value(self, node: libcst.CSTNode, module: str, caller: str) -> bool:
+        """Tell whether ``caller`` drops what an expression gives, or uses it, or its variable, as a plain value."""
+        parents, scope = self._parents_in(module), self._symbols.scope_named(caller, module)
+        nodes: list[libcst.CSTNode] = [node]
+        match parents[node]:
+            case libcst.Assign(targets=[libcst.AssignTarget(target=libcst.Name() as target)]):
+                nodes = self._reads_of(target, parents, scope)
+        return any(self._is_value(parents[one], one, parents, scope) for one in nodes)
+
+    def _is_value(self, parent: libcst.CSTNode, node: libcst.CSTNode, parents: Parents, scope: Scope) -> bool:
+        match parent:
+            case libcst.IfExp(test=tested) | libcst.BooleanOperation(left=tested):
+                return tested is node
+            case libcst.Attribute(attr=libcst.Name(value=name)):
+                return name not in OF_COROUTINES
+            case libcst.Arg() if isinstance(call := parents[parent], libcst.Call):
+                is_checked = isinstance(call.func, libcst.Attribute) and call.func.attr.value.startswith("assert")
+                if is_checked or self._symbols.resolve(call.func, scope) in TAKE_VALUES:
+                    return True
+        return matchers.matches(parent, AS_VALUE) or self._is_reader(parent, node, parents, scope)
+
+    def is_whole_result(self, node: libcst.CSTNode, module: str) -> bool:
+        """Tell whether a function returns what an expression in it gives, and nothing around it."""
+        return isinstance(self._parents_in(module)[node], libcst.Return)
 
     def _reads_of(self, target: libcst.BaseExpression, parents: Parents, scope: Scope) -> list[libcst.CSTNode]:
         """Return the places with a variable or attribute that has one value: of several, others may be sync ones."""
@@ -216,7 +258,8 @@ class Conversions:
     They name what only 2.0 has, or await a coroutine of kwik, a method of an async session, or another function like
     them, also one that they are given or take out of a table or an object, or that a lambda calls which they are given.
     Or they take the place of a method that kwik awaits only there, or in the tests of a function that kwik's own
-    fixture gives. The others were coroutines before, and code that works awaits what they give.
+    fixture gives. Or, whatever they await, a call in sight drops what they give or uses it as a plain value: somebody
+    made them ``async def``. The others were coroutines before, and code that works awaits what they give.
     """
 
     def __init__(self, facts: Facts) -> None:
@@ -238,6 +281,30 @@ class Conversions:
         # What a test gives in the place of an async callable of kwik was a plain function in 1.x.
         self._shown |= facts.asynchronous & facts.fixtures.corrected
         self._shown |= {name for name in facts.asynchronous - self.with_corrected(()) if _names_async(name, facts)}
+        self._shown |= {name for name in facts.asynchronous - self.with_corrected(()) if self._is_taken_for_plain(name)}
+
+    def _is_taken_for_plain(self, function: str) -> bool:
+        """
+        Tell whether a call in sight shows that code takes a coroutine function for a plain one.
+
+        So does the call of a plain function that only gives back what it gets, and a plain function that gives it to a
+        framework, which awaits nothing of one.
+        """
+        facts, pending = self._facts, [function]
+        for name in pending:  # it grows
+            info = facts.symbols.functions[name]
+            is_open = info.is_generator or not facts.uses.decorators.give_coroutine(info)
+            for node, module, caller in () if is_open else self._calls.get(name, ()):
+                if node not in facts.calls_at or self._fates.of(node, module, caller) == "used":
+                    continue
+                if self._fates.is_read_as_value(node, module, caller):
+                    return True
+                if caller in facts.asynchronous or self._fates.of(node, module, caller) != "returned":
+                    continue
+                if facts.is_last(caller):
+                    return True
+                pending += {caller} - {*pending} if self._fates.is_whole_result(node, module) else ()
+        return False
 
     def with_corrected(self, corrected: Iterable[str]) -> frozenset[str]:
         """Return these functions; those in ``corrected`` are some of them."""
@@ -260,7 +327,7 @@ class Conversions:
             facts = self._facts
             named = self._references.get(function, ())
             sites = [site for reference in named for site in facts.calls_from(reference)]
-            sites += facts.calls_from_registry(function)
+            sites += [*facts.calls_from_registry(function), *facts.read_by_name.calls_of(function)]
             self._elsewhere[function] = [(site.node, site.module, site.caller) for site in sites]
         return self._elsewhere[function]
 

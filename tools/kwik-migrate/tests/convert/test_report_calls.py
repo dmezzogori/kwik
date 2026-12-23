@@ -1000,30 +1000,37 @@ BEFORE = f"async def load(key):\n    return await {KWIK}\nasync def outer(key):\
 AWAITS = f"await {KWIK}"
 
 
+TAKEN_FOR_PLAIN = (
+    ("async def f():\n    load(1)\n", ["load"]),
+    ("def f():\n    x = load(1)\n    return x.name\n", ["load"]),
+    ("def f():\n    return 1 if load(1) else 2\n", ["load"]),
+    ("def f():\n    return load(1)[0], load(1) + 1\n", ["load", "load"]),
+    ("def f(xs):\n    return [x for x in load(1)]\n", ["load"]),
+    ("class C:\n    load(1)\n", ["load"]),
+    ("def f():\n    getattr(Shelf(), 'fetch')(1)\n", ["getattr(Shelf(), 'fetch')"]),
+    ("def held():\n    return load\ndef f():\n    held()(1)\n", ["held()"]),
+    ("def f(x):\n    (load if x else outer)(1)\n", ["(load if x else outer)"]),
+    ("async def f(x):\n    await (x if load(1) else x)\n", ["load"]),
+    ("def f():\n    load(1)\nasync def g():\n    await f()\n", ["load"]),
+    ("def f():\n    return load(1)\nf()\n", ["load"]),
+)
+"""Calls that drop what they get, or use it as no coroutine can be used: they alone show that it was none before."""
+
+
 @pytest.mark.parametrize(
     ("source", "expected"),
     [
+        *TAKEN_FOR_PLAIN,
         # Nothing awaits it, whether or not it is known what is called.
         ("def f(x: Shelf):\n    return x.fetch(1)\n", ["x.fetch"]),
         ("def f(x):\n    return x.fetch(1)\n", ["x.fetch"]),
-        ("async def f():\n    load(1)\n", ["load"]),
-        ("def f():\n    x = load(1)\n    return x.name\n", ["load"]),
         ("def f():\n    x: int = load(1)\n", ["load"]),
         ("def f():\n    if (x := load(1)):\n        return 1\n", ["load"]),
         ("def f():\n    print(load(1))\n", ["load"]),
-        ("def f():\n    return 1 if load(1) else 2\n", ["load"]),
-        ("def f():\n    return load(1)[0], load(1) + 1\n", ["load", "load"]),
         ("def f(xs):\n    return [load(x) for x in xs]\n", ["load"]),
-        ("def f(xs):\n    return [x for x in load(1)]\n", ["load"]),
         ("x = load(1)\n", ["load"]),
-        ("class C:\n    load(1)\n", ["load"]),
-        ("def f():\n    return load(1)\nf()\n", ["load"]),
-        ("def f():\n    getattr(Shelf(), 'fetch')(1)\n", ["getattr(Shelf(), 'fetch')"]),
         # What a call or a conditional expression gives is called.
-        ("def held():\n    return load\ndef f():\n    held()(1)\n", ["held()"]),
         ("def held():\n    return load\nasync def f():\n    await held()(1)\n", []),
-        ("def f(x):\n    (load if x else outer)(1)\n", ["(load if x else outer)"]),
-        ("async def f(x):\n    await (x if load(1) else x)\n", ["load"]),
         ("async def f():\n    await (x := load(1))\n", []),
         # A class below the one that is known has it, and an unknown decorator may give it back.
         (f"class A: ...\nclass B(A):\n    async def go(self):\n        {AWAITS}\ndef f(x: A):\n    x.go()\n", ["x.go"]),
@@ -1087,7 +1094,6 @@ AWAITS = f"await {KWIK}"
         ("async def f(y):\n    x = load(1)\n    await y\n", ["load"]),
         ("async def f(y):\n    x, z = load(1), y\n    await (y or z)\n", ["load"]),
         ("def f():\n    x = load(1)\nasync def g(x):\n    await x\n", ["load"]),
-        ("def f():\n    load(1)\nasync def g():\n    await f()\n", ["load"]),
         ("async def f():\n    async for _ in load(1):\n        pass\n", ["load"]),
         # What an async generator gives is not awaited.
         (f"async def rows():\n    yield {AWAITS}\ndef f():\n    return rows()\n", []),
@@ -1097,9 +1103,109 @@ def test_functions_that_are_async_already(tmp_path: Path, source: str, expected:
     """Nothing adds an ``await`` for them any more, so a coroutine that nothing uses is reported."""
     before = f"class Shelf:\n    async def fetch(self, key):\n        await load(key)\n{BEFORE}"
     assert subjects(entries_of(tmp_path / "a", f"{before}{source}")) == expected
-    # Code that was written with coroutines awaits them wherever it has to.
+    # Code that was written with coroutines awaits them wherever it has to, and does nothing else with them.
     if AWAITS not in source:
-        assert entries_of(tmp_path / "b", f"{ALREADY}{source}") == []
+        found = subjects(entries_of(tmp_path / "b", f"{ALREADY}{source}"))
+        assert found == (expected if (source, expected) in TAKEN_FOR_PLAIN else [])
+
+
+FETCH = "import httpx\nasync def fetch(code):\n    async with httpx.AsyncClient() as client:\n        {}\n"
+CORRECTED = {
+    "httpx": FETCH.format("return (await client.get(code)).text"),
+    "sleep": "async def fetch(code):\n    await asyncio.sleep(1)\n    return code\n",
+    "nothing": "async def fetch(code):\n    return code\n",
+}
+"""Functions that somebody has made ``async def``, by what they await."""
+AS_VALUES = (
+    *("fetch(1)", "return fetch(1).upper()", "return f'{fetch(1)}'", "return fetch(1) + '!'", "return '!' + fetch(1)"),
+    *("return fetch(1)[0]", "return fetch(1) == 'a'", "return 'a' in fetch(1)", "return -fetch(1)"),
+    *(
+        "if fetch(1):\n        made()",
+        "while not fetch(1):\n        made()",
+        "assert fetch(1)",
+        "return fetch(1) or 'a'",
+    ),
+    *("return 1 if fetch(1) else 2", "for one in fetch(1):\n        made(one)", "return [one for one in fetch(1)]"),
+    *("first, second = fetch(1)", "return [*fetch(1)]", "x = fetch(1)\n    return x.upper()"),
+    *("x = fetch(1)\n    if x is None:\n        made()", "x = fetch(1)\n    return f'{x}'", "return int(fetch(1))"),
+    *("self.assertEqual(fetch(1), 'a')", "return sorted(fetch(1))"),
+)
+"""What code does with the text that a function gives, and that it cannot do with a coroutine."""
+
+
+@pytest.mark.parametrize("use", AS_VALUES)
+@pytest.mark.parametrize("awaits", CORRECTED)
+def test_what_calls_a_function_that_somebody_made_a_coroutine(tmp_path: Path, awaits: str, use: str) -> None:
+    """One call that uses the result, or drops it, shows that it was none before, whatever it awaits."""
+    others = (
+        "def bare():\n    return fetch(1)\ndef given():\n    made(fetch(1))\nasync def right():\n    await fetch(1)\n"
+    )
+    entries = entries_of(tmp_path, f"{CORRECTED[awaits]}def f():\n    {use}\n{others}")
+    assert [(entry.code, entry.message.split("`")[3]) for entry in entries] == [
+        ("CV010", f"app.m.{name}") for name in ("f", "bare", "given")
+    ]
+    assert all("a coroutine already, and nothing in sight awaits it" in entry.message for entry in entries)
+
+
+@pytest.mark.parametrize(
+    "use",
+    [
+        *("return fetch(1)", "made(fetch(1))", "return [fetch(1), fetch(2)]", "return {'a': fetch(1)}"),
+        *("asyncio.create_task(fetch(1))", "return asyncio.gather(fetch(1))", "x = fetch(1)\n    return x"),
+        *("x = fetch(1)\n    x.close()", "return fetch(1) if made() else None", "return made() or fetch(1)"),
+        *("return lambda: fetch(1)", "yield fetch(1)", "return partial(fetch, 1)"),
+    ],
+)
+def test_a_coroutine_that_code_hands_on(tmp_path: Path, use: str) -> None:
+    """So does code that was written for 2.0: nothing shows that the function was no coroutine."""
+    assert entries_of(tmp_path, f"{CORRECTED['httpx']}def f():\n    {use}\n") == []
+
+
+FINDS = (
+    "class K:\n    async def on_a(self, code):\n        print(code)\n    async def go(self, name, code):\n"
+    "        return await getattr(self, f'on_{name}')(code)\n"
+)
+IN_ROUTE = "@router.get('/')\ndef route(code):\n    return {}\n"
+BETWEEN = "def price(code):\n    return fetch(code)\n"
+
+
+@pytest.mark.parametrize(
+    ("source", "subject"),
+    [
+        # The framework awaits nothing of a plain function.
+        (CORRECTED["httpx"] + IN_ROUTE.format("fetch(code)"), "fetch"),
+        (CORRECTED["httpx"] + IN_ROUTE.format("{'text': [fetch(code)]}"), "fetch"),
+        # What is done with what another function gives back.
+        (f"{CORRECTED['httpx']}{BETWEEN}{IN_ROUTE.format('price(code)')}", "fetch"),
+        (f"{CORRECTED['httpx']}{BETWEEN}def f():\n    return price(1) * 2\n", "fetch"),
+        # What they find by a name shows nothing, but its caller does.
+        (FINDS + IN_ROUTE.format("K().go('a', code)"), "K().go"),
+        (
+            (
+                "async def on_a(code: 'sqlalchemy.ext.asyncio.AsyncSession'): ...\nasync def go(name, code):\n"
+                "    return await globals()[f'on_{name}'](code)\ndef f():\n    return go('a', 1)\n"
+            ),
+            "go",
+        ),
+    ],
+)
+def test_where_a_coroutine_ends_that_is_given_back(tmp_path: Path, source: str, subject: str) -> None:
+    """Of the function that somebody made a coroutine, the entry is where it is called."""
+    [entry] = entries_of(tmp_path, source)
+    assert (entry.code, entry.severity, entry.message.split("`")[1]) == ("CV010", "edit", subject)
+
+
+def test_a_coroutine_that_is_given_back_to_what_awaits_it(tmp_path: Path) -> None:
+    """The function between them is right as it is."""
+    source = f"{CORRECTED['httpx']}{BETWEEN}{IN_ROUTE.format('await price(code)').replace('def', 'async def')}"
+    assert entries_of(tmp_path, source) == []
+
+
+@pytest.mark.parametrize("above", ["@wrap\n", "@router.on_event('startup')\n@wrap\n"])
+def test_a_function_whose_decorator_may_run_it(tmp_path: Path, above: str) -> None:
+    """What a call gives is what the decorator gives, which may have run the coroutine."""
+    source = f"{above}{CORRECTED['sleep']}def f():\n    fetch(1)\n    return fetch(1).upper()\n"
+    assert entries_of(tmp_path, source) == []
 
 
 @pytest.mark.parametrize(
@@ -1292,14 +1398,14 @@ def test_ways_to_be_corrected(tmp_path: Path, body: str, *, counts: bool) -> Non
         "from kwik.concurrency import run_blocking\n"
         "from kwik.database import async_session_scope, create_async_session\n"
         f"async def load(key):\n    return {AWAITS}\nasync def rows(key):\n    yield {AWAITS}\n"
-        f"async def go(x, ctx: Context):\n    {body}\ndef f(y):\n    go(y, y)\n"
+        f"async def go(x, ctx: Context):\n    {body}\ndef f(y):\n    made(go(y, y))\n"
     )
     assert ("go" in subjects(entries_of(tmp_path, source))) == counts
 
 
 def test_function_that_awaits_another_one_of_the_name(tmp_path: Path) -> None:
     """When it is known what it awaits, a function of the same name that was converted is no sign."""
-    source = "async def load(key): ...\nasync def go():\n    await load(1)\ndef f():\n    go()\n"
+    source = "async def load(key): ...\nasync def go():\n    await load(1)\ndef f():\n    made(go())\n"
     assert entries_of(tmp_path, source, a=f"async def load(key):\n    return {AWAITS}\n") == []
 
 
@@ -1322,7 +1428,7 @@ def test_annotations_that_only_new_code_has(tmp_path: Path, annotation: str, *, 
         "import kwik.dependencies\nfrom typing import Annotated\nfrom sqlalchemy.ext.asyncio import AsyncSession\n"
         f"Own = Annotated[AsyncSession, Depends(made)]\nasync def go(s: {annotation}):\n    s.add(1)\n"
     )
-    assert subjects(entries_of(tmp_path, f"{source}def f(y):\n    go(y)\n")) == ["go"] * counts
+    assert subjects(entries_of(tmp_path, f"{source}def f(y):\n    made(go(y))\n")) == ["go"] * counts
 
 
 @pytest.mark.parametrize(
@@ -2214,9 +2320,8 @@ def test_kwik_itself(tmp_path: Path) -> None:
     analysis = analyse_(tmp_path / "a", project(tmp_path / "a", files))
     assert report(analysis, analysis.facts.config) == []
     # What is new in 2.0 is its own code, and no sign of a conversion.
-    use = (
-        "from kwik.concurrency import run_blocking\nasync def go(x):\n    await run_blocking(x)\ndef f(x):\n    go(x)\n"
-    )
+    use = "from kwik.concurrency import run_blocking\nasync def go(x):\n    await run_blocking(x)\n"
+    use += "def f(x):\n    print(go(x))\n"
     files = {"src/kwik/concurrency.py": "async def run_blocking(x): ...\n", "src/kwik/m.py": use}
     analysis = analyse_(tmp_path / "b", project(tmp_path / "b", files))
     assert report(analysis, analysis.facts.config) == []

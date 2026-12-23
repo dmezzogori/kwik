@@ -32,7 +32,13 @@ from kwik_migrate.convert.families import Families, find_forced, find_stores, gi
 from kwik_migrate.convert.loops import KEPT_RUNNER
 from kwik_migrate.convert.references import References
 from kwik_migrate.convert.registries import Registries
-from kwik_migrate.convert.roots import ALREADY_ASYNC, BACKGROUND_TASK, EXTERNAL_OVERRIDE, ROUTE
+from kwik_migrate.convert.roots import (
+    ALREADY_ASYNC,
+    BACKGROUND_TASK,
+    DROP_RESULTS,
+    EXTERNAL_OVERRIDE,
+    ROUTE,
+)
 from kwik_migrate.convert.runners import find_runner
 from kwik_migrate.convert.scopes import LOCALS, parameters_of
 from kwik_migrate.convert.shared_engines import SharedEngines, names_in
@@ -627,6 +633,10 @@ class Facts:
     def is_for_tests(self, module: str, function: str) -> bool:
         """Tell whether code of ``module`` says nothing of ``function``: the one is of the tests, the other is not."""
         return module in self.test_modules and self._module_of(function) not in self.test_modules
+
+    def is_last(self, function: str) -> bool:
+        """Tell whether the framework calls a function, and no code gets what it gives back."""
+        return not DROP_RESULTS.isdisjoint(self.roots.async_reasons.get(function, ()))
 
     def is_test_code(self, function: str) -> bool:
         """Tell whether a function is in the path of the tests."""

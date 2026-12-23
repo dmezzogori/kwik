@@ -458,10 +458,10 @@ def test_a_coroutine_of_a_registry_that_a_thread_gets(tmp_path: Path) -> None:
         # one entry, where the session is given to what awaits it, or where the script gives both
         (f"{HANDS_ON}{IN_SCRIPT.format('run(s)')}\n", ["sync(s)"]),
         (f"{GO}{IN_SCRIPT.format('asyncio.run(sync(s))')}\n        asyncio.run(go(s))\n", ["sync(s)", "go(s)"]),
-        # what `partial` makes gives a coroutine when it is called: one that is dropped does nothing with the session
+        # what `partial` makes gives a coroutine when it is called: of one that is dropped, that is what is said
         (IN_SCRIPT.format("later = partial(sync, s)\n        asyncio.run(later())\n"), ["sync"]),
         (IN_SCRIPT.format("asyncio.run(partial(sync, s)())\n"), ["sync"]),
-        (IN_SCRIPT.format("later = partial(sync, s)\n        later()\n"), []),
+        (IN_SCRIPT.format("later = partial(sync, s)\n        later()\n"), ["sync"]),
         (IN_SCRIPT.format("later = partial(sync, s)\n        asyncio.run(later())\n        later()\n"), ["sync"]),
         # what is kept is not run with it, or with another one
         (f"JOBS = {{'a': sync}}\n{IN_SCRIPT.format('made(JOBS, s)')}\n", []),
