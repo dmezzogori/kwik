@@ -299,6 +299,22 @@ class Tables:
         """Return the calls of the function that ``name`` puts in a table, an object or a variable, from there."""
         return self._calls.get(name, ())
 
+    def is_compared(self, name: libcst.BaseExpression) -> bool:
+        """Tell whether code compares the function that ``name`` puts in a table, or looks for one among the items."""
+        return name in self._compared
+
+    @cached_property
+    def _compared(self) -> set[libcst.BaseExpression]:
+        """The names of these functions; ``key in handlers`` looks for a key of a dictionary, and for none of them."""
+        found: list[Things] = []
+        for site in (site for site in self._code.comparisons if not site.is_quoted):
+            for target in site.node.comparisons:
+                things = self._read(target.comparator, site.scope)
+                is_among = isinstance(target.operator, libcst.In | libcst.NotIn)
+                found += [self._each(thing, None) for thing in things] if is_among else [things]
+            found.append(self._read(site.node.left, site.scope))
+        return {thing.node for thing in _all(found)}
+
     def asked_by(self, name: libcst.BaseExpression) -> set[str]:
         """Return the functions that ask whether it is a coroutine function."""
         return self._asking.get(name, set())

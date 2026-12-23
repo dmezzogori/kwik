@@ -445,8 +445,22 @@ class UnresolvedCalls:
         callees = self.reader.read(func, site.scope)
         named = {thing.name for thing in callees if thing.kind == "function"}
         if not callees or any(self._may_be_function(thing, method) for thing in callees):
-            return fitting
+            is_open = isinstance(func, libcst.Name) or method in self._put_in_objects
+            return fitting if is_open else [name for name in fitting if not self._is_local(name)]
         return [name for name in fitting if name in named]
+
+    def _is_local(self, name: str) -> bool:
+        """Tell whether a function is defined in another one, and no method: such a one is no attribute of an object."""
+        info = self._symbols.functions.get(name)
+        return info is not None and info.class_name is None and LOCALS in name
+
+    @cached_property
+    def _put_in_objects(self) -> set[str]:
+        """The names under which code gives an object something: ``x.load = f``, and ``setattr(x, "load", load)``."""
+        found = {target.attr.value for target, _ in self._code.stored if isinstance(target, libcst.Attribute)}
+        calls = (one.call for one in self._graph.references if one.call is not None)
+        texts = (arg.value for call in calls for arg in call.args if isinstance(arg.value, libcst.SimpleString))
+        return found | {str(text.evaluated_value).rpartition(".")[2] for text in texts}
 
     def _is_result(self, node: libcst.BaseExpression, site: Site[libcst.Call]) -> bool:
         """

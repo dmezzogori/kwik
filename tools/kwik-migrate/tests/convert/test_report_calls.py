@@ -946,15 +946,22 @@ def test_function_that_is_passed(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     ("source", "expected"),
     [
-        # A function in another one is reached from outside only when it is given away.
+        # A function in another one is an attribute only where code gives an object something of its name.
         (f"def other():\n    def fetch(key):\n        {KWIK}\n    fetch(1)\n", []),
-        (f"def other():\n    def fetch(key):\n        {KWIK}\n    return fetch\n", ["x.fetch"]),
         (f"def other(y):\n    def fetch(key):\n        {KWIK}\n    y.fetch = fetch\n", ["x.fetch"]),
-        (f"def other(y):\n    def fetch(key):\n        {KWIK}\n    y.add(fetch)\n", ["x.fetch"]),
-        # So does a decorator that may register it.
-        (f"def other(on):\n    @on('a')\n    def fetch(key):\n        {KWIK}\n", ["x.fetch"]),
+        (
+            f"def other():\n    def fetch(key):\n        {KWIK}\n    return fetch\nmade(1).fetch = other()\n",
+            ["x.fetch"],
+        ),
+        (f"def other(y):\n    def fetch(key):\n        {KWIK}\n    setattr(y, 'fetch', fetch)\n", ["x.fetch"]),
+        (f"def other(y):\n    def fetch(key):\n        {KWIK}\n    y.setattr('app.a.fetch', fetch)\n", ["x.fetch"]),
+        # What gets it otherwise has the entry of the place that gives it.
+        (f"def other():\n    def fetch(key):\n        {KWIK}\n    return fetch\n", []),
+        (f"def other(y):\n    def fetch(key):\n        {KWIK}\n    y.add(fetch)\n", []),
+        (f"def other(on):\n    @on('a')\n    def fetch(key):\n        {KWIK}\n", []),
+        (f"def go(fetch):\n    fetch(1)\ndef other():\n    def fetch(key):\n        {KWIK}\n    go(fetch=fetch)\n", []),
         (f"def other():\n    @functools.wraps(made)\n    def fetch(key):\n        {KWIK}\n", []),
-        # So is an object of a class in it.
+        # An object of a class in it has its methods.
         (
             f"def other():\n    class Shelf:\n        def fetch(self, key):\n            {KWIK}\n    return Shelf()\n",
             ["x.fetch"],
@@ -971,6 +978,38 @@ def test_functions_that_count(tmp_path: Path, source: str, expected: list[str]) 
     """A method and a function of a module may be what any object has; a function in another one mostly not."""
     entries = entries_of(tmp_path, f"{source}{F}x.fetch(1)\n")
     assert subjects([entry for entry in entries if entry.code == "CV010"]) == expected
+
+
+@pytest.mark.parametrize(
+    ("above", "gives", "code"),
+    [
+        ("", "return fetch", "CV022"),
+        ("", "y.add(fetch)", "CV022"),
+        ("", "return made(fetch=fetch)", "CV011"),
+        ("@y('a')\n    ", "...", "CV022"),
+    ],
+)
+def test_a_function_that_goes_to_something_unknown(tmp_path: Path, above: str, gives: str, code: str) -> None:
+    """The place that gives it away has the entry, and no object with an attribute of its name."""
+    source = f"def other(y):\n    {above}def fetch(key):\n        {KWIK}\n    {gives}\n{F}x.fetch(1)\n"
+    analysis = source_analysis(tmp_path, source)
+    assert [entry.code for entry in (*analysis.entries, *report(analysis, analysis.facts.config))] == [code]
+
+
+def test_a_function_in_a_test_with_the_name_of_a_common_method(tmp_path: Path) -> None:
+    """The other tests ask dictionaries and rows for something with ``get``."""
+    page = (
+        "from fastapi.testclient import TestClient\ndef walk(get):\n    return get({})\n"
+        "def test_pages(client: TestClient):\n    def get(params):\n        return client.get('/', params=params)\n"
+        "    assert walk(get)\n"
+    )
+    files = {
+        "tests/test_a.py": page,
+        "tests/test_b.py": "def first(rows):\n    return next(row.get('name') for row in rows)\n",
+    }
+    analysis = analyse_(tmp_path, project(tmp_path, files))
+    assert "tests.test_a.test_pages.<locals>.get" in analysis.to_async
+    assert report(analysis, analysis.facts.config) == []
 
 
 def test_functions_of_tests(tmp_path: Path) -> None:

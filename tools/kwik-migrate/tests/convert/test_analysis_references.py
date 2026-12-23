@@ -471,6 +471,47 @@ def test_a_table_that_is_only_compared_with(tmp_path: Path) -> None:
         assert (names(a), codes(a)) == ({"load", "more"}, [])
 
 
+@pytest.mark.parametrize(
+    "test",
+    [
+        "any(rule is one for one in TABLE)",
+        "[rule == one for one in reversed(TABLE)]",
+        "not any(one != rule for one in TABLE)",
+        "rule in TABLE",
+        "rule not in TABLE and len(TABLE)",
+        "TABLE[0] is rule or TABLE[1] is rule",
+        "any(call is one for call in rule for one in TABLE)",
+        "any(one in rule for one in TABLE)",
+        "is_one(rule, TABLE)",
+    ],
+)
+def test_a_table_with_a_name_that_is_only_compared_with(tmp_path: Path, test: str) -> None:
+    """So it is when the table is made somewhere else, also when a function gets it that does nothing else with it."""
+    source = f"{LOAD}{MORE}TABLE = (load, more)\ndef is_one(rule, table):\n    return rule in table\n"
+    a = source_analysis(tmp_path, f"{source}def f(rule):\n    return {test}\n")
+    assert (names(a), codes(a)) == ({"load", "more"}, [])
+
+
+@pytest.mark.parametrize(
+    ("made", "test"),
+    [
+        # a key, and the table itself
+        ("{'a': load}", "rule in TABLE"),
+        ("{'a': load}", "TABLE is None"),
+        ("[load]", "TABLE == rule"),
+        ("[load]", "rule > len(TABLE)"),
+        # another table, and one that something else gets as well
+        ("[load]", "rule in (more, None)"),
+        ("[load]", "rule in TABLE or made(TABLE)"),
+        ("[load]", "[one(1) for one in TABLE if one is not rule]"),
+    ],
+)
+def test_a_table_of_which_something_else_is_compared(tmp_path: Path, made: str, test: str) -> None:
+    """That says nothing of what the functions are there for."""
+    a = source_analysis(tmp_path, f"{LOAD}{MORE}TABLE = {made}\ndef f(rule):\n    return {test}\n")
+    assert codes(a) == ["CV022"]
+
+
 # -- kept by a decorator ---------------------------------------------------------------------------------------
 
 

@@ -2979,7 +2979,8 @@ class _Outcome:
         if table in self.facts.graph.code.compared:
             return False
         kept = self._kept(reference)
-        if kept.handling == "awaited" or (kept.handling == "alone" and self._is_hidden(reference)):
+        is_compared = kept.node is None and self.facts.references.tables.is_compared(reference.node)
+        if kept.handling == "awaited" or (kept.handling == "alone" and (is_compared or self._is_hidden(reference))):
             return False
         site = CallSite(reference.module, *astuple(self.facts.symbols.span_of(reference.module, table)))
         code, reason = self._why_kept(kept, findings.KEPT_IN_TABLE, is_new=self._is_new(reference))

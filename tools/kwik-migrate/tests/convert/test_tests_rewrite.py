@@ -2688,6 +2688,34 @@ def test_reads_after_a_request(tmp_path: Path, made: str, read: str, is_reported
     assert entries_at(found, "test_a", source) == ({read: "CV053"} if is_reported else {})
 
 
+@pytest.mark.parametrize("makes", ["Shop", "Page", "Book"])
+@pytest.mark.parametrize(
+    "given",
+    [
+        *("one = make(session)", "one, _ = make(session), 1", "one = again(session)"),
+        *("one = room", "one, _ = pair", "one = own"),
+    ],
+)
+def test_reads_after_a_request_when_the_project_is_converted_again(tmp_path: Path, makes: str, given: str) -> None:
+    """An object that is none of the model, but has an attribute of that name, is what an ``await`` gives by then."""
+    source = (
+        "import pytest\nfrom dataclasses import dataclass\nfrom app.models import Book, Page\n"
+        "from sqlalchemy.orm import Session\n@dataclass\nclass Shop:\n    pages: list\n"
+        f"def make(session: Session) -> {makes}:\n    one = {makes}(pages=[])\n    session.add(one)\n"
+        "    session.flush()\n    return one\ndef again(session: Session):\n    return make(session)\n"
+        f"@pytest.fixture\ndef room(session: Session) -> {makes}: return make(session)\n"
+        "@pytest.fixture\ndef own(session):\n    one = make(session)\n    yield one\n"
+        "@pytest.fixture\ndef pair(session): return make(session), 1\n"
+        f"def test_a(client, session, room, pair, own):\n    {given}\n    client.get('/')\n    one.pages\n"
+    )
+    first = converted(tmp_path / "one", test_a=source)
+    second = of_tests(convert_files(tmp_path / "two", first.files))
+    for found in (first, second):
+        assert entries_at(found, "test_a", first.files["tests/test_a.py"]) == (
+            {"one.pages": "CV053"} if makes == "Book" else {}
+        )
+
+
 def test_a_tuple_of_different_fixtures(tmp_path: Path) -> None:
     """Nothing is said of an object where one of the fixtures that may give it is not known."""
     base = """

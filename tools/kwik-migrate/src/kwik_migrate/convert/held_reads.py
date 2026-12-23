@@ -268,7 +268,10 @@ class HeldReads:
         """
         match value:
             case libcst.Await(expression=inner):
-                return self.held(inner, scope, variable)
+                found = self.held(inner, scope, variable)
+                # The class that a coroutine function gives is that of the ``await``, and not that of the call.
+                is_open = found is not None and found.model is None and not found.items
+                return Held(self._symbols.type_of(value, scope)) if is_open else found
             case libcst.Tuple(elements=elements) if not any(isinstance(one, libcst.StarredElement) for one in elements):
                 return Held(items=tuple(self.held(one.value, scope) for one in elements))
             case libcst.Subscript(
