@@ -87,6 +87,11 @@ CLIENT = (
 PLACE = "import MODULE as target\ndef test_a(monkeypatch, client, x):\n    monkeypatch.setattr(target, 'load', "
 """A test with a client that has a type, and one that puts something in the place of a coroutine function."""
 NEW_BOOK = "book = Book(shelf_id=1)\n    session.add(book)\n    session.flush()\n    "
+EXPORT = (
+    "class Export:\n    def __init__(self, session: Session):\n        self.session = session\n"
+    "    def run(self):\n        more(self.session)\nEXPORTS = {'a': Export}\n"
+)
+"""A class in a table, which gives its session to a function without types."""
 STREAMED = "select(Book).execution_options(yield_per=9)"
 OWN_CONTEXT = "of_context(Context(create_session(create_engine(1)), None))"
 
@@ -1294,6 +1299,15 @@ MEETINGS = [
         "CV030",
         LOAD,
         test="def test_a(client):\n    with made():\n        client.portal.call(lambda: load())  # CV061\n",
+    ),
+    # A class out of a table that says what it gets: what lacks an annotation, or is not there, is further on.
+    Meeting("CV022", f"{EXPORT}{ROUTE}EXPORTS['a'](session).run()\ndef more(db):\n    db.query(Book)  # CV039\n"),
+    Meeting(
+        "CV022",
+        (
+            f"import threading\n{EXPORT}{ROUTE}EXPORTS['a'](session).run()\n"
+            "def more(db):\n    threading.Thread(target=db.commit).start()  # CV030\n"
+        ),
     ),
 ]
 ALONE = (
