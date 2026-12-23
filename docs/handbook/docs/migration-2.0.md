@@ -12,7 +12,7 @@ the tool agree.
 ## Settings of the tests
 
 On 2.0 the tests and the fixtures of kwik are coroutines that share one event loop. The tests of an application need
-these settings in its `pyproject.toml` for that; without the second one, kwik's testing plugin refuses to run:
+these settings in its `pyproject.toml` for that; without them, kwik's testing plugin refuses to run:
 
 ```toml
 [tool.pytest.ini_options]

@@ -14,32 +14,54 @@
 # many run at a time (default 5). Everything is in one directory, which is deleted at the end; with --keep it is DIR and
 # stays: the reports (*.json), the diffs (*.diff), the junit files (junit/) and the trees.
 #
-# The exit status says whether the script went through. Tests that fail do not change it: most of kwik's own tests need
-# the edits that the report asks for.
+# The exit status says whether the script went through: 1 when it did not, as without Docker or when a test file took
+# longer than LIMIT, 2 for wrong arguments. Tests that fail do not change it: most of kwik's own tests need the edits
+# that the report asks for.
 set -euo pipefail
 
 VERSION=v1.18.0
-ROOT=$(cd "$(dirname "$0")/.." && pwd)
-NEXT=$(cd "${KWIK_2_0:-$ROOT}" && pwd)
+LIMIT=900 # seconds for one test file; most take less than 30
+ROOT=$(cd "$(dirname "$0")/.." && pwd -P)
+NEXT=$(cd "${KWIK_2_0:-$ROOT}" && pwd -P)
+TESTS= # the process group of the tests, while they run
 
-fail() {
+fail() { # MESSAGE STATUS
   echo "kwik_self_convert: $1" >&2
-  exit 2
+  exit "$2"
 }
 
-case $# in
-  0)
-    WORK=$(mktemp -d)
-    trap 'rm -rf -- "$WORK"' EXIT
+end() {
+  trap '' INT TERM HUP
+  # One interrupt, and time for pytest to remove its containers, for which it needs the tree. Those of a process that is
+  # killed are removed by the container that testcontainers has for that.
+  [ -z "$TESTS" ] || kill -TERM "$TESTS" 2> /dev/null || true # xargs, which would start the next file
+  if [ -n "$TESTS" ] && kill -INT -- "-$TESTS" 2> /dev/null; then
+    echo "kwik_self_convert: waiting for the tests to remove their containers" >&2
+    for _ in {1..60}; do
+      kill -0 -- "-$TESTS" 2> /dev/null || break
+      sleep 1
+    done
+    kill -KILL -- "-$TESTS" 2> /dev/null || true
+  fi
+  [ -n "$KEEP" ] || rm -rf -- "$WORK"
+}
+
+KEEP=
+case $#:${1:-} in
+  0:) WORK=$(mktemp -d) ;;
+  2:--keep)
+    KEEP=$2
+    mkdir -p "$KEEP"
+    WORK=$(cd "$KEEP" && pwd -P)
+    case $WORK/ in "$NEXT"/*) fail "$WORK is inside $NEXT, which is copied there" 2 ;; esac
+    [ -z "$(ls -A "$WORK")" ] || fail "$WORK is not empty" 2
     ;;
-  2)
-    [ "$1" = --keep ] || fail "unknown option $1"
-    mkdir -p "$2"
-    WORK=$(cd "$2" && pwd)
-    [ -z "$(ls -A "$WORK")" ] || fail "$WORK is not empty"
-    ;;
-  *) fail "usage: scripts/kwik_self_convert.sh [--keep DIR]" ;;
+  *) fail "usage: scripts/kwik_self_convert.sh [--keep DIR]" 2 ;;
 esac
+trap end EXIT
+docker info > /dev/null 2>&1 || fail "Docker does not answer, and the tests need it" 1
+mkdir "$WORK/tmp"
+export TMPDIR="$WORK/tmp"
 
 migrate() {
   uv run -q --project "$ROOT/tools/kwik-migrate" kwik-migrate "$@"
@@ -59,10 +81,10 @@ report() {
   uv run -q --project "$ROOT" python "$ROOT/scripts/self_convert_report.py" "$@"
 }
 
-copy_working_tree() { # FROM TO: the files that git knows or would add, but those that are deleted
+copy_working_tree() { # FROM TO: the files that git knows or would add, as swap_next.py copies them
   mkdir "$2"
   (cd "$1" && git ls-files -z --cached --others --exclude-standard | while IFS= read -r -d '' file; do
-    [ ! -e "$file" ] || printf '%s\0' "$file"
+    [ ! -f "$file" ] || printf '%s\0' "$file"
   done | tar --null -T - -cf -) | tar -xf - -C "$2"
 }
 
@@ -87,24 +109,37 @@ convert "$WORK/application" application
 
 cp -R "$WORK/application/tests" "$WORK/kwik-2.0/tests-converted"
 
-# The settings that the converted tests need are in the pyproject.toml of 2.0. `uv run` would wait for its own lock here.
+# The settings that the converted tests need are in the pyproject.toml of 2.0. `uv run` would wait for a lock here. A
+# script that runs in the background ignores interrupts, and so would its tests.
 run_file() {
   local name status=0
   name=$(echo "${1%.py}" | tr / .)
-  .venv/bin/python -m pytest "$1" -q -n 0 --no-cov -p no:cacheprovider --junitxml="$WORK/junit/$name.xml" \
+  .venv/bin/python -c 'import os, signal, sys
+signal.signal(signal.SIGINT, signal.SIG_DFL)
+signal.alarm(int(sys.argv[1]))
+os.execv(sys.executable, [sys.executable, "-m", "pytest", *sys.argv[2:]])' "$LIMIT" \
+    "$1" -q -n 0 --no-cov -p no:cacheprovider --junitxml="$WORK/junit/$name.xml" \
     > "$WORK/junit/$name.log" 2>&1 || status=$?
   # 1: tests failed; 2: the file cannot be imported. Without a junit file its tests would be missing from the numbers.
-  if [ "$status" -gt 2 ] || [ ! -s "$WORK/junit/$name.xml" ]; then
-    echo "pytest ended with $status in $1, which has no result" >&2
-    tail -n 20 "$WORK/junit/$name.log" >&2
-    return 1
+  if [ "$status" -le 2 ] && [ -s "$WORK/junit/$name.xml" ]; then return; fi
+  tail -n 20 "$WORK/junit/$name.log" >&2
+  if [ "$status" -eq 142 ]; then # 128 and SIGALRM
+    echo "kwik_self_convert: $1 took longer than $LIMIT seconds" >&2
+  else
+    echo "kwik_self_convert: pytest ended with $status in $1, without results" >&2
   fi
+  return 255 # xargs starts no other file then
 }
 export -f run_file
-export WORK
+export WORK LIMIT
 cd "$WORK/kwik-2.0"
-STATUS=0
-find tests-converted -name 'test_*.py' | sort | xargs -P "${WORKERS:-5}" -I{} bash -c 'run_file {}' || STATUS=1
+find tests-converted -name 'test_*.py' | sort > "$WORK/files.txt"
+set -m # a process group of their own, which Ctrl-C does not reach: `end` interrupts them, once
+xargs -P "${WORKERS:-5}" -I{} bash -c 'run_file {}' < "$WORK/files.txt" &
+TESTS=$!
+set +m
+wait "$TESTS" || fail "there are no numbers, since not every test file has results" 1
+TESTS=
 cd "$ROOT"
 report "$WORK/application.json" --junit "$WORK/junit" --tests "$WORK/application-tests-before"
 
@@ -114,4 +149,3 @@ for file in "$WORK"/kwik-1.18/src/kwik/crud/*.py; do
   diff -u "$file" "$WORK/kwik-2.0/src/kwik/crud/$name" > "$WORK/crud-$name.diff" || [ $? -eq 1 ]
   echo "  $(sed 1,2d "$WORK/crud-$name.diff" | grep -c '^[-+]' || true) $name"
 done
-exit "$STATUS"

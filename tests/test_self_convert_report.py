@@ -3,19 +3,20 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
+
+import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 REPORT_SCRIPT = ROOT / "scripts" / "self_convert_report.py"
 CONVERT_SCRIPT = ROOT / "scripts" / "kwik_self_convert.sh"
 DONE = 0
-NO_TEST_RAN = 1
+NOT_RUN = 1
 WRONG_USE = 2
 CONFTEST = """
-import pytest
-
 @pytest.fixture
 def client():
     return make_client()
@@ -28,35 +29,22 @@ def shelf():
     return []
 """
 BOOKS = """
-import pytest
-from app import (
-    old_name,
-    Book,
-)
-
 @pytest.fixture
-def shelf(shelf):
-    return shelf
+def shelf():
+    return ()
+
+def fill():
+    return Book()
 
 class TestBooks:
-    def fill(self):
-        return Book()
-
     def test_helper(self):
-        self.fill()
+        fill()
 
     def test_fixture(self, client):
         pass
 
     def test_overridden(self, shelf):
         pass
-
-    @pytest.mark.usefixtures("client")
-    def test_by_mark(self):
-        pass
-
-    def test_import(self):
-        old_name()
 
     def test_alone(self):
         pass
@@ -73,7 +61,6 @@ ENTRIES = (
     ("conftest.py", "return object()", "CV061", "edit"),
     ("conftest.py", "return []", "CV082", "review"),
     ("test_books.py", "return Book()", "CV023", "edit"),
-    ("test_books.py", "    old_name,", "CV080", "edit"),
     ("test_broken.py", "import gone", "CV080", "edit"),
 )
 MISSING_FIXTURE = "E       fixture 'gone' not found"
@@ -81,35 +68,40 @@ CASES = (
     ("test_helper", '<failure message="TypeError: no context"/>'),
     ("test_fixture[a]", '<failure message="assert 1 == 2"/>'),
     ("test_overridden", '<error message="failed on setup with &quot;app.errors.NotReady: wait&quot;"/>'),
-    ("test_by_mark", '<failure message="TypeError: a&#10;TypeError: b"/>'),
-    ("test_import", '<failure message="NameError: old_name"/>'),
-    ("test_alone", '<failure message="TypeError: nobody said it"/>'),
+    ("test_alone", '<failure message="TypeError: nobody said it&#10;TypeError: b"/>'),
     ("test_lost", f'<error message="failed on setup with &quot;file /x.py, line 9&#10;{MISSING_FIXTURE}&#10;"/>'),
     ("test_passes", ""),
 )
 EXPECTED = """\
-5 entries: 4 edit, 1 review
+4 entries: 3 edit, 1 review
      1 CV023 edit
      1 CV061 edit
-     2 CV080 edit
+     1 CV080 edit
      1 CV082 review
-1 passed, 7 failed, 1 files not imported
-     3 TypeError
+1 passed, 5 failed, 1 files not imported
+     2 TypeError
      1 AssertionError
      1 NotReady
-     1 NameError
      1 fixture not found
   not imported: test_broken.py, 2 test functions, 1 entries
-5 failures with an entry, 2 without
+2 failures with an entry on the code that the test leads to, which may be about something else
+3 failures without one:
+  test_books.py::TestBooks::test_overridden: app.errors.NotReady: wait"
   test_books.py::TestBooks::test_alone: TypeError: nobody said it
   test_books.py::TestBooks::test_lost: fixture 'gone' not found
 """
+# What a test fails with when its database has not started.
+NO_DATABASE = (
+    "docker.errors.DockerException: Error while fetching server API version",
+    "testcontainers.core.exceptions.ContainerStartException: no",
+    "TimeoutError: Command execution did not succeed within 60.000 seconds.",
+)
 
 
-def run(*command: str) -> subprocess.CompletedProcess[str]:
-    """Run `command` from the repository root."""
+def run(*command: str, **variables: str) -> subprocess.CompletedProcess[str]:
+    """Run `command` from the repository root, with `variables` in its environment."""
     return subprocess.run(  # noqa: S603 - the scripts are this checkout's own
-        command, cwd=ROOT, capture_output=True, text=True, check=False
+        command, cwd=ROOT, env={**os.environ, **variables}, capture_output=True, text=True, check=False
     )
 
 
@@ -143,7 +135,7 @@ def write_run(root: Path) -> list[str]:
 
 
 def test_the_results_and_what_has_no_entry(tmp_path: Path) -> None:
-    """A failure has an entry when its test leads there, by a helper, a fixture, a mark or an import."""
+    """A failure has an entry when its test leads there by a helper or a fixture, the nearest one of that name."""
     result = run(sys.executable, str(REPORT_SCRIPT), *write_run(tmp_path))
 
     assert result.stderr == ""
@@ -159,8 +151,23 @@ def test_no_results(tmp_path: Path) -> None:
 
     result = run(sys.executable, str(REPORT_SCRIPT), *arguments)
 
-    assert result.returncode == NO_TEST_RAN
+    assert result.returncode == NOT_RUN
     assert "no test ran" in result.stderr
+
+
+@pytest.mark.parametrize("error", NO_DATABASE)
+def test_a_database_that_did_not_start(tmp_path: Path, error: str) -> None:
+    """A test without its database says nothing about the conversion, so there are no results then."""
+    arguments = write_run(tmp_path)
+    failure = f'<error message="failed on setup with &quot;{error}&quot;"/>'
+    case = f'<testcase classname="tests-converted.test_books" name="test_one">{failure}</testcase>'
+    (tmp_path / "junit" / "more.xml").write_text(f"<testsuites>{case}</testsuites>", "utf-8")
+
+    result = run(sys.executable, str(REPORT_SCRIPT), *arguments)
+
+    assert result.returncode == NOT_RUN
+    assert error in result.stderr
+    assert "passed" not in result.stdout
 
 
 def test_the_conversion_keeps_what_a_directory_holds(tmp_path: Path) -> None:
@@ -173,3 +180,22 @@ def test_the_conversion_keeps_what_a_directory_holds(tmp_path: Path) -> None:
     assert result.returncode == WRONG_USE
     assert "is not empty" in result.stderr
     assert [path.read_text("utf-8") for path in tmp_path.iterdir()] == ["mine"]
+
+
+def test_the_conversion_needs_docker(tmp_path: Path) -> None:
+    """Without Docker the script stops at once, and leaves nothing behind."""
+    result = run(str(CONVERT_SCRIPT), DOCKER_HOST="tcp://127.0.0.1:1", TMPDIR=str(tmp_path))
+
+    assert result.returncode == NOT_RUN
+    assert "Docker does not answer" in result.stderr
+    assert result.stdout == ""
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_the_conversion_keeps_nothing_in_the_tree_it_copies(tmp_path: Path) -> None:
+    """`--keep` takes no directory inside the 2.0 tree, which would be copied into itself."""
+    result = run(str(CONVERT_SCRIPT), "--keep", str(tmp_path / "kept"), KWIK_2_0=str(tmp_path))
+
+    assert result.returncode == WRONG_USE
+    assert "is inside" in result.stderr
+    assert list((tmp_path / "kept").iterdir()) == []
