@@ -7,15 +7,18 @@ Helpers and fixtures of the 2.0 test suite, a plugin that its root conftest acti
 leaving out the refresh statements (see `kwik.testing.is_refresh`) and SAVEPOINT control.
 
 `running` runs an application's lifespan around a block. `admin_headers_for` returns the headers of requests as a user.
+
+`until_one_waits` returns when a transaction waits for another one in the database.
 """
 
 from __future__ import annotations
 
+import asyncio
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, text
 
 from kwik.models import User
 from kwik.testing import IdentityAwareTestClient
@@ -27,7 +30,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Callable, Generator
 
     from fastapi import FastAPI
-    from sqlalchemy.ext.asyncio import AsyncSession
+    from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
     from kwik.database import KwikAsyncSession
     from kwik.testing.client import KwikClient
@@ -37,6 +40,10 @@ __all__ = ["count_statements", "inactive_user"]
 
 INACTIVE_EMAIL = "inactive-user@example.com"
 INACTIVE_PASSWORD = "inactivepassword123"
+# Only ends a test that would otherwise hang.
+WAIT_LIMIT = 30.0
+POLL_SECONDS = 0.02
+WAITING = text("SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'")
 
 
 @asynccontextmanager
@@ -58,6 +65,16 @@ async def admin_id(session: AsyncSession) -> int:
 async def admin_headers_for(client: KwikClient, user: User) -> dict[str, str]:
     """Return the headers with which a request of `client` is made as `user`, usually the seeded admin."""
     return {"Authorization": f"Bearer {await IdentityAwareTestClient(client).token_for(user)}"}
+
+
+async def until_one_waits(sessions: async_sessionmaker[AsyncSession]) -> None:
+    """Return when a transaction in the database of `sessions` waits for the lock of another one."""
+    async with asyncio.timeout(WAIT_LIMIT):
+        while True:
+            async with sessions() as session:
+                if await session.scalar(WAITING):
+                    return
+            await asyncio.sleep(POLL_SECONDS)
 
 
 @pytest.fixture

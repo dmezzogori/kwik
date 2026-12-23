@@ -40,7 +40,7 @@ async with async_session_scope(session=app.state.SessionLocal(), commit=True) as
 
 With `commit=True` it commits when the block completes; without it nothing is committed. An exception or a cancellation rolls back, and the session is always closed.
 
-`Kwik(..., seed_db=seed)` calls the coroutine function `seed(session, settings)` at every start of a worker process and commits when it returns. Write it so that it can run again, and in several processes at the same time.
+`Kwik(..., seed_db=seed)` calls the coroutine function `seed(session, settings)` at every start of a worker process and commits when it returns. Write it so that it can run again, and in several processes at the same time. `kwik.seed.seed_admin_user` is one that creates the [first administrator](authentication.md#first-administrator).
 
 ## Database connection pool {#database-connection-pool}
 

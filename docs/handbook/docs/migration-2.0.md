@@ -1404,6 +1404,8 @@ after a request of this client, so the test calls `await session.refresh(x)` bef
 | `kwik.security.password_fingerprint` | function | unchanged |  |
 | `kwik.security.verify_password` | function | unchanged | Sync and blocking; check_password is the coroutine. Blocks the calling thread. |
 | `kwik.security.verify_password_reset_token` | function | coroutine | Awaited; takes an async context. |
+| `kwik.seed.ADMIN_ROLE` | attribute | new | The name of the role that the first administrator gets. |
+| `kwik.seed.seed_admin_user` | function | new | Coroutine; creates the built-in permissions and the first administrator where they are missing, and is what Kwik(seed_db=...) takes. |
 | `kwik.settings.BaseKwikSettings` | class | unchanged | Bases: `kwik.settings.ServerSettings`, `kwik.settings.UploadSettings`. |
 | `kwik.settings.ServerSettings` | class | unchanged | Bases: `pydantic_settings.main.BaseSettings`. |
 | `kwik.settings.UploadSettings` | class | unchanged | Bases: `pydantic_settings.main.BaseSettings`. |
@@ -1434,7 +1436,7 @@ after a request of this client, so the test calls `await session.refresh(x)` bef
 | `kwik.testing.fixtures.core_fixtures.no_user_context` | fixture | unchanged | Context over the test's AsyncSession. Also importable as `kwik.testing.fixtures.no_user_context`. |
 | `kwik.testing.fixtures.core_fixtures.postgres` | fixture | unchanged | PostgreSQL container on its own database. Also importable as `kwik.testing.fixtures.postgres`. |
 | `kwik.testing.fixtures.core_fixtures.regular_user` | fixture | unchanged | Seeded once; detached, with its roles and permissions loaded, and put back to that after each test. Also importable as `kwik.testing.fixtures.regular_user`. |
-| `kwik.testing.fixtures.core_fixtures.seed_admin_user` | function | coroutine | Awaited; takes an AsyncSession. Also importable as `kwik.testing.fixtures.seed_admin_user`. |
+| `kwik.testing.fixtures.core_fixtures.seed_admin_user` | function | coroutine | Awaited; takes an AsyncSession. The same function as kwik.seed.seed_admin_user. Also importable as `kwik.testing.fixtures.seed_admin_user`. |
 | `kwik.testing.fixtures.core_fixtures.session` | fixture | retyped | Rolled back after the test; the application gets its own sessions on the same connection. Also importable as `kwik.testing.fixtures.session`. |
 | `kwik.testing.fixtures.core_fixtures.settings` | fixture | unchanged | Settings for the test container. Also importable as `kwik.testing.fixtures.settings`. |
 | `kwik.testing.fixtures.engine_registry` | fixture | new | Internal; the engines kwik creates on the worker, held weakly. |

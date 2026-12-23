@@ -24,6 +24,29 @@ A request without a valid token gets `401` with a `WWW-Authenticate` header:
 
 Inactive accounts are refused with or without a store, on routes that resolve the user (`current_user`, `has_permission`) and in `authenticate_from_token`. A route that reads only `current_token` does not load the account, so revoking a deactivated user's sessions (with a store) closes that gap. Under impersonation the check applies to the acting account, so the impersonator must be active. Password login refuses an inactive account with the same answer as a wrong password.
 
+## The first administrator {#first-administrator}
+
+Kwik's own routes ask for permissions, so an empty database lets nobody use them. `kwik.seed.seed_admin_user` creates the built-in permissions and a user with the email `FIRST_SUPERUSER` and the password `FIRST_SUPERUSER_PASSWORD`, who has the role `admin` with all of these permissions:
+
+```python
+from kwik.seed import seed_admin_user
+
+kwik_app = Kwik(settings=settings, api_router=api_router, seed_db=seed_admin_user)
+```
+
+It runs at every start of a worker, also of several at the same time. Once there is a user with that email, or one who has the role `admin`, it creates no user and changes none: the administrator can change the password and the email, and the password is not needed in the settings any more. In production the application does not start while it would have to create the user with the default password.
+
+The permissions of your application are yours to create, for example in a seed of your own:
+
+```python
+async def seed(session: AsyncSession, settings: BaseKwikSettings) -> None:
+    admin = await seed_admin_user(session, settings)
+    context = Context(session=session, user=admin)
+    for name in ProjectPermissions:
+        permission = PermissionDefinition(name=name)
+        await crud_permissions.create_if_not_exist(obj_in=permission, filters={"name": name}, context=context)
+```
+
 ## Without a store (default) {#without-a-store}
 
 With no store the access token has no session, is valid until `ACCESS_TOKEN_EXPIRE_MINUTES` (default 10,080, seven days) and cannot be revoked one by one. `POST /login/refresh` and `POST /login/logout` answer `501`.

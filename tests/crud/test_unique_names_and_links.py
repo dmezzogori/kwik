@@ -15,7 +15,7 @@ from http import HTTPStatus
 from typing import TYPE_CHECKING
 
 import pytest
-from sqlalchemy import func, select, text
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 
 from kwik.crud import Context, crud_permissions, crud_roles, crud_users
@@ -24,6 +24,7 @@ from kwik.exceptions import DuplicatedEntityError
 from kwik.models import Permission, Role, RolePermission, UserRole
 from kwik.schemas import PermissionDefinition, PermissionUpdate, RoleDefinition, RoleUpdate
 from kwik.testing import IdentityAwareTestClient
+from tests.support import until_one_waits
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -42,10 +43,6 @@ ONE_ROW = 1
 NO_ROW = 0
 ONE_USER = 1
 NO_USER = 0
-# Only ends a test that would otherwise hang.
-WAIT_LIMIT = 30.0
-POLL_SECONDS = 0.02
-WAITING = text("SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'")
 
 
 async def create_role(context: UserCtx) -> Role:
@@ -99,21 +96,12 @@ class Writers:
         async with self.sessions() as session:
             return await session.scalar(statement)
 
-    async def _until_one_waits(self) -> None:
-        """Return when a transaction waits for the lock of another one."""
-        async with asyncio.timeout(WAIT_LIMIT):
-            while True:
-                async with self.sessions() as session:
-                    if await session.scalar(WAITING):
-                        return
-                await asyncio.sleep(POLL_SECONDS)
-
     async def meet[T](self, first: Write[object], second: Awaitable[T]) -> T:
         """Run `first`, start `second`, which has to wait for it, commit the first, and return what `second` does."""
         async with self.sessions.begin() as session:
             await first(Context(session=session, user=self.user))
             waiting = asyncio.ensure_future(second)
-            await self._until_one_waits()
+            await until_one_waits(self.sessions)
         return await waiting
 
 

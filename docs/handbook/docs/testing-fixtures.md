@@ -70,11 +70,11 @@ Override: If your project requires Alembic migrations instead of `create_all`, o
 
 Creates a shared admin user and ensures an `admin` role exists with all permissions assigned. The user’s email and password come from `BaseKwikSettings.FIRST_SUPERUSER` and `FIRST_SUPERUSER_PASSWORD`.
 
-What it does, through `await seed_admin_user(session=..., settings=...)`, exported from `kwik.testing.fixtures`:
+What it does, through `await seed_admin_user(session=..., settings=...)`, the function of [`kwik.seed`](authentication.md#first-administrator), exported from `kwik.testing.fixtures` too:
 
 - Creates an admin user (active)
-- Creates an `admin` role
-- Inserts one permission for every `kwik.core.enum.Permissions` entry, and links them all to the `admin` role, in two bulk statements
+- Inserts one permission for every `kwik.core.enum.Permissions` entry
+- Creates an `admin` role and links the permissions to it, in one bulk statement
 - Assigns the admin user to the `admin` role
 
 `seed_admin_user` is idempotent: when the admin user already exists it returns it.

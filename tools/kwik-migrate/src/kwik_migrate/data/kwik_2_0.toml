@@ -3120,6 +3120,32 @@ blocking = false
 note = ""
 
 [[symbol]]
+name = "kwik.seed.ADMIN_ROLE"
+kind = "attribute"
+fate = "new"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "The name of the role that the first administrator gets"
+
+[[symbol]]
+name = "kwik.seed.seed_admin_user"
+kind = "function"
+fate = "new"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Coroutine; creates the built-in permissions and the first administrator where they are missing, and is what Kwik(seed_db=...) takes"
+
+[[symbol]]
 name = "kwik.security.ALGORITHM"
 kind = "attribute"
 fate = "unchanged"
@@ -3728,7 +3754,7 @@ added_params = []
 replacement = ""
 context_manager = false
 blocking = false
-note = "Awaited; takes an AsyncSession"
+note = "Awaited; takes an AsyncSession. The same function as kwik.seed.seed_admin_user"
 
 [[symbol]]
 name = "kwik.testing.fixtures.core_fixtures.session"

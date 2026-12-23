@@ -48,7 +48,7 @@ if TYPE_CHECKING:
     from kwik.database import KwikAsyncSession
     from kwik.settings import BaseKwikSettings
 
-    type SeedDb = Callable[[KwikAsyncSession, BaseKwikSettings], Awaitable[None]]
+    type SeedDb = Callable[[KwikAsyncSession, BaseKwikSettings], Awaitable[object]]
     type AuthSessionStoreFactory = Callable[[HTTPConnection | None, AsyncSession, BaseKwikSettings], AuthSessionStore]
 
 # What the lifespan puts on the application's state, and removes when it ends.
@@ -168,8 +168,8 @@ def _make_lifespan(
     ----------
     settings : BaseKwikSettings
         Application settings containing database configuration and environment details.
-    seed_db : Callable[[KwikAsyncSession, BaseKwikSettings], Awaitable[None]]
-        Coroutine function to seed the database.
+    seed_db : Callable[[KwikAsyncSession, BaseKwikSettings], Awaitable[object]]
+        Coroutine function to seed the database; what it returns is not used.
 
     Returns
     -------
@@ -244,6 +244,7 @@ class Kwik:
 
         `seed_db` is a coroutine function called with a database session and the settings at every
         start-up; the session is committed when it returns and rolled back when it raises.
+        `kwik.seed.seed_admin_user` is one: it creates the built-in permissions and the first administrator.
 
         `auth_session_store_factory` is called with the request or WebSocket, its database session
         and the settings, and returns the store, so a store bound to that session needs no dependency
