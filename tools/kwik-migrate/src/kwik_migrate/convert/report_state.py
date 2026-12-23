@@ -23,6 +23,7 @@ from kwik_migrate.convert.fixpoint import nearest
 from kwik_migrate.convert.given_to_sync import context_session
 from kwik_migrate.convert.held_reads import GET_PERMISSIONS, HeldReads
 from kwik_migrate.convert.inference import argument
+from kwik_migrate.convert.kept_rows import STREAMS
 from kwik_migrate.convert.loading import dotted
 from kwik_migrate.convert.models import DEFERRED, DYNAMIC, RAISE
 from kwik_migrate.convert.objects import (
@@ -31,6 +32,7 @@ from kwik_migrate.convert.objects import (
     LazyRead,
     NameRead,
     ObjectReader,
+    RowsKept,
     StaleObject,
     StaleRead,
 )
@@ -152,6 +154,10 @@ EXPIRED = "have removed its value"
 FLUSHED = "leave the value that the database made there"
 LOAD_AGAIN = "load it again before it is read, as with `{}`, or keep the value in a variable from before"
 LOAD_FLUSHED = "load it after the flush, as with `{}`"
+
+ROWS_KEPT = "`{}` runs a statement with `{}`, for which the server keeps the rows: an `{}` raises there"
+STREAM_THEM = "use `{}` in the place of `{}`, and read what it gives with `async for`; or {}"
+LEAVE_OUT = "leave `{}` out"
 
 MAX_SHOWN = 60
 """How much of an expression a message shows."""
@@ -437,6 +443,10 @@ class _Rules:
         class of ``x`` is known and has such a relationship: the name may be that one, and then both raise. A name of a
         collection that is written out is in sight, and those of the columns of a table are no relationships.
 
+        ``CV025`` is for a call that reads the rows of a statement at once, while an option of execution, ``yield_per``
+        or ``stream_results``, has the server keep them: an async session, or connection, raises there. The statement
+        may come from a variable, a function of the project or a caller, and the connection may have the option.
+
         A ``CV045`` can stand at a read that works: where the session has the related object already, after
         ``awaitable_attrs``, and where another function, a comprehension or a lambda loaded the relationship. So can a
         ``CV037`` after ``refresh(x, ["shelf"])`` of an expired object, which loads its columns as well. Where the
@@ -460,7 +470,8 @@ class _Rules:
         where the mapper has ``eager_defaults: False``. A model outside the project or inside a function, and a
         relationship made by ``backref`` or ``declared_attr``. A flush by a query, a commit, another function or a
         method of kwik, the expiration by ``rollback()``, and any with a sync session, after which what raises has to be
-        loaded again. What ``first, *rest = ...`` binds, what ``map``, ``filter``, ``zip`` and ``+`` give, what is more
+        loaded again. An option of execution that a session, an engine or a factory is made with, or that comes from the
+        settings. What ``first, *rest = ...`` binds, what ``map``, ``filter``, ``zip`` and ``+`` give, what is more
         than four relationships away, and a variable that may hold very many different values. The defaults, decorators
         and base classes of functions and classes inside the function, or what these read. What ``.query(...)`` gives
         has a code of its own. What a helper of the tests makes with a factory of kwik, and what a function expires by
@@ -498,6 +509,8 @@ class _Rules:
                 yield self._by_name_entry(info, read)
             case LazyRead() if not is_test or read.missing[0].stage != "given":
                 yield self._lazy_entry(info, read, is_async=is_async)
+            case RowsKept():
+                yield self._kept_entry(info, read)
 
     def _stale_entry(self, info: FunctionInfo, read: StaleRead | StaleObject) -> Entry:
         module, cause = info.module, read.cause
@@ -513,6 +526,14 @@ class _Rules:
             message = STALE.format(self._shown(module, read.node), cause.code, place, effect)
             call = REFRESH.format(session, dotted(read.node.value) or "...", read.node.attr.value)
         return self._entry("CV037", module, line, message, fix.format(f"await {call}"))
+
+    def _kept_entry(self, info: FunctionInfo, read: RowsKept) -> Entry:
+        func, fix = libcst.ensure_type(read.node.func, libcst.Attribute), LEAVE_OUT.format(read.option)
+        if (method := STREAMS.get(func.attr.value)) is not None:
+            fix = STREAM_THEM.format(method, func.attr.value, fix)
+        cls = self._sessions.connected(read.node) or ASYNC_SESSION
+        message = ROWS_KEPT.format(self._shown(info.module, func), read.option, cls)
+        return self._entry("CV025", info.module, self._line(info.module, func.attr), message, fix)
 
     def _by_name_entry(self, info: FunctionInfo, read: NameRead) -> Entry:
         module, (one, name) = info.module, (arg.value for arg in read.node.args[:2])

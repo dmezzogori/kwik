@@ -19,6 +19,7 @@ from libcst.matchers import Assign, Attribute, Call, Name, OneOf, Return, findal
 from kwik_migrate.convert import names
 from kwik_migrate.convert.held_reads import as_assigned
 from kwik_migrate.convert.inference import _string, _strings, argument, is_none
+from kwik_migrate.convert.kept_rows import ENDS_TRANSACTION, READ_AT_ONCE, kept_by, options_given
 from kwik_migrate.convert.loaded import (
     ITEMS,
     NAMES,
@@ -27,6 +28,7 @@ from kwik_migrate.convert.loaded import (
     Cause,
     Entity,
     Fixed,
+    Keeping,
     Loads,
     Many,
     Model,
@@ -49,7 +51,7 @@ from kwik_migrate.convert.loaded import (
 )
 from kwik_migrate.convert.models import MODEL, SELECT_OPTIONS, SQLALCHEMY
 from kwik_migrate.convert.scopes import Assigned, Received
-from kwik_migrate.convert.session_calls import shown
+from kwik_migrate.convert.session_calls import ASYNC_SESSION, shown
 from kwik_migrate.convert.tables import parameter_of
 
 if TYPE_CHECKING:
@@ -125,6 +127,9 @@ SAME_ITEMS = LISTS | {"sorted"}
 COLUMNS = frozenset({"columns", "c", "column_attrs"})
 """What has the columns of a table or mapper, by their names."""
 
+ON_CONNECTIONS = READ_AT_ONCE["AsyncConnection"] | {names.OPTIONS, "connect", "begin"}
+"""The methods of engines and connections that run a statement, or give one with the same options."""
+
 MAX_DEPTH = 3
 """How many functions and constants are followed from one to the other."""
 
@@ -188,6 +193,9 @@ class CallReader(ABC):
     def _read_all(self, node: libcst.Call, given: dict[libcst.CSTNode, Values]) -> None: ...
 
     @abstractmethod
+    def _refuse(self, node: libcst.Call, option: str) -> None: ...
+
+    @abstractmethod
     def _write(self, holder: libcst.Name, attribute: str | None, value: libcst.BaseExpression | None) -> None: ...
 
     # -- calls -------------------------------------------------------------------------------------------------
@@ -202,7 +210,11 @@ class CallReader(ABC):
             given = self._arguments(node, skip_lambdas=session.method == names.RUN_SYNC)
             is_async = session.state == "async"
             found = self._session_call(node, session.method, given, is_async=is_async)
-            return found if is_async else change(found, lambda one: replace(one, on_access=True))
+            if is_async:
+                return found | self._use_connection(node, session.method, given)
+            return change(found, lambda one: replace(one, on_access=True))
+        if (connected := self._connection_call(node)) is not None:
+            return connected
         if isinstance(func, libcst.Attribute):
             method = func.attr.value
             if (found := self._crud_call(node, func)) is not None:
@@ -219,6 +231,35 @@ class CallReader(ABC):
                 known = self._method(node, method, holder, given)
                 return self._passed_on(given) if known is None else known
         return self._function_call(node, func)
+
+    def _connection_call(self, node: libcst.Call) -> Values | None:
+        """
+        Return what a method of an async engine or connection gives, as far as it has options for its statements.
+
+        None for any other call.
+        """
+        method = node.func.attr.value if isinstance(node.func, libcst.Attribute) else ""
+        owner = self._sessions.connected(node) if method in ON_CONNECTIONS else None
+        if owner is None:
+            return None
+        holder, given = self.value(node.func.value), self._arguments(node)  # type: ignore[attr-defined]
+        if method in READ_AT_ONCE.get(owner, ()):
+            self._check_rows(node, given, holder)
+            return NOTHING
+        option = kept_by(node, self._scope, self._symbols) if method == names.OPTIONS else None
+        return holder if option is None else frozenset({Keeping(option)})
+
+    def _check_rows(self, node: libcst.Call, given: dict[libcst.CSTNode, Values], connection: Values) -> None:
+        """Note a call that reads the rows of a statement at once, when an option has the server keep them."""
+        statement = argument(node, 0, "statement")
+        known = [one for one in (*given.get(statement, NOTHING), *connection) if isinstance(one, Statement | Keeping)]
+        option = kept_by(options_given(node), self._scope, self._symbols)
+        if option is None and known:
+            option = max(one.kept_by for one in known)
+        elif option is None and statement is not None:
+            option = self._sessions.kept_by_callers(statement, self._scope)
+        if option:
+            self._refuse(node, option)
 
     def _function_call(self, node: libcst.Call, func: libcst.BaseExpression) -> Values:
         """Return what a function or class gives that is no method of a value which is followed."""
@@ -239,7 +280,13 @@ class CallReader(ABC):
         for one in self._other_attribute(func, NOTHING) if isinstance(func, libcst.Attribute) else self.value(func):
             if isinstance(one, Model) and (one.cls is None or self._models.is_mapped(one.cls)):
                 return frozenset({self._made(node, one.cls)})
-        return self._passed_on(given)
+        return self._passed_on(given) or self._with_options(node, func)
+
+    def _with_options(self, node: libcst.Call, func: libcst.BaseExpression) -> Values:
+        """Return a statement of which nothing is known but the option that the call gives it."""
+        is_set = isinstance(func, libcst.Attribute) and func.attr.value == names.OPTIONS
+        option = kept_by(node, self._scope, self._symbols) if is_set else None
+        return frozenset({Statement(None, UNSEEN, option)}) if option else NOTHING
 
     def _made_by_factory(self, node: libcst.Call, name: str) -> Values:
         """Return the object that a call gives when a test requests a factory of kwik under the name that is called."""
@@ -379,6 +426,23 @@ class CallReader(ABC):
             case "expire_all" if is_async:
                 self._expire_all(node)
         return NOTHING
+
+    def _use_connection(self, node: libcst.Call, method: str, given: dict[libcst.CSTNode, Values]) -> Values:
+        """Read what a method of an async session does with its connection, and return that for ``connection``."""
+        session, values = dotted(node.func.value), self.state.values  # type: ignore[attr-defined]
+        name = f"{session}.connection()"
+        connection = values.get(name, NOTHING)
+        if method in READ_AT_ONCE[ASYNC_SESSION]:
+            self._check_rows(node, given, connection)
+        if method in ENDS_TRANSACTION:
+            values.pop(name, None)
+        if method != "connection":
+            return NOTHING
+        if (option := kept_by(options_given(node, 1), self._scope, self._symbols)) is not None:
+            connection = frozenset({Keeping(option)})
+        if session:
+            values[name] = connection
+        return connection
 
     def _model(self, node: libcst.BaseExpression | None, given: dict[libcst.CSTNode, Values]) -> Values:
         """Return the model that ``node`` loads: nothing for a column, and one that is not known for a variable."""
@@ -735,6 +799,8 @@ class CallReader(ABC):
     ) -> Statement | None:
         if method == "options":
             return replace(statement, loads=statement.loads | self._options([arg.value for arg in node.args], given))
+        if method == names.OPTIONS and (option := kept_by(node, self._scope, self._symbols)) is not None:
+            return replace(statement, kept_by=option)
         if method in KEEP_ROWS:
             return statement
         if method in {"add_columns", "with_only_columns", "returning"}:

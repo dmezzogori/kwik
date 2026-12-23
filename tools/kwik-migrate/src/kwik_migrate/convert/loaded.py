@@ -98,10 +98,22 @@ class Model:
 
 @dataclass(frozen=True)
 class Statement:
-    """A statement with what each column of its rows is: a ``Model``, or nothing for a value. None when not known."""
+    """
+    A statement with what each column of its rows is: a ``Model``, or nothing for a value. None when not known.
+
+    ``kept_by`` is the option with which the server keeps the rows until they are read, empty without one.
+    """
 
     items: tuple[Values, ...] | None
     loads: Loads = field(default_factory=Loads)
+    kept_by: str = ""
+
+
+@dataclass(frozen=True)
+class Keeping:
+    """An engine or connection with such an option, ``kept_by``, for all statements that it runs."""
+
+    kept_by: str
 
 
 Key = str | tuple[object, ...]
@@ -189,7 +201,7 @@ class Rows:
         return NOTHING if self.items is None else fixed(self.items)
 
 
-Value = Model | Statement | Option | Entity | Many | Fixed | Rows
+Value = Model | Statement | Option | Entity | Many | Fixed | Rows | Keeping
 Values = frozenset[Value]
 NOTHING: Values = frozenset()
 
@@ -515,23 +527,23 @@ def united(values: Values) -> Values:
     That tells all there is to know of one attribute, where a value for each path would be too many.
     """
     objects: dict[Entity, list[frozenset[str]]] = {}
-    statements: dict[tuple[Values, ...] | None, list[Loads]] = {}
+    statements: dict[tuple[tuple[Values, ...] | None, str], list[Loads]] = {}
     lists: list[Values] = []
     found: set[Value] = set()
     for value in values:
         match value:
             case Entity(held=held):
                 objects.setdefault(replace(value, held=NAMES), []).append(held)
-            case Statement(items=items, loads=loads):
-                statements.setdefault(items, []).append(loads)
+            case Statement(items=items, loads=loads, kept_by=option):
+                statements.setdefault((items, option), []).append(loads)
             case Many(items=inside):
                 lists.append(inside)
             case _:
                 found.add(value)
     for one, names in objects.items():
         found |= {replace(one, held=reduce(both, names)) for both in (frozenset.__and__, frozenset.__or__)}
-    for items, options in statements.items():
-        found |= {Statement(items, reduce(both, options)) for both in (Loads.__and__, Loads.__or__)}
+    for (items, option), options in statements.items():
+        found |= {Statement(items, reduce(both, options), option) for both in (Loads.__and__, Loads.__or__)}
     if lists:
         found |= {Many(reduce(frozenset.__and__, lists)), Many(united(reduce(frozenset.__or__, lists)))}
     return frozenset(found) if len(found) <= MAX_VALUES else NOTHING

@@ -3112,6 +3112,115 @@ def test_attribute_read_after_expire(tmp_path: Path, body: str) -> None:
     check_body(tmp_path, body)
 
 
+# -- statements whose rows the server keeps ---------------------------------------------------------------------
+
+STREAMED = "select(Book).execution_options(yield_per=9)"
+IN_CALL = "execution_options={'stream_results': True}"
+STATEMENTS = (
+    f"CHUNKS = {{'yield_per': 9}}\nWHOLE = {{'populate_existing': True}}\nEVERY = {STREAMED}\n"
+    f"def titled(title):\n    return {STREAMED}.where(Book.title == title)\n"
+    "class Titles:\n    wanted = EVERY.limit(3)\n    def __init__(self, session: Session):\n"
+    "        self.session = session\n    def read(self):\n"
+    "        return self.session.scalars(self.wanted).all()  # CV025\n"
+    f"{GET}def titles(session: Session):\n    return Titles(session).read()\nshop = create_engine(1)\n"
+)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        f"return [book.title for book in session.scalars({STREAMED})]  # CV025",
+        f"for book, in session.execute({STREAMED}):  # CV025\n    made(book)",
+        f"return session.scalars({STREAMED}.where(Book.id > 1).limit(5)).all()  # CV025",
+        "return session.scalars(select(Book).execution_options(stream_results=True)).all()  # CV025",
+        "return session.scalars(select(Book).execution_options(**CHUNKS)).all()  # CV025",
+        f"return session.execute(select(Book.title), {IN_CALL}).all()  # CV025",
+        "return session.execute(select(Book.title), execution_options=dict(yield_per=given)).all()  # CV025",
+        "return session.execute(text('x'), execution_options=CHUNKS).all()  # CV025",
+        "return ctx.session.scalars(given.execution_options(yield_per=9)).all()  # CV025",
+        "return session.scalars(insert(Book).returning(Book).execution_options(yield_per=9)).all()  # CV025",
+        # The statement comes from somewhere else.
+        f"wanted = {STREAMED}\nreturn session.scalars(wanted.order_by(Book.id)).all()  # CV025",
+        (
+            "wanted = select(Book)\nif flag:\n    wanted = wanted.execution_options(yield_per=9)\n"
+            "session.scalars(wanted)  # CV025"
+        ),
+        "return session.scalars(titled('x')).all(), session.scalars(EVERY).all()  # CV025 CV025",
+        # The connection has the option.
+        f"conn = session.connection({IN_CALL})\nmade(conn.execute(given), conn.scalar(given))  # CV025 CV025",
+        "conn = session.connection().execution_options(stream_results=True)\nmade(conn.scalars(given))  # CV025",
+        "session.connection().execution_options(yield_per=9).execute(given)  # CV025",
+        f"session.connection().scalar({STREAMED})  # CV025",
+        f"session.connection({IN_CALL})\nmade(session.scalars(select(Book)))  # CV025",
+        "with shop.connect().execution_options(yield_per=9) as conn:\n    made(conn.execute(given))  # CV025",
+        "with shop.connect() as conn:\n    conn.execution_options(yield_per=9).execute(given)  # CV025",
+        # What works with an async session.
+        f"return session.scalar({STREAMED})",
+        f"return session.get(Book, 1, {IN_CALL})",
+        "made(session.scalars(select(Book)).yield_per(9), session.execute(given).yield_per(9))",
+        "made(session.scalars(select(Book).execution_options(yield_per=None, stream_results=False)))",
+        f"made(session.scalars({STREAMED}.execution_options(yield_per=None)))",
+        f"made(session.scalars({STREAMED}, execution_options={{'yield_per': None}}))",
+        "made(session.scalars(select(Book).execution_options(**WHOLE)))",
+        "made(session.scalars(given, execution_options=WHOLE))",
+        f"made(session.run_sync(lambda sync: sync.scalars({STREAMED}).all()))",
+        f"made(session.scalars(select({STREAMED}.subquery())))",
+        # Another statement by then, or one that gets the option only later.
+        f"wanted = {STREAMED}\nwanted = select(Book)\nmade(session.scalars(wanted))",
+        "wanted = select(Book)\nmade(session.scalars(wanted))\nwanted = wanted.execution_options(yield_per=9)",
+        f"session.connection({IN_CALL})\nsession.commit()\nmade(session.scalars(select(Book)))",
+        f"session.connection({IN_CALL})\nsession = given\nmade(session.scalars(select(Book)))",
+        # Somebody else's method of that name.
+        "given.execution_options(yield_per=9).execute(stmt)",
+    ],
+)
+def test_a_statement_whose_rows_the_server_keeps(tmp_path: Path, body: str) -> None:
+    """An async session reads them with other methods, and raises where it runs the statement with these."""
+    check_body(tmp_path, body, before=STATEMENTS)
+
+
+def test_a_statement_with_the_options_of_a_caller(tmp_path: Path) -> None:
+    """The entry is where it runs, when one of the callers has the server keep the rows."""
+    source = (
+        "def rows(session: Session, wanted):\n    return session.scalars(wanted.limit(3)).all()  # CV025\n"
+        "def plain(session: Session, wanted):\n    return session.scalars(wanted).all()\n"
+        "def off(session: Session, wanted):\n    return session.scalars(wanted).all()\n"
+        f"{GET}def route(session: Session):\n    wanted = {STREAMED}.order_by(Book.id)\n    rows(session, wanted)\n"
+        "    rows(session, select(Book))\n    plain(session, select(Book))\n"
+        "    off(session, wanted.execution_options(yield_per=None))\n"
+    )
+    check(tmp_path, f"{OBJECTS}{source}", models=MODELS, crud=CRUD)
+
+
+def test_a_statement_that_is_streamed_already(tmp_path: Path) -> None:
+    """That is what the entry says to do."""
+    body = (
+        f"async for book in await session.stream_scalars({STREAMED}):\n    made(book)\n"
+        f"conn = await session.connection({IN_CALL})\nasync for row in await conn.stream(stmt):\n    made(row)\n"
+        f"made((await session.stream({STREAMED})).scalars())\n"
+    )
+    route = f"from kwik.dependencies import Session\n{ROUTE.replace('def route', 'async def route')}"
+    source = f"{OBJECTS}{route}{indent(body, '    ').strip()}\n"
+    check(tmp_path, source, models=MODELS, crud=CRUD)
+
+
+def test_messages_on_a_statement_whose_rows_the_server_keeps(tmp_path: Path) -> None:
+    """The entry names the method that takes the place of the one that raises."""
+    body = f"made(session.scalars({STREAMED}))  # CV025\nmade(session.connection().scalar({STREAMED}))  # CV025"
+    streamed, one = check_body(tmp_path, body)
+    assert (streamed.severity, streamed.family) == ("edit", "conversion")
+    assert streamed.message == (
+        "`session.scalars` runs a statement with `yield_per`, for which the server keeps the rows: an `AsyncSession` "
+        "raises there"
+    )
+    assert streamed.fix == (
+        "use `stream_scalars` in the place of `scalars`, and read what it gives with `async for`; or leave `yield_per` "
+        "out"
+    )
+    assert one.message.endswith("for which the server keeps the rows: an `AsyncConnection` raises there")
+    assert one.fix == "leave `yield_per` out"
+
+
 @pytest.mark.parametrize(
     "body",
     [

@@ -14,6 +14,7 @@ import libcst
 
 from kwik_migrate.convert import names
 from kwik_migrate.convert.fixpoint import _around
+from kwik_migrate.convert.kept_rows import kept_by_callers
 from kwik_migrate.convert.resolve import Resolved, resolve_call
 from kwik_migrate.convert.uses import CallSite
 
@@ -21,6 +22,7 @@ if TYPE_CHECKING:
     from collections.abc import Collection, Iterator
 
     from kwik_migrate.convert.analysis import Analysis
+    from kwik_migrate.convert.scopes import Scope
     from kwik_migrate.convert.sites import Site
     from kwik_migrate.index import ModuleInfo
 
@@ -56,6 +58,10 @@ def shown(module: ModuleInfo, node: libcst.CSTNode) -> str:
     return ast.unparse(ast.parse(f"({code}\n)", mode="eval"))
 
 
+def _needs(found: Resolved) -> frozenset[CallSite]:
+    return frozenset(CallSite(item.module, *astuple(item.span)) for item in found.conditions)
+
+
 class SessionCalls:
     """Reads the calls of an analysed project."""
 
@@ -75,21 +81,37 @@ class SessionCalls:
         The parameter of a lambda, or the variable of a comprehension, is never proven to be a session: that of
         ``run_sync(lambda session: ...)`` is a sync one.
         """
-        site = self.sites.get(call)
-        if site is None or not isinstance(call.func, libcst.Attribute) or self._code.is_bound(call.func):
+        found = self._resolved(call)
+        if found is None:
             return None
-        symbols = self.symbols
-        found = resolve_call(call, module=site.module, function=site.owner, symbols=symbols, manifest=symbols.manifest)
-        if not isinstance(found, Resolved) or not found.kind.startswith("session"):
-            return None
+        site = self.sites[call]
         if found.owner is None:
-            is_session = symbols.origins.value(call.func.value, site.scope).kind == names.SESSION
+            is_session = self.symbols.origins.value(call.func.value, site.scope).kind == names.SESSION  # type: ignore[attr-defined]
             return SessionCall(site, found.target, "sync", frozenset()) if is_session else None
         if found.owner != ASYNC_SESSION:
             return None
-        needs = frozenset(CallSite(item.module, *astuple(item.span)) for item in found.conditions)
-        is_async = site.caller in self._analysis.in_event_loop and needs <= self._rewritten
-        return SessionCall(site, found.target, "async" if is_async else "unchanged", needs)
+        needs = _needs(found)
+        return SessionCall(site, found.target, "async" if self._is_async(site, needs) else "unchanged", needs)
+
+    def connected(self, call: libcst.Call) -> str | None:
+        """Return the class of the engine or connection of a call, None unless that is async after the conversion."""
+        found = self._resolved(call)
+        is_one = found is not None and found.owner in {"AsyncEngine", "AsyncConnection"}
+        return found.owner if is_one and self._is_async(self.sites[call], _needs(found)) else None
+
+    def _resolved(self, call: libcst.Call) -> Resolved | None:
+        site, symbols = self.sites.get(call), self.symbols
+        if site is None or not isinstance(call.func, libcst.Attribute) or self._code.is_bound(call.func):
+            return None
+        found = resolve_call(call, module=site.module, function=site.owner, symbols=symbols, manifest=symbols.manifest)
+        return found if isinstance(found, Resolved) and found.kind.startswith("session") else None
+
+    def _is_async(self, site: Site[libcst.Call], needs: frozenset[CallSite]) -> bool:
+        return site.caller in self._analysis.in_event_loop and needs <= self._rewritten
+
+    def kept_by_callers(self, statement: libcst.BaseExpression, scope: Scope) -> str:
+        """Return the option with which a caller of a function gives it a statement whose rows the server keeps."""
+        return kept_by_callers(statement, scope, self._analysis.transactions.flow)
 
     def runs_in_loop(self, function: str | None) -> bool:
         """Tell whether a function runs in the event loop."""

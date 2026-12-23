@@ -140,7 +140,15 @@ class StaleObject:
     may_have: bool = False
 
 
-Found = LazyRead | StaleRead | StaleObject | NameRead | Expiration
+@dataclass(frozen=True)
+class RowsKept:
+    """A call that raises: it reads the rows of a statement at once, which the server keeps because of ``option``."""
+
+    node: libcst.Call = field(compare=False)
+    option: str
+
+
+Found = LazyRead | StaleRead | StaleObject | NameRead | Expiration | RowsKept
 
 
 class ObjectReader:
@@ -760,6 +768,9 @@ class _Walker(CallReader):
             may_have = any(self._may_have_loaded(cause, one.cls, "", objects) for one in objects)
             self.found[node] = StaleObject(node, given_, cause, may_have)
             state.noted |= {(keys, ALL)}
+
+    def _refuse(self, node: libcst.Call, option: str) -> None:
+        self.found[node] = RowsKept(node, option)
 
     def _read_by_name(self, node: libcst.Call, objects: Sequence[Entity], names: set[str] | None) -> None:
         """
