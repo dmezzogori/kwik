@@ -16,43 +16,109 @@ user without triggering the JWT dependency chain.
 from __future__ import annotations
 
 import hashlib
+from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Annotated, Final
 
+import anyio
 from fastapi import Depends, Header, HTTPException, Request, status
-from sqlalchemy import or_, select, update
+from sqlalchemy import Connection, event, or_, select, text, update
 
 from kwik.crud import Context, UserCtx
-from kwik.database import after_commit, async_session_scope
+from kwik.logging import logger
 from kwik.models.api_key import ApiKey
 
 from .session import Session  # noqa: TC001
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from contextlib import AbstractContextManager
 
-    from sqlalchemy.ext.asyncio import AsyncSession
+    from sqlalchemy import Update, orm
 
 LAST_USED_INTERVAL: Final[timedelta] = timedelta(minutes=1)
 """How old ``ApiKey.last_used_at`` becomes before a request writes it again."""
 
 
-async def _record_use(sessions: Callable[[], AsyncSession], key_id: int, used_at: datetime) -> None:
+_LOCK_TIMEOUT = text("SET LOCAL lock_timeout = '100ms'")
+"""
+How long the write of a use waits for a lock of the table, such as that of a migration or of the creation of an index.
+
+The client gets its answer after the write, and the time is not worth more than that: the next request writes it.
+"""
+
+_USE_KEY = "kwik_api_key_use"
+
+
+def _connection_for(session: orm.Session, statement: Update) -> AbstractContextManager[Connection]:
     """
-    Write when a key was used, in a short transaction of its own that waits for nobody.
+    Return the connection on which `session` would send `statement`, at the end of its transaction.
+
+    It is the one with which the transaction read the key, and still has. A session that reads from one database and
+    writes to another may have none for the second, and then takes one.
+    """
+    bind = session.get_bind(ApiKey, clause=statement)
+    held = {connection.engine: connection for connection in session.get_transaction().connections}
+    connection = bind if isinstance(bind, Connection) else held.get(bind)
+    return bind.connect() if connection is None else nullcontext(connection)
+
+
+def _write_use(session: orm.Session, key_hash: str, used_at: datetime) -> None:
+    """
+    Write when a key was used, in a short transaction of its own that waits for no other request.
 
     Requests with one key come at the same time. If each wrote the time in its own transaction, they would run one after
-    the other, each with a connection of the pool. So a row that another transaction holds is left as it is, and so is
-    a time that another request has written meanwhile.
+    the other. So a row that another transaction holds is left as it is, and so is a time that another request has
+    written meanwhile. The hash names the row, and not the id, which another database or schema can have too.
     """
     is_old = or_(ApiKey.last_used_at.is_(None), ApiKey.last_used_at <= used_at - LAST_USED_INTERVAL)
     # The lock that an update needs: it lets others insert rows that refer to the key.
-    free = select(ApiKey.id).where(ApiKey.id == key_id, is_old).with_for_update(skip_locked=True, key_share=True)
-    async with async_session_scope(session=sessions(), commit=True) as session:
-        await session.execute(
-            update(ApiKey).where(ApiKey.id == free.scalar_subquery()).values(last_used_at=used_at),
-            execution_options={"synchronize_session": False},
-        )
+    free = (
+        select(ApiKey.id).where(ApiKey.key_hash == key_hash, is_old).with_for_update(skip_locked=True, key_share=True)
+    )
+    statement = update(ApiKey).where(ApiKey.id == free.scalar_subquery()).values(last_used_at=used_at)
+    with _connection_for(session, statement) as connection:
+        if connection.in_transaction():
+            # That of a test, or of whoever made the session. The timeout would last until its end, so there is none.
+            with connection.begin_nested():
+                connection.execute(statement)
+        else:
+            with connection.begin():
+                connection.execute(_LOCK_TIMEOUT)
+                connection.execute(statement)
+
+
+def _record_use(session: orm.Session) -> None:
+    """
+    Write the use that `_record_use_at_commit` noted, once the transaction that read the key has committed.
+
+    A handler of the event ``after_commit``. The request has succeeded, so a failure is only logged, in one line, and a
+    request that is cancelled meanwhile still runs the callbacks of ``kwik.database.after_commit``.
+    """
+    use = session.info[_USE_KEY]
+    # The release of a savepoint is no commit, and after a rollback the session has another transaction.
+    if use is None or session.in_nested_transaction() or session.get_transaction() is not use[0]:
+        return
+    session.info[_USE_KEY] = None
+    _, key_id, key_hash, used_at = use
+    try:
+        with anyio.CancelScope(shield=True):  # noqa: ASYNC100 - the session awaits the statements in it
+            _write_use(session, key_hash, used_at)
+    except Exception as error:  # noqa: BLE001 - the transaction has committed, so the request goes on
+        reason = str(error).partition("\n")[0]
+        logger.warning("The time of the last use of API key {} was not written: {}", key_id, reason)
+
+
+def _record_use_at_commit(session: orm.Session, key: ApiKey, used_at: datetime) -> None:
+    """
+    Have the time of a use written when the transaction in which `session` has read the key commits.
+
+    An event and not ``kwik.database.after_commit``: a session that an application gives its requests can be a plain
+    ``AsyncSession``, and the event comes while the transaction still has its connection. So the time is written where
+    the key was read, and no request waits for a second connection.
+    """
+    if _USE_KEY not in session.info:
+        event.listen(session, "after_commit", _record_use)
+    session.info[_USE_KEY] = (session.get_transaction(), key.id, key.key_hash, used_at)
 
 
 async def _verify_api_key(
@@ -119,16 +185,16 @@ async def _verify_api_key(
             detail="API key has expired",
         )
 
-    # The query for the key has loaded its user.
+    # The query for the key has loaded its user, or none if the application leaves that user out of all queries.
     user = api_key.user
-    if not user.is_active:
+    if user is None or not user.is_active:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="API key owner is inactive",
         )
 
     if api_key.last_used_at is None or api_key.last_used_at <= now - LAST_USED_INTERVAL:
-        after_commit(session, _record_use, request.app.state.SessionLocal, api_key.id, now)
+        _record_use_at_commit(session.sync_session, api_key, now)
 
     # Store user on request state so has_permission can resolve it
     # without triggering the JWT dependency chain.

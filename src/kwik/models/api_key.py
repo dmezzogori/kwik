@@ -40,7 +40,7 @@ class ApiKey(Base):
         revoked_at: Timestamp when revoked; null means active.
         last_used_at: When a request with the key last succeeded, at most about a minute
             behind: a request writes it only when the stored time is older than that, and
-            only if no other transaction holds the row.
+            only if no other transaction holds the row or the table.
         created_at: Auto-set on row creation.
         user: Relationship to the owning ``User``.
 

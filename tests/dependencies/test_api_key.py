@@ -9,7 +9,10 @@ from typing import TYPE_CHECKING
 
 import pytest
 from fastapi import FastAPI, status
+from sqlalchemy import event, func, select
+from sqlalchemy.orm import with_loader_criteria
 
+from kwik.database import KwikAsyncSession
 from kwik.dependencies.api_key import ApiKeyContext  # noqa: TC001 - FastAPI resolves annotations at runtime
 from kwik.dependencies.permissions import has_permission
 from kwik.exceptions import KwikError, kwik_exception_handler
@@ -25,8 +28,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Callable
 
     from sqlalchemy.ext.asyncio import AsyncSession
-
-    from kwik.database import KwikAsyncSession
+    from sqlalchemy.orm import ORMExecuteState
 
 KEY_PREFIX = "kwk_"
 KEY_BYTES = 48
@@ -34,6 +36,7 @@ SUFFIX_LENGTH = 4
 ONE_SECOND = timedelta(seconds=1)
 READ_ONLY = 1
 READ_AND_WRITE = 2
+LOCK_TIMEOUT = select(func.current_setting("lock_timeout"))
 
 
 def _make_key() -> tuple[str, str]:
@@ -150,6 +153,17 @@ class TestVerifyApiKeyValid:
 
         assert statements == [READ_AND_WRITE, READ_ONLY]
 
+    async def test_the_connection_keeps_its_lock_timeout(self, client: KwikClient, session: KwikAsyncSession) -> None:
+        """The write sets one of its own only in a transaction of its own, and here it is in that of the test."""
+        user = await _create_user(session)
+        plaintext, key_hash = _make_key()
+        await _create_api_key(session, user, plaintext, key_hash)
+        before = await session.scalar(LOCK_TIMEOUT)
+
+        await client.get("/test/protected", headers={"X-API-Key": plaintext})
+
+        assert await session.scalar(LOCK_TIMEOUT) == before
+
 
 class TestVerifyApiKeyRejection:
     """Invalid, expired, revoked keys and missing header return 401."""
@@ -207,6 +221,25 @@ class TestVerifyApiKeyRejection:
         response = await client.get("/test/protected", headers={"X-API-Key": plaintext})
 
         assert response.status_code == status.HTTP_401_UNAUTHORIZED
+
+    async def test_user_that_is_not_loaded_returns_401(self, client: KwikClient, session: KwikAsyncSession) -> None:
+        """An application that filters its users in every query, as for a soft delete, gets the key without its user."""
+
+        def hide_inactive_users(state: ORMExecuteState) -> None:
+            state.statement = state.statement.options(with_loader_criteria(User, User.is_active.is_(True)))
+
+        user = await _create_user(session, is_active=False, email="inactive@example.com")
+        plaintext, key_hash = _make_key()
+        await _create_api_key(session, user, plaintext, key_hash)
+
+        event.listen(KwikAsyncSession.sync_session_class, "do_orm_execute", hide_inactive_users)
+        try:
+            response = await client.get("/test/protected", headers={"X-API-Key": plaintext})
+        finally:
+            event.remove(KwikAsyncSession.sync_session_class, "do_orm_execute", hide_inactive_users)
+
+        assert response.status_code == status.HTTP_401_UNAUTHORIZED
+        assert response.json()["detail"] == "API key owner is inactive"
 
 
 class TestApiKeyTimezones:
