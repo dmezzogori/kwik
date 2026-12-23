@@ -262,10 +262,15 @@ class Patches:
         for holder, ones in in_tasks.items():
             message = OF_TASK.format(holder, listed([one.text for one in ones]))
             self._find(ones[0].site, Finding("CV044", ones[0].site.node, message, TAKE_RUNNER))
+        self._read_overrides(code)
+
+    def _read_overrides(self, code: Code) -> None:
+        """Note what a module puts in the place of what a dependency gives, when that has coroutines."""
         for site, dependency, value in overrides_in(code, self._symbols):
             coroutines = self._coroutines_given_by(dependency, site.scope)
             given = given_by_override(value, site.scope, self._symbols)
-            if coroutines and given is not None and not is_none(given):
+            is_told = bool(self._coroutines_used_in(value, site.scope))  # a lambda has an entry for that
+            if coroutines and not is_told and given is not None and not is_none(given):
                 self.objects.append((site, f"{code_of(dependency)}()", coroutines, given, False))
 
     def _coroutines_given_by(self, dependency: libcst.BaseExpression, scope: Scope) -> list[str]:
@@ -903,11 +908,11 @@ def _items(node: libcst.BaseExpression, site: Site[libcst.BaseExpression], symbo
 
 def given_by_override(value: libcst.BaseExpression, scope: Scope, symbols: SymbolIndex) -> libcst.BaseExpression | None:
     """
-    Return what stands in the place of a dependency gives: a call of a function or class, or what a lambda names.
+    Return what stands in the place of a dependency gives: a call of a function or class, or what a lambda gives.
 
-    ``lambda: service`` runs nothing. None stands for anything else, which the analysis reports.
+    None stands for a lambda with parameters, and for anything else, which the analysis reports.
     """
-    if isinstance(value, libcst.Lambda) and isinstance(value.body, libcst.Name | libcst.Attribute):
+    if isinstance(value, libcst.Lambda):
         return None if any(parameters_of(value.params)) else value.body
     is_known = symbols.functions_behind(value, scope) or symbols.classes_named(value, scope)
     return libcst.Call(value) if is_known else None
@@ -917,41 +922,6 @@ def _types_given_by(dependency: libcst.BaseExpression, scope: Scope, symbols: Sy
     """Return the classes of what a dependency gives, which is a function or a class, None for one that is not known."""
     name = symbols.resolve(dependency, scope) or ""
     return [name] if name in symbols.classes else [*map(symbols.given_type, symbols.definitions_of(name))]
-
-
-def is_plain_override(
-    dependency: libcst.BaseExpression, value: libcst.BaseExpression, scope: Scope, symbols: SymbolIndex
-) -> bool:
-    """
-    Tell whether an override is a lambda that only names an object, and nothing is left to say of that.
-
-    ``Patches`` looks at it for the methods of the class that the dependency gives. It does not where that is unknown,
-    or a session, or only holds one for the code that gets it.
-    """
-    if not isinstance(value, libcst.Lambda) or given_by_override(value, scope, symbols) is None:
-        return False
-    types = _types_given_by(dependency, scope, symbols)
-    return bool(types) and not any(cls is None or _is_async(cls, symbols) or _only_holds(cls, symbols) for cls in types)
-
-
-def _is_async(cls: str, symbols: SymbolIndex) -> bool:
-    """Tell whether a class is that of a session, an engine or a connection, or of a context with one."""
-    bases = (names.CONTEXT, *names.ASYNC_CLASSES, *names.ASYNC_CLASSES.values())
-    return any(symbols.is_subclass(cls, one) for one in bases)
-
-
-def _only_holds(cls: str, symbols: SymbolIndex) -> bool:
-    """
-    Tell whether a class has no methods, but something for others to use: a session or an object of the project.
-
-    An attribute whose class is not known may be one.
-    """
-    own = (f"{one}.{name}" for one in symbols.mro(cls) for name in symbols.defined_names(cls) if name[:1] != "_")
-    if any(name in symbols.functions for name in own):
-        return False
-    fields = (*symbols.declared_fields(cls), *symbols.written_attributes(cls))
-    held = {symbols.attribute_type(cls, name) for name in fields}
-    return any(one is None or one in symbols.classes or _is_async(one, symbols) for one in held)
 
 
 def is_exception(value: libcst.BaseExpression, scope: Scope, symbols: SymbolIndex) -> bool:

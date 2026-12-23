@@ -182,10 +182,10 @@ class ClientUses:
 
     def _called(self, code: Code) -> Iterator[Finding]:
         """Yield the calls of members that kwik's client does not have, or that are looked up by name."""
-        outer = {site.node.func: site.node for site in code.calls if isinstance(site.node.func, libcst.Call)}
+        outer = {site.node.func: site for site in code.calls if isinstance(site.node.func, libcst.Call)}
         for site in code.calls:
-            call, func = site.node, site.node.func
-            if call in self._awaited or outer.get(call) in self._awaited:
+            call, func, by_name = site.node, site.node.func, outer.get(site.node)
+            if call in self._awaited or (by_name is not None and self._is_awaited(by_name)):
                 continue
             if call in self._clients.mixed:
                 # ``x.get(...)``, or ``getattr(x, "get")(...)``.
@@ -194,10 +194,14 @@ class ClientUses:
             elif isinstance(func, libcst.Attribute) and func.attr.value in names.CLIENT_WITHOUT:
                 if self._is_client(func.value, site.scope):
                     yield self._without(func)
-            elif call in self._patches.settled or outer.get(call) in self._clients.requests:
-                continue
-            elif self._clients.method_named(call, site.scope):
+            elif call not in self._patches.settled and self._clients.method_named(call, site.scope):
                 yield Finding("CV011", call, BY_NAME, AWAIT_CALL)
+
+    def _is_awaited(self, site: Site[libcst.Call]) -> bool:
+        """Tell whether a call is awaited, now or once the project is converted, or is one of the requests."""
+        place = site_of(site.node, site.module, self._symbols)
+        is_request = site.node in self._clients.requests or place in self._analysis.await_sites
+        return is_request or site.node in self._awaited
 
     def _for_some(self, site: Site[libcst.BaseExpression], client: libcst.BaseExpression) -> Iterator[Finding]:
         """Yield the finding for what is kwik's client for some callers only, once in a function."""

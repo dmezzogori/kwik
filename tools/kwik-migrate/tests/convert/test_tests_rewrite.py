@@ -1044,6 +1044,10 @@ def yields():
             app.dependency_overrides.update({get_notifier: lambda: given})
             monkeypatch.setitem(app.dependency_overrides, get_notifier, lambda: given)
             fakes = {get_notifier: lambda: given}; app.dependency_overrides.update(fakes)
+            app.dependency_overrides[get_notifier] = lambda: Fake()
+            app.dependency_overrides[get_notifier] = lambda: fake()
+            app.dependency_overrides[get_notifier] = lambda: MagicMock()
+            app.dependency_overrides.update({get_notifier: lambda: ready, get_repo: lambda: Fake()})
             """,
             "CV050",
         ),
@@ -1065,6 +1069,23 @@ def yields():
             app.dependency_overrides[get_assistant] = lambda: given
             app.dependency_overrides[get_options] = lambda: given
             app.dependency_overrides.update({get_notifier: lambda: ready, get_repo: right})
+            app.dependency_overrides[get_notifier] = lambda: Right()
+            app.dependency_overrides[get_notifier] = lambda one=given: one
+            """,
+            None,
+        ),
+        # A lambda has no entry where a function that gives the same has none.
+        (
+            """
+            app.dependency_overrides[get_reader] = lambda: given
+            app.dependency_overrides[get_context] = lambda: given
+            app.dependency_overrides[unknown] = lambda: given
+            app.dependency_overrides[get_desk] = lambda: given
+            app.dependency_overrides[get_desk] = mock
+            app.dependency_overrides[get_front] = lambda: given
+            app.dependency_overrides[get_till] = lambda: given
+            app.dependency_overrides[get_other] = lambda: given
+            app.dependency_overrides.update({get_notifier: lambda: ready, get_reader: lambda: given})
             """,
             None,
         ),
@@ -1072,17 +1093,6 @@ def yields():
         (
             """
             app.dependency_overrides[get_notifier] = unknown
-            app.dependency_overrides[get_notifier] = lambda: Fake()
-            app.dependency_overrides[get_notifier] = lambda one=given: one
-            app.dependency_overrides[get_reader] = lambda: given
-            app.dependency_overrides[get_context] = lambda: given
-            app.dependency_overrides[unknown] = lambda: given
-            app.dependency_overrides[get_desk] = lambda: given
-            app.dependency_overrides[get_front] = lambda: given
-            app.dependency_overrides[get_till] = lambda: given
-            app.dependency_overrides[get_other] = lambda: given
-            app.dependency_overrides.update({get_notifier: lambda: ready, get_reader: lambda: given})
-            app.dependency_overrides.update({get_notifier: lambda: ready, get_repo: lambda: Fake()})
             app.dependency_overrides.setdefault(get_notifier)
             """,
             "CV011",

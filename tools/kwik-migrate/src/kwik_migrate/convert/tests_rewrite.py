@@ -31,7 +31,6 @@ from kwik_migrate.convert.findings import PLACES
 from kwik_migrate.convert.patches import (
     ASYNC_MOCK,
     given_by_override,
-    is_plain_override,
     is_session_dependency,
     listed,
     overrides_in,
@@ -79,18 +78,16 @@ def without_settled_overrides(roots: Roots, graph: FixtureGraph, symbols: Symbol
     """
     Return the roots without the overrides in tests that are not followed and need not be.
 
-    For what takes the place of ``_get_session``, the finding that is made here says to remove it, whatever it runs. A
-    lambda that only names an object runs nothing, and ``patches`` looks at the object where it can.
+    For what takes the place of ``_get_session``, the finding that is made here says to remove it, whatever it runs.
     """
     settled, open_ = set[CallSite](), set[CallSite]()
     """The places that put such items in the dictionary, and those that put in others which are not followed."""
     for module, code in graph.clients.code.items():
         for site, dependency, value in overrides_in(code, symbols):
             place, scope = site_of(site.anchor, module, symbols), site.scope
-            is_session = is_session_dependency(dependency, scope, symbols)
-            if is_session or is_plain_override(dependency, value, scope, symbols):
+            if is_session_dependency(dependency, scope, symbols):
                 settled.add(place)
-            elif isinstance(value, libcst.Lambda) or given_by_override(value, scope, symbols) is None:
+            elif not isinstance(value, libcst.Lambda) and given_by_override(value, scope, symbols) is None:
                 open_.add(place)
 
     def is_settled(one: Unfollowed) -> bool:
