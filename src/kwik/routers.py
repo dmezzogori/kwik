@@ -6,24 +6,29 @@ from fastapi import APIRouter, Depends
 
 from kwik.dependencies.api_key import verify_api_key
 from kwik.dependencies.token import get_token
+from kwik.dependencies.users import _get_current_user
 
 
 class AuthenticatedRouter(APIRouter):
     """
     Router that requires bearer-token authentication for all registered routes.
 
-    This router extends FastAPI's APIRouter to automatically apply bearer token
-    validation to all routes registered with it, ensuring that only authenticated
-    users can access the endpoints.
+    This router extends FastAPI's APIRouter to automatically authenticate the user of the bearer
+    token on all routes registered with it, ensuring that only authenticated users can access
+    the endpoints.
 
     Features:
-    - Automatic bearer token validation for all routes via get_token dependency
+    - Automatic bearer token validation for all routes via the get_token dependency
     - Auth-session check on every request when the application configured a store
+    - Refusal of the token of an account that is inactive or gone, or whose password changed
+      since, also on a route that does not ask for the user
     - Consistent authentication enforcement across route groups
 
-    The router automatically adds the get_token dependency to all routes, which
-    reads the ``Authorization: Bearer`` header, validates the token and provides
-    the decoded token payload to handlers.
+    The router automatically adds two dependencies to all routes: get_token, which reads the
+    ``Authorization: Bearer`` header, validates the token and provides the decoded token payload
+    to handlers, and the one behind ``current_user``, which loads the user. A route that asks for
+    the user, a ``UserContext`` or a permission shares that load, so it costs a statement only
+    where the route asks for none of them.
     """
 
     def __init__(self, prefix: str) -> None:
@@ -31,7 +36,8 @@ class AuthenticatedRouter(APIRouter):
         super().__init__(
             prefix=prefix,
             tags=[prefix.strip("/")],
-            dependencies=[Depends(get_token)],
+            # The second needs no result of the first, which stays for the applications that override it.
+            dependencies=[Depends(get_token), Depends(_get_current_user)],
         )
 
 

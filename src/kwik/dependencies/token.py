@@ -92,10 +92,11 @@ async def get_token(payload: _BearerPayload) -> TokenPayload:
     """
     Get the decoded payload of the request's bearer token, after the auth-session check.
 
-    The user is not loaded, so a route that needs only the token accepts a deactivated
-    user's token. When an API key authenticated the request, the key alone decides who made
-    it: a bearer token sent with it is neither decoded nor checked, and the request is refused
-    here as one without a token; such routes use ``resolved_user`` or ``ApiKeyContext``.
+    The user is not loaded here. An ``AuthenticatedRouter`` checks the account on each of its
+    routes; a route of another router that needs only the token accepts a deactivated user's
+    token. When an API key authenticated the request, the key alone decides who made it: a bearer
+    token sent with it is neither decoded nor checked, and the request is refused here as one
+    without a token; such routes use ``resolved_user`` or ``ApiKeyContext``.
 
     This holds when ``verify_api_key`` runs before this dependency, as it does as a router or
     route dependency (``ApiKeyRouter``). FastAPI resolves an endpoint's parameters in declaration

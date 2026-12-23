@@ -4,7 +4,7 @@ kwik's built-in routes are those of 1.18, and nothing they run blocks the event 
 ``data/routes_1_18.json`` is the route table of kwik 1.18, in registration order: for each route its path, methods and
 name (which the operation id of the OpenAPI document is made of), its response model and status code, the qualified
 names of its dependencies, and the permissions that its ``has_permission`` checks ask for. It is frozen: what differs on
-purpose is in `ADDED_DEPENDENCIES`. It was written once, with kwik 1.18 installed, by the script below. It cannot import
+purpose is in `dependencies_of`. It was written once, with kwik 1.18 installed, by the script below. It cannot import
 from this module, which needs ``kwik``: copy `route_table`, `model_name`, `asked_permissions` and
 `CHECK_PERMISSIONS` into it, with the imports they use.
 
@@ -59,6 +59,8 @@ ADDED_DEPENDENCIES = {
     ("DELETE", "/roles/{role_id}/users"): ["_get_settings"],
     ("DELETE", "/roles/{role_id}/users/{user_id}"): ["_get_settings"],
 }
+# The routes of kwik that are not on an `AuthenticatedRouter`.
+LOGIN_PREFIX = "/login/"
 CHECK_PERMISSIONS = "has_permission.<locals>.check_permissions"
 # FastAPI's own classes: they are not async, so FastAPI makes the instance in a worker thread.
 FASTAPI_CLASSES = {OAuth2PasswordRequestForm}
@@ -102,18 +104,16 @@ def route_table(routes: Iterable[BaseRoute]) -> list[dict[str, object]]:
     return table
 
 
+def dependencies_of(entry: dict[str, object]) -> list[str]:
+    """Return the dependencies of a route of 1.18 as they are now: an AuthenticatedRouter asks for the account too."""
+    first, *others = entry["dependencies"]
+    checks = [] if entry["path"].startswith(LOGIN_PREFIX) else ["_get_current_user"]
+    return [first, *checks, *others, *ADDED_DEPENDENCIES.get((entry["methods"][0], entry["path"]), [])]
+
+
 def expected_table() -> list[dict[str, object]]:
-    """Return the table of 1.18 with `ADDED_DEPENDENCIES`."""
-    return [
-        {
-            **entry,
-            "dependencies": [
-                *entry["dependencies"],
-                *ADDED_DEPENDENCIES.get((entry["methods"][0], entry["path"]), []),
-            ],
-        }
-        for entry in ROUTES_1_18
-    ]
+    """Return the table of 1.18 with the dependencies of `dependencies_of`."""
+    return [{**entry, "dependencies": dependencies_of(entry)} for entry in ROUTES_1_18]
 
 
 def callables_of(dependant: Dependant) -> Iterator[object]:

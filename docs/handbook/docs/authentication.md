@@ -22,7 +22,7 @@ A request without a valid token gets `401` with a `WWW-Authenticate` header:
 | No `Authorization: Bearer` header | `Bearer` |
 | Invalid, expired or revoked token, or a token of the wrong type | `Bearer error="invalid_token"` |
 
-Inactive accounts are refused with or without a store, on routes that resolve the user (`current_user`, `has_permission`) and in `authenticate_from_token`. A route that reads only `current_token` does not load the account, so revoking a deactivated user's sessions (with a store) closes that gap. Under impersonation the check applies to the acting account, so the impersonator must be active. Password login refuses an inactive account with the same answer as a wrong password.
+Inactive accounts are refused with or without a store: on every route of an `AuthenticatedRouter`, on other routes that resolve the user (`current_user`, `has_permission`) and in `authenticate_from_token`. The same holds for the token of an account that is gone and, without a store, for one from before a change of the password. A route of a plain `APIRouter` that reads only `current_token` does not load the account and accepts such tokens. Under impersonation the check applies to the acting account, so the impersonator must be active. Password login refuses an inactive account with the same answer as a wrong password.
 
 ## The first administrator {#first-administrator}
 

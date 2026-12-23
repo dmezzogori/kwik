@@ -29,7 +29,7 @@ from kwik.testing.fixtures import bind_app_sessions
 from tests.support import running
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator
+    from collections.abc import AsyncGenerator, Callable
 
     from httpx2 import Response
 
@@ -46,6 +46,8 @@ EXPIRED_AGO = timedelta(minutes=1)
 GHOST_SESSION_ID = "ghost"
 INACTIVE_DETAIL = "Inactive user"
 MISSING_USER_ID = 2_000_000_000
+OTHER_PASSWORD_HASH = "the hash of another password"
+ACCOUNT_STATEMENTS = 1
 KEY_PREFIX = "kwk_"
 KEY_BYTES = 48
 SUFFIX_LENGTH = 4
@@ -341,6 +343,68 @@ async def test_missing_impersonator_is_401(
 
     _assert_inactive_refusal(await legacy_client.get(f"{settings.API_V1_STR}{ME_PATH}", headers=headers))
     _assert_inactive_refusal(await legacy_client.get(f"{settings.API_V1_STR}{ADMIN_PATH}", headers=headers))
+
+
+async def test_authenticated_router_refuses_an_inactive_account_on_every_route(
+    legacy_client: KwikClient, settings: BaseKwikSettings, session: KwikAsyncSession, regular_user: User
+) -> None:
+    """A route of an AuthenticatedRouter that asks only for the token refuses a deactivated account too."""
+    headers = _bearer(create_token(user_id=regular_user.id, settings=settings).access_token)
+    url = f"{settings.API_V1_STR}{PROBE_PATH}"
+    assert (await legacy_client.get(url, headers=headers)).status_code == HTTPStatus.OK
+
+    await _deactivate(session, regular_user)
+
+    _assert_inactive_refusal(await legacy_client.get(url, headers=headers))
+
+
+async def test_authenticated_router_refuses_a_deleted_account_on_every_route(
+    legacy_client: KwikClient, settings: BaseKwikSettings
+) -> None:
+    """A route that asks only for the token gives the token of an account that is gone the answer of any other."""
+    headers = _bearer(create_token(user_id=MISSING_USER_ID, settings=settings).access_token)
+
+    token_only = await legacy_client.get(f"{settings.API_V1_STR}{PROBE_PATH}", headers=headers)
+    me = await legacy_client.get(f"{settings.API_V1_STR}{ME_PATH}", headers=headers)
+
+    assert token_only.status_code == me.status_code == HTTPStatus.FORBIDDEN
+    assert token_only.json() == me.json()
+
+
+async def test_authenticated_router_refuses_a_token_from_before_a_password_change_on_every_route(
+    legacy_client: KwikClient, settings: BaseKwikSettings, session: KwikAsyncSession, regular_user: User
+) -> None:
+    """Without a store, a token that carries the fingerprint of an old password is refused on a token-only route too."""
+    token = create_token(user_id=regular_user.id, password_hash=regular_user.hashed_password, settings=settings)
+    url = f"{settings.API_V1_STR}{PROBE_PATH}"
+    assert (await legacy_client.get(url, headers=_bearer(token.access_token))).status_code == HTTPStatus.OK
+
+    row = await session.get(User, regular_user.id)
+    assert row is not None
+    row.hashed_password = OTHER_PASSWORD_HASH
+    await session.flush()
+    response = await legacy_client.get(url, headers=_bearer(token.access_token))
+
+    assert response.status_code == HTTPStatus.UNAUTHORIZED
+    assert response.headers["WWW-Authenticate"] == INVALID_TOKEN_CHALLENGE
+
+
+@pytest.mark.parametrize("path", [PROBE_PATH, ME_PATH])
+async def test_authenticated_router_reads_the_account_once(
+    legacy_client: KwikClient,
+    settings: BaseKwikSettings,
+    admin_user: User,
+    count_statements: Callable[[], int],
+    path: str,
+) -> None:
+    """Whether a route asks for the user or not, authentication reads the account and nothing else."""
+    headers = _bearer(create_token(user_id=admin_user.id, settings=settings).access_token)
+    before = count_statements()
+
+    response = await legacy_client.get(f"{settings.API_V1_STR}{path}", headers=headers)
+
+    assert response.status_code == HTTPStatus.OK
+    assert count_statements() - before == ACCOUNT_STATEMENTS
 
 
 async def test_impersonating_an_inactive_user_works(

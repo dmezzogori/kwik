@@ -353,6 +353,10 @@ One rule about authentication is new. On a route with API key authentication (`A
 who made the request, also when a bearer token is sent along: `current_user`, `current_token` and `UserContext` answer
 401 there. Use `resolved_user` or `ApiKeyContext`.
 
+An `AuthenticatedRouter` checks the account on each of its routes, also where the endpoint asks only for
+`current_token` or for the session: it refuses the token of an account that is inactive or gone. Such a route sends one
+statement more than before, the others send none.
+
 ### Replacing methods of `crud_users` {#override-contract}
 
 kwik's own dependencies and routes call the methods of the instance `crud_users`. An application that replaces some of
