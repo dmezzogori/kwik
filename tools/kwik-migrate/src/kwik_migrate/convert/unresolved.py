@@ -433,6 +433,8 @@ class UnresolvedCalls:
         if not found:
             return []
         fitting = list(dict.fromkeys(name for _, name in sorted(found)))
+        if isinstance(func, libcst.Attribute) and (methods := self._methods_told(func, site.scope)):
+            fitting = [name for name in fitting if name in methods]
         if isinstance(func, libcst.Name):
             if any(site.caller in others for others in self._graph.wrappers.values()):
                 return []  # what the wrapper of a decorator does with the function is known
@@ -450,6 +452,16 @@ class UnresolvedCalls:
             is_open = isinstance(func, libcst.Name) or method in self._put_in_objects
             return fitting if is_open else [name for name in fitting if not self._is_local(name)]
         return [name for name in fitting if name in named]
+
+    def _methods_told(self, func: libcst.Attribute, scope: Scope) -> set[str]:
+        """Return the methods that a call may run when all classes of its object have an entry where it is made."""
+        classes = self._facts.references.tables.classes_made(func.value, scope) if self._classes_told else set[str]()
+        found = {self._symbols.find_method(cls, func.attr.value) for cls in classes if classes <= self._classes_told}
+        return found & self._symbols.functions.keys()
+
+    @cached_property
+    def _classes_told(self) -> set[str]:
+        return {item.target for item in self._analysis.blocked} & self._symbols.classes.keys()
 
     def _is_local(self, name: str) -> bool:
         """Tell whether a function is defined in another one, and no method: such a one is no attribute of an object."""

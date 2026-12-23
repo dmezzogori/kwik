@@ -337,6 +337,12 @@ class Tables:
                 found.setdefault(site, []).append(cls)
         return {site: sorted({*classes}) for site, classes in found.items()}
 
+    def classes_made(self, node: libcst.BaseExpression, scope: Scope) -> set[str]:
+        """Return the classes of an object when all calls that may make it are in ``made_elsewhere``."""
+        made = {site.node: classes for site, classes in self.made_elsewhere.items()}
+        calls = {thing.node for thing in self._read(node, scope) if not thing.view} if made else set()
+        return {cls for call in calls for cls in made[call]} if calls <= made.keys() else set()
+
     def asked_by(self, name: libcst.BaseExpression) -> set[str]:
         """Return the functions that ask whether it is a coroutine function."""
         return self._asking.get(name, set())

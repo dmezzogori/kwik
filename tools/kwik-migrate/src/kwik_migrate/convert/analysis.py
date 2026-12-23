@@ -2130,8 +2130,7 @@ class _Outcome:
             left = [
                 cls
                 for cls, constructor in constructors.items()
-                if constructor not in told
-                and any(map(self._has_no_entry, inner.read((), self._methods_with(cls, objects[cls]))))
+                if constructor not in told and self._lacks_entry(inner, cls, objects[cls])
             ]
             told |= {constructors[cls] for cls in left}
             for cls in left:
@@ -2152,9 +2151,15 @@ class _Outcome:
                         more = one.given or () if name == "__init__" else ()
                         yield function, ((function.scope.self_name, one), *more)
 
-    def _has_no_entry(self, use: UntypedUse) -> bool:
-        """Tell whether nothing awaits a coroutine of an async object, and no entry says so."""
-        return (use.site, use.target) not in self.blocked and self._fate_at(use.code) != "used"
+    def _lacks_entry(self, reader: UntypedReader, cls: str, objects: Iterable[Value]) -> bool:
+        """Tell whether a method would have to await something with one of these objects, and no entry says so."""
+        reader.named.clear()
+        uses = reader.read((), self._methods_with(cls, objects))
+        left = [use for use in uses if (use.site, use.target) not in self.blocked]
+        named = [one for one in reader.named.values() if (_place_of(one), one.function) not in self.blocked]
+        return any(self._fate_at(use.code) != "used" for use in left) or any(
+            self._kept(reference).handling in DROPS for reference in named
+        )
 
     def _place_untyped_uses(
         self, uses: Iterable[UntypedUse], *, only_async: AbstractSet[str], by_name: Collection[UntypedUse]
@@ -2209,7 +2214,10 @@ class _Outcome:
         """Return what becomes of a coroutine, also of one that is given back to a call which no edge shows."""
         fate = self.fates.of(code.node, code.module, code.caller)
         sites = [self.facts.calls_at[node] for node, found in self._called_elsewhere.items() if code.caller in found]
-        fates = {self.fates.of(site.node, site.module, site.caller) for site in sites if fate == "returned"}
+        fates: set[Fate] = set()
+        for site in sites if fate == "returned" else ():  # a thread gives the coroutine as its result
+            is_threaded = site.node in self.facts.threads
+            fates.add("lost" if is_threaded else self.fates.of(site.node, site.module, site.caller))
         return next((one for one in WORST if one in fates), fate)
 
     def _gives_sync(self, site: Site[libcst.Call]) -> bool:

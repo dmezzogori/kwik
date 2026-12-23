@@ -7,13 +7,14 @@ What decides which functions are converted, and the two nested fixpoints that do
 from __future__ import annotations
 
 from dataclasses import astuple, dataclass, field, replace
-from functools import cached_property
+from functools import cached_property, partial
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Literal
 
 import libcst
 
 from kwik_migrate.convert import names
+from kwik_migrate.convert.arguments import call_in_started_thread, run_elsewhere
 from kwik_migrate.convert.by_name import ReadByName
 from kwik_migrate.convert.contexts import (
     CALLED,
@@ -459,6 +460,12 @@ class Facts:
         for place in places:
             yield from (site for node in tables.put_in(place.node) for site in tables.calls_of(node))
 
+    def _getting(self, places: Iterable[Place]) -> Iterator[libcst.Call]:
+        """Yield the calls that get a function from some places where code keeps it, as those of a thread do."""
+        tables = self.references.tables
+        for place in places:
+            yield from (call for node in tables.put_in(place.node) for call, _ in tables.given_to(node))
+
     def kept_where_given(self, reference: ValueReference) -> list[Place]:
         """Return where the functions that get one keep it or give it to other code, as ``bus.on(name, load)`` does."""
         return [place for one in self.references.receiving(reference) for place in self.registries.find(*one)]
@@ -475,16 +482,22 @@ class Facts:
         The functions that calls find in a table, an object or a parameter, or by a name that is made when they run.
 
         So are the methods of an object in a table. Each comes with the call as the function gets it: with the object of
-        a method, and what ``partial`` has, before the other arguments.
+        a method, and what ``partial`` has, before the other arguments. A call that has a thread run one counts as well,
+        with the call that the thread makes.
         """
         found: dict[libcst.CSTNode, dict[str, libcst.Call]] = {}
         for reference in self.graph.references:
-            for site in self.calls_from(reference):
+            run = {site.node: site.node for site in self.calls_from(reference)}
+            run |= self._run_in_threads(self.references.given_from(reference))
+            run |= self._run_in_threads(self._getting(self.kept_where_given(reference)))
+            for node, call in run.items():
                 before = [libcst.Ellipsis()] * self._filled_before(reference)
-                found.setdefault(site.node, {})[reference.function] = with_first(site.node, *before)
+                found.setdefault(node, {})[reference.function] = with_first(call, *before)
         for name in sorted({info.name for _, info in self.graph.code.decorators}):
-            for site in self.calls_from_registry(name):
-                found.setdefault(site.node, {})[name] = with_first(site.node)
+            run = {site.node: site.node for site in self.calls_from_registry(name)}
+            run |= self._run_in_threads(self._getting(self.registries.places_of(name)))
+            for node, call in run.items():
+                found.setdefault(node, {})[name] = with_first(call)
         for name in self.symbols.functions:
             for site, read in self.read_by_name.calls_of(name).items():
                 before = [read.site.node.args[0].value] if read.is_bound else []
@@ -496,6 +509,24 @@ class Facts:
                 methods = {self.symbols.find_method(cls, func.attr.value) for cls in classes}
                 if own := sorted(methods & self.symbols.functions.keys()):
                     found.setdefault(site.node, {}).update(dict.fromkeys(own, with_first(site.node, func.value)))
+        return found
+
+    def _run_in_threads(self, calls: Iterable[libcst.Call]) -> dict[libcst.Call, libcst.Call]:
+        """Return those of some calls with a function that have a thread run it, each with what the thread calls."""
+        threads, receivers = self.threads, self.graph.code.receivers
+        found = calls if threads else ()
+        around = (one for call in found for one in (call, receivers.get(call)))  # it may be in ``partial``
+        return {call: threads[call] for call in around if call in threads}
+
+    @cached_property
+    def threads(self) -> dict[libcst.Call | None, libcst.Call]:
+        """The calls that have a thread or an executor run something, each with what is called there."""
+        found: dict[libcst.Call | None, libcst.Call] = {}
+        for site in self.graph.code.calls:
+            resolve = partial(self.symbols.resolve, scope=site.scope)
+            call = run_elsewhere(site.node, resolve) or call_in_started_thread(site.node, resolve)
+            if call is not None:
+                found[site.node] = call
         return found
 
     def _filled_before(self, reference: ValueReference) -> int:

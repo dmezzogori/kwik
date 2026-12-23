@@ -1229,6 +1229,41 @@ MEETINGS = [
             f"{ROUTE}{NEW_BOOK}fill(book, session)\n"
         ),
     ),
+    # A class that only a table leads to: where it is made has the entry, for all that its methods do without types, and
+    # none says that a method may be the one of another class.
+    *(
+        Meeting(
+            left,
+            f"class Unit:\n    def __init__(self, db):\n        self.db = db\n{methods}T = {{'a': Unit}}\n{use}\n",
+        )
+        for left, methods, use in (
+            (
+                "CV030",
+                (
+                    "    def __enter__(self):\n        self.db.begin_nested()\n        return self\n"
+                    "    def __exit__(self, *_):\n        self.db.commit()\n"
+                ),
+                f"{ROUTE}with T['a'](session) as unit:  # CV022\n        made(unit)",
+            ),
+            (
+                "CV010",
+                "    def go(self):\n        get = self.db.scalar\n        get(1)\n",
+                (
+                    "class Typed:\n    def __init__(self, db: Session):\n        self.db = db\n    def go(self):\n"
+                    f"        self.db.scalar(1)\n{ROUTE}Typed(session).go()\n"
+                    f"{ROUTE}T['a'](session).go()  # CV022\n    one = T['a'](session)\n    one.go()"
+                ),
+            ),
+        )
+    ),
+    # A function without types that a thread gets from a table.
+    Meeting(
+        "CV030",
+        (
+            f"def store(db):\n    db.scalar(1)  # CV022\nT = {{'a': store}}\n"
+            f"{ROUTE}session.scalar(2)\n    asyncio.to_thread(T['a'], session)\n"
+        ),
+    ),
     # What a table gives when it has no such item is called where the items are.
     Meeting("CV022", f"{LOAD}{MANY}T = {{'a': many}}  # CV022\n{ROUTE}if T.get(1, load)():\n        return 1\n"),
     Meeting("CV011", f"{LOAD}{ROUTE}if {{'a': made}}.get(1, load)():  # CV022\n        return 1\n"),

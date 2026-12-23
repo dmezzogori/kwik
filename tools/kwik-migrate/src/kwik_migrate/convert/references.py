@@ -344,6 +344,17 @@ class References:
 
     def calls_from(self, reference: ValueReference) -> Iterator[libcst.Call]:
         """Yield the calls in sight of a function from where it is given or kept, also those further on."""
+        for receiver, name, _ in self._named_from(reference):
+            yield from calls_of(receiver, name)
+        yield from (site.node for site in self._calls_of([reference.node]))
+
+    def given_from(self, reference: ValueReference) -> Iterator[libcst.Call]:
+        """Yield the calls that get a function from where it is given or kept, as those of a thread do."""
+        yield from (call for _, _, uses in self._named_from(reference) for call, _ in uses.given)
+        yield from (call for call, _ in self.tables.given_to(reference.node))
+
+    def _named_from(self, reference: ValueReference) -> Iterator[tuple[RawFunction, str, _Uses]]:
+        """Yield the functions that get one, also from each other, with each name that it has there and its uses."""
         node, given = self._passing(reference)
         pending = [] if given is None else [(given, node, self._scope(reference))]
         seen: set[tuple[RawFunction, str | None]] = set()
@@ -355,9 +366,8 @@ class References:
                     continue
                 seen.add((receiver, name))
                 for own, uses in self._names_in(receiver, name):
-                    yield from calls_of(receiver, own)
+                    yield receiver, own, uses
                     pending += [(call, node, receiver.scope) for call, node in uses.given]
-        yield from (site.node for site in self._calls_of([reference.node]))
 
     def given_on(
         self, site: Site[libcst.Call], node: libcst.BaseExpression

@@ -1388,6 +1388,63 @@ def test_an_annotation_of_a_function_that_code_finds_elsewhere(tmp_path: Path, w
     assert "add it to `async_roots`, await it there" in (entry.fix or "")
 
 
+IN_THREADS = {
+    "to_thread": (f"{STORE}ALL = {{'a': store}}\n", "asyncio.to_thread(ALL['a'], {})"),
+    "a partial": (f"{STORE}ALL = {{'a': store}}\n", "asyncio.to_thread(partial(ALL['a'], {}))"),
+    "a partial in a table": (
+        "def store(x, db):\n    db.scalar(1)\nALL = [partial(store, 1)]\n",
+        "asyncio.to_thread(ALL[0], {})",
+    ),
+    "a pool": (f"{STORE}ALL = {{'a': store}}\n", "pool.submit(ALL['a'], {})"),
+    "an executor of the loop": (f"{STORE}ALL = {{'a': store}}\n", "loop.run_in_executor(None, ALL['a'], {})"),
+    "a thread that is started": (
+        f"{STORE}ALL = {{'a': store}}\n",
+        "threading.Thread(target=ALL['a'], args=({},)).start()",
+    ),
+    "a variable": (f"{STORE}ALL = {{'a': store}}\n", "one = ALL['a']; asyncio.to_thread(one, {})"),
+    "an object that has it": (
+        f"{STORE}class Spec:\n    def __init__(self, fn):\n        self.fn = fn\nspec = Spec(store)\n",
+        "asyncio.to_thread(spec.fn, {})",
+    ),
+    "a parameter": (f"{STORE}def later(fn, db):\n    asyncio.to_thread(fn, db)\n", "later(store, {})"),
+    "a registry": (f"{ON}@on('a')\n{STORE}", "asyncio.to_thread(ALL['a'], {})"),
+    "a bus": (
+        f"{STORE}{BUS.replace('fn(db, 1)', 'asyncio.to_thread(fn, db, 1)')}bus.on('a', store)\n",
+        "bus.emit('a', {})",
+    ),
+}
+
+
+@pytest.mark.parametrize("where", IN_THREADS)
+def test_an_untyped_function_that_a_thread_gets_from_elsewhere(tmp_path: Path, where: str) -> None:
+    """The thread calls it with the session, so what it does there is a coroutine as well."""
+    source, use = IN_THREADS[where]
+    route = ROUTE.replace("@router", "import threading\n@router", 1)
+    a = source_analysis(tmp_path / "a", f"{source}{route}{use.format('session')}\n")
+    assert (blocked(a), codes(a)) == ([("db.scalar(1)", "CV022")], ["CV022"])
+    assert "annotate the object with its async class" in (a.entries[0].fix or "")
+    b = source_analysis(tmp_path / "b", f"{source}{route}{use.format('Session(eng)')}\n    session.flush()\n")
+    assert b.blocked == ()
+    # Once it is annotated, the entry names the code that starts the thread, with a type or without one before.
+    root = copy_converted(a, tmp_path / "c")
+    path = root / "src/app/m.py"
+    text = re.sub(r"(def store\(.*?\bdb)\b", r"\1: AsyncSession", path.read_text())
+    path.write_text(f"from sqlalchemy.ext.asyncio import AsyncSession\n{text}")
+    [entry] = convert_analysed(root)[0].entries
+    assert (entry.code, entry.severity) == ("CV021", "edit")
+
+
+@pytest.mark.parametrize(("typed", "code"), [("db", "CV022"), ("db: Session", "CV021")])
+def test_a_thread_that_gives_back_a_coroutine(tmp_path: Path, typed: str, code: str) -> None:
+    """The ``await`` is for the thread: it gives the coroutine, and not what that gives."""
+    source = STORE.replace("(db", f"({typed}").replace("    db.", "    return db.")
+    route = ROUTE.replace("def route", "async def route")
+    use = "await asyncio.to_thread(ALL['a'], session)"
+    a = source_analysis(tmp_path, f"{source}ALL = {{'a': store}}\n{route}return {use}\n")
+    [entry] = convert_analysed(a.facts.config.root)[0].entries
+    assert (entry.code, entry.severity) == (code, "edit")
+
+
 ASYNC_ROUTE = "import inspect\n@router.get('/')\nasync def route(session: Session):\n    "
 AWAITING = {
     "    fn(db": "    await fn(db",
@@ -1574,6 +1631,11 @@ def test_what_follows_for_an_object_of_a_class_that_a_table_has(tmp_path: Path, 
         ),
         ("rows = self.db.scalars(1)\n        return rows.all()", "self.db.add(1)", "ALL[kind](session).export()"),
         ("self, db", "self, db: AsyncSession", "ALL[kind](kind).export()"),
+        (
+            "rows = self.db.scalars(1)",
+            "read = self.db.scalars\n        rows = await read(1)",
+            "await ALL[kind](session).export()",
+        ),
         # What is made of it may be no object, and get no session.
         ("self.db = db", "self.db = db", "ALL[kind]"),
         ("self.db = db", "self.db = db", "ALL[kind](kind).export()"),
@@ -1599,6 +1661,9 @@ def test_an_object_of_a_class_in_a_table_that_is_right(tmp_path: Path, before: s
         # What awaits something on it is another function, or the constructor.
         (f"def rows(db):\n    return db.scalars(1).all()\n{ONE_EXPORTER.format('return rows(self.db)')}", ONE),
         (ONE_EXPORTER.format("return self.n").replace("self.db = db", "self.n = db.scalars(1).all()"), ONE),
+        # Its code names the method of the session, and calls it from there.
+        (ONE_EXPORTER.format("read = self.db.scalars\n        return read(1).all()"), ONE),
+        (ONE_EXPORTER.format("return self.read(1).all()").replace("self.db = db", "self.read = db.scalars"), ONE),
     ],
 )
 def test_what_an_object_of_a_class_in_a_table_is_given(tmp_path: Path, source: str, use: str) -> None:
@@ -1644,6 +1709,11 @@ def test_an_object_of_a_class_that_is_made_in_both_ways(tmp_path: Path) -> None:
         tmp_path, f"{source}{KIND_ROUTE}Csv(session).export()\n    return ALL[kind](session).export()\n"
     )
     assert blocked(a) == [("self.db.scalars(1)", "CV022")]
+    named = source.replace("self.db.scalars(1)", "self.db.scalars").replace("rows.all()", "rows(1).all()")
+    a = source_analysis(
+        tmp_path / "named", f"{named}{KIND_ROUTE}Csv(session).export()\n    return ALL[kind](session).export()\n"
+    )
+    assert blocked(a) == [("self.db.scalars", "CV022")]
 
 
 @pytest.mark.parametrize("typed", ["db", "db: Session"])
