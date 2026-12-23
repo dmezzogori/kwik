@@ -7,12 +7,24 @@ from unittest.mock import Mock, patch
 
 import pytest
 
+from kwik.core.enum import Permissions
+from kwik.schemas import RoleProfile
+from kwik.testing import assert_max_queries
 from kwik.testing.scenario import Scenario, ScenarioResult
 
 if TYPE_CHECKING:
-    from sqlalchemy.orm import Session
+    from collections.abc import Callable
 
     from kwik.crud import UserCtx
+    from kwik.database import KwikAsyncSession
+    from kwik.models import User
+
+EDITOR_PERMISSION = "posts:read"
+ADMIN_ROLE = "admin"
+NO_STATEMENTS = 0
+ONE_HOLDER = 1
+# With statements for each built-in permission of the admin role it takes more than fifty.
+MAX_ADMIN_STATEMENTS = 25
 
 
 class TestScenarioParameterHandling:
@@ -22,7 +34,7 @@ class TestScenarioParameterHandling:
         """
         Test email auto-generation when email is None.
 
-        This tests line 115 in scenario.py where email is auto-generated
+        This tests the code in scenario.py where email is auto-generated
         from the user's name when email=None.
         """
         scenario = Scenario()
@@ -39,7 +51,7 @@ class TestScenarioParameterHandling:
         """
         Test admin role appending when admin=True.
 
-        This tests line 119 in scenario.py where "admin" role is appended
+        This tests the code in scenario.py where "admin" role is appended
         to the roles list when admin=True.
         """
         scenario = Scenario()
@@ -72,7 +84,7 @@ class TestScenarioParameterHandling:
         """
         Test the with_admin_user convenience method.
 
-        This tests line 159 in scenario.py where the with_admin_user method
+        This tests the code in scenario.py where the with_admin_user method
         creates an admin user with default parameters.
         """
         scenario = Scenario()
@@ -111,7 +123,7 @@ class TestScenarioParameterHandling:
         """
         Test custom permission tracking in with_role.
 
-        This tests line 193 in scenario.py where custom permissions
+        This tests the code in scenario.py where custom permissions
         are added to the _custom_permissions set.
         """
         scenario = Scenario()
@@ -183,153 +195,148 @@ class TestScenarioBuilding:
 class TestScenarioValidationErrors:
     """Test validation error handling in Scenario builder."""
 
-    def test_build_missing_admin_user_for_permissions(
+    async def test_build_missing_admin_user_for_permissions(
         self,
-        session: Session,
+        session: KwikAsyncSession,
     ) -> None:
         """
         Test ValueError when admin_user is required but not provided for permissions.
 
-        This tests lines 232-233 in scenario.py where ValueError is raised
+        This tests the code in scenario.py where ValueError is raised
         when admin_user is None but permissions are defined.
         """
         scenario = Scenario().with_role("editor", permissions=["custom:permission"])
 
         # Try to build without admin_user (should fail)
         with pytest.raises(ValueError, match="admin_user is required for scenarios with permissions"):
-            scenario.build(session=session, admin_user=None)
+            await scenario.build(session=session, admin_user=None)
 
-    def test_build_missing_admin_user_for_roles(
+    async def test_build_missing_admin_user_for_roles(
         self,
-        session: Session,
+        session: KwikAsyncSession,
     ) -> None:
         """
         Test ValueError when admin_user is required but not provided for roles.
 
-        This tests lines 232-233 in scenario.py where ValueError is raised
+        This tests the code in scenario.py where ValueError is raised
         when admin_user is None but roles are defined.
         """
         scenario = Scenario().with_role("basic_role")
 
         # Try to build without admin_user (should fail)
         with pytest.raises(ValueError, match="admin_user is required for scenarios with permissions"):
-            scenario.build(session=session, admin_user=None)
+            await scenario.build(session=session, admin_user=None)
 
-    def test_build_missing_admin_user_for_admin_users(
+    async def test_build_missing_admin_user_for_admin_users(
         self,
-        session: Session,
+        session: KwikAsyncSession,
     ) -> None:
         """
         Test ValueError when admin_user is required but not provided for admin users.
 
-        This tests lines 232-233 in scenario.py where ValueError is raised
+        This tests the code in scenario.py where ValueError is raised
         when admin_user is None but admin users are specified.
         """
         scenario = Scenario().with_user(name="testadmin", admin=True)
 
         # Try to build without admin_user (should fail)
         with pytest.raises(ValueError, match="admin_user is required for scenarios with permissions"):
-            scenario.build(session=session, admin_user=None)
+            await scenario.build(session=session, admin_user=None)
 
-    def test_build_missing_admin_user_for_user_roles(
+    async def test_build_missing_admin_user_for_user_roles(
         self,
-        session: Session,
+        session: KwikAsyncSession,
     ) -> None:
         """
         Test ValueError when admin_user is required but not provided for user role assignments.
 
-        This tests lines 232-233 in scenario.py where ValueError is raised
+        This tests the code in scenario.py where ValueError is raised
         when admin_user is None but users have role assignments.
         """
         scenario = Scenario().with_user(name="testuser", roles=["editor"])
 
         # Try to build without admin_user (should fail)
         with pytest.raises(ValueError, match="admin_user is required for scenarios with permissions"):
-            scenario.build(session=session, admin_user=None)
+            await scenario.build(session=session, admin_user=None)
 
-    def test_build_missing_role_for_user_assignment(
+    async def test_build_missing_role_for_user_assignment(
         self,
-        session: Session,
+        session: KwikAsyncSession,
         admin_context: UserCtx,
     ) -> None:
         """
         Test ValueError when assigning non-existent role to user.
 
-        This tests lines 326-327 in scenario.py where ValueError is raised
+        This tests the code in scenario.py where ValueError is raised
         when trying to assign a role that doesn't exist to a user.
         """
         scenario = Scenario().with_user(name="testuser", roles=["nonexistent_role"])
 
         # Try to build with non-existent role (should fail)
         with pytest.raises(ValueError, match="Role 'nonexistent_role' not found for user 'testuser'"):
-            scenario.build(session=session, admin_user=admin_context.user)
+            await scenario.build(session=session, admin_user=admin_context.user)
 
 
 class TestScenarioAutoCreationLogic:
     """Test auto-creation logic in Scenario builder."""
 
-    def test_admin_role_auto_creation_for_admin_users(
+    async def test_admin_role_auto_creation_for_admin_users(
         self,
-        session: Session,
+        session: KwikAsyncSession,
         admin_context: UserCtx,
     ) -> None:
         """
         Test automatic admin role creation when admin users exist but no admin role.
 
-        This tests lines 286-289 in scenario.py where an admin role is automatically
+        This tests the code in scenario.py where an admin role is automatically
         created when admin users are specified but no "admin" role exists.
         """
         # Mock the necessary CRUD operations
+        # The CRUD objects are mocks, so the explicit loading of the result is mocked too.
         with (
-            patch("kwik.testing.scenario.crud_roles") as mock_crud_roles,
-            patch("kwik.testing.scenario.crud_permissions") as mock_crud_perms,
-            patch("kwik.testing.scenario.crud_users") as mock_crud_users,
-            patch("kwik.testing.scenario.Permissions") as mock_permissions_enum,
+            patch("kwik.testing.scenario.load_user", autospec=True),
+            patch("kwik.testing.scenario.load_role", autospec=True),
+            patch("kwik.testing.scenario.add_admin_role", autospec=True) as mock_add_admin_role,
+            patch("kwik.testing.scenario.crud_roles", autospec=True) as mock_crud_roles,
+            patch("kwik.testing.scenario.crud_users", autospec=True) as mock_crud_users,
         ):
             # Setup mocks
-            mock_admin_role = Mock()
-            mock_admin_role.name = "admin"
-            mock_crud_roles.create.return_value = mock_admin_role
-
-            mock_permission = Mock()
-            mock_permission.name = "test:permission"
-            mock_crud_perms.get_by_name.return_value = mock_permission
+            mock_admin_role = mock_add_admin_role.return_value
 
             mock_user = Mock()
             mock_user.name = "adminuser"
             mock_crud_users.create.return_value = mock_user
 
-            # Mock the Permissions enum
-            mock_permissions_enum.__iter__.return_value = [Mock(value="test:permission")]
-
             # Create scenario with admin user but no explicit admin role
             scenario = Scenario().with_user(name="adminuser", admin=True)
 
             # Build the scenario
-            _result = scenario.build(session=session, admin_user=admin_context.user)
+            _result = await scenario.build(session=session, admin_user=admin_context.user)
 
-            # Verify that admin role was auto-created
-            mock_crud_roles.create.assert_called()
+            # Verify that admin role was auto-created, by the admin, and assigned
+            mock_add_admin_role.assert_called_once()
+            assert mock_add_admin_role.call_args.args[0].user is admin_context.user
+            assert mock_crud_roles.assign_user.call_args.kwargs["role"] is mock_admin_role
 
-            # We can't easily verify the exact RoleDefinition without complex mocking,
-            # but we can verify that create was called, which means the auto-creation logic ran
-            assert mock_crud_roles.create.called
-
-    def test_no_admin_role_auto_creation_when_admin_role_exists(
+    async def test_no_admin_role_auto_creation_when_admin_role_exists(
         self,
-        session: Session,
+        session: KwikAsyncSession,
         admin_context: UserCtx,
     ) -> None:
         """
         Test that admin role is NOT auto-created when it already exists.
 
-        This verifies that lines 286-289 are only executed when no admin role exists.
+        This verifies that the admin role is created only when no admin role exists.
         """
         # Mock the necessary CRUD operations
+        # The CRUD objects are mocks, so the explicit loading of the result is mocked too.
         with (
-            patch("kwik.testing.scenario.crud_roles") as mock_crud_roles,
-            patch("kwik.testing.scenario.crud_permissions"),
-            patch("kwik.testing.scenario.crud_users") as mock_crud_users,
+            patch("kwik.testing.scenario.load_user", autospec=True),
+            patch("kwik.testing.scenario.load_role", autospec=True),
+            patch("kwik.testing.scenario.add_admin_role", autospec=True) as mock_add_admin_role,
+            patch("kwik.testing.scenario.crud_roles", autospec=True) as mock_crud_roles,
+            patch("kwik.testing.scenario.crud_permissions", autospec=True),
+            patch("kwik.testing.scenario.crud_users", autospec=True) as mock_crud_users,
         ):
             # Setup mocks
             mock_admin_role = Mock()
@@ -344,25 +351,30 @@ class TestScenarioAutoCreationLogic:
             scenario = Scenario().with_role("admin", is_active=True).with_user(name="adminuser", admin=True)
 
             # Build the scenario
-            _result = scenario.build(session=session, admin_user=admin_context.user)
+            _result = await scenario.build(session=session, admin_user=admin_context.user)
 
             # Verify that admin role was only created once (the explicit one)
             assert mock_crud_roles.create.call_count == 1
+            mock_add_admin_role.assert_not_called()
 
-    def test_no_admin_role_auto_creation_without_admin_users(
+    async def test_no_admin_role_auto_creation_without_admin_users(
         self,
-        session: Session,
+        session: KwikAsyncSession,
         admin_context: UserCtx,
     ) -> None:
         """
         Test that admin role is NOT auto-created when no admin users exist.
 
-        This verifies that lines 286-289 are only executed when admin users exist.
+        This verifies that the admin role is created only when admin users exist.
         """
         # Mock the necessary CRUD operations
+        # The CRUD objects are mocks, so the explicit loading of the result is mocked too.
         with (
-            patch("kwik.testing.scenario.crud_roles") as mock_crud_roles,
-            patch("kwik.testing.scenario.crud_users") as mock_crud_users,
+            patch("kwik.testing.scenario.load_user", autospec=True),
+            patch("kwik.testing.scenario.load_role", autospec=True),
+            patch("kwik.testing.scenario.add_admin_role", autospec=True) as mock_add_admin_role,
+            patch("kwik.testing.scenario.crud_roles", autospec=True) as mock_crud_roles,
+            patch("kwik.testing.scenario.crud_users", autospec=True) as mock_crud_users,
         ):
             # Setup mocks
             mock_user = Mock()
@@ -373,7 +385,84 @@ class TestScenarioAutoCreationLogic:
             scenario = Scenario().with_user(name="regularuser", admin=False)
 
             # Build the scenario
-            _result = scenario.build(session=session, admin_user=admin_context.user)
+            _result = await scenario.build(session=session, admin_user=admin_context.user)
 
             # Verify that NO admin role was auto-created
             mock_crud_roles.create.assert_not_called()
+            mock_add_admin_role.assert_not_called()
+
+
+async def test_build_returns_users_and_roles_loaded(
+    session: KwikAsyncSession,
+    admin_context: UserCtx,
+    count_statements: Callable[[], int],
+) -> None:
+    """The users come with their roles and the roles' permissions, the roles with their permissions, all loaded."""
+    result = await (
+        Scenario()
+        .with_role("editor", permissions=[EDITOR_PERMISSION])
+        .with_user(name="john", roles=["editor"])
+        .with_admin_user(name="alice")
+        .build(session=session, admin_user=admin_context.user)
+    )
+
+    before = count_statements()
+    john_roles = {
+        role.name: [permission.name for permission in role.permissions] for role in result.users["john"].roles
+    }
+    alice_roles = {
+        role.name: {permission.name for permission in role.permissions} for role in result.users["alice"].roles
+    }
+    editor_permissions = [permission.name for permission in result.roles["editor"].permissions]
+    editor_profile = RoleProfile.model_validate(result.roles["editor"])
+    held_count = result.users["john"].roles[0].user_count
+    assert count_statements() - before == NO_STATEMENTS
+
+    assert john_roles == {"editor": [EDITOR_PERMISSION]}
+    assert alice_roles == {ADMIN_ROLE: {member.value for member in Permissions}}
+    assert editor_permissions == [EDITOR_PERMISSION]
+    assert editor_profile.user_count == ONE_HOLDER
+    assert held_count == ONE_HOLDER
+    assert result.roles["editor"].creator_user_id == admin_context.user.id
+    assert [permission.name for permission in result.permissions.values()] == [EDITOR_PERMISSION]
+
+
+async def test_an_admin_is_built_with_few_statements(session: KwikAsyncSession, admin_user: User) -> None:
+    """The permissions of the admin role are linked in one statement."""
+    with assert_max_queries(session, MAX_ADMIN_STATEMENTS):
+        await Scenario().with_admin_user(name="alice").build(session=session, admin_user=admin_user)
+
+
+async def test_the_lists_of_the_caller_are_left_alone(session: KwikAsyncSession, admin_user: User) -> None:
+    """The same list for an admin and another user does not make the other one an admin; a later change is ignored."""
+    roles, permissions = ["editor"], [EDITOR_PERMISSION]
+    scenario = (
+        Scenario()
+        .with_role("editor", permissions=permissions)
+        .with_user(name="alice", admin=True, roles=roles)
+        .with_user(name="john", roles=roles)
+    )
+    assert roles == ["editor"]
+    roles.append("unknown")
+    permissions.append("unknown")
+
+    result = await scenario.build(session=session, admin_user=admin_user)
+
+    assert {role.name for role in result.users["alice"].roles} == {"editor", ADMIN_ROLE}
+    assert [role.name for role in result.users["john"].roles] == ["editor"]
+    assert [permission.name for permission in result.roles["editor"].permissions] == [EDITOR_PERMISSION]
+
+
+async def test_a_role_can_be_inactive(session: KwikAsyncSession, admin_user: User) -> None:
+    """It grants nothing to the user that holds it."""
+    result = await (
+        Scenario()
+        .with_role("former", is_active=False, permissions=[EDITOR_PERMISSION])
+        .with_role("editor")
+        .with_user(name="john", roles=["former", "editor"])
+        .build(session=session, admin_user=admin_user)
+    )
+
+    assert {role.name: role.is_active for role in result.users["john"].roles} == {"former": False, "editor": True}
+    assert not result.roles["former"].is_active
+    assert result.users["john"].permissions == []

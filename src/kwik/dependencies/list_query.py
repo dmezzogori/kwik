@@ -26,7 +26,7 @@ class _ListQueryParameters(TypedDict, total=False):
     sort: ParsedSortingQuery
 
 
-def _list_query(
+async def _list_query(
     pagination: Pagination,
     sort: Sorting,
     filters: Filters,

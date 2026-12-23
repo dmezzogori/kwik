@@ -1,7 +1,7 @@
-"""Activate the `kwik.testing.fixtures` pytest plugin for all tests, and the fixtures shared by both test suites."""
+"""Activate the kwik testing plugin for all tests, and the fixtures shared by the test suite."""
 
 from __future__ import annotations
 
-from tests.shared import *  # noqa: F403
-
-pytest_plugins = ("kwik.testing.fixtures", "kwik._next.testing.plugin", "pytester")
+# The modules with the suite's own fixtures are plugins too. An import of them here would import the testing plugin
+# before pytest can rewrite its asserts.
+pytest_plugins = ("kwik.testing.fixtures", "pytester", "tests.support", "tests.shared")

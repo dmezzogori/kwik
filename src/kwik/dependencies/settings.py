@@ -9,12 +9,14 @@ from __future__ import annotations
 
 from typing import Annotated
 
-from fastapi import Depends, Request
+from fastapi import Depends
+from fastapi.requests import HTTPConnection  # noqa: TC002 - FastAPI resolves annotations at runtime
 
 from kwik.settings import BaseKwikSettings
 
 
-def _get_settings(request: Request) -> BaseKwikSettings:
+async def _get_settings(request: HTTPConnection) -> BaseKwikSettings:
+    """Return the application's settings, for an HTTP request or a WebSocket."""
     return request.app.state.settings
 
 

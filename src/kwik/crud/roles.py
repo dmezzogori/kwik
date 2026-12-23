@@ -1,23 +1,33 @@
-"""CRUD operations for roles database entities."""
+"""
+CRUD operations for roles database entities.
+
+Every operation that touches the database is a coroutine, and nothing is loaded implicitly. The users and the
+permissions of a role are read with `get_users_with` and `get_permissions_assigned_to`, which query through the
+context's session. Every read that returns roles gives each its current ``user_count`` with the same statement, even
+for a role the session already holds, without unloading what else it has loaded. An operation that adds or removes a
+role's users or permissions returns the role reloaded, and loads again every collection of the role, users and
+permissions involved that the session holds loaded, so none of them is left stale; a collection that is not loaded
+stays unloaded.
+"""
 
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, ClassVar
 
-from sqlalchemy import or_, select
-from sqlalchemy.orm import undefer
+from sqlalchemy import inspect, literal, or_, select
 
 from kwik.models import Permission, Role, RolePermission, User, UserRole
 from kwik.schemas import RoleDefinition, RoleUpdate
 
+from ._loading import one_or_none, reload_loaded, roles_with_user_count
 from .autocrud import AutoCRUD
 from .context import UserCtx
 
 if TYPE_CHECKING:
-    from sqlalchemy.orm import Session
-    from sqlalchemy.sql.base import ExecutableOption
+    from sqlalchemy import Select
 
-    from kwik.models.base import Base
+# The collections of a role that an assignment or a removal can leave stale.
+_ROLE_COLLECTIONS = ("users", "permissions")
 
 
 class CRUDRole(AutoCRUD[UserCtx, Role, RoleDefinition, RoleUpdate, int]):
@@ -26,83 +36,101 @@ class CRUDRole(AutoCRUD[UserCtx, Role, RoleDefinition, RoleUpdate, int]):
     # Expose only safe/public fields for list filtering/sorting
     list_allowed_fields: ClassVar[set[str]] = {"id", "name", "is_active"}
 
-    # Role reads serialize ``RoleProfile.user_count``; the column property is
-    # deferred at the model level, so undefer it on the CRUD read paths.
-    select_options: ClassVar[tuple[ExecutableOption, ...]] = (undefer(Role.user_count),)
+    # Role reads serialize ``RoleProfile.user_count``, a column property deferred at the model level. Every select of
+    # roles the class runs goes through `_all`, which selects the current count next to each role, so no
+    # ``select_options`` are needed for it.
 
-    @staticmethod
-    def _expire_loaded(*, session: Session, instance: Base, attributes: list[str]) -> None:
+    async def _all(self, statement: Select[Role], context: UserCtx) -> list[Role]:
+        """Run `statement`, a select of roles, and return each role once, with its current ``user_count`` loaded."""
+        return await roles_with_user_count(context.session, statement)
+
+    async def _get(self, entity_id: int, context: UserCtx) -> Role | None:
         """
-        Expire attributes on an instance so stale viewonly caches reload on next access.
+        Read the role with ID `entity_id`, with its current ``user_count`` loaded, in one query.
 
-        The roles/users/permissions relationships are ``viewonly``: mutating the
-        association rows directly does not update collections already loaded in the
-        session. Expiring them after each association mutation keeps eager-loaded
-        collections trustworthy within the same unit of work.
-
-        Args:
-            session: The active session.
-            instance: The ORM instance whose attributes should be expired.
-            attributes: Names of the attributes to expire.
-
+        `get` reads through it. The role is selected even when the session holds it, so the count is current; what
+        else it has loaded stays as it was. ``select_options`` apply to the select.
         """
-        if instance in session:
-            session.expire(instance, attributes)
+        statement = select(Role).where(Role.id == literal(entity_id, Role.id.type)).options(*self.select_options)
+        return one_or_none(await self._all(statement, context))
 
-    def get_by_name(self, *, name: str, context: UserCtx) -> Role | None:
-        """Get role by name."""
-        stmt = select(Role).where(Role.name == name)
-        return context.session.execute(stmt).scalar_one_or_none()
+    async def _reload_role(self, role: Role, context: UserCtx) -> Role:
+        """
+        Return `role` reloaded, and with the collections it had loaded loaded again.
 
-    def get_users_with(self, *, role: Role) -> list[User]:
-        """Get all users associated with a specific role."""
-        return role.users
+        The reload refreshes the role's columns and its ``user_count``, and unloads its collections; the ones it had
+        loaded are then refreshed, which leaves the users and permissions they hold as they were. The collections the
+        role had not loaded stay unloaded.
+        """
+        loaded = [name for name in _ROLE_COLLECTIONS if name not in inspect(role).unloaded]
+        reloaded = await self._reload(role, context)
+        if loaded:
+            await context.session.refresh(reloaded, loaded)
+        return reloaded
 
-    def get_users_without(self, *, role_id: int, context: UserCtx) -> list[User]:
+    async def get_by_name(self, *, name: str, context: UserCtx) -> Role | None:
+        """Get role by name, with its current ``user_count`` loaded."""
+        stmt = select(Role).where(Role.name == name).options(*self.select_options)
+        return one_or_none(await self._all(stmt, context))
+
+    async def get_users_with(self, *, role: Role, context: UserCtx) -> list[User]:
+        """Get all users associated with a specific role, each once, in assignment order, in one query."""
+        stmt = (
+            select(User)
+            .join(UserRole, UserRole.user_id == User.id)
+            .where(UserRole.role_id == role.id)
+            .order_by(UserRole.id)
+        )
+        return list((await context.session.scalars(stmt)).unique().all())
+
+    async def get_users_without(self, *, role_id: int, context: UserCtx) -> list[User]:
         """Get all users not involved in the given role, including users with no role."""
         stmt = (
             select(User)
             .outerjoin(UserRole, User.id == UserRole.user_id)
-            .filter(or_(UserRole.role_id.is_(None), UserRole.role_id != role_id))
+            .where(or_(UserRole.role_id.is_(None), UserRole.role_id != role_id))
         )
-        return list(context.session.execute(stmt).scalars().all())
+        return list((await context.session.scalars(stmt)).all())
 
-    def get_permissions_assigned_to(self, *, role: Role) -> list[Permission]:
-        """Get all permissions assigned to a specific role."""
-        return role.permissions
+    async def get_permissions_assigned_to(self, *, role: Role, context: UserCtx) -> list[Permission]:
+        """Get all permissions assigned to a specific role, each once, in assignment order, in one query."""
+        stmt = (
+            select(Permission)
+            .join(RolePermission, RolePermission.permission_id == Permission.id)
+            .where(RolePermission.role_id == role.id)
+            .order_by(RolePermission.id)
+        )
+        return list((await context.session.scalars(stmt)).unique().all())
 
-    def get_permissions_assignable_to(self, *, role: Role, context: UserCtx) -> list[Permission]:
+    async def get_permissions_assignable_to(self, *, role: Role, context: UserCtx) -> list[Permission]:
         """Get all permissions not assigned to the specified role."""
         # Get all permissions that are NOT assigned to this specific role
-        assigned_permission_ids = select(RolePermission.permission_id).filter(RolePermission.role_id == role.id)
-        stmt = select(Permission).filter(Permission.id.not_in(assigned_permission_ids))
-        return list(context.session.execute(stmt).scalars().all())
+        assigned_permission_ids = select(RolePermission.permission_id).where(RolePermission.role_id == role.id)
+        stmt = select(Permission).where(Permission.id.not_in(assigned_permission_ids))
+        return list((await context.session.scalars(stmt)).all())
 
-    def remove_all_users(self, *, role: Role, context: UserCtx) -> Role:
+    async def remove_all_users(self, *, role: Role, context: UserCtx) -> Role:
         """Remove all user associated with the role."""
         # Remove all user-role associations for this role
-        user_role_associations = context.session.query(UserRole).filter(UserRole.role_id == role.id).all()
+        stmt = select(UserRole).where(UserRole.role_id == role.id)
+        user_role_associations = (await context.session.scalars(stmt)).all()
         removed_user_ids = {user_role_db.user_id for user_role_db in user_role_associations}
         for user_role_db in user_role_associations:
-            context.session.delete(user_role_db)
-        context.session.flush()
-        self._expire_loaded(session=context.session, instance=role, attributes=["users", "user_count"])
+            await context.session.delete(user_role_db)
+        await context.session.flush()
         for obj in list(context.session.identity_map.values()):
-            if isinstance(obj, User) and obj.id in removed_user_ids:
-                self._expire_loaded(session=context.session, instance=obj, attributes=["roles"])
-        return role
+            if isinstance(obj, User) and inspect(obj).identity[0] in removed_user_ids:
+                await reload_loaded(context.session, obj, "roles")
+        return await self._reload_role(role, context)
 
-    def assign_permission(self, *, role: Role, permission: Permission, context: UserCtx) -> Role:
+    async def assign_permission(self, *, role: Role, permission: Permission, context: UserCtx) -> Role:
         """Assign a permission to a role. Idempotent operation."""
         # Check if association already exists
-        existing = (
-            context.session.query(RolePermission)
-            .filter(
-                RolePermission.role_id == role.id,
-                RolePermission.permission_id == permission.id,
-            )
-            .one_or_none()
+        stmt = select(RolePermission).where(
+            RolePermission.role_id == role.id,
+            RolePermission.permission_id == permission.id,
         )
+        existing = (await context.session.scalars(stmt)).one_or_none()
 
         if existing is None:
             # Create new role-permission association
@@ -112,43 +140,40 @@ class CRUDRole(AutoCRUD[UserCtx, Role, RoleDefinition, RoleUpdate, int]):
                 creator_user_id=context.user.id,
             )
             context.session.add(role_permission)
-            context.session.flush()
-            self._expire_loaded(session=context.session, instance=role, attributes=["permissions"])
-            self._expire_loaded(session=context.session, instance=permission, attributes=["roles"])
+            await context.session.flush()
+            await reload_loaded(context.session, permission, "roles")
 
-        return role
+        return await self._reload_role(role, context)
 
-    def remove_permission(self, *, role: Role, permission: Permission, context: UserCtx) -> Role:
+    async def remove_permission(self, *, role: Role, permission: Permission, context: UserCtx) -> Role:
         """Remove a permission from a role. Idempotent operation."""
         # Find and remove the association
-        association = (
-            context.session.query(RolePermission)
-            .filter(
-                RolePermission.role_id == role.id,
-                RolePermission.permission_id == permission.id,
-            )
-            .one_or_none()
+        stmt = select(RolePermission).where(
+            RolePermission.role_id == role.id,
+            RolePermission.permission_id == permission.id,
         )
+        association = (await context.session.scalars(stmt)).one_or_none()
 
         if association is not None:
-            context.session.delete(association)
-            context.session.flush()
-            self._expire_loaded(session=context.session, instance=role, attributes=["permissions"])
-            self._expire_loaded(session=context.session, instance=permission, attributes=["roles"])
+            await context.session.delete(association)
+            await context.session.flush()
+            await reload_loaded(context.session, permission, "roles")
 
-        return role
+        return await self._reload_role(role, context)
 
-    def assign_user(self, *, role: Role, user: User, context: UserCtx) -> Role:
-        """Assign a user to a role. Idempotent operation."""
+    async def assign_user(self, *, role: Role, user: User, context: UserCtx) -> Role:
+        """
+        Assign a user to a role. Idempotent operation.
+
+        When the user has its ``roles`` loaded they are loaded again, and gain the role as the session holds it: a role
+        whose ``permissions`` are not loaded leaves ``user.permissions`` raising until they are.
+        """
         # Check if association already exists
-        existing = (
-            context.session.query(UserRole)
-            .filter(
-                UserRole.role_id == role.id,
-                UserRole.user_id == user.id,
-            )
-            .one_or_none()
+        stmt = select(UserRole).where(
+            UserRole.role_id == role.id,
+            UserRole.user_id == user.id,
         )
+        existing = (await context.session.scalars(stmt)).one_or_none()
 
         if existing is None:
             # Create new user-role association
@@ -158,45 +183,40 @@ class CRUDRole(AutoCRUD[UserCtx, Role, RoleDefinition, RoleUpdate, int]):
                 creator_user_id=context.user.id,
             )
             context.session.add(user_role)
-            context.session.flush()
-            self._expire_loaded(session=context.session, instance=user, attributes=["roles"])
-            self._expire_loaded(session=context.session, instance=role, attributes=["users", "user_count"])
+            await context.session.flush()
+            await reload_loaded(context.session, user, "roles")
 
-        return role
+        return await self._reload_role(role, context)
 
-    def remove_user(self, *, role: Role, user: User, context: UserCtx) -> Role:
+    async def remove_user(self, *, role: Role, user: User, context: UserCtx) -> Role:
         """Remove a user from a role. Idempotent operation."""
         # Find and remove the association
-        association = (
-            context.session.query(UserRole)
-            .filter(
-                UserRole.role_id == role.id,
-                UserRole.user_id == user.id,
-            )
-            .one_or_none()
+        stmt = select(UserRole).where(
+            UserRole.role_id == role.id,
+            UserRole.user_id == user.id,
         )
+        association = (await context.session.scalars(stmt)).one_or_none()
 
         if association is not None:
-            context.session.delete(association)
-            context.session.flush()
-            self._expire_loaded(session=context.session, instance=user, attributes=["roles"])
-            self._expire_loaded(session=context.session, instance=role, attributes=["users", "user_count"])
+            await context.session.delete(association)
+            await context.session.flush()
+            await reload_loaded(context.session, user, "roles")
 
-        return role
+        return await self._reload_role(role, context)
 
-    def remove_all_permissions(self, *, role: Role, context: UserCtx) -> Role:
+    async def remove_all_permissions(self, *, role: Role, context: UserCtx) -> Role:
         """Remove all permission associations from a role."""
         # Remove all role-permission associations for this role
-        permission_associations = context.session.query(RolePermission).filter(RolePermission.role_id == role.id).all()
+        stmt = select(RolePermission).where(RolePermission.role_id == role.id)
+        permission_associations = (await context.session.scalars(stmt)).all()
         removed_permission_ids = {role_permission.permission_id for role_permission in permission_associations}
         for role_permission in permission_associations:
-            context.session.delete(role_permission)
-        context.session.flush()
-        self._expire_loaded(session=context.session, instance=role, attributes=["permissions"])
+            await context.session.delete(role_permission)
+        await context.session.flush()
         for obj in list(context.session.identity_map.values()):
-            if isinstance(obj, Permission) and obj.id in removed_permission_ids:
-                self._expire_loaded(session=context.session, instance=obj, attributes=["roles"])
-        return role
+            if isinstance(obj, Permission) and inspect(obj).identity[0] in removed_permission_ids:
+                await reload_loaded(context.session, obj, "roles")
+        return await self._reload_role(role, context)
 
 
 crud_roles = CRUDRole()

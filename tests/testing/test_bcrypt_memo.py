@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 from kwik.security import get_password_hash, verify_password
+from tests.testing.inner_run import INI, LIMIT_SECONDS
 
 if TYPE_CHECKING:
     from pytest import Pytester  # noqa: PT013
@@ -62,6 +63,7 @@ def test_real_bcrypt_marker_gives_distinct_salts() -> None:
 
 def test_memo_restored_after_real_bcrypt(pytester: Pytester) -> None:
     """The memo is back on for the first test that follows a ``real_bcrypt`` one."""
+    pytester.makeini(INI)
     pytester.makeconftest(PYTESTER_CONFTEST)
     pytester.makepyfile(
         f"""
@@ -80,13 +82,14 @@ def test_memo_restored_after_real_bcrypt(pytester: Pytester) -> None:
         """,
     )
 
-    result = pytester.runpytest_subprocess("-p", "no:cacheprovider")
+    result = pytester.runpytest_subprocess("-p", "no:cacheprovider", timeout=LIMIT_SECONDS)
 
     result.assert_outcomes(passed=2)
 
 
 def test_real_bcrypt_marker_registered(pytester: Pytester) -> None:
     """The plugin registers the marker, so ``--strict-markers`` accepts it."""
+    pytester.makeini(INI)
     pytester.makeconftest(PYTESTER_CONFTEST)
     pytester.makepyfile(
         """
@@ -99,6 +102,6 @@ def test_real_bcrypt_marker_registered(pytester: Pytester) -> None:
         """,
     )
 
-    result = pytester.runpytest_subprocess("-p", "no:cacheprovider", "--strict-markers")
+    result = pytester.runpytest_subprocess("-p", "no:cacheprovider", "--strict-markers", timeout=LIMIT_SECONDS)
 
     result.assert_outcomes(passed=1)

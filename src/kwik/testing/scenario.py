@@ -4,16 +4,19 @@ Fluent Scenario Builder for enhanced testing infrastructure.
 This module provides a fluent API for creating complex test scenarios with users,
 roles, permissions, and other entities in a declarative, chainable manner.
 
-Example usage:
-    from kwik.testing import Scenario
-    from kwik.database import create_session
+``build`` is a coroutine. The users it returns come loaded with their roles and the roles' permissions, the roles with
+their permissions, so they can be read without another query.
 
-    session = create_session()
-    scenario = (Scenario()
-               .with_user(name="john", email="john@test.com", roles=["editor"])
-               .with_user(name="jane", admin=True)
-               .with_role("editor", permissions=["posts:read", "posts:write"])
-               .build(session=session, admin_user=admin_user))
+Example usage:
+    from kwik.testing.scenario import Scenario
+
+    scenario = await (
+        Scenario()
+        .with_user(name="john", email="john@test.com", roles=["editor"])
+        .with_user(name="jane", admin=True)
+        .with_role("editor", permissions=["posts:read", "posts:write"])
+        .build(session=session, admin_user=admin_user)
+    )
 
     # Access created entities
     john = scenario.users["john"]
@@ -29,9 +32,10 @@ from typing import TYPE_CHECKING
 from kwik.core.enum import Permissions
 from kwik.crud import Context, crud_permissions, crud_roles, crud_users
 from kwik.schemas import PermissionDefinition, RoleDefinition, UserRegistration
+from kwik.testing.seed import ADMIN_ROLE, add_admin_role, load_role, load_user
 
 if TYPE_CHECKING:
-    from sqlalchemy.orm import Session
+    from sqlalchemy.ext.asyncio import AsyncSession
 
     from kwik.models import Permission, Role, User
 
@@ -114,9 +118,9 @@ class Scenario:
         if email is None:
             email = f"{name.lower()}@test.com"
 
-        user_roles = roles or []
+        user_roles = list(roles or [])
         if admin:
-            user_roles.append("admin")
+            user_roles.append(ADMIN_ROLE)
 
         self._user_specs.append(
             UserSpec(
@@ -186,7 +190,7 @@ class Scenario:
             scenario.with_role("editor", permissions=["posts:read", "posts:write"])
 
         """
-        role_permissions = permissions or []
+        role_permissions = list(permissions or [])
 
         # Track custom permissions for creation
         for perm in role_permissions:
@@ -202,16 +206,17 @@ class Scenario:
 
         return self
 
-    def build(self, *, session: Session, admin_user: User | None = None) -> ScenarioResult:  # noqa: C901, PLR0912
+    async def build(self, *, session: AsyncSession, admin_user: User | None = None) -> ScenarioResult:  # noqa: C901, PLR0912
         """
-        Build the scenario by creating all specified entities.
+        Build the scenario by creating all specified entities, and load them with their relationships.
 
         Args:
             session: Database session to use for creation
             admin_user: Admin user to use for creating entities (required for roles/permissions)
 
         Returns:
-            ScenarioResult containing all created entities
+            ScenarioResult containing all created entities: each user loaded with its roles and their permissions,
+            each role with its permissions
 
         Raises:
             ValueError: If scenario configuration is invalid or admin_user is required but not provided
@@ -234,7 +239,7 @@ class Scenario:
 
         # Create custom permissions first
         for permission_name in self._custom_permissions:
-            permission = crud_permissions.create(
+            permission = await crud_permissions.create(
                 obj_in=PermissionDefinition(name=permission_name),
                 context=admin_context,
             )
@@ -242,7 +247,7 @@ class Scenario:
 
         # Create roles
         for role_spec in self._role_specs:
-            role = crud_roles.create(
+            role = await crud_roles.create(
                 obj_in=RoleDefinition(
                     name=role_spec.name,
                     is_active=role_spec.is_active,
@@ -260,7 +265,7 @@ class Scenario:
                     try:
                         perm_enum = Permissions(permission_name)
                         # Permission should exist from admin user setup
-                        permission = crud_permissions.get_by_name(
+                        permission = await crud_permissions.get_by_name(
                             name=perm_enum.value,
                             context=admin_context,
                         )
@@ -271,38 +276,19 @@ class Scenario:
                     except ValueError:
                         self._raise_permission_not_found(permission_name)
 
-                crud_roles.assign_permission(
+                await crud_roles.assign_permission(
                     role=role,
                     permission=permission,
                     context=admin_context,
                 )
 
         # Create admin role if any admin users are specified
-        admin_users = [spec for spec in self._user_specs if spec.admin]
-        if admin_users and "admin" not in result.roles:
-            admin_role = crud_roles.create(
-                obj_in=RoleDefinition(name="admin", is_active=True),
-                context=admin_context,
-            )
-            result.roles["admin"] = admin_role
-
-            # Assign all permissions to admin role
-            for perm_enum in Permissions:
-                # Get existing permission
-                permission = crud_permissions.get_by_name(
-                    name=perm_enum.value,
-                    context=admin_context,
-                )
-                if permission:
-                    crud_roles.assign_permission(
-                        role=admin_role,
-                        permission=permission,
-                        context=admin_context,
-                    )
+        if ADMIN_ROLE not in result.roles and any(spec.admin for spec in self._user_specs):
+            result.roles[ADMIN_ROLE] = await add_admin_role(admin_context)
 
         # Create users using standard CRUD operations
         for user_spec in self._user_specs:
-            user = crud_users.create(
+            user = await crud_users.create(
                 obj_in=UserRegistration(
                     name=user_spec.name,
                     surname=user_spec.surname,
@@ -318,7 +304,7 @@ class Scenario:
             for role_name in user_spec.roles:
                 if role_name in result.roles:
                     role = result.roles[role_name]
-                    crud_roles.assign_user(
+                    await crud_roles.assign_user(
                         role=role,
                         user=user,
                         context=admin_context,
@@ -326,6 +312,12 @@ class Scenario:
                 else:
                     msg = f"Role '{role_name}' not found for user '{user_spec.name}'"
                     raise ValueError(msg)
+
+        # Load what the result holds explicitly: a relationship that is not loaded raises when read.
+        for user_name, user in result.users.items():
+            result.users[user_name] = await load_user(session, user.id)
+        for role_name, role in result.roles.items():
+            result.roles[role_name] = await load_role(session, role.id)
 
         return result
 

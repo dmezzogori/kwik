@@ -20,7 +20,7 @@ class _PaginationParameters(TypedDict):
     limit: int
 
 
-def _parse_pagination_parameters(
+async def _parse_pagination_parameters(
     request: Request,
     skip: Annotated[int, Query(ge=0, le=_MAX_ROW_COUNT)] = 0,
     limit: Annotated[int, Query(ge=0, le=_MAX_ROW_COUNT)] = 100,

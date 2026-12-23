@@ -1,45 +1,62 @@
-"""The auth session record and the store protocol an application implements to persist it."""
+"""The auth session record, the store protocol an application implements to persist it, and the store lookup."""
 
 from __future__ import annotations
 
+import inspect
 from typing import TYPE_CHECKING, Protocol
 
-# The record lives in a module shared with the 2.0 store; it stays importable from here.
-from ._records import AuthSession  # noqa: TC001 - re-exported at run time, not only for annotations
+from kwik._callables import (
+    describe_callable,
+    is_async_generator_callable,
+    is_coroutine_callable,
+    is_generator_callable,
+)
+
+# The record lives in a module of its own; it stays importable from here.
+from kwik.auth._records import AuthSession
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from datetime import datetime
+
+    from fastapi import FastAPI
+    from fastapi.requests import HTTPConnection
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    from kwik.settings import BaseKwikSettings
+
+__all__ = ["AuthSession", "AuthSessionStore", "store_for"]
 
 
 class AuthSessionStore(Protocol):
     """
     What an application persists for auth sessions.
 
-    Every datetime is tz-aware UTC. ``get`` runs on every authenticated request, so it should
-    be a primary-key lookup.
+    Every method is a coroutine and every datetime is tz-aware UTC. ``get`` runs on every
+    authenticated request, so it should be a primary-key lookup.
 
-    A store should also implement the optional method
+    A store should also implement the optional coroutine method
     ``revoke_user(user_id, *, at, except_session_id=None)``: revoke every session the user
     signed in to (``user_id`` matches and ``impersonator_user_id`` is null) and the impersonation
     sessions opened from them, except ``except_session_id``. kwik calls it when a password is
     changed or reset; a store without it keeps those sessions alive and kwik logs a warning.
-    It is not part of the protocol so that stores written for kwik 1.14 keep type-checking.
+    It is not part of the protocol so that stores without it keep type-checking.
     """
 
-    def create(self, session: AuthSession) -> None:
+    async def create(self, session: AuthSession) -> None:
         """Persist a new session record."""
 
-    def get(self, session_id: str) -> AuthSession | None:
+    async def get(self, session_id: str) -> AuthSession | None:
         """Return the session record with ``session_id``, or None when there is none."""
 
-    def update(self, session: AuthSession) -> None:
+    async def update(self, session: AuthSession) -> None:
         """
         Replace the stored record with ``session``.
 
         For application use (hard caps, revoke-on-deactivation); ``refresh_session`` never calls it.
         """
 
-    def rotate(
+    async def rotate(
         self,
         session_id: str,
         *,
@@ -58,5 +75,148 @@ class AuthSessionStore(Protocol):
         ``UPDATE ... WHERE id = :id AND refresh_token_id = :expected RETURNING *``.
         """
 
-    def revoke(self, session_id: str, *, at: datetime) -> None:
+    async def revoke(self, session_id: str, *, at: datetime) -> None:
         """Set ``revoked_at`` on the session and on every session whose ``parent_session_id`` is it."""
+
+
+# The methods a store must have: those the protocol declares.
+_STORE_METHODS = ("create", "get", "update", "rotate", "revoke")
+# The methods kwik awaits, on a store that has them.
+_AWAITED_METHODS = (*_STORE_METHODS, "revoke_user")
+
+# What a factory gives instead of a store when it is written as another kind of function, and what gives it away.
+_COROUTINE = "a coroutine, as an async def function does"
+_GENERATOR = "a generator, as a function that yields the store does"
+_ASYNC_GENERATOR = "an async generator, as an async def function that yields the store does"
+_NOTHING = "None, as a function without a return statement does"
+
+
+def _factory_error(factory: Callable[..., object], returned: str) -> TypeError:
+    """Return the error that refuses `factory`, which returns what `returned` describes instead of a store."""
+    return TypeError(
+        "auth_session_store_factory must be a plain function that returns the store, "
+        f"and {describe_callable(factory)} returns {returned}"
+    )
+
+
+def _check_store_factory(factory: Callable[..., object]) -> None:
+    """
+    Refuse a store factory that by its kind of function cannot return a store, without calling it.
+
+    Raises:
+        TypeError: If the factory is a coroutine function, a generator function or an async generator function.
+
+    """
+    if is_coroutine_callable(factory):
+        raise _factory_error(factory, _COROUTINE)
+    if is_generator_callable(factory):
+        raise _factory_error(factory, _GENERATOR)
+    if is_async_generator_callable(factory):
+        raise _factory_error(factory, _ASYNC_GENERATOR)
+
+
+def _store_problem(candidate: object) -> str | None:
+    """
+    Describe what keeps `candidate` from being a store, or return None when nothing does.
+
+    A class needs to be called first, and every method that kwik awaits must be a coroutine function: a sync one would
+    fail only when its result is awaited, at the first login. The wrapper that a decorator makes of a coroutine function
+    with ``functools.wraps`` counts as one.
+    """
+    if inspect.isclass(candidate):
+        return f"the class {describe_callable(candidate)} itself"
+    name = describe_callable(type(candidate))
+    missing = [method for method in _STORE_METHODS if not callable(getattr(candidate, method, None))]
+    if missing:
+        return f"{name}, which lacks the store methods {', '.join(missing)}"
+    sync = [
+        method
+        for method in _AWAITED_METHODS
+        if (found := getattr(candidate, method, None)) is not None
+        and not (is_coroutine_callable(found) or is_coroutine_callable(inspect.unwrap(found)))
+    ]
+    if sync:
+        return f"{name}, whose methods {', '.join(sync)} are not coroutine functions"
+    return None
+
+
+def _check_store(store: object) -> None:
+    """
+    Refuse an object that cannot serve as the application's store.
+
+    Raises:
+        TypeError: If it is a class, lacks a method of ``AuthSessionStore``, or has one that is no coroutine function.
+
+    """
+    problem = _store_problem(store)
+    if problem is not None:
+        msg = f"auth_session_store must be a store whose methods are coroutine functions (async def), not {problem}"
+        raise TypeError(msg)
+
+
+def _describe_result(result: object, problem: str) -> str:
+    """
+    Describe what a factory returned instead of a store, where `problem` is what `_store_problem` says of it.
+
+    A coroutine is closed.
+    """
+    if result is None:
+        return _NOTHING
+    if inspect.isclass(result):
+        return f"{problem}: it forgot to call it"
+    if inspect.iscoroutine(result):
+        # Closed, so that it is not reported as never awaited.
+        result.close()
+        return _COROUTINE
+    if inspect.isgenerator(result):
+        return _GENERATOR
+    if inspect.isasyncgen(result):
+        return _ASYNC_GENERATOR
+    return problem
+
+
+def _application_store(
+    app: FastAPI, *, request: HTTPConnection | None, session: AsyncSession, settings: BaseKwikSettings | None = None
+) -> AuthSessionStore | None:
+    """
+    Return the store instance of ``app``, else the store its factory builds, else None.
+
+    The factory is called with ``request``, ``session`` and ``settings``. Without ``settings`` it gets
+    ``app.state.settings``, which is read only when there is a factory.
+
+    Only an application that configures neither has no store. Whatever a factory returns that is no store, as
+    ``_store_problem`` tells, is refused, None included: taken for the absence of a store, it would let tokens pass
+    without a check of their session, or a password reset leave the user's sessions active.
+
+    Raises:
+        TypeError: If the factory returns anything that is no store.
+
+    """
+    store: AuthSessionStore | None = getattr(app.state, "auth_session_store", None)
+    if store is not None:
+        return store
+    factory = getattr(app.state, "auth_session_store_factory", None)
+    if factory is None:
+        return None
+    built = factory(request, session, app.state.settings if settings is None else settings)
+    problem = _store_problem(built)
+    if problem is not None:
+        raise _factory_error(factory, _describe_result(built, problem))
+    return built
+
+
+def store_for(app: FastAPI, session: AsyncSession) -> AuthSessionStore | None:
+    """
+    Return the auth session store of ``app`` for code that runs outside a request.
+
+    The store instance in ``app.state.auth_session_store`` wins. Otherwise the factory in
+    ``app.state.auth_session_store_factory`` builds one, called with no request, ``session``
+    and ``app.state.settings``, so a store bound to the caller's database session works here as
+    it does in a request. Without either, the application has no store and this returns None.
+
+    Raises:
+        TypeError: If the factory returns anything that is no store, None included: it must be a plain function that
+            returns an instance with every method of ``AuthSessionStore``, all of them coroutine functions.
+
+    """
+    return _application_store(app, request=None, session=session)

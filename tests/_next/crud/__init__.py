@@ -1,1 +1,0 @@
-"""CRUD operations test suite."""

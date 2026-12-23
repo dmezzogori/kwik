@@ -12,4 +12,9 @@ from .permissions import permissions_router
 from .roles import roles_router
 from .users import users_router
 
-__all__ = ["login_router", "permissions_router", "roles_router", "users_router"]
+__all__ = [
+    "login_router",
+    "permissions_router",
+    "roles_router",
+    "users_router",
+]

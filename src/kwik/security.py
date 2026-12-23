@@ -1,4 +1,9 @@
-"""Security utilities for JWT tokens and password hashing."""
+"""
+Security utilities for JWT tokens and password hashing.
+
+The token and password helpers live in ``kwik._security_core``, which needs no database, and are re-exported here.
+The functions defined here read users through ``crud_users`` and are coroutines.
+"""
 
 from __future__ import annotations
 
@@ -6,9 +11,7 @@ from typing import TYPE_CHECKING
 
 import jwt
 
-# Re-exported: the token and password helpers live in a module shared with the 2.0 security module, and
-# applications import them, and the password policy functions, from kwik.security.
-from kwik._security_core import (  # noqa: F401
+from kwik._security_core import (
     ALGORITHM,
     SECONDS_PER_MINUTE,
     burn_password_check,
@@ -25,19 +28,42 @@ from kwik._security_core import (  # noqa: F401
     password_min_length,
     verify_password,
 )
+from kwik.auth import require_active_session
+from kwik.crud import Context, crud_users
+from kwik.exceptions import AccessDeniedError
 from kwik.exceptions.auth import InvalidBearerTokenError
 
 if TYPE_CHECKING:
-    from sqlalchemy.orm import Session
+    from sqlalchemy.ext.asyncio import AsyncSession
 
     from kwik import schemas
     from kwik.auth import AuthSessionStore
-    from kwik.crud.context import Context
+    from kwik.crud import MaybeUserCtx
     from kwik.models import User
     from kwik.settings import BaseKwikSettings
 
+__all__ = [
+    "ALGORITHM",
+    "SECONDS_PER_MINUTE",
+    "authenticate_from_token",
+    "burn_password_check",
+    "burn_password_check_async",
+    "check_password",
+    "configure_password_policy",
+    "create_refresh_token",
+    "create_token",
+    "decode_token",
+    "generate_password_reset_token",
+    "get_password_hash",
+    "hash_password",
+    "password_fingerprint",
+    "password_min_length",
+    "verify_password",
+    "verify_password_reset_token",
+]
 
-def verify_password_reset_token(token: str, settings: BaseKwikSettings, context: Context) -> str | None:
+
+async def verify_password_reset_token(token: str, settings: BaseKwikSettings, context: MaybeUserCtx) -> str | None:
     """
     Verify a password reset token against the user's current password hash.
 
@@ -46,9 +72,6 @@ def verify_password_reset_token(token: str, settings: BaseKwikSettings, context:
     matches a freshly recomputed fingerprint of the current ``hashed_password``.
     Returns ``None`` on any JWT error, unknown/inactive user, or mismatch.
     """
-    # Local imports to avoid circular dependency: crud.users imports security for hashing
-    from kwik.crud import crud_users  # noqa: PLC0415
-
     try:
         decoded_token = jwt.decode(token, settings.SECRET_KEY, algorithms=[ALGORITHM])
     except jwt.PyJWTError:
@@ -59,7 +82,7 @@ def verify_password_reset_token(token: str, settings: BaseKwikSettings, context:
     if email is None or fingerprint is None:
         return None
 
-    user = crud_users.get_by_email(email=email, context=context)
+    user = await crud_users.get_by_email(email=email, context=context)
     if user is None or not user.is_active:
         return None
 
@@ -69,15 +92,14 @@ def verify_password_reset_token(token: str, settings: BaseKwikSettings, context:
     return email
 
 
-def _assert_acting_account_active(*, user: User, payload: schemas.TokenPayload, session: Session) -> None:
+async def _assert_acting_account_active(*, user: User, payload: schemas.TokenPayload, session: AsyncSession) -> None:
     """
     Refuse a bearer token whose acting account is inactive or has changed its password.
 
     Under impersonation the acting account is the impersonator, which must exist and be
     active; the impersonated ``user`` may be inactive, so an administrator can inspect a
     deactivated account. Otherwise ``user`` must be active. The bearer dependencies in
-    :mod:`kwik.dependencies.users` share this rule; it lives here because those modules
-    import :mod:`kwik.security` through :mod:`kwik.crud`.
+    :mod:`kwik.dependencies.users` share this rule.
 
     A token that carries a ``pwd`` claim (every token kwik's endpoints issue without an auth
     session) is also refused once the acting account's password no longer matches it.
@@ -88,11 +110,9 @@ def _assert_acting_account_active(*, user: User, payload: schemas.TokenPayload, 
 
     """
     if payload.kwik_impersonate:
-        # Local imports to avoid circular dependency: crud.users imports security for hashing
-        from kwik.crud import crud_users  # noqa: PLC0415
-        from kwik.crud.context import Context  # noqa: PLC0415
-
-        acting = crud_users.get(entity_id=int(payload.kwik_impersonate), context=Context(session=session, user=None))
+        acting = await crud_users.get(
+            entity_id=int(payload.kwik_impersonate), context=Context(session=session, user=None)
+        )
     else:
         acting = user
     if acting is None or not acting.is_active:
@@ -101,23 +121,24 @@ def _assert_acting_account_active(*, user: User, payload: schemas.TokenPayload, 
         raise InvalidBearerTokenError
 
 
-def authenticate_from_token(
+async def authenticate_from_token(
     *,
     token: str,
     settings: BaseKwikSettings,
-    session: Session,
+    session: AsyncSession,
     store: AuthSessionStore | None = None,
 ) -> User:
     """
     Validate a JWT token and return the corresponding user.
 
     Convenience function for authenticating outside FastAPI's dependency injection
-    (e.g., SSE endpoints, Celery tasks, CLI scripts).
+    (e.g., SSE endpoints, background tasks, CLI scripts). A caller outside a request gets the
+    application's store from ``kwik.auth.store_for(app, session)``.
 
     Args:
         token: Raw JWT string.
         settings: Application settings (provides SECRET_KEY and ALGORITHM).
-        session: SQLAlchemy session for user lookup.
+        session: Async session for the user lookup.
         store: The application's auth session store; when given, the token's session
             must be active.
 
@@ -131,19 +152,12 @@ def authenticate_from_token(
         AccessDeniedError: If the user does not exist.
 
     """
-    # Local imports to avoid circular dependencies: crud.users and kwik.auth import security
-    from kwik.auth import require_active_session  # noqa: PLC0415
-    from kwik.crud import crud_users  # noqa: PLC0415
-    from kwik.crud.context import Context  # noqa: PLC0415
-    from kwik.exceptions import AccessDeniedError  # noqa: PLC0415
-
     payload = decode_token(token=token, settings=settings)
-    require_active_session(payload=payload, store=store)
+    await require_active_session(payload=payload, store=store)
     if payload.sub is None:
         raise AccessDeniedError
-    context = Context(session=session, user=None)
-    user = crud_users.get(entity_id=int(payload.sub), context=context)
+    user = await crud_users.get(entity_id=int(payload.sub), context=Context(session=session, user=None))
     if user is None:
         raise AccessDeniedError
-    _assert_acting_account_active(user=user, payload=payload, session=session)
+    await _assert_acting_account_active(user=user, payload=payload, session=session)
     return user

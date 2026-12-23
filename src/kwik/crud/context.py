@@ -15,8 +15,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from sqlalchemy.orm import Session
+
 if TYPE_CHECKING:
-    from sqlalchemy.orm import Session
+    from sqlalchemy.ext.asyncio import AsyncSession
 
     from kwik.models import User
 
@@ -38,16 +40,30 @@ class Context[U: (None, User, User | None)]:
 
     Attributes
     ----------
-    session : Session
-        The SQLAlchemy database session.
+    session : AsyncSession
+        The SQLAlchemy async database session.
     user : U
         The user object, which can be None, User, or User | None depending
         on the authentication state.
 
+    Raises
+    ------
+    TypeError
+        When the session is a sync ``Session``, whose methods no CRUD class can await.
+
     """
 
-    session: Session
+    session: AsyncSession
     user: U
+
+    def __post_init__(self) -> None:
+        """Refuse a sync session."""
+        if isinstance(self.session, Session):
+            msg = (
+                f"Context needs an AsyncSession, not {type(self.session).__name__}: make it with create_async_session, "
+                "or in a task or script with AsyncRunner.transaction"
+            )
+            raise TypeError(msg)
 
 
 type UserCtx = Context[User]

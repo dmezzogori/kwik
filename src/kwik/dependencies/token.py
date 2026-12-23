@@ -5,74 +5,113 @@ The token comes from an ``Authorization: Bearer`` header through ``HTTPBearer``,
 OpenAPI document declares one HTTP bearer scheme. When the application configured an
 :class:`~kwik.auth.AuthSessionStore`, every authenticated request also checks that the
 token's session is still active.
+
+``_bearer_payload`` decodes the token and checks its session once per request, however many
+dependencies of the request need the token; FastAPI caches its result. It never raises an
+authentication error: the dependencies that need a token decide whether its absence or its
+error refuses the request.
 """
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Annotated
+from typing import Annotated
 
 from fastapi import Depends, Request
+from fastapi.requests import HTTPConnection  # noqa: TC002 - FastAPI resolves annotations at runtime
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from kwik.auth import AuthSessionStore, require_active_session
+from kwik.auth.store import _application_store
 from kwik.exceptions.auth import InvalidBearerTokenError, MissingBearerTokenError
-from kwik.exceptions.base import TokenValidationError
+from kwik.exceptions.base import KwikError, TokenValidationError
 from kwik.schemas import TokenPayload
 from kwik.security import decode_token
 
+from .session import Session  # noqa: TC001
 from .settings import Settings  # noqa: TC001
-
-if TYPE_CHECKING:
-    from kwik.settings import BaseKwikSettings
 
 bearer_scheme = HTTPBearer(auto_error=False, scheme_name="bearer")
 
 
-def _get_auth_session_store(request: Request) -> AuthSessionStore | None:
+async def _get_auth_session_store(
+    request: HTTPConnection, session: Session, settings: Settings
+) -> AuthSessionStore | None:
     """
     Return the application's auth session store, or None when it configured none.
 
-    Applications whose store needs the request's database session override this dependency.
+    The store instance in ``app.state.auth_session_store`` wins. Otherwise the factory in
+    ``app.state.auth_session_store_factory`` builds one from the request or WebSocket, its
+    database session and the settings, so a store bound to that session needs no
+    dependency override.
     """
-    return getattr(request.app.state, "auth_session_store", None)
+    return _application_store(request.app, request=request, session=session, settings=settings)
 
 
 AuthSessions = Annotated[AuthSessionStore | None, Depends(_get_auth_session_store)]
 
 
-def _bearer_token(
+async def _bearer_token(
     credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer_scheme)],
 ) -> str | None:
     """Return the raw bearer token, or None when the header is missing or not a Bearer credential."""
     return None if credentials is None else credentials.credentials
 
 
-def _payload_from(raw_token: str | None, settings: BaseKwikSettings, store: AuthSessionStore | None) -> TokenPayload:
-    """
-    Decode a raw bearer token and check its auth session.
-
-    Raises:
-        MissingBearerTokenError: If there is no bearer token.
-        InvalidBearerTokenError: If the token is invalid or expired, or its session is not active.
-
-    """
-    if raw_token is None:
-        raise MissingBearerTokenError
-    try:
-        payload = decode_token(token=raw_token, settings=settings)
-    except TokenValidationError:
-        raise InvalidBearerTokenError from None
-    require_active_session(payload=payload, store=store)
-    return payload
-
-
-def get_token(
+async def _bearer_payload(
+    request: Request,
     raw_token: Annotated[str | None, Depends(_bearer_token)],
     settings: Settings,
     store: AuthSessions,
-) -> TokenPayload:
-    """Get the decoded payload of the request's bearer token, after the auth-session check."""
-    return _payload_from(raw_token, settings, store)
+) -> TokenPayload | KwikError | None:
+    """
+    Decode the request's bearer token and check its auth session, once per request.
+
+    Returns None when an API key already authenticated the request (``verify_api_key``, a
+    router dependency, resolves first and sets ``request.state.api_key_user``) or when there
+    is no bearer token. Otherwise returns the payload, or the error that refuses the token:
+    an invalid or expired token, or a session that is not active. It never raises an
+    authentication error; any other error, such as one of the store, propagates.
+    """
+    if getattr(request.state, "api_key_user", None) is not None or raw_token is None:
+        return None
+    try:
+        payload = decode_token(token=raw_token, settings=settings)
+    except TokenValidationError:
+        return InvalidBearerTokenError()
+    try:
+        await require_active_session(payload=payload, store=store)
+    except InvalidBearerTokenError as error:
+        return error
+    return payload
+
+
+_BearerPayload = Annotated[TokenPayload | KwikError | None, Depends(_bearer_payload)]
+
+
+async def get_token(payload: _BearerPayload) -> TokenPayload:
+    """
+    Get the decoded payload of the request's bearer token, after the auth-session check.
+
+    The user is not loaded, so a route that needs only the token accepts a deactivated
+    user's token. When an API key authenticated the request, the key alone decides who made
+    it: a bearer token sent with it is neither decoded nor checked, and the request is refused
+    here as one without a token; such routes use ``resolved_user`` or ``ApiKeyContext``.
+
+    This holds when ``verify_api_key`` runs before this dependency, as it does as a router or
+    route dependency (``ApiKeyRouter``). FastAPI resolves an endpoint's parameters in declaration
+    order, so a ``current_token`` parameter declared before an ``ApiKeyContext`` parameter still
+    gets the bearer token.
+
+    Raises:
+        MissingBearerTokenError: If there is no bearer token, or an API key authenticated the request.
+        InvalidBearerTokenError: If the token is invalid or expired, or its session is not active.
+
+    """
+    if payload is None:
+        raise MissingBearerTokenError
+    if isinstance(payload, KwikError):
+        raise payload
+    return payload
 
 
 current_token = Annotated[TokenPayload, Depends(get_token)]

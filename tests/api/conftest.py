@@ -9,15 +9,15 @@ import pytest
 from kwik.api.api import api_router
 from kwik.applications import Kwik
 from kwik.testing import IdentityAwareTestClient
+from kwik.testing.fixtures.app_client import bound_client
 
 if TYPE_CHECKING:
-    from collections.abc import Generator
+    from collections.abc import AsyncGenerator
 
-    from fastapi.testclient import TestClient
-    from sqlalchemy.orm import Session
-
+    from kwik.database import KwikAsyncSession
     from kwik.settings import BaseKwikSettings
-    from kwik.testing.fixtures.worker_client import WorkerClientRegistry
+    from kwik.testing.client import KwikClient
+    from kwik.testing.fixtures.app_client import LifespanRegistry
 
 
 @pytest.fixture(scope="session")
@@ -27,15 +27,23 @@ def legacy_kwik_app(settings: BaseKwikSettings) -> Kwik:
 
 
 @pytest.fixture
-def legacy_client(
-    legacy_kwik_app: Kwik, session: Session, _kwik_worker_clients: WorkerClientRegistry
-) -> Generator[TestClient, None, None]:
+async def legacy_client(
+    legacy_kwik_app: Kwik,
+    session: KwikAsyncSession,
+    _kwik_lifespans: LifespanRegistry,
+    kwik_allowed_thread_prefixes: tuple[str, ...],
+) -> AsyncGenerator[KwikClient, None]:
     """Set up an HTTP client for the application without an auth session store."""
-    with _kwik_worker_clients.worker_client(legacy_kwik_app.app).bind(session) as test_client:
-        yield test_client
+    async with bound_client(
+        legacy_kwik_app.app,
+        session,
+        lifespans=_kwik_lifespans,
+        allowed_thread_prefixes=kwik_allowed_thread_prefixes,
+    ) as client:
+        yield client
 
 
 @pytest.fixture
-def identity_aware_client(client: TestClient, settings: BaseKwikSettings) -> IdentityAwareTestClient:
-    """TestClient with identity-aware authentication context switching; the session store is read from ``app.state``."""
+def identity_aware_client(client: KwikClient, settings: BaseKwikSettings) -> IdentityAwareTestClient:
+    """Client with identity-aware authentication context switching; the session store is read from ``app.state``."""
     return IdentityAwareTestClient(client, settings)

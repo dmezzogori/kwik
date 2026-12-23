@@ -5,7 +5,7 @@ Provides ``verify_api_key``, a FastAPI dependency that authenticates
 requests via the ``X-API-Key`` HTTP header. The key is hashed with
 SHA-256 and looked up in the ``api_keys`` table. On success, the
 dependency returns a ``Context(session, user)`` identical to what
-JWT-based authentication produces, so downstream CRUD code works
+JWT-based authentication produces, so the CRUD code that receives it works
 unchanged.
 
 The resolved user is also stored on ``request.state.api_key_user``
@@ -22,14 +22,14 @@ from typing import Annotated
 from fastapi import Depends, Header, HTTPException, Request, status
 from sqlalchemy import select
 
-from kwik.crud.context import Context, UserCtx
+from kwik.crud import Context, UserCtx
 from kwik.models.api_key import ApiKey
 from kwik.models.user import User
 
 from .session import Session  # noqa: TC001
 
 
-def _verify_api_key(
+async def _verify_api_key(
     *,
     request: Request,
     x_api_key: Annotated[str | None, Header()] = None,
@@ -48,7 +48,7 @@ def _verify_api_key(
 
     On success, updates ``last_used_at``, stores the resolved user on
     ``request.state.api_key_user``, and returns a
-    ``Context(session, user)`` for use by downstream CRUD services.
+    ``Context(session, user)`` for the CRUD services the endpoint calls.
 
     Args:
         request: The incoming HTTP request (used to store resolved user).
@@ -70,7 +70,7 @@ def _verify_api_key(
 
     key_hash = hashlib.sha256(x_api_key.encode()).hexdigest()
 
-    api_key = session.execute(select(ApiKey).where(ApiKey.key_hash == key_hash)).scalar_one_or_none()
+    api_key = (await session.execute(select(ApiKey).where(ApiKey.key_hash == key_hash))).scalar_one_or_none()
 
     if api_key is None:
         raise HTTPException(
@@ -91,7 +91,7 @@ def _verify_api_key(
             detail="API key has expired",
         )
 
-    user = session.get(User, api_key.user_id)
+    user = await session.get(User, api_key.user_id)
     if user is None or not user.is_active:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -99,7 +99,7 @@ def _verify_api_key(
         )
 
     api_key.last_used_at = now
-    session.flush()
+    await session.flush()
 
     # Store user on request state so has_permission can resolve it
     # without triggering the JWT dependency chain.

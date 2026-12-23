@@ -4,21 +4,30 @@ Open, refresh and revoke auth sessions, and check them on authenticated requests
 A session pairs a short-lived access token with a rotating refresh token. Each refresh
 installs a new refresh token id through the store's compare-and-set; presenting the previous
 refresh token again within ``REFRESH_REUSE_GRACE_SECONDS`` returns the same successor (two
-tabs refreshing at once), and any other reuse revokes the whole session.
+tabs refreshing at once), and any other reuse revokes the whole session. Every function here
+is a coroutine that awaits the store.
 """
 
 from __future__ import annotations
 
+import inspect
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
+from kwik._security_core import decode_token
+
+# The record helpers live in a module of their own; they stay importable from here.
+from kwik.auth._records import (  # noqa: F401
+    ID_BYTES,
+    AuthSession,
+    _new_id,
+    _pair,
+    _refresh_expiry,
+    _whole_seconds,
+)
 from kwik.exceptions.auth import InvalidBearerTokenError, SessionRevokedError
 from kwik.exceptions.base import TokenValidationError
 from kwik.logging import logger
-from kwik.security import decode_token
-
-# The record helpers live in a module shared with the 2.0 service; they stay importable from here.
-from ._records import ID_BYTES, AuthSession, _new_id, _pair, _refresh_expiry, _whole_seconds  # noqa: F401
 
 if TYPE_CHECKING:
     from kwik.schemas import Token, TokenPayload
@@ -26,8 +35,16 @@ if TYPE_CHECKING:
 
     from .store import AuthSessionStore
 
+__all__ = [
+    "open_session",
+    "refresh_session",
+    "require_active_session",
+    "revoke_session",
+    "revoke_user_sessions",
+]
 
-def open_session(  # noqa: PLR0913
+
+async def open_session(  # noqa: PLR0913
     *,
     user_id: int,
     settings: BaseKwikSettings,
@@ -59,11 +76,11 @@ def open_session(  # noqa: PLR0913
         impersonator_user_id=impersonator_user_id,
         parent_session_id=parent_session_id,
     )
-    store.create(record)
+    await store.create(record)
     return _pair(record, settings)
 
 
-def refresh_session(
+async def refresh_session(
     *,
     refresh_token: str,
     settings: BaseKwikSettings,
@@ -91,19 +108,19 @@ def refresh_session(
         payload = decode_token(token=refresh_token, settings=settings, token_type="refresh")  # noqa: S106
     except TokenValidationError:
         raise InvalidBearerTokenError from None
-    record = store.get(payload.sid) if payload.sid else None
+    record = await store.get(payload.sid) if payload.sid else None
     if record is None or not record.is_active(now=now):
         raise InvalidBearerTokenError
     if record.parent_session_id is not None:
         # An impersonation session cannot outlive the impersonator's session; a dead parent
         # does not come back, so the child is revoked for good.
-        parent = store.get(record.parent_session_id)
+        parent = await store.get(record.parent_session_id)
         if parent is None or not parent.is_active(now=now):
-            store.revoke(record.id, at=now)
+            await store.revoke(record.id, at=now)
             raise SessionRevokedError
     if payload.jti == record.refresh_token_id:
         # Current generation: rotate through the store's compare-and-set.
-        rotated = store.rotate(
+        rotated = await store.rotate(
             record.id,
             expected_token_id=payload.jti,
             new_token_id=_new_id(),
@@ -113,7 +130,7 @@ def refresh_session(
         if rotated is not None:
             return _pair(rotated, settings)
         # Another request rotated first: re-read and fall through to the grace check.
-        record = store.get(record.id)
+        record = await store.get(record.id)
         if record is None or not record.is_active(now=now):
             raise InvalidBearerTokenError
     grace = timedelta(seconds=settings.REFRESH_REUSE_GRACE_SECONDS)
@@ -124,16 +141,16 @@ def refresh_session(
     ):
         # Same successor: the claims are re-minted from the record, so the string is identical.
         return _pair(record, settings)
-    store.revoke(record.id, at=now)
+    await store.revoke(record.id, at=now)
     raise SessionRevokedError(detail="Refresh token reused; session revoked")
 
 
-def revoke_session(*, session_id: str, store: AuthSessionStore, now: datetime | None = None) -> None:
+async def revoke_session(*, session_id: str, store: AuthSessionStore, now: datetime | None = None) -> None:
     """Revoke the session and every impersonation session opened from it."""
-    store.revoke(session_id, at=now or datetime.now(UTC))
+    await store.revoke(session_id, at=now or datetime.now(UTC))
 
 
-def revoke_user_sessions(
+async def revoke_user_sessions(
     *,
     user_id: int,
     store: AuthSessionStore | None,
@@ -151,6 +168,10 @@ def revoke_user_sessions(
         True when the store revoked the sessions; False when there is no store, or the store
         has no ``revoke_user`` (a warning is logged and the sessions stay active).
 
+    Raises:
+        TypeError: If the store's ``revoke_user`` is not a coroutine function (``async def``); it is refused before
+            it runs. A plain function that returns an awaitable is refused as well.
+
     """
     if store is None:
         return False
@@ -161,11 +182,14 @@ def revoke_user_sessions(
             "after the password change",
         )
         return False
-    revoke_user(user_id, at=now or datetime.now(UTC), except_session_id=except_session_id)
+    if not inspect.iscoroutinefunction(revoke_user):
+        msg = f"{type(store).__name__}.revoke_user must be a coroutine function (async def)"
+        raise TypeError(msg)
+    await revoke_user(user_id, at=now or datetime.now(UTC), except_session_id=except_session_id)
     return True
 
 
-def require_active_session(
+async def require_active_session(
     *,
     payload: TokenPayload,
     store: AuthSessionStore | None,
@@ -174,7 +198,7 @@ def require_active_session(
     """
     Check that an access token's session is active and return its record.
 
-    Without a store the application runs as kwik 1.13 did and this returns None.
+    Without a store there are no sessions to check and this returns None.
 
     Raises:
         InvalidBearerTokenError: If the token carries no session id, is not an access token,
@@ -185,7 +209,7 @@ def require_active_session(
         return None
     if payload.sid is None or payload.typ != "access":
         raise InvalidBearerTokenError
-    record = store.get(payload.sid)
+    record = await store.get(payload.sid)
     if record is None or not record.is_active(now=now or datetime.now(UTC)):
         raise InvalidBearerTokenError
     return record

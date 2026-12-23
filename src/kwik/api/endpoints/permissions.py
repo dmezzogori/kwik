@@ -22,9 +22,9 @@ permissions_router = AuthenticatedRouter(prefix="/permissions")
     response_model=Paginated[PermissionProfile],
     dependencies=(has_permission(Permissions.permission_read),),
 )
-def read_permissions(q: ListQuery, context: UserContext) -> Paginated[PermissionProfile]:
+async def read_permissions(q: ListQuery, context: UserContext) -> Paginated[PermissionProfile]:
     """Retrieve permissions."""
-    total, data = crud_permissions.get_multi(context=context, **q)
+    total, data = await crud_permissions.get_multi(context=context, **q)
     return {"total": total, "data": data}
 
 
@@ -33,13 +33,13 @@ def read_permissions(q: ListQuery, context: UserContext) -> Paginated[Permission
     response_model=PermissionProfile,
     dependencies=(has_permission(Permissions.permission_create),),
 )
-def create_permission(permission_in: PermissionDefinition, context: UserContext) -> Permission:
+async def create_permission(permission_in: PermissionDefinition, context: UserContext) -> Permission:
     """Create new permission."""
-    permission = crud_permissions.get_by_name(name=permission_in.name, context=context)
+    permission = await crud_permissions.get_by_name(name=permission_in.name, context=context)
     if permission is not None:
         raise DuplicatedEntityError
 
-    return crud_permissions.create(obj_in=permission_in, context=context)
+    return await crud_permissions.create(obj_in=permission_in, context=context)
 
 
 @permissions_router.get(
@@ -47,9 +47,9 @@ def create_permission(permission_in: PermissionDefinition, context: UserContext)
     response_model=PermissionProfile,
     dependencies=(has_permission(Permissions.permission_read),),
 )
-def read_permission_by_id(permission_id: int, context: UserContext) -> Permission:
+async def read_permission_by_id(permission_id: int, context: UserContext) -> Permission:
     """Get a specific permission by id."""
-    return crud_permissions.get_if_exist(entity_id=permission_id, context=context)
+    return await crud_permissions.get_if_exist(entity_id=permission_id, context=context)
 
 
 @permissions_router.put(
@@ -57,9 +57,9 @@ def read_permission_by_id(permission_id: int, context: UserContext) -> Permissio
     response_model=PermissionProfile,
     dependencies=(has_permission(Permissions.permission_update),),
 )
-def update_permission(permission_id: int, permission_in: PermissionUpdate, context: UserContext) -> Permission:
+async def update_permission(permission_id: int, permission_in: PermissionUpdate, context: UserContext) -> Permission:
     """Update a permission."""
-    return crud_permissions.update(entity_id=permission_id, obj_in=permission_in, context=context)
+    return await crud_permissions.update(entity_id=permission_id, obj_in=permission_in, context=context)
 
 
 @permissions_router.get(
@@ -72,10 +72,10 @@ def update_permission(permission_id: int, permission_in: PermissionUpdate, conte
         ),
     ),
 )
-def read_roles_by_permission(permission_id: int, context: UserContext) -> list[Role]:
+async def read_roles_by_permission(permission_id: int, context: UserContext) -> list[Role]:
     """Get roles associated to a permission."""
-    permission = crud_permissions.get_if_exist(entity_id=permission_id, context=context)
-    return crud_permissions.get_roles_assigned_to(permission=permission)
+    permission = await crud_permissions.get_if_exist(entity_id=permission_id, context=context)
+    return await crud_permissions.get_roles_assigned_to(permission=permission, context=context)
 
 
 @permissions_router.get(
@@ -88,10 +88,10 @@ def read_roles_by_permission(permission_id: int, context: UserContext) -> list[R
         ),
     ),
 )
-def read_available_roles_for_permission(permission_id: int, context: UserContext) -> list[Role]:
+async def read_available_roles_for_permission(permission_id: int, context: UserContext) -> list[Role]:
     """Get all roles available to assign to the given permission."""
-    permission = crud_permissions.get_if_exist(entity_id=permission_id, context=context)
-    return crud_permissions.get_roles_assignable_to(permission=permission, context=context)
+    permission = await crud_permissions.get_if_exist(entity_id=permission_id, context=context)
+    return await crud_permissions.get_roles_assignable_to(permission=permission, context=context)
 
 
 @permissions_router.delete(
@@ -99,7 +99,7 @@ def read_available_roles_for_permission(permission_id: int, context: UserContext
     response_model=PermissionProfile,
     dependencies=(has_permission(Permissions.permission_delete),),
 )
-def purge_all_roles(permission_id: int, context: UserContext) -> Permission:
+async def purge_all_roles(permission_id: int, context: UserContext) -> Permission:
     """
     Remove all existing associations of a permission to any role.
 
@@ -112,7 +112,7 @@ def purge_all_roles(permission_id: int, context: UserContext) -> Permission:
         * `permission_delete`
 
     """
-    return crud_permissions.purge_all_roles(permission_id=permission_id, context=context)
+    return await crud_permissions.purge_all_roles(permission_id=permission_id, context=context)
 
 
 @permissions_router.delete(
@@ -120,7 +120,7 @@ def purge_all_roles(permission_id: int, context: UserContext) -> Permission:
     response_model=PermissionProfile,
     dependencies=(has_permission(Permissions.permission_delete),),
 )
-def delete_permission(permission_id: int, context: UserContext) -> Permission:
+async def delete_permission(permission_id: int, context: UserContext) -> Permission:
     """
     Delete a permission and remove all existing associations of it to any role.
 
@@ -131,7 +131,7 @@ def delete_permission(permission_id: int, context: UserContext) -> Permission:
         * `permission_delete`
 
     """
-    return crud_permissions.delete(entity_id=permission_id, context=context)
+    return await crud_permissions.delete(entity_id=permission_id, context=context)
 
 
 __all__ = ["permissions_router"]

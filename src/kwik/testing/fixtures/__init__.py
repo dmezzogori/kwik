@@ -1,63 +1,123 @@
 """
-Testing fixtures for Kwik application.
+Pytest fixtures for testing kwik applications.
 
-This package provides pytest fixtures and factory functions for testing,
-including database sessions, user management, and authentication contexts.
+Load the package as a plugin, `pytest_plugins = ("kwik.testing.fixtures",)`, and set `asyncio_mode = "auto"` and
+`asyncio_default_fixture_loop_scope = "session"` in the pytest configuration; a run without them, or with
+`-p no:warnings`, is refused. The plugin's hooks, the bcrypt memo fixtures, the engine registry and the registry of
+lifespans are part of the plugin but not of the public names.
+
+An application overrides a fixture by defining one with the same name, in a conftest or in a test module. `postgres`,
+`settings`, `engine` and `kwik_schema` are overridden in the root conftest only: a worker has one database, and with an
+override for some of the tests it would depend on their order which one they get. What an override has to keep, and what
+it can rely on:
+
+| Fixture | Scope | Contract |
+|---|---|---|
+| `postgres` | session | Needs `get_container_host_ip()` and `get_exposed_port(5432)`, which `settings` reads. |
+| `settings` | session | Settings of the test database. An override without `postgres` starts no container; with \
+pytest-xdist it has to name another database for each worker. |
+| `engine` | session | A pooled `AsyncEngine` on the worker's database. |
+| `kwik_schema` | session | Creates the tables on `engine`; an override may do nothing when they exist. |
+| `admin_user`, `regular_user` | session | Seeded once, idempotently, and shared: every test of a worker gets the same \
+two detached objects. What a test changes on them is put back after it, also when a session took one in because an \
+object that refers to it was added; only a user that nothing but `request.getfixturevalue` asks for is not put back. \
+An override may return any committed user. |
+| `session` | function | Rolled back after the test; an override makes it with `rolled_back_session(engine)`. The \
+application gets sessions of its own on the same connection, so `session.rollback()` after a request also undoes what \
+the application committed there, when `session` had sent a statement in its transaction before the request. A \
+statement of either fails when it waits more than five seconds for a lock. The test fails if it leaves asyncio tasks \
+running, which are cancelled; an override does not check that. A fixture that stops such a task requests `session` \
+itself, so that it is torn down before the check. |
+| `kwik_app` | session | Any `Kwik`. Its lifespan starts once per worker, for the first test whose `client` or \
+`concurrent_client` uses it, and stops at the end of the test session, where it must leave no thread or task running. \
+When directories have a `kwik_app` each, what the later ones request may be torn down before that: a shutdown must not \
+need it. The code of the lifespan, its tasks included, keeps the application's own session factory during a test: it \
+does not see what the requests of the test commit, and what it commits is committed for real, on the worker's \
+database. The same holds for a job that a request puts into a queue of the lifespan: it commits for real, also into \
+the row of a shared user, and waits for a row that the request changed until the test ends. A plain \
+`threading.Thread`, and a scheduler whose timer a request sets again, run without the lifespan's context and still get \
+the test's connection. |
+| `auth_store` | session | The store of the default `kwik_app`, which alone requests it; an application that overrides \
+`kwik_app` with a store of its own, or one it builds per request, ignores it. |
+| `client` | function | Binds the application's sessions to the test, fails the test for changes that are not flushed \
+before a request, reads the columns of the held objects again after it, and checks for what the test left running. A \
+request unloads the relationships and deferred columns of those objects: reading one raises, as `MissingGreenlet` for \
+example, until `await session.refresh(shelf, ["books"])` or a query with a loader option loads it again. It sends one \
+request at a time, besides those that the running request makes itself; `concurrent_client` is for tests of \
+concurrency. An override extends it by requesting `client`. |
+| `kwik_allowed_thread_prefixes` | session | `DEFAULT_ALLOWED_THREAD_PREFIXES` plus the prefixes of the application's \
+own threads; `client` and `concurrent_client` read it for each test. |
+| `sync_engine` | session | A sync engine on the worker's database, for code that stays sync. |
+| `sync_session` | function | A sync session on its own rolled-back connection of `sync_engine`; it does not see what \
+`session` flushed. |
+| `sibling_session` | function | A second session on the test's connection, entered once with `async with`. While it \
+is in a transaction, the test fails at once when it sends a request or uses `session` on the connection. |
+| `task_runner` | function | Puts the transactions of every `AsyncRunner` on the test's connection, where a block that \
+begins while another one is open is inside that. The test fails when a block is rolled back with what another one \
+wrote and committed, since that is lost only in the test. |
+| `client.sibling` | method | A second client of the same application and test, with another peer address \
+(`client_address`) or one that returns the 500 response (`raise_server_exceptions=False`). |
+| `concurrent_client` | function | A client whose requests may run at the same time, with real commits, on a clone of \
+the worker's database that is dropped after the test. It is refused with `session` and `sync_session`, and needs the \
+right to create databases. Nobody else may be connected to the worker's database: an engine there that neither kwik \
+nor the `engine` fixture made is added to the `engine_registry` fixture, and a task of the lifespan that holds a \
+connection makes it fail. An override extends it by requesting `concurrent_client`. |
+
+Three rules concern the time while a request of `client` runs:
+
+- Only the code of the request uses `session` or a sibling of it then; any other use fails the test at once.
+- A relationship that an endpoint reads without its loader option raises as in production, also when the test has it
+  loaded.
+- A session that the application opens besides that of the request shares its transaction: what it commits is lost when
+  the request is rolled back, and it must end before the session of the request commits.
 """
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
-
-from .bcrypt_memo import _kwik_bcrypt_memo, _kwik_bcrypt_memo_scope
-from .core_fixtures import (
-    admin_context,
-    admin_user,
-    engine,
-    no_user_context,
-    postgres,
-    regular_user,
-    seed_admin_user,
-    session,
-    settings,
-)
-from .factories import permission_factory, role_factory, user_factory
-from .transactions import rolled_back_session
-from .worker_client import (
+from kwik.testing.fixtures.app_client import (
     DEFAULT_ALLOWED_THREAD_PREFIXES,
-    WorkerClient,
-    _kwik_worker_clients,
+    _kwik_lifespans,  # noqa: F401
     auth_store,
     client,
     kwik_allowed_thread_prefixes,
     kwik_app,
+    sibling_session,
+    sync_engine,
+    sync_session,
 )
-
-if TYPE_CHECKING:
-    import pytest
-
-
-def pytest_configure(config: pytest.Config) -> None:
-    """Register the markers the kwik testing plugin defines."""
-    config.addinivalue_line(
-        "markers",
-        "real_bcrypt: run with the real bcrypt functions, bypassing the memo of salts, hashes and checks",
-    )
-
+from kwik.testing.fixtures.bcrypt_memo import _kwik_bcrypt_memo, _kwik_bcrypt_memo_scope  # noqa: F401
+from kwik.testing.fixtures.concurrent import concurrent_client
+from kwik.testing.fixtures.core_fixtures import (
+    _kwik_shared_users,  # noqa: F401
+    admin_context,
+    admin_user,
+    engine,
+    engine_registry,  # noqa: F401
+    kwik_schema,
+    no_user_context,
+    postgres,
+    regular_user,
+    session,
+    settings,
+)
+from kwik.testing.fixtures.factories import permission_factory, role_factory, user_factory
+from kwik.testing.fixtures.runner_fixture import task_runner
+from kwik.testing.fixtures.transactions import bind_app_sessions, rolled_back_session
+from kwik.testing.plugin import pytest_collection_modifyitems, pytest_configure  # noqa: F401
+from kwik.testing.seed import seed_admin_user
 
 __all__ = [
     "DEFAULT_ALLOWED_THREAD_PREFIXES",
-    "WorkerClient",
-    "_kwik_bcrypt_memo",
-    "_kwik_bcrypt_memo_scope",
-    "_kwik_worker_clients",
     "admin_context",
     "admin_user",
     "auth_store",
+    "bind_app_sessions",
     "client",
+    "concurrent_client",
     "engine",
     "kwik_allowed_thread_prefixes",
     "kwik_app",
+    "kwik_schema",
     "no_user_context",
     "permission_factory",
     "postgres",
@@ -67,5 +127,9 @@ __all__ = [
     "seed_admin_user",
     "session",
     "settings",
+    "sibling_session",
+    "sync_engine",
+    "sync_session",
+    "task_runner",
     "user_factory",
 ]

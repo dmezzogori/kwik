@@ -1,14 +1,23 @@
-"""CRUD operations for permissions database entities."""
+"""
+CRUD operations for permissions database entities.
+
+Every operation that touches the database is a coroutine, and nothing is loaded implicitly: the roles of a permission
+are read with `get_roles_assigned_to`, which queries through the context's session. The roles it returns, and those
+`get_roles_assignable_to` returns, come with their current ``user_count`` loaded, so they serialize as role profiles.
+`purge_all_roles` and `delete` load again the collections the session holds loaded on the permission and on the
+roles it leaves, so none of them is left stale.
+"""
 
 from __future__ import annotations
 
 from typing import ClassVar
 
-from sqlalchemy import select
+from sqlalchemy import inspect, select
 
 from kwik.models import Permission, Role, RolePermission
 from kwik.schemas import PermissionDefinition, PermissionUpdate
 
+from ._loading import reload_loaded, roles_with_user_count
 from .autocrud import AutoCRUD
 from .context import UserCtx
 
@@ -19,15 +28,17 @@ class CRUDPermission(AutoCRUD[UserCtx, Permission, PermissionDefinition, Permiss
     # Expose only safe/public fields for list filtering/sorting
     list_allowed_fields: ClassVar[set[str]] = {"id", "name"}
 
-    def get_by_name(self, *, name: str, context: UserCtx) -> Permission | None:
+    async def get_by_name(self, *, name: str, context: UserCtx) -> Permission | None:
         """Get a permission by name, if any."""
-        return context.session.query(Permission).filter(Permission.name == name).one_or_none()
+        stmt = select(Permission).where(Permission.name == name)
+        return (await context.session.scalars(stmt)).one_or_none()
 
-    def _get_role_associations(self, *, permission_id: int, context: UserCtx) -> list[RolePermission]:
+    async def _get_role_associations(self, *, permission_id: int, context: UserCtx) -> list[RolePermission]:
         """Get all associations of a permission."""
-        return context.session.query(RolePermission).filter(RolePermission.permission_id == permission_id).all()
+        stmt = select(RolePermission).where(RolePermission.permission_id == permission_id)
+        return list((await context.session.scalars(stmt)).all())
 
-    def purge_all_roles(self, *, permission_id: int, context: UserCtx) -> Permission:
+    async def purge_all_roles(self, *, permission_id: int, context: UserCtx) -> Permission:
         """
         Deprecate a permission by name.
 
@@ -36,17 +47,23 @@ class CRUDPermission(AutoCRUD[UserCtx, Permission, PermissionDefinition, Permiss
 
         """
         # Retrieve the permission
-        permission = self.get_if_exist(entity_id=permission_id, context=context)
+        permission = await self.get_if_exist(entity_id=permission_id, context=context)
 
         # Retrieve all the roles associated with the permission
-        for role_permission_db in self._get_role_associations(permission_id=permission.id, context=context):
+        associations = await self._get_role_associations(permission_id=permission.id, context=context)
+        removed_role_ids = {role_permission_db.role_id for role_permission_db in associations}
+        for role_permission_db in associations:
             # Remove the association between the permission and the role
-            context.session.delete(role_permission_db)
+            await context.session.delete(role_permission_db)
 
-        context.session.flush()
+        await context.session.flush()
+        await reload_loaded(context.session, permission, "roles")
+        for obj in list(context.session.identity_map.values()):
+            if isinstance(obj, Role) and inspect(obj).identity[0] in removed_role_ids:
+                await reload_loaded(context.session, obj, "permissions")
         return permission
 
-    def delete(self, *, entity_id: int, context: UserCtx) -> Permission:
+    async def delete(self, *, entity_id: int, context: UserCtx) -> Permission:
         """
         Delete a permission by id.
 
@@ -56,19 +73,25 @@ class CRUDPermission(AutoCRUD[UserCtx, Permission, PermissionDefinition, Permiss
             NotFound: If the provided permission does not exist
 
         """
-        self.purge_all_roles(permission_id=entity_id, context=context)
-        return super().delete(entity_id=entity_id, context=context)
+        await self.purge_all_roles(permission_id=entity_id, context=context)
+        return await super().delete(entity_id=entity_id, context=context)
 
-    def get_roles_assigned_to(self, *, permission: Permission) -> list[Role]:
-        """Get all roles that have been assigned to a specific permission."""
-        return permission.roles
+    async def get_roles_assigned_to(self, *, permission: Permission, context: UserCtx) -> list[Role]:
+        """Get all roles assigned to a specific permission, each once, in assignment order, in one query."""
+        stmt = (
+            select(Role)
+            .join(RolePermission, RolePermission.role_id == Role.id)
+            .where(RolePermission.permission_id == permission.id)
+            .order_by(RolePermission.id)
+        )
+        return await roles_with_user_count(context.session, stmt)
 
-    def get_roles_assignable_to(self, *, permission: Permission, context: UserCtx) -> list[Role]:
+    async def get_roles_assignable_to(self, *, permission: Permission, context: UserCtx) -> list[Role]:
         """Get all roles not assigned to the specified permission."""
         # Get all roles that do not have a role-permission association with this permission
         assigned_role_ids_subq = select(RolePermission.role_id).where(RolePermission.permission_id == permission.id)
         stmt = select(Role).where(Role.id.notin_(assigned_role_ids_subq))
-        return list(context.session.execute(stmt).scalars().all())
+        return await roles_with_user_count(context.session, stmt)
 
 
 crud_permissions = CRUDPermission()

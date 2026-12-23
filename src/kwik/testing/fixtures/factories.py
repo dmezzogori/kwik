@@ -1,57 +1,63 @@
 """
-Pytest fixtures for enhanced testing with Kwik framework.
+Factory fixtures of the kwik testing plugin: async callables that add users, roles and permissions to the test session.
 
-This module provides pytest fixtures that act as factories for creating test entities
-using the Scenario API. These fixtures are designed to be used both internally by
-Kwik's own tests and by external developers using the Kwik framework.
+Each factory takes the keyword arguments of its 1.x counterpart, flushes what it adds, and returns the object loaded
+with its relationships: a user with its roles and their permissions, a role with its permissions.
+Users are created through ``crud_users``; roles, permissions and their links through ``crud_roles`` and
+``crud_permissions``, recorded as created by the admin of ``admin_context``.
 
 Example usage:
-    def test_role_creation(role_factory):
-        role = role_factory(name="editor", permissions=["posts:read", "posts:write"])
+    async def test_role_creation(role_factory):
+        role = await role_factory(name="editor", permissions=["posts:read", "posts:write"])
         assert role.name == "editor"
 
-    def test_multiple_users(user_factory):
-        admin = user_factory(name="admin", admin=True)
-        user = user_factory(name="john", email="john@test.com")
+    async def test_multiple_users(user_factory):
+        admin = await user_factory(name="admin", admin=True)
+        user = await user_factory(name="john", email="john@test.com")
         assert admin.name == "admin"
         assert user.email == "john@test.com"
 """
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from kwik.crud import Context
-from kwik.testing.scenario import Scenario
+from kwik.crud import Context, crud_permissions, crud_roles, crud_users
+from kwik.schemas import PermissionDefinition, RoleDefinition, UserRegistration
+from kwik.testing.seed import ADMIN_ROLE, add_admin_role, load_role, load_user
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Coroutine
 
     from kwik.crud import UserCtx
     from kwik.models import Permission, Role, User
 
+__all__ = ["permission_factory", "role_factory", "user_factory"]
+
+type UserFactory = Callable[..., Coroutine[Any, Any, User]]
+type RoleFactory = Callable[..., Coroutine[Any, Any, Role]]
+type PermissionFactory = Callable[..., Coroutine[Any, Any, Permission]]
+
 
 @pytest.fixture
-def user_factory(admin_context: UserCtx) -> Callable[..., User]:
+def user_factory(admin_context: UserCtx) -> UserFactory:
     """
-    Create a factory fixture for test users using the Scenario API.
+    Return an async factory of test users, created through ``crud_users`` in the session of `admin_context`.
 
-    Args:
-        admin_context: Admin context fixture (automatically injected)
-
-    Returns:
-        Function that creates User objects with specified parameters
+    ``admin=True`` creates a new ``admin`` role holding every built-in permission and assigns it to the user, once
+    however often ``roles`` names it too. The factory assigns only the roles it creates itself: a name in ``roles`` it
+    does not create raises ``ValueError``, as in 1.x, before anything is inserted.
 
     Example:
-        def test_user_creation(user_factory):
-            user = user_factory(name="john", email="john@example.com")
-            admin_user = user_factory(name="admin", admin=True)
+        async def test_user_creation(user_factory):
+            user = await user_factory(name="john", email="john@example.com")
+            admin_user = await user_factory(name="admin", admin=True)
 
     """
 
-    def _create_user(  # noqa: PLR0913
+    async def _create_user(  # noqa: PLR0913
         *,
         name: str = "testuser",
         surname: str = "testsurname",
@@ -65,89 +71,84 @@ def user_factory(admin_context: UserCtx) -> Callable[..., User]:
         if email is None:
             email = f"{name.lower()}@test.com"
 
-        scenario = Scenario().with_user(
-            name=name,
-            surname=surname,
-            email=email,
-            password=password,
-            is_active=is_active,
-            admin=admin,
-            roles=roles or [],
+        # Each role once, refused before anything is inserted when the factory does not create it.
+        role_names = list(dict.fromkeys([*(roles or []), *([ADMIN_ROLE] if admin else [])]))
+        for role_name in role_names:
+            if role_name != ADMIN_ROLE or not admin:
+                msg = f"Role '{role_name}' not found for user '{name}'"
+                raise ValueError(msg)
+
+        created_roles = {ADMIN_ROLE: await add_admin_role(admin_context)} if admin else {}
+
+        # Users are created without a user in the context; role assignments are made by the admin.
+        no_user_context = Context(session=admin_context.session, user=None)
+        user = await crud_users.create(
+            obj_in=UserRegistration(
+                name=name,
+                surname=surname,
+                email=email,
+                password=password,
+                is_active=is_active,
+            ),
+            context=no_user_context,
         )
 
-        # For user creation, we need to handle admin users specially
-        if admin or roles:
-            # Admin users and role assignments need admin_context
-            result = scenario.build(session=admin_context.session, admin_user=admin_context.user)
-        else:
-            # Regular users can be created without admin privileges
-            no_user_context = Context(session=admin_context.session, user=None)
-            result = scenario.build(session=no_user_context.session, admin_user=admin_context.user)
+        for role_name in role_names:
+            await crud_roles.assign_user(role=created_roles[role_name], user=user, context=admin_context)
 
-        return result.users[name]
+        return await load_user(admin_context.session, user.id)
 
     return _create_user
 
 
 @pytest.fixture
-def role_factory(admin_context: UserCtx) -> Callable[..., Role]:
+def role_factory(admin_context: UserCtx) -> RoleFactory:
     """
-    Create a factory fixture for test roles using the Scenario API.
+    Return an async factory of test roles, created through ``crud_roles`` in the session of `admin_context`.
 
-    Args:
-        admin_context: Admin context fixture (automatically injected)
-
-    Returns:
-        Function that creates Role objects with specified parameters
+    Each name in ``permissions`` gets a new permission, which the role holds.
 
     Example:
-        def test_role_creation(role_factory):
-            role = role_factory(name="editor", permissions=["posts:read", "posts:write"])
-            admin_role = role_factory(name="admin", is_active=True)
+        async def test_role_creation(role_factory):
+            role = await role_factory(name="editor", permissions=["posts:read", "posts:write"])
+            admin_role = await role_factory(name="admin", is_active=True)
 
     """
 
-    def _create_role(
+    async def _create_role(
         *,
         name: str = "test_role",
         is_active: bool = True,
         permissions: list[str] | None = None,
     ) -> Role:
         """Create a test role with the specified parameters."""
-        scenario = Scenario().with_role(
-            name=name,
-            is_active=is_active,
-            permissions=permissions or [],
-        )
-        result = scenario.build(session=admin_context.session, admin_user=admin_context.user)
-        return result.roles[name]
+        names = dict.fromkeys(permissions or [])  # each name once, in order
+        created = [
+            await crud_permissions.create(obj_in=PermissionDefinition(name=permission), context=admin_context)
+            for permission in names
+        ]
+        role = await crud_roles.create(obj_in=RoleDefinition(name=name, is_active=is_active), context=admin_context)
+        for permission in created:
+            await crud_roles.assign_permission(role=role, permission=permission, context=admin_context)
+        return await load_role(admin_context.session, role.id)
 
     return _create_role
 
 
 @pytest.fixture
-def permission_factory(admin_context: UserCtx) -> Callable[..., Permission]:
+def permission_factory(admin_context: UserCtx) -> PermissionFactory:
     """
-    Create a factory fixture for test permissions using the Scenario API.
-
-    Args:
-        admin_context: Admin context fixture (automatically injected)
-
-    Returns:
-        Function that creates Permission objects with specified parameters
+    Return an async factory of test permissions, created through ``crud_permissions`` in the session of `admin_context`.
 
     Example:
-        def test_permission_creation(permission_factory):
-            permission = permission_factory(name="posts:read")
-            custom_perm = permission_factory(name="custom:action")
+        async def test_permission_creation(permission_factory):
+            permission = await permission_factory(name="posts:read")
+            custom_perm = await permission_factory(name="custom:action")
 
     """
 
-    def _create_permission(*, name: str = "test_permission") -> Permission:
+    async def _create_permission(*, name: str = "test_permission") -> Permission:
         """Create a test permission with the specified name."""
-        scenario = Scenario()
-        scenario._custom_permissions.add(name)  # noqa: SLF001
-        result = scenario.build(session=admin_context.session, admin_user=admin_context.user)
-        return result.permissions[name]
+        return await crud_permissions.create(obj_in=PermissionDefinition(name=name), context=admin_context)
 
     return _create_permission

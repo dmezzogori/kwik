@@ -10,7 +10,7 @@ from fastapi import Depends
 ParsedSortingQuery = list[tuple[str, str]]
 
 
-def _parse_sorting_query(sorting: str | None = None) -> ParsedSortingQuery:
+async def _parse_sorting_query(sorting: str | None = None) -> ParsedSortingQuery:
     """
     Sorting query parameter parser, to be used as endpoint dependency.
 
@@ -19,7 +19,7 @@ def _parse_sorting_query(sorting: str | None = None) -> ParsedSortingQuery:
     If no direction is specified, "asc" is assumed.
 
     Example:
-    >>> _parse_sorting_query("id:desc,created_at")
+    >>> await _parse_sorting_query("id:desc,created_at")
     [("id", "desc"), ("created_at", "asc")]
 
     """

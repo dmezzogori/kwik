@@ -55,9 +55,9 @@ def test_generate_password_reset_token(settings: BaseKwikSettings) -> None:
     assert decoded_token["pwd"] == hashlib.sha256(PASSWORD_HASH.encode("utf-8")).hexdigest()[:16]
 
 
-def _make_user(context: NoUserCtx, *, email: str, password: str, is_active: bool = True) -> User:
+async def _make_user(context: NoUserCtx, *, email: str, password: str, is_active: bool = True) -> User:
     """Create a user in the given context and return it."""
-    return crud_users.create(
+    return await crud_users.create(
         obj_in=UserRegistration(
             name="reset",
             surname="user",
@@ -69,52 +69,56 @@ def _make_user(context: NoUserCtx, *, email: str, password: str, is_active: bool
     )
 
 
-def test_verify_password_reset_token_roundtrip(settings: BaseKwikSettings, no_user_context: NoUserCtx) -> None:
+async def test_verify_password_reset_token_roundtrip(settings: BaseKwikSettings, no_user_context: NoUserCtx) -> None:
     """A freshly generated token verifies back to the user's email."""
     email = f"rt-{uuid.uuid4().hex}@example.com"
-    user = _make_user(no_user_context, email=email, password="initial-pass-123")
+    user = await _make_user(no_user_context, email=email, password="initial-pass-123")
     token = generate_password_reset_token(email=email, settings=settings, password_hash=user.hashed_password)
-    assert verify_password_reset_token(token, settings=settings, context=no_user_context) == email
+    assert await verify_password_reset_token(token, settings=settings, context=no_user_context) == email
 
 
-def test_verify_password_reset_token_rejected_after_change(
+async def test_verify_password_reset_token_rejected_after_change(
     settings: BaseKwikSettings, no_user_context: NoUserCtx
 ) -> None:
     """Token stops verifying once the user's password (hash) changes."""
     email = f"chg-{uuid.uuid4().hex}@example.com"
-    user = _make_user(no_user_context, email=email, password="initial-pass-123")
+    user = await _make_user(no_user_context, email=email, password="initial-pass-123")
     token = generate_password_reset_token(email=email, settings=settings, password_hash=user.hashed_password)
     # Simulate a password change: new hash invalidates the embedded fingerprint.
     user.hashed_password = get_password_hash("brand-new-pass-456")
-    no_user_context.session.flush()
-    assert verify_password_reset_token(token, settings=settings, context=no_user_context) is None
+    await no_user_context.session.flush()
+    assert await verify_password_reset_token(token, settings=settings, context=no_user_context) is None
 
 
-def test_verify_password_reset_token_unknown_user(settings: BaseKwikSettings, no_user_context: NoUserCtx) -> None:
+async def test_verify_password_reset_token_unknown_user(settings: BaseKwikSettings, no_user_context: NoUserCtx) -> None:
     """Token for an email with no matching user returns None."""
     token = generate_password_reset_token(
         email="ghost@example.com", settings=settings, password_hash=get_password_hash("x")
     )
-    assert verify_password_reset_token(token, settings=settings, context=no_user_context) is None
+    assert await verify_password_reset_token(token, settings=settings, context=no_user_context) is None
 
 
-def test_verify_password_reset_token_inactive_user(settings: BaseKwikSettings, no_user_context: NoUserCtx) -> None:
+async def test_verify_password_reset_token_inactive_user(
+    settings: BaseKwikSettings, no_user_context: NoUserCtx
+) -> None:
     """Token for an inactive user returns None even with a matching fingerprint."""
     email = f"inact-{uuid.uuid4().hex}@example.com"
-    user = _make_user(no_user_context, email=email, password="initial-pass-123", is_active=False)
+    user = await _make_user(no_user_context, email=email, password="initial-pass-123", is_active=False)
     token = generate_password_reset_token(email=email, settings=settings, password_hash=user.hashed_password)
-    assert verify_password_reset_token(token, settings=settings, context=no_user_context) is None
+    assert await verify_password_reset_token(token, settings=settings, context=no_user_context) is None
 
 
-def test_verify_password_reset_token_invalid_signature(settings: BaseKwikSettings, no_user_context: NoUserCtx) -> None:
+async def test_verify_password_reset_token_invalid_signature(
+    settings: BaseKwikSettings, no_user_context: NoUserCtx
+) -> None:
     """A tampered token returns None (caller maps this to TokenValidationError)."""
     token = generate_password_reset_token(
         email="any@example.com", settings=settings, password_hash=get_password_hash("x")
     )
-    assert verify_password_reset_token(token + "tamper", settings=settings, context=no_user_context) is None
+    assert await verify_password_reset_token(token + "tamper", settings=settings, context=no_user_context) is None
 
 
-def test_verify_password_reset_token_expired(settings: BaseKwikSettings, no_user_context: NoUserCtx) -> None:
+async def test_verify_password_reset_token_expired(settings: BaseKwikSettings, no_user_context: NoUserCtx) -> None:
     """An expired token returns None."""
     now = datetime.now(tz=UTC)
     token = jwt.encode(
@@ -122,7 +126,7 @@ def test_verify_password_reset_token_expired(settings: BaseKwikSettings, no_user
         settings.SECRET_KEY,
         algorithm=ALGORITHM,
     )
-    assert verify_password_reset_token(token, settings=settings, context=no_user_context) is None
+    assert await verify_password_reset_token(token, settings=settings, context=no_user_context) is None
 
 
 def test_decode_token_valid(settings: BaseKwikSettings) -> None:

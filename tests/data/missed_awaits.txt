@@ -7,9 +7,9 @@ It is no Python file, so that the check of kwik's own sources does not find what
 from fastapi import APIRouter
 from sqlalchemy import select
 
-from kwik._next.crud import crud_users, sort_query
-from kwik._next.dependencies import Session, Settings, UserContext
-from kwik._next.security import authenticate_from_token, check_password
+from kwik.crud import crud_users, sort_query
+from kwik.dependencies import Session, Settings, UserContext
+from kwik.security import authenticate_from_token, check_password
 from kwik.exceptions import AccessDeniedError
 from kwik.models import User
 

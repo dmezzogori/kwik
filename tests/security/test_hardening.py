@@ -131,15 +131,19 @@ class _StoreWithoutRevokeUser:
 class TestRevokeUserSessions:
     """``revoke_user_sessions`` uses the store's optional ``revoke_user``."""
 
-    def test_revokes_through_the_store(self) -> None:
+    async def test_revokes_through_the_store(self) -> None:
         """A store with ``revoke_user`` revokes and the call reports it."""
         store = InMemoryAuthSessionStore()
-        store.create(AuthSession(id="s-1", user_id=USER_ID, created_at=NOW, expires_at=NOW, refresh_token_id="jti"))
+        await store.create(
+            AuthSession(id="s-1", user_id=USER_ID, created_at=NOW, expires_at=NOW, refresh_token_id="jti")
+        )
 
-        assert revoke_user_sessions(user_id=USER_ID, store=store, now=NOW) is True
-        assert store.get("s-1").revoked_at == NOW
+        assert await revoke_user_sessions(user_id=USER_ID, store=store, now=NOW) is True
+        record = await store.get("s-1")
+        assert record is not None
+        assert record.revoked_at == NOW
 
     @pytest.mark.parametrize("store", [None, _StoreWithoutRevokeUser()])
-    def test_reports_when_nothing_was_revoked(self, store: object) -> None:
+    async def test_reports_when_nothing_was_revoked(self, store: object) -> None:
         """No store, or a store without ``revoke_user``, revokes nothing and says so."""
-        assert revoke_user_sessions(user_id=USER_ID, store=store) is False
+        assert await revoke_user_sessions(user_id=USER_ID, store=store) is False

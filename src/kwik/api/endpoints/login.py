@@ -40,7 +40,7 @@ def _expiry_of(token: TokenPayload) -> datetime | None:
 
 
 @login_router.post("/access-token", response_model=Token)
-def login_access_token(
+async def login_access_token(
     form_data: Annotated[OAuth2PasswordRequestForm, Depends()],
     settings: Settings,
     context: NoUserContext,
@@ -56,14 +56,14 @@ def login_access_token(
         IncorrectCredentials: If the provided credentials are incorrect
 
     """
-    user = crud_users.authenticate(email=form_data.username, password=form_data.password, context=context)
+    user = await crud_users.authenticate(email=form_data.username, password=form_data.password, context=context)
     if store is None:
         return create_token(user_id=user.id, password_hash=user.hashed_password, settings=settings)
-    return open_session(user_id=user.id, settings=settings, store=store)
+    return await open_session(user_id=user.id, settings=settings, store=store)
 
 
 @login_router.post("/refresh", response_model=Token)
-def refresh(body: RefreshRequest, settings: Settings, store: AuthSessions) -> Token:
+async def refresh(body: RefreshRequest, settings: Settings, store: AuthSessions) -> Token:
     """
     Exchange a refresh token for a new access and refresh token pair (public route).
 
@@ -75,11 +75,11 @@ def refresh(body: RefreshRequest, settings: Settings, store: AuthSessions) -> To
     """
     if store is None:
         raise AuthSessionsNotConfiguredError
-    return refresh_session(refresh_token=body.refresh_token, settings=settings, store=store)
+    return await refresh_session(refresh_token=body.refresh_token, settings=settings, store=store)
 
 
 @login_router.post("/logout")
-def logout(token: current_token, store: AuthSessions) -> dict:
+async def logout(token: current_token, store: AuthSessions) -> dict:
     """
     Revoke the current session, which invalidates its access and refresh tokens.
 
@@ -92,12 +92,12 @@ def logout(token: current_token, store: AuthSessions) -> dict:
         raise AuthSessionsNotConfiguredError
     if token.sid is None:
         raise InvalidBearerTokenError
-    revoke_session(session_id=token.sid, store=store)
+    await revoke_session(session_id=token.sid, store=store)
     return {"msg": "Session revoked"}
 
 
 @login_router.post("/test-token", response_model=UserProfile)
-def test_token(user: current_user) -> User:
+async def test_token(user: current_user) -> User:
     """Test access token."""
     return user
 
@@ -107,7 +107,7 @@ def test_token(user: current_user) -> User:
     response_model=Token,
     dependencies=(has_permission(Permissions.impersonification),),
 )
-def impersonate(  # noqa: PLR0913, PLR0917
+async def impersonate(  # noqa: PLR0913, PLR0917
     user_id: int,
     user: current_user,
     token: current_token,
@@ -130,8 +130,8 @@ def impersonate(  # noqa: PLR0913, PLR0917
     """
     if token.kwik_impersonate != "":
         raise AccessDeniedError(detail="Already impersonating")
-    user_to_impersonate = crud_users.get_if_exist(entity_id=user_id, context=context)
-    forbid_privilege_escalation(actor=user, target=user_to_impersonate, settings=settings)
+    user_to_impersonate = await crud_users.get_if_exist(entity_id=user_id, context=context)
+    await forbid_privilege_escalation(actor=user, target=user_to_impersonate, settings=settings, context=context)
     if store is None:
         return create_token(
             user_id=user_to_impersonate.id,
@@ -140,7 +140,7 @@ def impersonate(  # noqa: PLR0913, PLR0917
             password_hash=user.hashed_password,
             settings=settings,
         )
-    return open_session(
+    return await open_session(
         user_id=user_to_impersonate.id,
         impersonator_user_id=user.id,
         parent_session_id=token.sid,
@@ -150,12 +150,12 @@ def impersonate(  # noqa: PLR0913, PLR0917
 
 
 @login_router.post("/is_impersonating", response_model=bool)
-def is_impersonating(token: current_token) -> bool:
+async def is_impersonating(token: current_token) -> bool:
     return token.kwik_impersonate != ""
 
 
 @login_router.post("/stop_impersonating", response_model=Token)
-def stop_impersonating(
+async def stop_impersonating(
     token: current_token,
     settings: Settings,
     context: NoUserContext,
@@ -178,10 +178,10 @@ def stop_impersonating(
     if token.kwik_impersonate == "":
         raise TokenValidationError(detail="Not impersonating")
     impersonator_user_id = int(token.kwik_impersonate)
-    impersonator = crud_users.get(entity_id=impersonator_user_id, context=context)
+    impersonator = await crud_users.get(entity_id=impersonator_user_id, context=context)
     if impersonator is None:
         raise InvalidBearerTokenError
-    _assert_acting_account_active(user=impersonator, payload=token, session=context.session)
+    await _assert_acting_account_active(user=impersonator, payload=token, session=context.session)
     if store is None:
         return create_token(
             user_id=impersonator.id,
@@ -190,16 +190,16 @@ def stop_impersonating(
             settings=settings,
         )
     now = datetime.now(UTC)
-    child = store.get(token.sid) if token.sid is not None else None
-    parent = store.get(child.parent_session_id) if child is not None and child.parent_session_id else None
+    child = await store.get(token.sid) if token.sid is not None else None
+    parent = await store.get(child.parent_session_id) if child is not None and child.parent_session_id else None
     if child is None or parent is None or not parent.is_active(now=now):
         raise InvalidBearerTokenError
-    revoke_session(session_id=child.id, store=store, now=now)
-    return open_session(user_id=impersonator_user_id, settings=settings, store=store, now=now)
+    await revoke_session(session_id=child.id, store=store, now=now)
+    return await open_session(user_id=impersonator_user_id, settings=settings, store=store, now=now)
 
 
 @login_router.post("/reset-password")
-def reset_password(
+async def reset_password(
     token: Annotated[str, Body()],
     password: Annotated[NewPassword, Body()],
     settings: Settings,
@@ -211,12 +211,12 @@ def reset_password(
 
     Every session the user was signed in to is revoked.
     """
-    email = verify_password_reset_token(token=token, settings=settings, context=context)
+    email = await verify_password_reset_token(token=token, settings=settings, context=context)
     if not email:
         raise TokenValidationError
 
-    user = crud_users.reset_password(email=email, password=password, context=context)
-    revoke_user_sessions(user_id=user.id, store=store)
+    user = await crud_users.reset_password(email=email, password=password, context=context)
+    await revoke_user_sessions(user_id=user.id, store=store)
     return {"msg": "Password updated successfully"}
 
 

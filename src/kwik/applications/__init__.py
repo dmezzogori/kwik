@@ -7,7 +7,8 @@ This package contains application entry points and server runners
 
 from __future__ import annotations
 
+from kwik.applications.run import run
+
 from .kwik import Kwik
-from .run import run
 
 __all__ = ["Kwik", "run"]

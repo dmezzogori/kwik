@@ -12,12 +12,23 @@ from typing import TYPE_CHECKING
 
 from fastapi import APIRouter
 
-from .endpoints import login_router, permissions_router, roles_router, users_router
+from .endpoints import (
+    login_router,
+    permissions_router,
+    roles_router,
+    users_router,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
 
-_BUILT_IN_ROUTERS: tuple[APIRouter, ...] = (login_router, users_router, roles_router, permissions_router)
+# The routers of the built-in routes, in the order in which their routes are registered.
+_BUILT_IN_ROUTERS: tuple[APIRouter, ...] = (
+    login_router,
+    users_router,
+    roles_router,
+    permissions_router,
+)
 
 
 def build_api_router(*, exclude: Iterable[tuple[str, str]] = ()) -> APIRouter:

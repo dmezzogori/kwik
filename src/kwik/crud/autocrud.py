@@ -1,43 +1,42 @@
-"""Complete CRUD operations class for database models."""
+"""
+Complete CRUD operations class for database models.
+
+Every operation that touches the database is a coroutine. Objects are loaded explicitly: an object a write returns is
+reloaded with the class's ``select_options``, so what the options load (deferred columns they undefer, relationships
+they eager-load) and the database-generated columns are readable without another query.
+"""
 
 from __future__ import annotations
 
-import warnings
 from typing import TYPE_CHECKING, ClassVar, get_args
 
 from pydantic import BaseModel
-from sqlalchemy import func, inspect, select
+from sqlalchemy import func, inspect, literal, select
+from sqlalchemy.exc import NoResultFound
 
-from kwik.exceptions import DuplicatedEntityError, EntityNotFoundError
-from kwik.models import Base
-
-# The query helpers live in a module shared with the 2.0 CRUD classes; they stay importable from here.
-from ._query import (  # noqa: F401
+# The query helpers live in a module of their own; they stay importable from here.
+from kwik.crud._query import (  # noqa: F401
     _SENSITIVE_COLUMN_NAME_PARTS,
     NoDatabaseConnectionError,
     _coerce_filter_value,
     _is_sensitive_column,
     sort_query,
 )
+from kwik.exceptions import DuplicatedEntityError, EntityNotFoundError
+from kwik.models import Base
+
+from ._loading import one_or_none
 from .context import Context, UserCtx
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from sqlalchemy import Select
     from sqlalchemy.sql.base import ExecutableOption
 
     from kwik.dependencies.sorting_query import ParsedSortingQuery
 
-
-def _sort_query[ModelType: Base](
-    *, model: type[ModelType], stmt: Select[ModelType], sort: ParsedSortingQuery
-) -> Select[ModelType]:
-    """Apply `sort_query`; deprecated alias kept for callers of the former private name, removed in kwik 2.0."""
-    warnings.warn(
-        "kwik.crud.autocrud._sort_query is deprecated: use kwik.crud.sort_query; the alias is removed in kwik 2.0",
-        DeprecationWarning,
-        stacklevel=2,
-    )
-    return sort_query(model=model, stmt=stmt, sort=sort)
+__all__ = ["AutoCRUD", "NoDatabaseConnectionError", "sort_query"]
 
 
 class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, UpdateSchemaType: BaseModel, PkType]:
@@ -47,8 +46,8 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
     # Allowlist of fields exposed for list filtering/sorting. Unset, it is every mapped column
     # whose name does not suggest a secret (password, secret, token, hash); set it to be exact.
     list_allowed_fields: ClassVar[set[str] | None] = None
-    # Loader options applied to the read paths (get/get_if_exist/get_multi),
-    # e.g. undeferring column properties the read schema serializes.
+    # Loader options applied to the read paths (get/get_if_exist/get_multi) and to the reload after
+    # create/update, e.g. undeferring column properties the read schema serializes.
     select_options: ClassVar[tuple[ExecutableOption, ...]] = ()
 
     def __init__(self) -> None:
@@ -95,11 +94,67 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
                 )
                 raise ValueError(msg)
 
-    def get(self, *, entity_id: PkType, context: Ctx) -> ModelType | None:
-        """Get single record by primary key entity ID."""
-        return context.session.get(self.model, entity_id, options=self.select_options or None)
+    def _reload_statement(self, primary_key: Sequence[object]) -> Select[ModelType]:
+        """
+        Return a select of the row with `primary_key` that applies `select_options` and `populate_existing`.
 
-    def get_multi(
+        The options load the attributes they name that an object the session holds has not loaded; `populate_existing`
+        also refreshes the attributes it has loaded, and, with autoflush off, overwrites its pending changes. Each key
+        value is bound with its column's type, so a value of another type is converted as `AsyncSession.get` does.
+        """
+        columns = inspect(self.model).primary_key
+        return (
+            select(self.model)
+            .where(*(column == literal(value, column.type) for column, value in zip(columns, primary_key, strict=True)))
+            .options(*self.select_options)
+            .execution_options(populate_existing=True)
+        )
+
+    def _missing_entity_error(self, entity_id: PkType) -> EntityNotFoundError:
+        """Return the error for an entity ID that no row has."""
+        return EntityNotFoundError(detail=f"Entity [{self.model.__tablename__}] with id={entity_id} does not exist")
+
+    async def _all(self, statement: Select[ModelType], context: Ctx) -> list[ModelType]:
+        """
+        Run `statement`, a select of the model's rows, and return each row's object once.
+
+        Every select of whole rows the class runs goes through it, so a subclass can override it to load what the
+        objects need with the same statement.
+        """
+        return list((await context.session.scalars(statement)).unique().all())
+
+    async def _reload(self, db_obj: ModelType, context: Ctx) -> ModelType:
+        """Reload a flushed object with `select_options`, loading its database-generated columns."""
+        identity = inspect(db_obj).identity  # set by the flush
+        statement = self._reload_statement(identity)  # type: ignore[arg-type]
+        reloaded = one_or_none(await self._all(statement, context))
+        if reloaded is None:
+            msg = "No row was found when one was required"
+            raise NoResultFound(msg)
+        return reloaded
+
+    async def get(self, *, entity_id: PkType, context: Ctx) -> ModelType | None:
+        """
+        Get single record by primary key entity ID.
+
+        Without ``select_options`` an object the session already holds is returned without a query. With them, the
+        row is selected with the options and ``populate_existing``: the options load what a held object has not
+        loaded, and ``populate_existing`` refreshes what it has, so the object matches the row. With autoflush on, the
+        held object's pending changes are flushed first and survive; with autoflush off, the reload overwrites them.
+        A subclass that reads the row another way overrides `_get`, and may differ from this: `CRUDRole` reads a held
+        role without ``populate_existing`` and refreshes only its ``user_count``.
+        """
+        return await self._get(entity_id, context)
+
+    async def _get(self, entity_id: PkType, context: Ctx) -> ModelType | None:
+        """Read the record with primary key `entity_id`, as `get` describes."""
+        if not self.select_options:
+            return await context.session.get(self.model, entity_id)
+        # A composite key is a tuple of its values, as for `AsyncSession.get`.
+        statement = self._reload_statement(entity_id if isinstance(entity_id, tuple) else (entity_id,))
+        return one_or_none(await self._all(statement, context))
+
+    async def get_multi(
         self,
         *,
         skip: int = 0,
@@ -108,7 +163,7 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
         context: Ctx,
         **filters: str | float | bool,
     ) -> tuple[int, list[ModelType]]:
-        """Get multiple records with pagination, filtering, and sorting."""
+        """Get multiple records with pagination, filtering, and sorting: one statement counts, one reads the page."""
         # Build base select statement
         stmt = select(self.model)
         if self.select_options:
@@ -125,7 +180,7 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
 
         # Get count for pagination
         count_stmt = select(func.count()).select_from(stmt.subquery())
-        count = context.session.execute(count_stmt).scalar() or 0
+        count = (await context.session.execute(count_stmt)).scalar() or 0
 
         # Apply sorting if provided, otherwise default to primary key(s) ascending for stable pagination
         if sort:
@@ -142,19 +197,17 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
 
         # Apply pagination and execute
         stmt = stmt.offset(skip).limit(limit)
-        result = context.session.execute(stmt).scalars().all()
+        return count, await self._all(stmt, context)
 
-        return count, list(result)
-
-    def get_if_exist(self, *, entity_id: PkType, context: Ctx) -> ModelType:
+    async def get_if_exist(self, *, entity_id: PkType, context: Ctx) -> ModelType:
         """Get record by entity ID or raise NotFound exception if it doesn't exist."""
-        r = self.get(entity_id=entity_id, context=context)
+        r = await self.get(entity_id=entity_id, context=context)
         if r is None:
-            raise EntityNotFoundError(detail=f"Entity [{self.model.__tablename__}] with id={entity_id} does not exist")
+            raise self._missing_entity_error(entity_id)
         return r
 
-    def create(self, *, obj_in: CreateSchemaType, context: Ctx) -> ModelType:
-        """Create new record from schema data."""
+    async def create(self, *, obj_in: CreateSchemaType, context: Ctx) -> ModelType:
+        """Create new record from schema data, flush it, and return it reloaded with ``select_options``."""
         obj_in_data = obj_in.model_dump()
 
         if context.user is not None and self.record_creator_user_id:
@@ -163,12 +216,11 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
         db_obj = self.model(**obj_in_data)
 
         context.session.add(db_obj)
-        context.session.flush()
-        context.session.refresh(db_obj)
+        await context.session.flush()
 
-        return db_obj
+        return await self._reload(db_obj, context)
 
-    def create_if_not_exist(
+    async def create_if_not_exist(
         self,
         *,
         obj_in: CreateSchemaType,
@@ -176,44 +228,55 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
         filters: dict[str, str],
         raise_on_error: bool = False,
     ) -> ModelType:
-        """Create record if it doesn't exist, or return existing record."""
-        stmt = select(self.model)
+        """
+        Create record if it doesn't exist, or return existing record; either comes with ``select_options`` loaded.
+
+        The lookup applies ``select_options`` without ``populate_existing``: a found row that the session already
+        holds gets the attributes the options load that it had not loaded, and keeps the attributes it had loaded as
+        they were.
+        """
+        stmt = select(self.model).options(*self.select_options)
         for key, value in filters.items():
             attribute = getattr(self.model, key)
             stmt = stmt.where(attribute == _coerce_filter_value(attribute, value))
 
-        obj_db: ModelType | None = context.session.execute(stmt).scalar_one_or_none()
+        obj_db: ModelType | None = one_or_none(await self._all(stmt, context))
         if obj_db is None:
-            obj_db = self.create(obj_in=obj_in, context=context)
+            obj_db = await self.create(obj_in=obj_in, context=context)
         elif raise_on_error:
             raise DuplicatedEntityError
         return obj_db
 
-    def update(self, *, entity_id: PkType, obj_in: UpdateSchemaType, context: Ctx) -> ModelType:
-        """Update existing record by entity ID with new data."""
-        db_obj = self.get_if_exist(entity_id=entity_id, context=context)
+    async def update(self, *, entity_id: PkType, obj_in: UpdateSchemaType, context: Ctx) -> ModelType:
+        """
+        Update existing record by entity ID, flush it, and return it reloaded with ``select_options``.
+
+        The record is fetched through ``get_if_exist``, so a subclass that overrides it (to scope the rows, for
+        example) scopes ``update`` too; with ``select_options`` that fetch loads them, before the reload does again.
+        An update that replaces a whole collection needs that collection loaded first: name it in ``select_options``.
+        """
+        db_obj = await self.get_if_exist(entity_id=entity_id, context=context)
         update_data = obj_in.model_dump(exclude_unset=True)
 
         if context.user is not None and self.record_modifier_user_id:
             update_data["last_modifier_user_id"] = context.user.id
 
+        # Check the class, not the object: reading an unloaded attribute of the object would load it, which an
+        # async session cannot do implicitly. Setting it needs no load.
+        mapped_class = type(db_obj)
         for field in update_data:
-            if hasattr(db_obj, field):
+            if hasattr(mapped_class, field):
                 setattr(db_obj, field, update_data[field])
 
         context.session.add(db_obj)
-        context.session.flush()
-        context.session.refresh(db_obj)
+        await context.session.flush()
 
-        return db_obj
+        return await self._reload(db_obj, context)
 
-    def delete(self, *, entity_id: PkType, context: Ctx) -> ModelType:
+    async def delete(self, *, entity_id: PkType, context: Ctx) -> ModelType:
         """Delete record by entity ID and return the deleted object."""
-        obj = self.get_if_exist(entity_id=entity_id, context=context)
+        obj = await self.get_if_exist(entity_id=entity_id, context=context)
 
-        context.session.delete(obj)
-        context.session.flush()
+        await context.session.delete(obj)
+        await context.session.flush()
         return obj
-
-
-__all__ = ["AutoCRUD", "NoDatabaseConnectionError"]

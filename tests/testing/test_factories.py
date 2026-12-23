@@ -3,36 +3,50 @@
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
-from unittest.mock import Mock, patch
+
+import pytest
+from sqlalchemy import func, inspect, select
+
+from kwik._security_core import check_password
+from kwik.core.enum import Permissions
+from kwik.models import Role, RolePermission, User, UserRole
+from kwik.schemas import RoleProfile
+from kwik.testing import assert_max_queries
+from tests.test_api_table import load_table
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
-
     from kwik.crud import UserCtx
-    from kwik.models import Permission, Role, User
+    from kwik.database import KwikAsyncSession
+    from kwik.testing.fixtures.factories import PermissionFactory, RoleFactory, UserFactory
+
+DEFAULT_PASSWORD = "testpassword123"
+ADMIN_ROLE = "admin"
+ONE_ASSIGNMENT = 1
+# An admin has a role with every built-in permission. With statements for each of those it takes more than fifty.
+MAX_ADMIN_STATEMENTS = 25
 
 
 class TestUserFactory:
     """Test the user_factory fixture functionality."""
 
-    def test_user_factory_basic_creation(
+    async def test_user_factory_basic_creation(
         self,
-        user_factory: Callable[..., User],
+        user_factory: UserFactory,
     ) -> None:
         """Test basic user creation with default parameters."""
-        _user = user_factory()
+        _user = await user_factory()
 
         assert _user.name == "testuser"
         assert _user.surname == "testsurname"
         assert _user.email == "testuser@test.com"
         assert _user.is_active is True
 
-    def test_user_factory_custom_parameters(
+    async def test_user_factory_custom_parameters(
         self,
-        user_factory: Callable[..., User],
+        user_factory: UserFactory,
     ) -> None:
         """Test user creation with custom parameters."""
-        _user = user_factory(
+        _user = await user_factory(
             name="john",
             surname="doe",
             email="john.doe@custom.com",
@@ -45,153 +59,148 @@ class TestUserFactory:
         assert _user.email == "john.doe@custom.com"
         assert _user.is_active is False
 
-    def test_user_factory_email_auto_generation(
+    async def test_user_factory_email_auto_generation(
         self,
-        user_factory: Callable[..., User],
+        user_factory: UserFactory,
     ) -> None:
         """Test automatic email generation when email is None."""
-        _user = user_factory(name="alice", email=None)
+        _user = await user_factory(name="alice", email=None)
 
         assert _user.name == "alice"
         assert _user.email == "alice@test.com"
 
-    def test_user_factory_admin_context_path(
+    async def test_user_factory_admin_context_path(
         self,
-        user_factory: Callable[..., User],
+        user_factory: UserFactory,
         admin_context: UserCtx,
     ) -> None:
         """
         Test that admin context is used when creating admin users or users with roles.
 
-        This tests line 81 in factories.py where the admin context path is taken
-        for users with admin=True or roles specified.
+        An admin user gets a new `admin` role holding every built-in permission, created and assigned by the admin of
+        `admin_context`, in its session.
         """
-        # Mock the Scenario class to verify admin_user is passed correctly
-        with patch("kwik.testing.fixtures.factories.Scenario") as mock_scenario_class:
-            mock_scenario_instance = Mock()
-            mock_result = Mock()
-            mock_result.users = {"testadmin": Mock()}
+        _user = await user_factory(name="testadmin", admin=True)
 
-            mock_scenario_instance.with_user.return_value = mock_scenario_instance
-            mock_scenario_instance.build.return_value = mock_result
-            mock_scenario_class.return_value = mock_scenario_instance
+        # The user has the defaults the factory passes on
+        assert _user.name == "testadmin"
+        assert _user.surname == "testsurname"
+        assert _user.email == "testadmin@test.com"
+        assert _user.is_active is True
+        assert await check_password(DEFAULT_PASSWORD, _user.hashed_password)
+        assert _user in admin_context.session
 
-            # Test admin user creation
-            _user = user_factory(name="testadmin", admin=True)
+        # Its role was created and assigned by the admin of `admin_context`, with every permission
+        assert [role.name for role in _user.roles] == [ADMIN_ROLE]
+        role = _user.roles[0]
+        assert role.creator_user_id == admin_context.user.id
+        assert RoleProfile.model_validate(role).user_count == ONE_ASSIGNMENT
+        assert {permission.name for permission in role.permissions} == {member.value for member in Permissions}
+        link_creators = await admin_context.session.scalars(
+            select(UserRole.creator_user_id).where(UserRole.user_id == _user.id)
+        )
+        assert link_creators.all() == [admin_context.user.id]
 
-            # Verify that build was called with admin_context
-            mock_scenario_instance.build.assert_called_once_with(
-                session=admin_context.session, admin_user=admin_context.user
-            )
+    async def test_user_factory_adds_an_admin_with_few_statements(
+        self, user_factory: UserFactory, session: KwikAsyncSession
+    ) -> None:
+        """The permissions of the role are linked in one statement."""
+        with assert_max_queries(session, MAX_ADMIN_STATEMENTS):
+            await user_factory(name="testadmin", admin=True)
 
-            # Verify the with_user call included admin=True
-            mock_scenario_instance.with_user.assert_called_once_with(
-                name="testadmin",
-                surname="testsurname",
-                email="testadmin@test.com",
-                password="testpassword123",
-                is_active=True,
-                admin=True,
-                roles=[],
-            )
-
-    def test_user_factory_roles_context_path(
+    async def test_user_factory_roles_context_path(
         self,
-        user_factory: Callable[..., User],
+        user_factory: UserFactory,
         admin_context: UserCtx,
     ) -> None:
         """
         Test that admin context is used when creating users with roles.
 
-        This also tests line 81 in factories.py where the admin context path is taken
-        for users with roles specified.
+        The factory assigns only the roles it creates itself, so a role it did not create is refused by name, as the
+        1.x factory refuses it, before anything is inserted. A role it does create, `admin`, is assigned by the admin
+        of `admin_context`, and the other arguments pass through to the user.
         """
-        # Mock the Scenario class to verify admin_user is passed correctly
-        with patch("kwik.testing.fixtures.factories.Scenario") as mock_scenario_class:
-            mock_scenario_instance = Mock()
-            mock_result = Mock()
-            mock_result.users = {"roleduser": Mock()}
+        session = admin_context.session
+        users_before = await session.scalar(select(func.count(User.id)))
+        roles_before = await session.scalar(select(func.count(Role.id)))
+        assignments_before = await session.scalar(select(func.count(UserRole.id)))
 
-            mock_scenario_instance.with_user.return_value = mock_scenario_instance
-            mock_scenario_instance.build.return_value = mock_result
-            mock_scenario_class.return_value = mock_scenario_instance
+        with pytest.raises(ValueError, match="Role 'editor' not found for user 'roleduser'"):
+            await user_factory(name="roleduser", admin=False, roles=["editor", "viewer"])
 
-            # Test user with roles creation
-            _user = user_factory(name="roleduser", roles=["editor", "viewer"])
+        # Nothing was created for the refused call
+        assert await session.scalar(select(func.count(User.id))) == users_before
+        assert await session.scalar(select(func.count(Role.id))) == roles_before
+        assert await session.scalar(select(func.count(UserRole.id))) == assignments_before
 
-            # Verify that build was called with admin_context
-            mock_scenario_instance.build.assert_called_once_with(
-                session=admin_context.session, admin_user=admin_context.user
-            )
+        _user = await user_factory(name="roleduser", admin=True, roles=[ADMIN_ROLE])
 
-            # Verify the with_user call included roles
-            mock_scenario_instance.with_user.assert_called_once_with(
-                name="roleduser",
-                surname="testsurname",
-                email="roleduser@test.com",
-                password="testpassword123",
-                is_active=True,
-                admin=False,
-                roles=["editor", "viewer"],
-            )
+        assert _user.name == "roleduser"
+        assert _user.surname == "testsurname"
+        assert _user.email == "roleduser@test.com"
+        assert _user.is_active is True
+        assert await check_password(DEFAULT_PASSWORD, _user.hashed_password)
+        assert [role.name for role in _user.roles] == [ADMIN_ROLE]
+        link_creators = await session.scalars(select(UserRole.creator_user_id).where(UserRole.user_id == _user.id))
+        assert link_creators.all() == [admin_context.user.id]
 
-    def test_user_factory_no_admin_context_path(
+    async def test_user_factory_assigns_a_role_named_twice_once(
         self,
-        user_factory: Callable[..., User],
+        user_factory: UserFactory,
+        admin_context: UserCtx,
+    ) -> None:
+        """A role named in `roles` and implied by `admin=True` is assigned once, as 1.x assigns roles idempotently."""
+        _user = await user_factory(name="twiceadmin", admin=True, roles=[ADMIN_ROLE, ADMIN_ROLE])
+
+        assignments = await admin_context.session.scalar(
+            select(func.count(UserRole.id)).where(UserRole.user_id == _user.id)
+        )
+        assert assignments == ONE_ASSIGNMENT
+        assert [role.name for role in _user.roles] == [ADMIN_ROLE]
+
+    async def test_user_factory_no_admin_context_path(
+        self,
+        user_factory: UserFactory,
         admin_context: UserCtx,
     ) -> None:
         """
         Test that no-user context is used for regular users without admin or roles.
 
-        This verifies the else path in line 81-85 of factories.py.
+        The user is created in the session of `admin_context`, and nothing else is: no role and no assignment.
         """
-        # Mock the Context and Scenario classes
-        with (
-            patch("kwik.testing.fixtures.factories.Context") as mock_context_class,
-            patch("kwik.testing.fixtures.factories.Scenario") as mock_scenario_class,
-        ):
-            mock_no_user_context = Mock()
-            mock_context_class.return_value = mock_no_user_context
+        roles_before = await admin_context.session.scalar(select(func.count(Role.id)))
 
-            mock_scenario_instance = Mock()
-            mock_result = Mock()
-            mock_result.users = {"regularuser": Mock()}
+        _user = await user_factory(name="regularuser", admin=False, roles=None)
 
-            mock_scenario_instance.with_user.return_value = mock_scenario_instance
-            mock_scenario_instance.build.return_value = mock_result
-            mock_scenario_class.return_value = mock_scenario_instance
-
-            # Test regular user creation (no admin, no roles)
-            _user = user_factory(name="regularuser", admin=False, roles=None)
-
-            # Verify Context was called with session and user=None
-            mock_context_class.assert_called_once_with(session=admin_context.session, user=None)
-
-            # Verify that build was called with no_user_context.session but admin_context.user
-            mock_scenario_instance.build.assert_called_once_with(
-                session=mock_no_user_context.session, admin_user=admin_context.user
-            )
+        assert _user in admin_context.session
+        assert _user.roles == []
+        assert await admin_context.session.scalar(select(func.count(Role.id))) == roles_before
+        assignments = await admin_context.session.scalar(
+            select(func.count(UserRole.id)).where(UserRole.user_id == _user.id)
+        )
+        assert assignments == 0
 
 
 class TestRoleFactory:
     """Test the role_factory fixture functionality."""
 
-    def test_role_factory_basic_creation(
+    async def test_role_factory_basic_creation(
         self,
-        role_factory: Callable[..., Role],
+        role_factory: RoleFactory,
     ) -> None:
         """Test basic role creation with default parameters."""
-        _role = role_factory()
+        _role = await role_factory()
 
         assert _role.name == "test_role"
         assert _role.is_active is True
 
-    def test_role_factory_custom_parameters(
+    async def test_role_factory_custom_parameters(
         self,
-        role_factory: Callable[..., Role],
+        role_factory: RoleFactory,
+        admin_context: UserCtx,
     ) -> None:
         """Test role creation with custom parameters."""
-        _role = role_factory(
+        _role = await role_factory(
             name="editor",
             is_active=False,
             permissions=["posts:read", "posts:write"],
@@ -199,25 +208,60 @@ class TestRoleFactory:
 
         assert _role.name == "editor"
         assert _role.is_active is False
+        assert sorted(permission.name for permission in _role.permissions) == ["posts:read", "posts:write"]
+        assert _role.creator_user_id == admin_context.user.id
+        # The role comes with its user count loaded, so it serializes as a role profile.
+        assert RoleProfile.model_validate(_role).user_count == 0
+        link_creators = await admin_context.session.scalars(
+            select(RolePermission.creator_user_id).where(RolePermission.role_id == _role.id)
+        )
+        assert set(link_creators.all()) == {admin_context.user.id}
 
 
 class TestPermissionFactory:
     """Test the permission_factory fixture functionality."""
 
-    def test_permission_factory_basic_creation(
+    async def test_permission_factory_basic_creation(
         self,
-        permission_factory: Callable[..., Permission],
+        permission_factory: PermissionFactory,
     ) -> None:
         """Test basic permission creation with default parameters."""
-        _permission = permission_factory()
+        _permission = await permission_factory()
 
         assert _permission.name == "test_permission"
 
-    def test_permission_factory_custom_name(
+    async def test_permission_factory_custom_name(
         self,
-        permission_factory: Callable[..., Permission],
+        permission_factory: PermissionFactory,
+        admin_context: UserCtx,
     ) -> None:
         """Test permission creation with custom name."""
-        _permission = permission_factory(name="custom:action")
+        _permission = await permission_factory(name="custom:action")
 
         assert _permission.name == "custom:action"
+        assert _permission.creator_user_id == admin_context.user.id
+
+
+def loaded_relationships(instance: object, seen: frozenset[object] = frozenset()) -> set[str]:
+    """Return the relationships loaded with an object, and with what these give: each by the path to it."""
+    state, found = inspect(instance), set[str]()
+    for name in {*state.mapper.relationships.keys()} - state.unloaded:
+        value = getattr(instance, name)
+        found.add(name)
+        for one in value if isinstance(value, list) else [value]:
+            if one is not None and one not in seen:
+                found |= {f"{name}.{path}" for path in loaded_relationships(one, seen | {instance})}
+    return found
+
+
+async def test_api_table_names_what_the_factories_load(
+    user_factory: UserFactory, role_factory: RoleFactory, permission_factory: PermissionFactory
+) -> None:
+    """The migration tool reports a read of any other relationship, which raises."""
+    made = {
+        "user_factory": await user_factory(admin=True),
+        "role_factory": await role_factory(permissions=["test_loaded"]),
+        "permission_factory": await permission_factory(name="test_given"),
+    }
+    said = {row["name"]: set(row["loads"]) for row in load_table()["fixture"] if "loads" in row}
+    assert {name: loaded_relationships(one) for name, one in made.items()} == said

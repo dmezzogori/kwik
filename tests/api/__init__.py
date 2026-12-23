@@ -1,1 +1,1 @@
-"""API test package for kwik application."""
+"""Tests for the 2.0 API endpoints."""

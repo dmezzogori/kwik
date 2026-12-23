@@ -26,14 +26,31 @@ if TYPE_CHECKING:
 roles_router = AuthenticatedRouter(prefix="/roles")
 
 
+async def _forbid_granting(role: Role, context: UserContext, settings: Settings) -> None:
+    """
+    Refuse to hand out `role` when it grants permissions the caller lacks.
+
+    Raises:
+        AccessDeniedError: If the caller lacks one of the permissions of the role.
+
+    """
+    granted = await crud_roles.get_permissions_assigned_to(role=role, context=context)
+    await forbid_privilege_escalation(
+        actor=context.user,
+        permissions=(permission.name for permission in granted),
+        settings=settings,
+        context=context,
+    )
+
+
 @roles_router.get(
     "/",
     response_model=Paginated[RoleProfile],
     dependencies=(has_permission(Permissions.role_read),),
 )
-def read_roles(q: ListQuery, context: UserContext) -> Paginated[RoleProfile]:
+async def read_roles(q: ListQuery, context: UserContext) -> Paginated[RoleProfile]:
     """Retrieve roles."""
-    total, data = crud_roles.get_multi(context=context, **q)
+    total, data = await crud_roles.get_multi(context=context, **q)
     return {"total": total, "data": data}
 
 
@@ -42,13 +59,13 @@ def read_roles(q: ListQuery, context: UserContext) -> Paginated[RoleProfile]:
     response_model=RoleProfile,
     dependencies=(has_permission(Permissions.role_create),),
 )
-def create_role(role_in: RoleDefinition, context: UserContext) -> Role:
+async def create_role(role_in: RoleDefinition, context: UserContext) -> Role:
     """Create new role."""
-    role = crud_roles.get_by_name(name=role_in.name, context=context)
+    role = await crud_roles.get_by_name(name=role_in.name, context=context)
     if role is not None:
         raise DuplicatedEntityError
 
-    return crud_roles.create(obj_in=role_in, context=context)
+    return await crud_roles.create(obj_in=role_in, context=context)
 
 
 @roles_router.get(
@@ -56,9 +73,9 @@ def create_role(role_in: RoleDefinition, context: UserContext) -> Role:
     response_model=RoleProfile,
     dependencies=(has_permission(Permissions.role_read),),
 )
-def read_role_by_id(role_id: int, context: UserContext) -> Role:
+async def read_role_by_id(role_id: int, context: UserContext) -> Role:
     """Get a specific role by id."""
-    return crud_roles.get_if_exist(entity_id=role_id, context=context)
+    return await crud_roles.get_if_exist(entity_id=role_id, context=context)
 
 
 @roles_router.put(
@@ -66,7 +83,7 @@ def read_role_by_id(role_id: int, context: UserContext) -> Role:
     response_model=RoleProfile,
     dependencies=(has_permission(Permissions.role_update),),
 )
-def update_role(role_id: int, role_in: RoleUpdate, context: UserContext, settings: Settings) -> Role:
+async def update_role(role_id: int, role_in: RoleUpdate, context: UserContext, settings: Settings) -> Role:
     """
     Update a role.
 
@@ -75,14 +92,10 @@ def update_role(role_id: int, role_in: RoleUpdate, context: UserContext, setting
 
     """
     if role_in.is_active:
-        role = crud_roles.get_if_exist(entity_id=role_id, context=context)
+        role = await crud_roles.get_if_exist(entity_id=role_id, context=context)
         if not role.is_active:
-            forbid_privilege_escalation(
-                actor=context.user,
-                permissions=(permission.name for permission in role.permissions),
-                settings=settings,
-            )
-    return crud_roles.update(entity_id=role_id, obj_in=role_in, context=context)
+            await _forbid_granting(role, context, settings)
+    return await crud_roles.update(entity_id=role_id, obj_in=role_in, context=context)
 
 
 @roles_router.delete(
@@ -90,10 +103,10 @@ def update_role(role_id: int, role_in: RoleUpdate, context: UserContext, setting
     response_model=RoleProfile,
     dependencies=(has_permission(Permissions.role_delete),),
 )
-def delete_role(role_id: int, context: UserContext) -> Role:
+async def delete_role(role_id: int, context: UserContext) -> Role:
     """Delete a role."""
-    role = crud_roles.get_if_exist(entity_id=role_id, context=context)
-    return crud_roles.delete(entity_id=role.id, context=context)
+    role = await crud_roles.get_if_exist(entity_id=role_id, context=context)
+    return await crud_roles.delete(entity_id=role.id, context=context)
 
 
 @roles_router.get(
@@ -106,10 +119,10 @@ def delete_role(role_id: int, context: UserContext) -> Role:
         ),
     ),
 )
-def read_permissions_by_role(role_id: int, context: UserContext) -> list[Permission]:
+async def read_permissions_by_role(role_id: int, context: UserContext) -> list[Permission]:
     """Get permissions associated to a role."""
-    role = crud_roles.get_if_exist(entity_id=role_id, context=context)
-    return crud_roles.get_permissions_assigned_to(role=role)
+    role = await crud_roles.get_if_exist(entity_id=role_id, context=context)
+    return await crud_roles.get_permissions_assigned_to(role=role, context=context)
 
 
 @roles_router.get(
@@ -122,10 +135,10 @@ def read_permissions_by_role(role_id: int, context: UserContext) -> list[Permiss
         ),
     ),
 )
-def read_available_permissions_for_role(role_id: int, context: UserContext) -> list[Permission]:
+async def read_available_permissions_for_role(role_id: int, context: UserContext) -> list[Permission]:
     """Get all permissions available to assign to the given role."""
-    role = crud_roles.get_if_exist(entity_id=role_id, context=context)
-    return crud_roles.get_permissions_assignable_to(role=role, context=context)
+    role = await crud_roles.get_if_exist(entity_id=role_id, context=context)
+    return await crud_roles.get_permissions_assignable_to(role=role, context=context)
 
 
 @roles_router.get(
@@ -138,10 +151,10 @@ def read_available_permissions_for_role(role_id: int, context: UserContext) -> l
         ),
     ),
 )
-def users_with_role(role_id: int, context: UserContext) -> list[User]:
+async def users_with_role(role_id: int, context: UserContext) -> list[User]:
     """Get users associated to a role."""
-    role = crud_roles.get_if_exist(entity_id=role_id, context=context)
-    return crud_roles.get_users_with(role=role)
+    role = await crud_roles.get_if_exist(entity_id=role_id, context=context)
+    return await crud_roles.get_users_with(role=role, context=context)
 
 
 @roles_router.get(
@@ -154,9 +167,9 @@ def users_with_role(role_id: int, context: UserContext) -> list[User]:
         ),
     ),
 )
-def available_users_for_role(role_id: int, context: UserContext) -> list[User]:
+async def available_users_for_role(role_id: int, context: UserContext) -> list[User]:
     """Get users available to assign to a role."""
-    return crud_roles.get_users_without(role_id=role_id, context=context)
+    return await crud_roles.get_users_without(role_id=role_id, context=context)
 
 
 @roles_router.post(
@@ -169,7 +182,7 @@ def available_users_for_role(role_id: int, context: UserContext) -> list[User]:
         ),
     ),
 )
-def assign_permission_to_role(role_id: int, assignment: RolePermissionAssignment, context: UserContext) -> Role:
+async def assign_permission_to_role(role_id: int, assignment: RolePermissionAssignment, context: UserContext) -> Role:
     """
     Assign a permission to a role.
 
@@ -185,9 +198,9 @@ def assign_permission_to_role(role_id: int, assignment: RolePermissionAssignment
         * `permission_update`
 
     """
-    role = crud_roles.get_if_exist(entity_id=role_id, context=context)
-    permission = crud_permissions.get_if_exist(entity_id=assignment.permission_id, context=context)
-    return crud_roles.assign_permission(role=role, permission=permission, context=context)
+    role = await crud_roles.get_if_exist(entity_id=role_id, context=context)
+    permission = await crud_permissions.get_if_exist(entity_id=assignment.permission_id, context=context)
+    return await crud_roles.assign_permission(role=role, permission=permission, context=context)
 
 
 @roles_router.delete(
@@ -200,7 +213,7 @@ def assign_permission_to_role(role_id: int, assignment: RolePermissionAssignment
         ),
     ),
 )
-def remove_permission_from_role(role_id: int, permission_id: int, context: UserContext) -> Role:
+async def remove_permission_from_role(role_id: int, permission_id: int, context: UserContext) -> Role:
     """
     Remove a permission from a role.
 
@@ -212,9 +225,9 @@ def remove_permission_from_role(role_id: int, permission_id: int, context: UserC
         * `permission_update`
 
     """
-    role = crud_roles.get_if_exist(entity_id=role_id, context=context)
-    permission = crud_permissions.get_if_exist(entity_id=permission_id, context=context)
-    return crud_roles.remove_permission(role=role, permission=permission, context=context)
+    role = await crud_roles.get_if_exist(entity_id=role_id, context=context)
+    permission = await crud_permissions.get_if_exist(entity_id=permission_id, context=context)
+    return await crud_roles.remove_permission(role=role, permission=permission, context=context)
 
 
 @roles_router.post(
@@ -227,7 +240,7 @@ def remove_permission_from_role(role_id: int, permission_id: int, context: UserC
         ),
     ),
 )
-def assign_user_to_role(
+async def assign_user_to_role(
     role_id: int,
     assignment: RoleUserAssignment,
     context: UserContext,
@@ -245,14 +258,10 @@ def assign_user_to_role(
         * `user_update`
 
     """
-    role = crud_roles.get_if_exist(entity_id=role_id, context=context)
-    user = crud_users.get_if_exist(entity_id=assignment.user_id, context=context)
-    forbid_privilege_escalation(
-        actor=context.user,
-        permissions=(permission.name for permission in role.permissions),
-        settings=settings,
-    )
-    return crud_roles.assign_user(role=role, user=user, context=context)
+    role = await crud_roles.get_if_exist(entity_id=role_id, context=context)
+    user = await crud_users.get_if_exist(entity_id=assignment.user_id, context=context)
+    await _forbid_granting(role, context, settings)
+    return await crud_roles.assign_user(role=role, user=user, context=context)
 
 
 @roles_router.delete(
@@ -265,7 +274,7 @@ def assign_user_to_role(
         ),
     ),
 )
-def remove_user_from_role(role_id: int, user_id: int, context: UserContext) -> Role:
+async def remove_user_from_role(role_id: int, user_id: int, context: UserContext) -> Role:
     """
     Remove a user from a role.
 
@@ -277,9 +286,9 @@ def remove_user_from_role(role_id: int, user_id: int, context: UserContext) -> R
         * `user_update`
 
     """
-    role = crud_roles.get_if_exist(entity_id=role_id, context=context)
-    user = crud_users.get_if_exist(entity_id=user_id, context=context)
-    return crud_roles.remove_user(role=role, user=user, context=context)
+    role = await crud_roles.get_if_exist(entity_id=role_id, context=context)
+    user = await crud_users.get_if_exist(entity_id=user_id, context=context)
+    return await crud_roles.remove_user(role=role, user=user, context=context)
 
 
 @roles_router.delete(
@@ -292,7 +301,7 @@ def remove_user_from_role(role_id: int, user_id: int, context: UserContext) -> R
         ),
     ),
 )
-def remove_all_permissions_from_role(role_id: int, context: UserContext) -> Role:
+async def remove_all_permissions_from_role(role_id: int, context: UserContext) -> Role:
     """
     Remove all permission associations from a role.
 
@@ -306,8 +315,8 @@ def remove_all_permissions_from_role(role_id: int, context: UserContext) -> Role
         * `permission_delete`
 
     """
-    role = crud_roles.get_if_exist(entity_id=role_id, context=context)
-    return crud_roles.remove_all_permissions(role=role, context=context)
+    role = await crud_roles.get_if_exist(entity_id=role_id, context=context)
+    return await crud_roles.remove_all_permissions(role=role, context=context)
 
 
 @roles_router.delete(
@@ -320,7 +329,7 @@ def remove_all_permissions_from_role(role_id: int, context: UserContext) -> Role
         ),
     ),
 )
-def remove_all_users_from_role(role_id: int, context: UserContext) -> Role:
+async def remove_all_users_from_role(role_id: int, context: UserContext) -> Role:
     """
     Remove all user associations from a role.
 
@@ -334,8 +343,8 @@ def remove_all_users_from_role(role_id: int, context: UserContext) -> Role:
         * `user_delete`
 
     """
-    role = crud_roles.get_if_exist(entity_id=role_id, context=context)
-    return crud_roles.remove_all_users(role=role, context=context)
+    role = await crud_roles.get_if_exist(entity_id=role_id, context=context)
+    return await crud_roles.remove_all_users(role=role, context=context)
 
 
 __all__ = ["roles_router"]
