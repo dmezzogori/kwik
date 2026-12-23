@@ -10,6 +10,7 @@ from functools import partial
 from unittest.mock import MagicMock, Mock, create_autospec, patch
 
 import anyio
+import anyio.from_thread
 import pytest
 
 from kwik.concurrency import run_blocking
@@ -21,7 +22,6 @@ SUM_RESULT = 6
 OFFSET = 3
 CONTEXT_VALUE = "from the caller"
 ERROR_MESSAGE = "blocking call failed"
-CANCEL_AFTER_SECONDS = 0.05
 WAIT_SECONDS = 5.0
 LIMITER_SENTINEL = "limiter sentinel"
 
@@ -119,11 +119,13 @@ async def test_anyio_cancellation_waits_for_the_call() -> None:
     finished = threading.Event()
 
     def slow() -> None:
+        # From here, so that the thread has started: anyio does not call a function whose caller was cancelled before.
+        anyio.from_thread.run_sync(scope.cancel)
         time.sleep(BLOCK_SECONDS)
         finished.set()
 
     started = time.monotonic()
-    with anyio.move_on_after(CANCEL_AFTER_SECONDS):
+    with anyio.CancelScope() as scope:
         await run_blocking(slow)
     elapsed = time.monotonic() - started
     assert finished.is_set()
@@ -132,19 +134,19 @@ async def test_anyio_cancellation_waits_for_the_call() -> None:
 
 async def test_native_cancellation_releases_the_caller_at_once() -> None:
     """A native asyncio timeout releases the caller at once while the thread runs on to completion."""
+    loop = asyncio.get_running_loop()
     release = threading.Event()
     finished = threading.Event()
 
     def waiting() -> None:
+        # The time is up once the thread has started.
+        loop.call_soon_threadsafe(timeout.reschedule, loop.time())
         release.wait(WAIT_SECONDS)
         finished.set()
 
-    started = time.monotonic()
     with pytest.raises(TimeoutError):
-        async with asyncio.timeout(CANCEL_AFTER_SECONDS):
+        async with asyncio.timeout(None) as timeout:
             await run_blocking(waiting)
-    elapsed = time.monotonic() - started
-    assert elapsed < BLOCK_SECONDS
     assert not finished.is_set()
     release.set()
     assert await run_blocking(finished.wait, WAIT_SECONDS)
@@ -152,15 +154,17 @@ async def test_native_cancellation_releases_the_caller_at_once() -> None:
 
 async def test_native_task_cancel_releases_the_caller_at_once() -> None:
     """``task.cancel()`` ends the awaiting task at once; the thread still completes."""
+    started = threading.Event()
     release = threading.Event()
     finished = threading.Event()
 
     def waiting() -> None:
+        started.set()
         release.wait(WAIT_SECONDS)
         finished.set()
 
     task = asyncio.ensure_future(run_blocking(waiting))
-    await anyio.sleep(CANCEL_AFTER_SECONDS)
+    assert await run_blocking(started.wait, WAIT_SECONDS)
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
