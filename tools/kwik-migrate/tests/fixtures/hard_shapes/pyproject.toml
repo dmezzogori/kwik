@@ -1,0 +1,4 @@
+[tool.kwik-migrate]
+keep_sync = ["app.tools"]
+stores = ["app.store.SqlStore"]
+runner = "app.jobs.runner:runner"
