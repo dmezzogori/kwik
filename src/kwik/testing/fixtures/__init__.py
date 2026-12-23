@@ -67,8 +67,8 @@ Six rules hold for a test that sends requests with `client`:
    example, until `await session.refresh(shelf, ["books"])` or a query with a loader option loads it again.
 3. One request runs at a time, besides those that the running request makes itself, and only its code uses `session` or
    a sibling of it meanwhile. Any other use fails the test at once.
-4. `await session.rollback()` also discards what the requests before it committed, unless the test committed its own
-   work before them.
+4. `await session.rollback()` also discards what a request before it committed, if `session` was in a transaction when
+   that request began. Its first statement or flush after a commit begins one.
 5. A relationship that an endpoint reads without its loader option raises as in production, also when the test has it
    loaded.
 6. A session that the application opens besides that of the request shares its transaction: what it commits is lost when

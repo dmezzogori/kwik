@@ -190,7 +190,7 @@ The test and the application have sessions of their own on one connection, insid
 1. **Flush before a request.** The application sees what is flushed. The test fails before the request if `session` holds changes that are not, and names the objects. Factories and scenarios flush by themselves.
 2. **Load relationships again after a request.** The columns of the objects that `session` holds are current then, but relationships and deferred columns are unloaded, see [below](#refresh).
 3. **A running request has the connection for itself.** Await one request before the next one, and do not use `session` in another task meanwhile. Either fails the test at once.
-4. **A rollback reaches back.** `await session.rollback()` in a test also discards what the requests before it committed, unless the test committed its own work before them. Roll back only a part with `async with session.begin_nested():`. If the auth session store works on the database session, the rollback discards the sessions of the tokens too: call `clear_token_cache()` of the `IdentityAwareTestClient` after it.
+4. **A rollback reaches back.** `await session.rollback()` in a test also discards what a request before it committed, if `session` was in a transaction when that request began. Its first statement or flush after a commit begins one. To keep what a request writes, commit right before it, or roll back only a part with `async with session.begin_nested():`. An auth session store on the database session writes each new token through `session`: call `await users.token_for(user)` of the `IdentityAwareTestClient` before that commit, or `users.clear_token_cache()` after a rollback that discarded the token's session.
 5. **An endpoint loads what it reads.** A relationship that it reads without loading it raises, as in production, also when the test has it loaded.
 6. **A second session of the application is inside the request's transaction.** What it commits is lost when the request is rolled back, and it has to end before the request's own session commits. In production the two are independent: a test that needs that uses [`concurrent_client`](#concurrency).
 
@@ -198,7 +198,7 @@ What the lifespan does is not part of the test, and is committed for real. That 
 
 ## After a request {#refresh}
 
-The application writes through sessions of its own, so after each request the client reads the objects again that `session` holds. Their columns are current, as `project.name` in the first example. Their relationships and deferred columns are unloaded, except for those that the model itself loads with the object, as with `lazy="selectin"`. Reading one raises until you load it again:
+The application writes through sessions of its own, so after each request the client reads the objects again that `session` holds. Their columns are current, as `project.name` in the first example. Their relationships and deferred columns are unloaded, except for those that the model itself loads with the object, as with `lazy="selectin"`. Reading an unloaded one raises until you load it again:
 
 ```python
 await users.put_as(john, f"/api/v1/projects/{project.id}", json={"name": "beta"})

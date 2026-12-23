@@ -9,8 +9,8 @@ each is a savepoint. From that follow the rules:
    loaded again, what the application created is read with a query, and an object whose row is gone raises when read.
 3. While a request runs, only the code of that request uses the connection: the test's session and its sibling fail at
    the line that would use it.
-4. ``await session.rollback()`` also discards what the requests before it committed, unless the test committed before
-   them.
+4. ``await session.rollback()`` also discards what a request before it committed, if the test's session was in a
+   transaction when that request began. Its first statement or flush after a commit begins one.
 5. A loader option that an endpoint forgot fails in a test as in production.
 6. A session that the application opens during a request shares the transaction of the request's session: what it
    commits is lost when the request is rolled back, and it must end before the request's session commits. A writer
@@ -294,7 +294,7 @@ class TestRule3:
 
 
 class TestRule4:
-    """A rollback of the test's session goes back to its last commit, across the requests since then."""
+    """A rollback of the test's session undoes its transaction, and with it the requests that began inside that."""
 
     async def test_a_rollback_discards_what_requests_committed(
         self, client: KwikClient, session: KwikAsyncSession, role: Role, admin_headers: dict[str, str]
@@ -315,7 +315,7 @@ class TestRule4:
     async def test_a_commit_before_the_request_keeps_them(
         self, client: KwikClient, session: KwikAsyncSession, role: Role, admin_headers: dict[str, str]
     ) -> None:
-        """Then only what the test did after the request is discarded."""
+        """The session is in no transaction then, so only what the test did after the request is discarded."""
         name = role.name
         await session.commit()
         await client.post(f"{ROLES_PATH}/", json={"name": NEW_NAME, "is_active": True}, headers=admin_headers)
@@ -326,6 +326,23 @@ class TestRule4:
 
         assert await count_roles(session, OTHER_NAME) == NO_ROLE
         assert await count_roles(session, NEW_NAME) == ONE_ROLE
+        assert await count_roles(session, name) == ONE_ROLE
+
+    async def test_a_query_between_the_commit_and_the_request_discards_them(
+        self, client: KwikClient, session: KwikAsyncSession, role: Role, admin_headers: dict[str, str]
+    ) -> None:
+        """The query begins a transaction, in which the request commits; what the test committed before is kept."""
+        name = role.name
+        await session.commit()
+        assert await count_roles(session, name) == ONE_ROLE
+        response = await client.post(
+            f"{ROLES_PATH}/", json={"name": NEW_NAME, "is_active": True}, headers=admin_headers
+        )
+        assert response.status_code == HTTPStatus.OK
+
+        await session.rollback()
+
+        assert await count_roles(session, NEW_NAME) == NO_ROLE
         assert await count_roles(session, name) == ONE_ROLE
 
 
