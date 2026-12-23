@@ -8,8 +8,8 @@ items of containers. What a function is given where it is passed on to something
 does what a call gives it that finds it in a table, a registry or a parameter, or as a method of an object there.
 
 No edge leads to a class out of a table, as in ``TABLE[key](session).run()``: the objects that such calls make are
-noted, and what their methods do with them is asked in a second reading. Not seen: a class that a function gives, as in
-``find(key)(session)``, or that a decorator puts in the table.
+noted, and what their methods do with them is asked in a second reading. Not seen: a class that is found any other way,
+as in ``find(key)(session)``, or that a decorator puts in the table.
 """
 
 from __future__ import annotations

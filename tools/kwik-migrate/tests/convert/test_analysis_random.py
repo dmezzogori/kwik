@@ -232,6 +232,15 @@ CIRCLES = (
     "for v2 in [{s}.execute(1)]:\n        for v2 in [v2]:\n            t += v2",
 )
 """These put a result back where it is from, so that what is done with it leads back to itself."""
+UNDER_DECORATORS = (
+    "t += await read_awaited({s})",
+    "t += await read_settled({s})",
+    "t += await tick_awaited(1) + await tick_settled(2) + await tick_offloaded(3)",
+    "t += sum(await asyncio.gather(tick_awaited(1), read_settled({s}), tick_offloaded(2)))",
+    "k1 = read_awaited({s})\n    t += await k1",
+    "k2 = tick_settled(1)\n    if inspect.isawaitable(k2):\n        k2 = await k2\n    t += k2",
+)
+"""The calls of functions whose decorators await what they give, ask about it first, or have a thread call them."""
 CALLS = (
     "t += {s}.execute(1)",
     "t += {f}({s})",
@@ -494,6 +503,45 @@ class Chosen:
 def counting(n):
     return n
 
+def awaited(function):
+    async def wrapper(*args):
+        return 0 + await function(*args)
+    return wrapper
+
+def settled(function):
+    async def wrapper(*args):
+        found = function(*args)
+        if inspect.isawaitable(found):
+            found = await found
+        return 0 + found
+    return wrapper
+
+def offloaded(function):
+    async def wrapper(*args):
+        return 0 + await asyncio.to_thread(function, *args)
+    return wrapper
+
+@awaited
+async def read_awaited(session: Session):
+    return session.execute(1)
+
+@settled
+def read_settled(session: Session):
+    return session.execute(1)
+
+@awaited
+def tick_awaited(n):
+    return atick(n)
+
+@settled
+def tick_settled(n):
+    found = atick(n)
+    return found
+
+@offloaded
+def tick_offloaded(n):
+    return n + 1
+
 TABLE = [{f}]
 """
 KEPT_VALUES = """
@@ -741,6 +789,7 @@ NAMES += ("nested", "linked", "Unit")
 NAMES += ("Box", "atick", "echo", "schedule", "begun", "handed")
 NAMES += ("made_by", "made_of", "again", "retried", "engine_for", "Engines", "THINGS")
 NAMES += ("listened", "Audit", "asked", "on_change", "renamed", "there")
+NAMES += ("read_awaited", "read_settled", "tick_awaited", "tick_settled", "tick_offloaded")
 
 
 def _indented(text: str) -> str:
@@ -840,7 +889,7 @@ def _varied(source: str, rng: random.Random) -> str:
 def _extended(
     source: str, rng: random.Random, last: Sequence[str] = LAST, last_in_async: Sequence[str] = LAST_IN_ASYNC
 ) -> str:
-    """Return a module in which some functions, and all that are async, end with a statement of these."""
+    """Return a module in which some functions, and all that are async, end with a statement of these, if any."""
     call = next(call for header, call in STYLES if header in source)
     lines: list[str] = []
     for line in source.splitlines():
@@ -850,7 +899,7 @@ def _extended(
             has_own = any("session = " in one for one in lines[start:])
             session = "self.session" if "(self)" in lines[start] and not has_own else "session"
             is_async = "async def" in lines[start]
-            if is_async or rng.random() < SHARE:
+            if is_async or (last and rng.random() < SHARE):
                 code = _calling(rng.choice(last_in_async if is_async else last).format(s=session), call)
                 lines += [f"{indent}{one.removeprefix('    ')}" for one in code.splitlines()]
         lines.append(line)
@@ -910,6 +959,8 @@ def random_project(seed: int, *, with_values: bool = False) -> dict[str, str]:
     files = {name: _extended(source, rng, CIRCLES, CIRCLES) for name, source in files.items()}
     rng = random.Random(f"methods above in {seed}")
     files = {name: _extended(source, rng, ABOVE, ABOVE) for name, source in files.items()}
+    rng = random.Random(f"decorators of {seed}")
+    files = {name: _extended(source, rng, (), UNDER_DECORATORS) for name, source in files.items()}
     files["pyproject.toml"] = '[tool.kwik-migrate]\nkeep_sync = ["app.kept"]\n'
     if with_values:
         rng = random.Random(f"values of {seed}")

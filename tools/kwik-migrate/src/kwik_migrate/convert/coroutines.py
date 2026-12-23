@@ -9,7 +9,7 @@ lost when one ends in sight without it.
 from __future__ import annotations
 
 from dataclasses import replace
-from functools import cached_property
+from functools import cached_property, partial
 from typing import TYPE_CHECKING, Literal
 
 import libcst
@@ -18,6 +18,7 @@ from libcst.helpers import get_full_name_for_node
 from libcst.metadata import ParentNodeProvider
 
 from kwik_migrate.convert import names, signatures
+from kwik_migrate.convert.arguments import call_in_started_thread
 from kwik_migrate.convert.callers import called_by_name, given_away
 from kwik_migrate.convert.inference import UNKNOWN, is_none
 from kwik_migrate.convert.resolve import is_transparent
@@ -199,7 +200,8 @@ class _Fates:
         while not isinstance(node, libcst.With | libcst.FunctionDef | libcst.ClassDef | libcst.Module):
             node = parents[node]
         calls = [item.item for item in getattr(node, "items", ()) if isinstance(item.item, libcst.Call)]
-        if "builtins.TypeError" not in {symbols.resolve(arg.value, site.scope) for call in calls for arg in call.args}:
+        asked = [one for call in calls for arg in call.args for one in _each_of(arg.value)]
+        if "builtins.TypeError" not in {symbols.resolve(one, site.scope) for one in asked}:
             return False
         # Python looks at no annotation.
         return not signatures.fits(site.node, tuple(replace(one, annotation=None) for one in info.parameters))
@@ -213,7 +215,8 @@ class _Fates:
             case libcst.Arg() if isinstance(call := parents[parent], libcst.Call):
                 is_checked = isinstance(call.func, libcst.Attribute) and call.func.attr.value.startswith("assert")
                 # ``assertIsInstance(x, Coroutine)`` asks for one.
-                asked = {self._symbols.resolve(arg.value, scope) or "" for arg in call.args[1:2]}
+                types = [one for arg in call.args[1:2] for one in _each_of(arg.value)]
+                asked = {self._symbols.resolve(one, scope) or "" for one in types}
                 is_checked = is_checked and names.AWAITABLES.isdisjoint(asked)
                 name = self._symbols.resolve(call.func, scope) or ""
                 made = (name, *self._symbols.order_behind(name))
@@ -282,7 +285,10 @@ class _Fates:
                     func = call.func
                     if isinstance(func, libcst.Attribute) and func.attr.value in ADDING:
                         return "used" if self._keeps(func.value, parents) else "lost"
-                    if self._symbols.resolve(func, scope) not in names.CONTAINERS:
+                    name = self._symbols.resolve(func, scope)
+                    if name in names.ASKS_FOR_AWAITABLE and isinstance(parents[call], libcst.Assert):
+                        return "used"  # this is all that a test wants to know of it
+                    if name not in names.CONTAINERS:
                         return "lost"
                     parent = call
                 case libcst.Return():
@@ -456,6 +462,8 @@ def _run_beside(call: libcst.Call, scope: Scope, symbols: SymbolIndex) -> Iterat
         if isinstance(arg.value, libcst.Name | libcst.Attribute):
             later = [] if arg.keyword is not None else [one for one in call.args[place + 1 :] if one.keyword is None]
             yield from (one.value for one in run_by(libcst.Call(arg.value, later or named), scope, symbols))
+    if (started := call_in_started_thread(call, partial(symbols.resolve, scope=scope))) is not None:
+        yield from (one.value for one in run_by(started, scope, symbols))
 
 
 def _asked(facts: Facts) -> set[libcst.BaseExpression]:
@@ -470,7 +478,7 @@ def _asked(facts: Facts) -> set[libcst.BaseExpression]:
         if name in names.ASKS_FOR_AWAITABLE:
             found |= {value for value in values if isinstance(value, libcst.Name | libcst.NamedExpr)}
         elif name == "builtins.isinstance" or matchers.matches(site.node.func, ASSERTS_TYPE):
-            types = (symbols.resolve(value, site.scope) for value in values[1:2])
+            types = (symbols.resolve(one, site.scope) for value in values[1:2] for one in _each_of(value))
             found |= {*values[:1]} if any(one in names.AWAITABLES for one in types) else set()
     return found
 
@@ -675,10 +683,18 @@ class Coroutines:
             return "used"
         if site.scope not in self._facts.symbols.raw_functions:
             return fate
-        kinds = {one.kind for one in self._facts.uses.held.fates(site, with_own=True)}
+        fates, tables = self._facts.uses.held.fates(site, with_own=True), self._facts.references.tables
+        # A log only looks at it, so what else is done with it counts.
+        logs = {one for one in fates if isinstance(one.node, libcst.Call) and tables.is_looked_at(one.node, one.scope)}
+        kinds = {one.kind for one in fates if one.kind != "lost" or one not in logs}
         if not kinds or "needed" in kinds:
             return "lost"
         return "unknown" if "lost" in kinds else "returned" if "back" in kinds else "used"
+
+
+def _each_of(node: libcst.BaseExpression) -> list[libcst.BaseExpression]:
+    """Return what a tuple has in it, as ``isinstance`` and ``raises`` take it, or the expression itself."""
+    return [one.value for one in node.elements] if isinstance(node, libcst.Tuple) else [node]
 
 
 def _name_of(node: libcst.CSTNode) -> str | None:

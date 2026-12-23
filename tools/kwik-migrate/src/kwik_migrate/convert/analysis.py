@@ -2125,8 +2125,7 @@ class _Outcome:
             if use.listened is not None:
                 is_certain = not use.is_mixed and not self._stays(use.code)
                 if is_certain and reader.is_always_async(use, running, facts.roots.async_roots):
-                    span = facts.symbols.span_of(use.code.module, use.listened)
-                    self.listened[CallSite(use.code.module, *astuple(span))] = use.target
+                    self.listened[self._listened_at(use.code.module, use.listened)] = use.target
                     if isinstance(use.listened, libcst.Name):
                         self.always.add((use.code.caller, use.listened.value))
                 else:
@@ -2157,9 +2156,9 @@ class _Outcome:
             for cls in (cls for cls, constructor in constructors.items() if constructor not in told):
                 if self._says_what_it_gets(cls, constructors[cls]):
                     inner.named.clear()
-                    uses = [*filter(self._has_no_entry, inner.read((), self._methods_with(cls, objects[cls])))]
+                    uses = inner.read((), self._methods_with(cls, objects[cls]))
                     is_mixed = self._made_with_sync(cls) is not None
-                    more = [replace(use, is_mixed=use.is_mixed or is_mixed) for use in uses]
+                    more = (replace(use, is_mixed=use.is_mixed or is_mixed) for use in uses if self._has_no_entry(use))
                     beyond |= {(use.site, use.target): use for use in more}
                     named |= inner.named
                 elif self._lacks_entry(inner, cls, objects[cls]):
@@ -2173,13 +2172,18 @@ class _Outcome:
                 place = _at(facts, site)
                 self._record(Blocked(place, cls, site.caller, "CV022", reason, fix=fix), ("makes", place))
         for use in beyond.values():
-            if use.listened is not None:
+            # What a direct call leads to may be known by now.
+            if use.listened is not None and self._listened_at(use.code.module, use.listened) not in self.listened:
                 self._place_listener(use.code, use.target)
         others = [use for use in beyond.values() if use.listened is None]
         self._place_untyped_uses(others, only_async=only_async, by_name=())
         for reference in named.values():
             if (_place_of(reference), reference.function) not in self.blocked and not self._is_looked_at(reference):
                 self._place_method_value(reference)
+
+    def _listened_at(self, module: str, node: libcst.BaseExpression) -> CallSite:
+        """Return the place of an object that a listener is put on, by which ``listened`` has it."""
+        return CallSite(module, *astuple(self.facts.symbols.span_of(module, node)))
 
     def _made_with_sync(self, cls: str) -> Site[libcst.Call] | None:
         """Return a call that makes an object of a class with a sync session."""

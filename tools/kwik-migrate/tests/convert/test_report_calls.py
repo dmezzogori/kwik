@@ -1107,6 +1107,17 @@ TAKEN_FOR_PLAIN = (
         ("async def f():\n    x = {'a': load(1)}\n    await asyncio.gather(*x.values())\n", []),
         ("async def f(x):\n    x['a'] = load(1)\n    await x['a']\n", []),
         ("def f():\n    return load(1)\nasync def g():\n    await f()\n", []),
+        # A log only looks at it.
+        ("def f():\n    x = load(1)\n    made.info('%s', x)\n    return x\nasync def g():\n    await f()\n", []),
+        (
+            (
+                "def f():\n    x = load(1)\n    made.info('%s', x)\n    return x\n"
+                "async def g():\n    await f()\n    bool(f())\n"
+            ),
+            ["load"],
+        ),
+        ("def f():\n    x = load(1)\n    made.info('%s', x)\n", ["load"]),
+        ("def f():\n    x = load(1)\n    made(x)\n    return x\nasync def g():\n    await f()\n", ["load"]),
         ("def f():\n    return [load(1)]\nasync def g():\n    await asyncio.gather(*f())\n", []),
         ("def f():\n    return load(1)\nasyncio.run(f())\n", []),
         # Everything that calls the function awaits what it gives, or some of it does not.
@@ -1245,8 +1256,18 @@ def test_a_coroutine_that_code_hands_on(tmp_path: Path, use: str) -> None:
         ("assert isinstance(load(1), Coroutine)", 0),
         ("x = load(1)\n    return self.later(x) if isinstance(x, Coroutine) else x", 0),
         ("with made(TypeError):\n        load()", 0),
+        ("with made((TypeError, ValueError)):\n        load()", 0),
+        ("assert isinstance(load(1), (Coroutine, Awaitable))", 0),
+        ("self.assertIsInstance(load(1), (Coroutine, Awaitable))", 0),
+        ("assert inspect.iscoroutine(load(1))", 0),
         # This asks for something else, and that call is right.
         ("assert isinstance(load(1), dict)", 1),
+        ("assert isinstance(load(1), (dict, list))", 1),
+        ("self.assertIsInstance(load(1), (dict, list))", 1),
+        ("assert not inspect.iscoroutine(load(1))", 1),
+        ("if inspect.iscoroutine(load(1)):\n        made()", 1),
+        ("with made((KeyError, ValueError)):\n        load()", 1),
+        ("with made((TypeError, ValueError)):\n        load(1)", 1),
         ("with made(TypeError):\n        load(1)", 1),
         ("with made(TypeError):\n        fetch('5')", 1),
         ("with made(TypeError):\n        Shelf.go(Shelf(), 1)", 1),
@@ -1261,7 +1282,8 @@ def test_what_a_test_asks_of_a_coroutine_function(tmp_path: Path, use: str, expe
     """That it gives a coroutine, or refuses its arguments, says nothing of a missing ``await``."""
     more = f"async def fetch(key: int):\n    return {AWAITS}\n"
     more += f"class Shelf:\n    async def go(self, key):\n        {AWAITS}\n"
-    source = f"from collections.abc import Coroutine\n{BEFORE}{more}def f(self):\n    {use}\n"
+    start = "import inspect\nfrom collections.abc import Awaitable, Coroutine\n"
+    source = f"{start}{BEFORE}{more}def f(self):\n    {use}\n"
     assert [entry.code for entry in entries_of(tmp_path, source)] == ["CV010"] * expected
 
 
@@ -1316,12 +1338,17 @@ def test_where_a_coroutine_ends_that_is_given_back(tmp_path: Path, source: str, 
     [
         ("threading.Thread(target={}, args=(load(1),)).start()", 0),
         ("threading.Thread(None, {}, args=[load(1)]).start()", 0),
+        ("threading.Thread(None, {}, None, (load(1),)).start()", 0),
+        ("threading.Thread(target={}, kwargs={{'main': load(1)}}).start()", 0),
+        ("x = load(1)\n    threading.Thread(None, {}, None, (x,)).start()", 0),
         ("pytest.raises(ValueError, {}, load(1))", 0),
         ("await asyncio.to_thread({}, load(1))", 0),
         ("x = load(1)\n    await asyncio.to_thread({}, x)", 0),
         # Another argument is run, or another function gets it.
         ("await asyncio.to_thread({}, y, load(1))", 1),
         ("threading.Thread(target=print, args=(load(1), {})).start()", 1),
+        ("threading.Thread(None, print, str({}), (load(1),)).start()", 1),
+        ("threading.Thread(target=print, name={}, kwargs={{'main': load(1)}}).start()", 1),
     ],
 )
 @pytest.mark.parametrize("runner", ["asyncio.run", "loop.run_until_complete"])

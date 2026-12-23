@@ -293,6 +293,9 @@ class OutOfSight:
         if info.node.name.value == "run" and self._symbols.is_subclass(info.class_name, names.THREAD_CLASS):
             made = (site for cls in family for site in self.made.get(cls, ()))
             yield from filter(self.gives_async, made)  # ``start`` of the object calls it
+        if info.node.name.value == "__call__":
+            objects = {site.node for cls in family for site in self.made.get(cls, ()) if self.gives_async(site)}
+            yield from (site for site in self._sites.values() if site.node.func in objects)
         for site in self._by_method.get(info.node.name.value, ()):
             methods = self._methods_run(site)
             if (methods is None or function in methods) and (is_made_with_one or self.gives_async(site)):

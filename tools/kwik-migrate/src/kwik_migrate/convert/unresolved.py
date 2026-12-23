@@ -365,6 +365,12 @@ class UnresolvedCalls:
                 own = callees.setdefault(edge.node, [])
                 if edge.kind in {"call", "unproven"}:
                     own.append(edge.callee)
+        # No edge leads to a class out of a table: this is for ``TABLE[key](session)()``.
+        made = {site.node: classes for site, classes in self._facts.references.tables.made_elsewhere.items()}
+        for site in self._code.calls:
+            methods = [self._symbols.find_method(cls, "__call__") for cls in made.get(site.node.func, ())]
+            if own := [name for name in methods if name in self._symbols.functions]:
+                callees[site.node] = own
         named: dict[libcst.CSTNode, list[str]] = {}
         for reference in (*self._graph.references, *self._passed_on.values()):
             if not self._is_stub(reference.function):

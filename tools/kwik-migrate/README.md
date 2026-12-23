@@ -129,9 +129,11 @@ uv run --project ../kwik/tools/kwik-migrate kwik-migrate
    grep -A1 '^tests/.*\[review\]' convert.txt
    ```
 
-   A class that a function gives or a decorator registers, as in `find(kind)(session).export()`, has no entry when its
-   `__init__` does not say that it gets a session: annotate that parameter yourself, as in `db: AsyncSession`. Of a
-   class in a table, as in `EXPORTERS[kind](session)`, the report says so.
+   A class that is found any other way than in a table has no entry when its `__init__` does not say that it gets a
+   session: one that a function gives, as in `find(kind)(session).export()`, that a decorator registers, that a
+   parameter has, or that `getattr(module, name)` or `__subclasses__()` finds. Annotate that parameter yourself, as in
+   `db: AsyncSession`. Of a class in a table, as in `EXPORTERS[kind](session)`, the report says so, but not of one with
+   a class method that gets the session, as in `EXPORTERS[kind].run(session)`.
 
    When you make a function `async def`, await it wherever you see it called: step 5 names the calls that you missed.
    When you await what a table or a registry gives, every function in it has to be `async def`. A plain one raises

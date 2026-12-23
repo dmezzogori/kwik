@@ -1735,6 +1735,35 @@ def test_a_class_in_a_table_that_says_what_it_gets_and_gets_both(tmp_path: Path,
     assert reason in found.reason
 
 
+@pytest.mark.parametrize("more", ["", "Csv(session).export()\n    "])
+def test_a_listener_on_what_an_object_of_a_class_in_a_table_has(tmp_path: Path, more: str) -> None:
+    """It has one entry, also when the class is called by its name as well."""
+    source = f"def hook(db):\n    event.listen(db, 'after_commit', print)\n{ANNOTATED['a constructor']}"
+    source += f"    def export(self):\n        hook(self.db)\nALL = {{'csv': Csv}}\n{KIND_ROUTE}{more}"
+    a = source_analysis(tmp_path, f"{source}ALL[kind](session).export()\n")
+    entries = [entry for entry in convert_analysed(a.facts.config.root)[0].entries if entry.severity == "edit"]
+    assert [entry.path.read_text().splitlines()[entry.line - 1].strip() for entry in entries] == [
+        "event.listen(db, 'after_commit', print)"
+    ]
+
+
+def test_an_object_of_a_class_in_a_table_that_is_called(tmp_path: Path) -> None:
+    """Its ``__call__`` has the entries that another method has: with the call, and then where the ``await`` is."""
+    source = (
+        ONE_EXPORTER.format("return self.db.scalar(1)").replace("export", "__call__").replace("db)", "db: Session)")
+    )
+    source += f"{KIND_ROUTE}return ALL[kind](session)()\n"
+    root = copy_converted(source_analysis(tmp_path / "a", source), tmp_path / "b")
+    [entry] = convert_analysed(root)[0].entries
+    assert (entry.code, entry.severity) == ("CV021", "edit")
+    assert "gives an async session to what may be this function" in entry.message
+    path = root / "src/app/m.py"
+    text = path.read_text().replace("def __call__", "async def __call__")
+    path.write_text(text.replace("return self", "return await self"))
+    [entry] = convert_analysed(root)[0].entries
+    assert (entry.code, entry.message.split("`")[5]) == ("CV010", "app.m.Csv.__call__")
+
+
 def test_an_object_of_a_class_in_a_table_that_sync_code_makes_too(tmp_path: Path) -> None:
     """No type is right for both."""
     script = "def script(kind):\n    return ALL[kind](Session(eng)).export()\n"
