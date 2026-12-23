@@ -823,10 +823,13 @@ def test_the_stub_of_a_protocol_follows_a_class_that_names_it(tmp_path: Path) ->
     assert names(a) == {"K.go"}
 
 
+LISTED_CRUD = "from kwik.crud import AutoCRUD\nclass Books(AutoCRUD):\n    list_allowed_fields = set()\n"
+
+
 def test_a_forced_family_wins_over_what_stays_sync(tmp_path: Path) -> None:
     """Kwik awaits it, also in a module that stays sync; what it calls runs in the event loop, then."""
     kept = (
-        "from kwik.crud import AutoCRUD\nclass Books(AutoCRUD):\n"
+        f"{LISTED_CRUD}"
         "    def create(self, *, obj_in, context):\n        return self.check(context)\n"
         "    def check(self, context):\n        return context.session.scalar(1)\n"
         "class More(Books):\n    def create(self, *, obj_in, context): ...\n"
@@ -1519,7 +1522,7 @@ def test_a_script_among_the_tests(tmp_path: Path) -> None:
 
 def test_a_fake_of_what_kwik_awaits(tmp_path: Path) -> None:
     """The method of the application is forced all the same."""
-    app = "from kwik.crud import AutoCRUD\nclass Books(AutoCRUD):\n    def get_multi(self, **_): ...\n"
+    app = f"{LISTED_CRUD}    def get_multi(self, **_): ...\n"
     a = in_tests(
         tmp_path,
         APP + app,
@@ -1796,7 +1799,7 @@ def test_the_closure_that_a_function_returns(tmp_path: Path) -> None:
 def test_what_kwik_awaits_and_cannot_be_a_coroutine(tmp_path: Path, body: str) -> None:
     """A generator or a property in the place of a coroutine of kwik has to change by hand."""
     mark = "" if "yield" in body else "    @property\n"
-    source = f"from kwik.crud import AutoCRUD\nclass Books(AutoCRUD):\n{mark}    def get_multi(self):\n{body}"
+    source = f"{LISTED_CRUD}{mark}    def get_multi(self):\n{body}"
     a = source_analysis(tmp_path, source)
     assert (a.forced, codes(a)) == (frozenset(), ["CV031"])
     assert "app.m.Books.get_multi" in a.entries[0].message

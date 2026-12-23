@@ -6,7 +6,8 @@ Query helpers of the CRUD classes: filter coercion, secret-column detection and 
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from enum import Enum
+from typing import TYPE_CHECKING, Final
 
 from pydantic import TypeAdapter, ValidationError
 from sqlalchemy import inspect
@@ -19,9 +20,18 @@ if TYPE_CHECKING:
     from kwik.dependencies.sorting_query import ParsedSortingQuery
 
 
-# Parts of a column name that mark it as holding a secret. Without an explicit
-# ``list_allowed_fields`` such columns cannot be filtered or sorted on: an equality filter or
-# an ordering on a secret lets a client that can list the model work its value out.
+class AllFields(Enum):
+    """The type of `ALL_FIELDS`."""
+
+    ALL_FIELDS = "all fields"
+
+
+# The value of ``list_allowed_fields`` that lets clients filter and sort by every column whose name does not suggest a
+# secret. The names are a second guard and no guarantee: ``iban`` or ``pin`` passes it.
+ALL_FIELDS: Final = AllFields.ALL_FIELDS
+
+# Parts of a column name that mark it as holding a secret. With ``ALL_FIELDS`` such columns cannot be filtered or
+# sorted on: an equality filter or an ordering on a secret lets a client that can list the model work its value out.
 _SENSITIVE_COLUMN_NAME_PARTS: tuple[str, ...] = ("password", "secret", "token", "hash")
 
 

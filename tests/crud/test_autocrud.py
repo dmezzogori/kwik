@@ -8,6 +8,7 @@ so database-generated and undeferred columns are loaded.
 
 from __future__ import annotations
 
+import re
 from typing import TYPE_CHECKING, ClassVar
 
 import pytest
@@ -15,8 +16,10 @@ from pydantic import BaseModel
 from sqlalchemy import inspect, select, update
 from sqlalchemy.orm import joinedload, selectinload, undefer
 
-from kwik.crud import AutoCRUD, Context, NoUserCtx
+from kwik.crud import ALL_FIELDS, AutoCRUD, Context, NoUserCtx
 from kwik.exceptions import DuplicatedEntityError, EntityNotFoundError
+from kwik.models import Base, User
+from kwik.schemas import UserProfileUpdate, UserRegistration
 from tests.crud.models_for_tests import DEFAULT_NOTES, Book, Child, Parent, Shelf
 
 if TYPE_CHECKING:
@@ -32,6 +35,9 @@ PENDING_NAME = "pending"
 NEW_NOTES = "new notes"
 CHILD_NAMES = ["first", "second"]
 PARENT_COUNT = 3
+SET_FIELDS = (
+    "allows none, set its list_allowed_fields to the names of those that clients may use, or to kwik.crud.ALL_FIELDS"
+)
 NO_STATEMENTS = 0
 # `get_multi` counts the matching rows, then reads the page.
 PAGE_STATEMENTS = 2
@@ -54,6 +60,24 @@ class ParentUpdate(BaseModel):
 
 class ParentCRUD(AutoCRUD[NoUserCtx, Parent, ParentCreate, ParentUpdate, int]):
     """CRUD for parents, without loader options."""
+
+    list_allowed_fields: ClassVar[set[str]] = {"id", "name"}
+
+
+class UnlistedParentCRUD(AutoCRUD[NoUserCtx, Parent, ParentCreate, ParentUpdate, int]):
+    """CRUD for parents that says nothing about the fields for lists."""
+
+
+class AnyFieldCRUD[Ctx: Context, Model: Base, Create: BaseModel, Update: BaseModel, Pk](
+    AutoCRUD[Ctx, Model, Create, Update, Pk]
+):
+    """The base class of an application that allows every field."""
+
+    list_allowed_fields = ALL_FIELDS
+
+
+class AccountCRUD(AnyFieldCRUD[NoUserCtx, User, UserRegistration, UserProfileUpdate, int]):
+    """CRUD for users, whose table has a column with a secret."""
 
 
 class LoadedParentCRUD(AutoCRUD[NoUserCtx, Parent, ParentCreate, ParentUpdate, int]):
@@ -424,13 +448,44 @@ async def test_get_multi_filters_and_sorts(context: NoUserCtx) -> None:
     assert total == len(page)
 
 
-async def test_get_multi_rejects_unknown_fields_with_the_1x_messages(context: NoUserCtx) -> None:
-    """An unknown filter or sort field, or a filter value of the wrong type, raises the `ValueError` 1.x raises."""
+@pytest.mark.parametrize(
+    ("crud", "column", "remedy"),
+    [
+        (ParentCRUD(), "notes", "list_allowed_fields of ParentCRUD does not name it"),
+        (
+            UnlistedParentCRUD(),
+            "id",
+            f"UnlistedParentCRUD {SET_FIELDS}",
+        ),
+        (AccountCRUD(), "hashed_password", "ALL_FIELDS has no column of the name, or takes it for a secret"),
+    ],
+    ids=["listed", "unlisted", "all"],
+)
+async def test_get_multi_refuses_a_field_that_is_not_allowed(
+    context: NoUserCtx, crud: AutoCRUD, column: str, remedy: str
+) -> None:
+    """The error says what the developer can do, and is the same for a column as for a name that is none."""
+    for name in (column, "unknown"):
+        refused = f"field '{name}' for model {crud.model.__name__}: {remedy}"
+        with pytest.raises(ValueError, match=f"^{re.escape(f'Invalid filter {refused}')}$"):
+            await crud.get_multi(context=context, **{name: "value"})
+        with pytest.raises(ValueError, match=f"^{re.escape(f'Invalid sort {refused}')}$"):
+            await crud.get_multi(sort=[(name, "asc")], context=context)
+
+
+async def test_all_fields_allows_every_column_that_does_not_look_secret(context: NoUserCtx, regular_user: User) -> None:
+    """A common base class can set it for all the classes of an application."""
+    crud = AccountCRUD()
+
+    total, page = await crud.get_multi(context=context, sort=[("surname", "asc")], email=regular_user.email)
+
+    assert total == len(page)
+    assert [user.id for user in page] == [regular_user.id]
+
+
+async def test_get_multi_refuses_a_value_of_another_type(context: NoUserCtx) -> None:
+    """A filter value that cannot be read as the type of the column raises `ValueError`."""
     crud = ParentCRUD()
 
-    with pytest.raises(ValueError, match=r"^Invalid filter field 'unknown' for model Parent$"):
-        await crud.get_multi(context=context, unknown="value")
-    with pytest.raises(ValueError, match=r"^Invalid sort field 'unknown' for model Parent$"):
-        await crud.get_multi(sort=[("unknown", "asc")], context=context)
     with pytest.raises(ValueError, match=r"^Invalid filter value 'x': expected int$"):
         await crud.get_multi(context=context, id="x")

@@ -127,6 +127,7 @@ from sqlalchemy.orm import joinedload
 
 
 class ProjectCRUD(AutoCRUD[UserCtx, Project, ProjectDefinition, ProjectUpdate, int]):
+    list_allowed_fields = {"id", "name"}
     select_options = (joinedload(Project.creator),)
 ```
 
@@ -458,6 +459,7 @@ What you’d have around it, besides the [permissions](#defining-new-permissions
 
 
   class ProjectCRUD(AutoCRUD[UserCtx, Project, ProjectDefinition, ProjectUpdate, int]):
+      list_allowed_fields = {"id", "name"}  # what clients may sort and filter by
       select_options = (joinedload(Project.creator),)  # `ProjectProfile` contains it
 
       async def get_by_name(self, *, name: str, context: UserCtx) -> Project | None:

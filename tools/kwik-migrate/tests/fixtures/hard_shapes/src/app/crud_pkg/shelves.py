@@ -8,7 +8,7 @@ class ShelfIn(BaseModel):
     name: str
 
 
-class ShelvesCRUD(AutoCRUD[UserCtx, Shelf, ShelfIn, ShelfIn, int]): ...
+class ShelvesCRUD(AutoCRUD[UserCtx, Shelf, ShelfIn, ShelfIn, int]): list_allowed_fields = set()
 
 
 crud_shelves = ShelvesCRUD()

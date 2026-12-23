@@ -480,6 +480,17 @@ async def rename_shelf(shelf_id: int, context: UserCtx) -> str:
 
 **Order.** `get_roles` and `get_permissions` of `crud_users` return their lists in the order of assignment.
 
+**Fields for filtering and sorting.** A CRUD class without `list_allowed_fields` lets clients filter and sort by no
+field; in 1.x it was every column whose name does not look like a secret. The list endpoint answers 400 then, and the
+report has a `CV029` for the class. The filters that your own code gives to `get_multi` count too. Name the fields that
+are needed, but none that the response leaves out: a client can work out the value of a column that it can filter by. For
+a filter of your own on such a column, write a query. One line in a base class for all of yours keeps what 1.x did:
+
+```python
+class AppCRUD[C: Context, M: Base, In: BaseModel, Up: BaseModel, Pk](AutoCRUD[C, M, In, Up, Pk]):
+    list_allowed_fields = ALL_FIELDS  # from kwik.crud
+```
+
 ### Relationships {#relationships}
 
 An async session cannot load anything when an attribute is read. A relationship is either loaded by a statement, or
@@ -579,7 +590,7 @@ with something else, say so where you make them: `ApiKey(..., prefix="tbk_")`.
 
 The methods of a store become `async def`, and `revoke_user`, which 1.18 could do without, is one that every store has:
 kwik calls it when a password is changed or reset, to end the sessions that the user signed in to. `Kwik` refuses a store
-that lacks a method, or has one that is not `async def`. In SQL `revoke_user` is one `UPDATE`:
+that lacks a method, or has one that is not `async def`; the report has a `CV028` for the first. In SQL `revoke_user` is one `UPDATE`:
 
 ```python
 async def revoke_user(self, user_id: int, *, at: datetime, except_session_id: str | None = None) -> None:
@@ -1077,6 +1088,7 @@ are worth a test each, one that expects the refusal.
 | `TypeError: ... object does not support the asynchronous context manager protocol` | `async with` on what is sync. In every test at once: your fixture `engine` gives a sync engine. | `with`. For the fixture, [override `kwik_schema`](#tests-client) instead. |
 | `MissingGreenlet: greenlet_spawn has not been called; can't call await_() here`, alone or inside a `StatementError` | An attribute is read that is not loaded: a relationship, a deferred column, or any column after a rollback. | [Load it](#relationships) with the query or with `await session.refresh(...)`. After a rollback, [refresh the object](#sessions). |
 | `InvalidRequestError: 'User.roles' is not available due to lazy='raise'` | A relationship with `lazy="raise"` is read and not loaded. | [Load it](#relationships) with the query or with `await session.refresh(user, ["roles"])`. |
+| 400 with `Invalid filter field` or `Invalid sort field` | The CRUD class does not allow the field. Without `list_allowed_fields` it allows none. | [Name the fields](#crud), or use `ALL_FIELDS`. |
 | `could not create unique index "ix_roles_name"` or another one, when the migration runs | The table has duplicates. | [Remove them](#prepare). |
 | `DuplicatedEntityError` from a factory, a scenario or `crud_roles.create` in a test | The name exists already, as `admin` does from `admin_user` on. | [Give another name](#tests-client). |
 | `ResponseValidationError` with `get_attribute_error` and the name of a field | The response model reads a relationship that is not loaded. | Name it in `select_options`, or in the options of the query. |
@@ -1233,7 +1245,8 @@ after a request of this client, so the test calls `await session.refresh(x)` bef
 | `kwik.core.password_policy.DEFAULT_PASSWORD_MIN_LENGTH` | attribute | unchanged | Also importable as `kwik.core.DEFAULT_PASSWORD_MIN_LENGTH`. |
 | `kwik.core.password_policy.configure_password_policy` | function | unchanged | Also importable as `kwik.security.configure_password_policy`. |
 | `kwik.core.password_policy.password_min_length` | function | unchanged | Also importable as `kwik.security.password_min_length`. |
-| `kwik.crud.autocrud.AutoCRUD` | class | unchanged | Also importable as `kwik.crud.AutoCRUD`. |
+| `kwik.crud.autocrud.ALL_FIELDS` | attribute | new | The value of list_allowed_fields that allows every column whose name does not look like a secret. Also importable as `kwik.crud.ALL_FIELDS`. |
+| `kwik.crud.autocrud.AutoCRUD` | class | unchanged | Without list_allowed_fields clients filter and sort lists by no field. Also importable as `kwik.crud.AutoCRUD`. |
 | `kwik.crud.autocrud.AutoCRUD.create` | method | coroutine | Also importable as `kwik.crud.AutoCRUD.create`. |
 | `kwik.crud.autocrud.AutoCRUD.create_if_not_exist` | method | coroutine | Also importable as `kwik.crud.AutoCRUD.create_if_not_exist`. |
 | `kwik.crud.autocrud.AutoCRUD.delete` | method | coroutine | Also importable as `kwik.crud.AutoCRUD.delete`. |

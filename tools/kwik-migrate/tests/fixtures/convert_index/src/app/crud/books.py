@@ -13,6 +13,8 @@ class BookUp(BaseModel):
 
 
 class BooksCRUD(AutoCRUD[UserCtx, Book, BookIn, BookUp, int]):
+    list_allowed_fields = {"id", "title"}
+
     def create(self, *, obj_in, context):
         return super().create(obj_in=obj_in, context=context)
 

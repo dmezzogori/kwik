@@ -82,7 +82,8 @@ class CustomerUpdate(AtLeastOneFieldMixin):
 # AutoCRUD provides these coroutines:
 # create(), create_if_not_exist(), get_multi(), get(), get_if_exist(), update(), delete()
 class CustomerCRUD(AutoCRUD[UserCtx, Customer, CustomerCreate, CustomerUpdate, int]):
-    pass
+    # The fields that clients may filter and sort the list by
+    list_allowed_fields = {"name", "email"}
 
 
 crud_customers = CustomerCRUD()
@@ -208,7 +209,7 @@ The last command returns the bearer token for the endpoints; `http://localhost:8
 
 That's it! You now have a complete REST API with:
 
- - **AutoCRUD**: The `AutoCRUD` class automatically provides all the standard CRUD operations (`create()`, `get_multi()`, `get_if_exist()`, `update()`, `delete()`) as coroutines. It records who created a row and who changed it last, and refuses to sort or filter by a field that the model does not have. You can override any method to add custom business logic while keeping the automatic features.
+ - **AutoCRUD**: The `AutoCRUD` class automatically provides all the standard CRUD operations (`create()`, `get_multi()`, `get_if_exist()`, `update()`, `delete()`) as coroutines. It records who created a row and who changed it last, and sorts or filters only by the fields that `list_allowed_fields` names. You can override any method to add custom business logic while keeping the automatic features.
 
  - **AuthenticatedRouter**: Using `AuthenticatedRouter` instead of FastAPI's standard router automatically ensures all endpoints require bearer authentication. Users must provide a valid bearer token to access any endpoint on this router.
 
@@ -231,7 +232,7 @@ That's it! You now have a complete REST API with:
     - `sorting` as comma-separated fields with optional `:asc`/`:desc` (e.g., `?sorting=name:asc,id:desc`)
     - `filter_key` and `value` for simple equality filters (e.g., `?filter_key=is_active&value=true`)
 - Stable default order: when not specified, results are ordered by primary key ascending to ensure deterministic pagination.
-- Invalid sort/filter fields return HTTP 400 with a clear error.
+- Sort/filter fields that `list_allowed_fields` of the CRUD class does not name return HTTP 400 with a clear error.
 
 
 ## Why Kwik?

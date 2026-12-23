@@ -21,6 +21,8 @@ from {models} import Book
 
 
 class BooksCRUD(AutoCRUD[NoUserCtx, Book, Book, Book, int]):
+    list_allowed_fields = set()
+
     def titled(self, title: str, context: NoUserCtx) -> Book | None:
         return context.session.scalar(title)
 
@@ -70,6 +72,7 @@ CONVERTED = {
     "models": ["class Book(Base): ..."],
     "crud": [
         "class BooksCRUD(AutoCRUD[NoUserCtx, Book, Book, Book, int]):",
+        "    list_allowed_fields = set()",
         "    async def titled(self, title: str, context: NoUserCtx) -> Book | None:",
         "        return await context.session.scalar(title)",
         "crud_books = BooksCRUD()",

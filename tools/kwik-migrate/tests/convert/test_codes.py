@@ -23,6 +23,8 @@ EXPECTED = {
     "CV025": ("edit", "conversion"),
     "CV026": ("edit", "conversion"),
     "CV027": ("edit", "conversion"),
+    "CV028": ("edit", "conversion"),
+    "CV029": ("review", "conversion"),
     "CV030": ("edit", "conversion"),
     "CV031": ("edit", "conversion"),
     "CV032": ("edit", "conversion"),

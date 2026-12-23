@@ -19,6 +19,8 @@ from kwik._removed_names import removed_names
 # The query helpers live in a module of their own; they stay importable from here.
 from kwik.crud._query import (  # noqa: F401
     _SENSITIVE_COLUMN_NAME_PARTS,
+    ALL_FIELDS,
+    AllFields,
     NoDatabaseConnectionError,
     _coerce_filter_value,
     _is_sensitive_column,
@@ -38,7 +40,7 @@ if TYPE_CHECKING:
 
     from kwik.dependencies.sorting_query import ParsedSortingQuery
 
-__all__ = ["AutoCRUD", "NoDatabaseConnectionError", "sort_query"]
+__all__ = ["ALL_FIELDS", "AutoCRUD", "NoDatabaseConnectionError", "sort_query"]
 
 if not TYPE_CHECKING:
     __getattr__ = removed_names(__name__, {"_sort_query": "kwik.crud.sort_query"})
@@ -53,9 +55,10 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
     """Complete CRUD implementation combining create, read, update, and delete operations."""
 
     model: type[ModelType]
-    # Allowlist of fields exposed for list filtering/sorting. Unset, it is every mapped column
-    # whose name does not suggest a secret (password, secret, token, hash); set it to be exact.
-    list_allowed_fields: ClassVar[set[str] | None] = None
+    # The fields that clients may filter and sort lists by. Unset, there are none: an equality filter on a column
+    # reveals its value, also when the response leaves the column out. `ALL_FIELDS` allows every mapped column whose
+    # name does not suggest a secret (password, secret, token, hash).
+    list_allowed_fields: ClassVar[set[str] | AllFields | None] = None
     # Loader options applied to the read paths (get/get_if_exist/get_multi) and to the reload after
     # create/update, e.g. undeferring column properties the read schema serializes.
     select_options: ClassVar[tuple[ExecutableOption, ...]] = ()
@@ -83,11 +86,10 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
         self.record_modifier_user_id = "last_modifier_user_id" in model_columns
 
         # Determine allowed fields for list queries
-        if self.list_allowed_fields is None:
-            # default to all mapped columns, minus the ones that look like secrets
+        if self.list_allowed_fields is ALL_FIELDS:
             self._list_allowed_fields = {name for name in model_columns.keys() if not _is_sensitive_column(name)}  # noqa: SIM118
         else:
-            self._list_allowed_fields = set(self.list_allowed_fields)
+            self._list_allowed_fields = set(self.list_allowed_fields or ())
 
         # Validate consistency: if model has audit fields, Context must be UserCtx
         if (self.record_creator_user_id or self.record_modifier_user_id) and bases is not None:
@@ -117,6 +119,30 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
             .options(*self.select_options)
             .execution_options(populate_existing=True)
         )
+
+    def _check_field(self, use: str, field: str) -> None:
+        """
+        Refuse a field that clients may not `use`, for a ``filter`` or a ``sort``.
+
+        Raises:
+            ValueError: If the field is not allowed. A client reads the text too, so it does not say whether the model
+                has a column of the name.
+
+        """
+        if field in self._list_allowed_fields:
+            return
+        name = type(self).__name__
+        if self.list_allowed_fields is ALL_FIELDS:
+            remedy = "ALL_FIELDS has no column of the name, or takes it for a secret"
+        elif self.list_allowed_fields is None:
+            remedy = (
+                f"{name} allows none, set its list_allowed_fields to the names of those that clients may use, "
+                "or to kwik.crud.ALL_FIELDS"
+            )
+        else:
+            remedy = f"list_allowed_fields of {name} does not name it"
+        msg = f"Invalid {use} field '{field}' for model {self.model.__name__}: {remedy}"
+        raise ValueError(msg)
 
     def _missing_entity_error(self, entity_id: PkType) -> EntityNotFoundError:
         """Return the error for an entity ID that no row has."""
@@ -172,7 +198,14 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
         context: Ctx,
         **filters: str | float | bool,
     ) -> tuple[int, list[ModelType]]:
-        """Get multiple records with pagination, filtering, and sorting: one statement counts, one reads the page."""
+        """
+        Get multiple records with pagination, filtering, and sorting: one statement counts, one reads the page.
+
+        Raises:
+            ValueError: If a filter or the sort names a field that `list_allowed_fields` does not allow, or if the
+                value of a filter cannot be read as the type of its column
+
+        """
         # Build base select statement
         stmt = select(self.model)
         if self.select_options:
@@ -181,9 +214,7 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
         # Apply filters if provided
         if filters:
             for key, value in filters.items():
-                if key not in self._list_allowed_fields:
-                    msg = f"Invalid filter field '{key}' for model {self.model.__name__}"
-                    raise ValueError(msg)
+                self._check_field("filter", key)
                 attribute = getattr(self.model, key)
                 stmt = stmt.where(attribute == _coerce_filter_value(attribute, value))
 
@@ -195,9 +226,7 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
         if sort:
             # Validate sort fields against allowlist
             for key, _ in sort:
-                if key not in self._list_allowed_fields:
-                    msg = f"Invalid sort field '{key}' for model {self.model.__name__}"
-                    raise ValueError(msg)
+                self._check_field("sort", key)
             stmt = sort_query(model=self.model, stmt=stmt, sort=sort)
         else:
             pk_cols = inspect(self.model).primary_key

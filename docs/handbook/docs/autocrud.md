@@ -132,14 +132,24 @@ What `get()` does with an object that the session already holds depends on the o
 
 ## Allowed Fields for List Queries {#allowed-fields}
 
-By default, every mapped column is allowed for sorting and filtering, except columns whose name contains `password`, `secret`, `token` or `hash`: a client that can filter or sort on a secret can work its value out. The name rule is a safety net, not a guarantee, so set `list_allowed_fields` on your subclass to be exact:
+Clients can sort and filter a list by the fields that `list_allowed_fields` of the class names, and by no field without it:
 
 ```python
 class ProductCRUD(AutoCRUD[UserCtx, Product, ProductCreate, ProductUpdate, int]):
     list_allowed_fields = {"id", "name", "status"}
 ```
 
-Invalid fields cause `ValueError` → HTTP 400 via Kwik’s `value_error_handler`.
+A client that can filter by a column can work out its value, also when the response leaves the column out. So name only what the response shows. The names hold for the filters that your own code gives to `get_multi()` too; for one that clients must not have, write a query of your own. Another field causes a `ValueError` → HTTP 400 via Kwik’s `value_error_handler`; its text says what to set, and does not tell whether the model has a column of the name.
+
+`ALL_FIELDS`, of `kwik.crud`, allows every mapped column, except those whose name contains `password`, `secret`, `token` or `hash`. The name rule is a safety net, not a guarantee: a column `iban` or `pin` passes it.
+
+```python
+from kwik.crud import ALL_FIELDS
+
+
+class CategoryCRUD(AutoCRUD[UserCtx, Category, CategoryCreate, CategoryUpdate, int]):
+    list_allowed_fields = ALL_FIELDS
+```
 
 ## Complete Example {#example}
 
@@ -223,4 +233,4 @@ Derive the class from that of `crud_users`, so that it keeps every method Kwik c
 - Mind the two “context” types: routes inject `UserContext` (dependency), while AutoCRUD generics use `UserCtx`/`NoUserCtx` (from `kwik.crud.context`). They’re related but not the same.
 - Override methods to add business rules (e.g., soft‑delete, invariants), as [shown above](#overriding).
 - If you need conflict‑free create, use `create_if_not_exist` with a filter dict that uniquely identifies the row.
-- Keep list responses predictable: restrict `list_allowed_fields` to business‑meaningful fields.
+- Name in `list_allowed_fields` what clients need to find rows, and nothing that a response leaves out.

@@ -52,7 +52,8 @@ APP = {
     "src/app/models.py": "from kwik.models import Base\nclass Book(Base): ...\n",
     "src/app/crud.py": (
         "from kwik.crud import AutoCRUD, UserCtx\nfrom app.models import Book\n"
-        "class BooksCRUD(AutoCRUD[UserCtx, Book, Book, Book, int]): ...\ncrud_books = BooksCRUD()\n"
+        "class BooksCRUD(AutoCRUD[UserCtx, Book, Book, Book, int]): list_allowed_fields = set()\n"
+        "crud_books = BooksCRUD()\n"
     ),
     "src/app/kept.py": (
         "from sqlalchemy import Engine\nfrom sqlalchemy.orm import Session\n"

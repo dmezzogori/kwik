@@ -3847,6 +3847,7 @@ class _Outcome:
             for item, key in self.blocked.values()
         ]
         others = [*report.unfollowed(), *report.missing_parameters(), *report.unfit(), *report.hidden()]
+        others += [*report.incomplete_stores(), *report.unlisted_fields()]
         if self.final.running:
             passed = report.factories_as_values(self._stays)
             self.passed_factories = frozenset(passed)

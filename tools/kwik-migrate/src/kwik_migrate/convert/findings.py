@@ -12,7 +12,7 @@ from libcst.metadata import PositionProvider
 
 from kwik_migrate.convert import names
 from kwik_migrate.convert.codes import entry
-from kwik_migrate.convert.inference import AWAITING, argument
+from kwik_migrate.convert.inference import AWAITING, WITHOUT_MEMBERS, argument
 from kwik_migrate.convert.roots import CONFIGURED, LAMBDA, OUTSIDE_TESTS, SEED, is_of_unittest
 from kwik_migrate.convert.scopes import LOCALS, Assigned
 from kwik_migrate.convert.scripts import is_in_main, start_in_main
@@ -355,6 +355,11 @@ AWAIT_OR_THREAD = (
     "keep the thread for the others"
 )
 AWAIT_BELOW = "make `{}` an `async def` wrapper that awaits it, chosen with `inspect.iscoroutinefunction`"
+LATER_REQUIRED = "revoke_user"
+ADD_METHOD = "add the coroutine method, which ends the sessions of a user: the migration guide has one for SQL"
+FIELDS = "list_allowed_fields"
+NO_FIELDS = "has no `list_allowed_fields`, and 2.0 lets clients filter and sort by no field then, not by most as 1.18"
+NAME_FIELDS = "name the fields there, or set it to `ALL_FIELDS`, of `kwik.crud`, to allow those of 1.18"
 UNFIT = "give it another name, or make it a coroutine"
 SEED_IT = "make it an `async def` function without `yield`"
 GIVE_SEED = "give it an `async def` function: 2.0 refuses any other"
@@ -504,6 +509,10 @@ class Findings:
 
     def _entry(self, code: str, module: str, line: int, message: str, fix: str) -> Entry:
         return entry(code, self._facts.symbols.index.modules[module].path, line, message, fix)
+
+    def _at_class(self, code: str, name: str, message: str, fix: str) -> Entry:
+        info = self._facts.symbols.classes[name]
+        return self._entry(code, info.module, info.span.line, message, fix)
 
     def _at_function(self, code: str, function: str, message: str, fix: str) -> Entry:
         info = self._facts.symbols.functions[function]
@@ -690,6 +699,40 @@ class Findings:
             message += "it" if item.member == item.function else f"`{item.member}`, of its family,"
             fix = SEED_IT if item.overridden == names.SEED_OPTION else UNFIT
             yield self._at_function("CV031", item.function, f"{message} is a generator or a property", fix)
+
+    def incomplete_stores(self) -> Iterator[Entry]:
+        """
+        Yield an entry for each store of auth sessions without the method that 1.18 could do without.
+
+        It lacks the method also when it only inherits that of the protocol. What the tests give to a function of kwik
+        needs only what that one calls, and a class of the configuration that lacks other methods too is another kind
+        of store.
+        """
+        symbols = self._facts.symbols
+        methods = symbols.manifest.protocols.get(names.STORE_PROTOCOL, ())
+        for store in sorted(self._facts.stores):
+            behind = {base for base in symbols.order_behind(store) if base not in WITHOUT_MEMBERS}
+            known = [symbols.classes[base] for base in behind if base in symbols.classes]
+            lacking = [method for method in methods if not any(method in info.scope.bindings for info in known)]
+            is_open = len(known) < len(behind - {names.STORE_PROTOCOL})  # another class may have it
+            if (
+                lacking == [LATER_REQUIRED]
+                and not is_open
+                and symbols.classes[store].module not in self._facts.test_modules
+            ):
+                message = f"`{store}` is an auth session store without `{LATER_REQUIRED}`, and 2.0 refuses it"
+                yield self._at_class("CV028", store, message, ADD_METHOD)
+
+    def unlisted_fields(self) -> Iterator[Entry]:
+        """Yield an entry for each CRUD class that does not say which fields clients may filter and sort by."""
+        symbols = self._facts.symbols
+        for name in sorted(symbols.classes.keys()):
+            behind = symbols.order_behind(name)
+            if names.AUTO_CRUD not in behind or symbols.attribute_bindings(name, FIELDS):
+                continue
+            crud = [base for base in behind if base != name and symbols.is_subclass(base, names.AUTO_CRUD)]
+            if crud == [names.AUTO_CRUD] and symbols.classes[name].module not in self._facts.test_modules:
+                yield self._at_class("CV029", name, f"`{name}` {NO_FIELDS}", NAME_FIELDS)
 
     def hidden(self) -> Iterator[Entry]:
         """Yield an entry for each star import that may hide names which the conversion looks for."""

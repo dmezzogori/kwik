@@ -115,7 +115,7 @@ docker compose up
       return {"total": total, "data": data}
   ```
 
-- Invalid filter/sort fields return HTTP 400 with a clear message.
+- Filter/sort fields that `list_allowed_fields` of the CRUD class does not name return HTTP 400 with a clear message.
 
 ### Contributing
 

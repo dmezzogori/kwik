@@ -186,7 +186,8 @@ MEETINGS = [
     Meeting(
         "CV021",
         (
-            "class Books(AutoCRUD[UserCtx, Book, BaseModel, BaseModel, int]):\n    session: Session\n    @property\n"
+            "class Books(AutoCRUD[UserCtx, Book, BaseModel, BaseModel, int]):\n    list_allowed_fields = set()\n"
+            "    session: Session\n    @property\n"
             "    def get(self):  # CV031\n        self.session.scalar(1)\n"
         ),
     ),

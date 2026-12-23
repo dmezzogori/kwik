@@ -59,6 +59,8 @@ CODES: dict[str, CodeSpec] = {
     "CV025": CodeSpec("edit", "conversion", "per call", "`AsyncSession` method not in the manifest"),
     "CV026": CodeSpec("edit", "conversion", "per method", "override lacks a parameter added in 2.0"),
     "CV027": CodeSpec("edit", "conversion", "per function", "makes a `Context` with a sync session, which it refuses"),
+    "CV028": CodeSpec("edit", "conversion", "per class", "auth session store lacks a method that 2.0 requires"),
+    "CV029": CodeSpec("review", "conversion", "per class", "CRUD class without `list_allowed_fields`"),
     "CV030": CodeSpec("edit", "conversion", "per site", "sync-only context reaches a coroutine"),
     "CV031": CodeSpec("edit", "conversion", "per method", "override of an external base reaches a coroutine"),
     "CV032": CodeSpec("edit", "conversion", "per call", "async context manager held in a variable"),

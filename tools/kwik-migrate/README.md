@@ -473,6 +473,8 @@ Of `convert`; each entry says what it found and, where it can, what to do about 
 | `CV025` | edit | conversion | per call | `AsyncSession` method not in the manifest |
 | `CV026` | edit | conversion | per method | override lacks a parameter added in 2.0 |
 | `CV027` | edit | conversion | per function | makes a `Context` with a sync session, which it refuses |
+| `CV028` | edit | conversion | per class | auth session store lacks a method that 2.0 requires |
+| `CV029` | review | conversion | per class | CRUD class without `list_allowed_fields` |
 | `CV030` | edit | conversion | per site | sync-only context reaches a coroutine |
 | `CV031` | edit | conversion | per method | override of an external base reaches a coroutine |
 | `CV032` | edit | conversion | per call | async context manager held in a variable |

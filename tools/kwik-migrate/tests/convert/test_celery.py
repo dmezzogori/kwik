@@ -1952,7 +1952,7 @@ CALLS = {
         "    @classmethod\n    def of(cls, session: Session) -> 'Loader':\n        return cls(session)\n"
         "    def load(self, other): ...\n"
         "@dataclass\nclass Pair:\n    session: Session\n"
-        "class Users(AutoCRUD): ...\nusers = Users()\n"
+        "class Users(AutoCRUD): list_allowed_fields = set()\nusers = Users()\n"
         "class Report(vendor.Report):\n    def __init__(self, session: Session):\n        self.session = session\n"
         "class Sales(Report): ...\nclass Mixed(Loader, vendor.Mixin): ...\nclass Shelf(Generic[T], ABC): ...\n"
         f"{TASK}        def store(session: Session, n):\n            return n\n"

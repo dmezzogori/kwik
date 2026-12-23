@@ -9,7 +9,7 @@ class GrantIn(BaseModel):
     name: str
 
 
-class GrantsCRUD(AutoCRUD[UserCtx, Grant, GrantIn, GrantIn, int]): ...
+class GrantsCRUD(AutoCRUD[UserCtx, Grant, GrantIn, GrantIn, int]): list_allowed_fields = set()
 
 
 crud_grants = GrantsCRUD()

@@ -1105,6 +1105,19 @@ blocking = false
 note = ""
 
 [[symbol]]
+name = "kwik.crud.autocrud.ALL_FIELDS"
+kind = "attribute"
+fate = "new"
+aliases = ["kwik.crud.ALL_FIELDS"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "The value of list_allowed_fields that allows every column whose name does not look like a secret"
+
+[[symbol]]
 name = "kwik.crud.autocrud.AutoCRUD"
 kind = "class"
 fate = "unchanged"
@@ -1115,7 +1128,7 @@ added_params = []
 replacement = ""
 context_manager = false
 blocking = false
-note = ""
+note = "Without list_allowed_fields clients filter and sort lists by no field"
 
 [[symbol]]
 name = "kwik.crud.autocrud.AutoCRUD.create"

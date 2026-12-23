@@ -119,9 +119,9 @@ APP = {
         from pydantic import BaseModel
         from app.models import Book, Novel, Page
         class BookIn(BaseModel): ...
-        class BooksCRUD(AutoCRUD[UserCtx, Book, BookIn, BookIn, int]): ...
-        class NovelsCRUD(AutoCRUD[UserCtx, Novel, BookIn, BookIn, int]): ...
-        class PagesCRUD(AutoCRUD[UserCtx, Page, BookIn, BookIn, int]): ...
+        class BooksCRUD(AutoCRUD[UserCtx, Book, BookIn, BookIn, int]): list_allowed_fields = set()
+        class NovelsCRUD(AutoCRUD[UserCtx, Novel, BookIn, BookIn, int]): list_allowed_fields = set()
+        class PagesCRUD(AutoCRUD[UserCtx, Page, BookIn, BookIn, int]): list_allowed_fields = set()
         crud_books = BooksCRUD()
         crud_novels = NovelsCRUD()
         crud_pages = PagesCRUD()
@@ -2231,7 +2231,8 @@ def test_a_mock_with_the_store_of_the_project_as_its_spec(tmp_path: Path, call: 
     again = convert_files(tmp_path / "again", first.files)
     assert "async def get(" in first.files["src/app/stores.py"]
     for found in (first, again):
-        assert [entry.code for entry in of_tests(found).entries] == codes
+        # The application is given `DbStore` too, which 2.0 refuses
+        assert [entry.code for entry in of_tests(found).entries if entry.code != "CV028"] == codes
 
 
 def test_a_seed_that_is_a_mock(tmp_path: Path) -> None:
