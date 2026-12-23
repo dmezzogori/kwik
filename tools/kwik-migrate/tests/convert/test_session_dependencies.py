@@ -3,6 +3,9 @@
 from pathlib import Path
 
 import pytest
+from kwik_migrate.convert.config import Config
+from kwik_migrate.convert.manifest import Manifest
+from kwik_migrate.convert.pipeline import convert
 from kwik_migrate.report import Entry
 
 from .snippets import Project, convert_files
@@ -447,3 +450,52 @@ def test_a_second_database_that_is_right(tmp_path: Path, function: str) -> None:
     result = convert_(tmp_path, f"{OLD}@router.get('/')\n{function}")
     assert result.files["src/app/deps.py"].endswith(function)
     assert not [one for one in result.entries if one.message.startswith("`app.deps.route` ") and "kwik" in one.message]
+
+
+NOTIFY = "async def notify(name):\n    return name\n"
+
+
+@pytest.mark.parametrize(
+    ("before", "body", "code"),
+    [
+        ("from asgiref.sync import async_to_sync\nsend = async_to_sync(notify)\n", "return send(1)", "CV022"),
+        ("", "with asyncio.Runner() as runner:\n        return runner.run(notify(1))", "CV022"),
+        ("from anyio import from_thread\n", "return from_thread.run(made(), notify)", "CV022"),
+        ("", "return 1", "CV051"),
+    ],
+)
+def test_an_edit_in_one_that_awaits_nothing(tmp_path: Path, before: str, body: str, code: str) -> None:
+    """A second run says it again while the code is as it was, although nothing in the function shows a conversion."""
+    test = (
+        "from app import deps\ndef test_it(monkeypatch):\n    monkeypatch.setattr(deps, 'dependency', lambda it: 1)\n"
+    )
+    files = {"tests__test_deps": test} if code == "CV051" else {}
+    source = f"{NOTIFY}{before}def dependency(context: UserContext):\n    {body}\n{USED}"
+    first = convert_(tmp_path, source, **files)
+    second = convert(tmp_path, Config.load(tmp_path), Manifest.load())
+    assert (is_async(first), said(first.entries), said(second.entries)) == (True, [(code, "edit")], [(code, "edit")])
+
+
+SAFE = (
+    "def safe(function):\n    @functools.wraps(function)\n    {}def wrapper(*args):\n        try:\n"
+    "            return {}function(*args)\n        except ValueError:\n            return 1\n    return wrapper\n"
+)
+"""A decorator of the project that handles an error."""
+BY_HAND = "async def dependency(context: UserContext):\n    return context.user.name\n"
+
+
+@pytest.mark.parametrize(
+    ("source", "code"),
+    [
+        (f"{SAFE.format('', '')}@safe\n{BY_HAND}{USED}", "CV010"),
+        (f"{BY_HAND}{USED}def outer(context: UserContext):\n    return list(map(dependency, [context]))\n", "CV010"),
+        (f"{BY_HAND}{USED}TABLE = {{1: dependency}}\ndef outer(context):\n    TABLE[1](context)\n", "CV022"),
+        (f"{SAFE.format('async ', 'await ')}@safe\n{BY_HAND}{USED}", None),
+        (f"{BY_HAND}{USED}async def outer(context):\n    job = dependency(context)\n    return await job\n", None),
+        (f"{BY_HAND}{USED}TABLE = {{1: dependency}}\nasync def outer(context):\n    await TABLE[1](context)\n", None),
+    ],
+)
+def test_one_that_somebody_made_a_coroutine_function(tmp_path: Path, source: str, code: str | None) -> None:
+    """The next run leads to what calls it without an ``await``, and says nothing of what is right."""
+    result = convert_(tmp_path, source)
+    assert said(result.entries) == ([] if code is None else [(code, "edit")])

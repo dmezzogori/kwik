@@ -340,9 +340,9 @@ class Conversions:
     They name what only 2.0 has, or await a coroutine of kwik, a method of an async session, also of what only has the
     name of one, or another function like them, also one that they are given or take out of a table or an object, or
     that a lambda calls which they are given. Or they take the place of a method that kwik awaits only there, or in the
-    tests of a function that kwik's own fixture gives. Or, whatever they await, a call in sight drops what they give or
-    uses it as a plain value: somebody made them ``async def``. The others were coroutines before, and code that works
-    awaits what they give.
+    tests of a function that kwik's own fixture gives. Or they are a dependency or a route that gets the session from
+    kwik. Or, whatever they await, a call in sight drops what they give or uses it as a plain value: somebody made them
+    ``async def``. The others were coroutines before, and code that works awaits what they give.
     """
 
     def __init__(self, facts: Facts) -> None:
@@ -366,6 +366,8 @@ class Conversions:
         self._shown |= {name for name in facts.asynchronous if facts.manifest.is_coroutine(name)}
         # What a test gives in the place of an async callable of kwik was a plain function in 1.x.
         self._shown |= facts.asynchronous & facts.fixtures.corrected
+        # A dependency or a route that gets the session may have been converted for that alone, or by hand as told.
+        self._shown |= facts.asynchronous & facts.session_dependencies.getting
         # What the settings name may have been a function that started an event loop, of which nothing is left.
         self._shown |= {name for name in facts.asynchronous if facts.config.names_async_root(name)}
         self._shown |= facts.asynchronous.intersection(_awaiting_untyped(facts))

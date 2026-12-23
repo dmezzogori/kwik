@@ -78,6 +78,8 @@ class SessionDependencies:
     Those that work on a session, connection or engine that stays sync, each with the first call that does so. It may
     be in a function that they call.
     """
+    getting: frozenset[str]
+    """All that get the session or a context from kwik, those that are coroutine functions already among them."""
 
 
 def find_session_dependencies(
@@ -94,7 +96,8 @@ def find_session_dependencies(
     """
     routes = {name for name, reasons in roots.async_reasons.items() if not ROUTES.isdisjoint(reasons)}
     registered = _Registered(symbols, graph, routes, in_tests)
-    asked = [name for name in registered.functions if _is_plain(name, symbols, graph) and _gets_session(name, symbols)]
+    getting = [name for name in registered.functions if _gets_session(name, symbols)]
+    asked = [name for name in getting if _is_plain(name, symbols, graph)]
     others = {name: next(filter(None, map(registered.other_use, families.of(name))), None) for name in asked}
     work = _SyncWork(symbols, graph)
     with_sync = {name: site for name in others if (site := next(filter(None, map(work.of, families.of(name))), None))}
@@ -103,7 +106,7 @@ def find_session_dependencies(
         for name, other in others.items()
         if other is None and name not in with_sync and all(registered.is_in_sight(one) for one in families.of(name))
     )
-    return SessionDependencies(others, frozenset(alone), with_sync)
+    return SessionDependencies(others, frozenset(alone), with_sync, frozenset(getting))
 
 
 def _is_plain(name: str, symbols: SymbolIndex, graph: CallGraph) -> bool:
