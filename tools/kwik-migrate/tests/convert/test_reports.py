@@ -92,6 +92,11 @@ EXPORT = (
     "    def run(self):\n        more(self.session)\nEXPORTS = {'a': Export}\n"
 )
 """A class in a table, which gives its session to a function without types."""
+WORKER = (
+    "import threading\nclass Worker(threading.Thread):\n    def __init__(self, given):\n        super().__init__()\n"
+    "        "
+)
+"""A thread that keeps what it is given."""
 STREAMED = "select(Book).execution_options(yield_per=9)"
 OWN_CONTEXT = "of_context(Context(create_session(create_engine(1)), None))"
 
@@ -1307,6 +1312,20 @@ MEETINGS = [
         (
             f"import threading\n{EXPORT}{ROUTE}EXPORTS['a'](session).run()\n"
             "def more(db):\n    threading.Thread(target=db.commit).start()  # CV030\n"
+        ),
+    ),
+    # A thread of the project has what it is given in ``run``, where a method that is gone has the entry for that.
+    Meeting(
+        "CV010",
+        f"{WORKER}self.given = given\n    def run(self):\n        self.given.query(Book)  # CV039\n"
+        f"{ROUTE}Worker(session).start()\n",
+    ),
+    Meeting(
+        "CV010",
+        (
+            f"make = create_session_factory(create_engine('x'))\n{WORKER}self.given = given\n"
+            "    def run(self):  # CV031\n        with self.given() as s:\n            s.query(Book)  # CV039\n"
+            f"{ROUTE}make().scalar(1)\n    Worker(make).start()\n"
         ),
     ),
 ]

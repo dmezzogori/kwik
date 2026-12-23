@@ -983,12 +983,14 @@ def random_project(seed: int, *, with_values: bool = False) -> dict[str, str]:
     files = {name: _varied(source, rng) for name, source in files.items()}
     rng = random.Random(f"ends of {seed}")
     files = {name: _extended(source, rng) for name, source in files.items()}
-    rng = random.Random(f"circles of {seed}")
-    files = {name: _extended(source, rng, CIRCLES, CIRCLES) for name, source in files.items()}
-    rng = random.Random(f"methods above in {seed}")
-    files = {name: _extended(source, rng, ABOVE, ABOVE) for name, source in files.items()}
-    rng = random.Random(f"decorators of {seed}")
-    files = {name: _extended(source, rng, (), UNDER_DECORATORS) for name, source in files.items()}
+    more = {
+        "circles of": (CIRCLES, CIRCLES),
+        "methods above in": (ABOVE, ABOVE),
+        "decorators of": ((), UNDER_DECORATORS),
+    }
+    for what, added in more.items():
+        rng = random.Random(f"{what} {seed}")
+        files = {name: _extended(source, rng, *added) for name, source in files.items()}
     files["pyproject.toml"] = '[tool.kwik-migrate]\nkeep_sync = ["app.kept"]\n'
     if with_values:
         rng = random.Random(f"values of {seed}")
