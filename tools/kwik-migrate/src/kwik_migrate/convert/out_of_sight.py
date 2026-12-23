@@ -26,6 +26,7 @@ from kwik_migrate.convert import findings, names
 from kwik_migrate.convert.callables import UNTYPED, LimitedReader
 from kwik_migrate.convert.contexts import BRIDGED, EVENT_HANDLER, consumer_of
 from kwik_migrate.convert.inference import without_subscript
+from kwik_migrate.convert.resolve import run_sync_callback
 from kwik_migrate.convert.scopes import Assigned, Derived, Received
 from kwik_migrate.convert.tables import parameter_of, table_of
 from kwik_migrate.convert.uses import given_to, handed_to
@@ -38,6 +39,7 @@ if TYPE_CHECKING:
 
     from kwik_migrate.convert.calls import ValueReference
     from kwik_migrate.convert.fixpoint import Facts
+    from kwik_migrate.convert.registries import Place
     from kwik_migrate.convert.scopes import RawFunction, Scope
     from kwik_migrate.convert.sites import Site
     from kwik_migrate.convert.symbols import ClassInfo, FunctionInfo
@@ -85,6 +87,7 @@ class OutOfSight:
         self._reader = LimitedReader(
             facts.symbols, facts.graph.code, facts.graph.callers, is_open=lambda name: name in facts.open
         )
+        self._lent: dict[libcst.Call, bool] = {}
         self._run: dict[libcst.Call, frozenset[str] | None] = {}
         """The methods that a call of one by its name may run, None when that may be any."""
 
@@ -238,7 +241,8 @@ class OutOfSight:
         family = () if info.class_name is None else self._symbols.family(info.class_name)
         is_made_with_one = any(self.gives_async(site) for cls in family for site in self._made.get(cls, ()))
         named = [site for reference in self._references.get(function, ()) for site in self._calls_with(reference)]
-        for site in (*named, *self._calls_from_registry(function)):
+        kept = self._calls_from_places(self._facts.registries.places_of(function))
+        for site in {site.node: site for site in (*named, *kept, *self._calls_from_registry(function))}.values():
             if is_made_with_one or self.gives_async(site):
                 yield site
         if info.class_name is None:
@@ -321,21 +325,56 @@ class OutOfSight:
         is_listening = reference.function in self._facts.listening and any(references.receiving(reference))
         if is_lent or is_listening or reference.receiver in self._in_run_sync:
             return
-        yield from tables.calls_of(reference.node)
+        yield from self._calls_from_table(reference.node)
         # An object that has the function may be one of which nothing says what it is.
         for attribute in tables.attributes_with(reference.node):
-            yield from (site for read in tables.unknown_reads(attribute) for site in tables.calls_of(read))
-        call = reference.call
-        while call is not None:
-            if call in self._sites:
-                yield self._sites[call]
-            if call in self._results:
-                yield self._results[call]  # ``table.get(key, function)(session)``
-            call = self._code.receivers.get(call)
+            for read in tables.unknown_reads(attribute):
+                yield from self._calls_from_table(read)
+        yield from self._around(reference.call)
         for function, parameter in references.receiving(reference):
             yield from (self._sites[call] for call in calls_of(function, parameter) if call in self._sites)
-        for place in self._facts.kept_where_given(reference):
-            yield from (site for name in tables.put_in(place.node) for site in tables.calls_of(name))
+        yield from self._calls_from_places(self._facts.kept_where_given(reference))
+
+    def _around(self, call: libcst.Call | None) -> list[Site[libcst.Call]]:
+        """
+        Return a call that gets a function, those that get what it gives, and the calls of that.
+
+        They end before the first one that gives the function the sync session: that is the one it has there.
+        """
+        found = []
+        while call is not None:
+            site = self._sites.get(call)
+            if site is not None and self._lends_sync(site):
+                break
+            found += [site, self._results.get(call)]  # ``table.get(key, function)(session)``
+            call = self._code.receivers.get(call)
+        return [site for site in found if site is not None]
+
+    def _lends_sync(self, site: Site[libcst.Call]) -> bool:
+        """
+        Tell whether a call gives a function the sync session inside the async one that it gets.
+
+        What looks a listener up, or removes it, has the session for that and does not call it.
+        """
+        if site.node not in self._lent:
+            lending = names.LISTENER_FUNCTIONS | {names.BRIDGE_CALL}
+            self._lent[site.node] = self._symbols.resolve(site.node.func, site.scope) in lending or (
+                run_sync_callback(site.node, module=site.module, function=site.owner, symbols=self._symbols) is not None
+            )
+        return self._lent[site.node]
+
+    def _calls_from_table(self, name: libcst.BaseExpression) -> Iterator[Site[libcst.Call]]:
+        """Yield the calls of a function from where ``name`` puts it, and those that get it there, as of a thread."""
+        tables = self._facts.references.tables
+        yield from tables.calls_of(name)
+        for call in tables.given_to(name):
+            yield from self._around(call)
+
+    def _calls_from_places(self, places: Iterable[Place]) -> Iterator[Site[libcst.Call]]:
+        """Yield the same for a function that code keeps in some places."""
+        for place in places:
+            for name in self._facts.references.tables.put_in(place.node):
+                yield from self._calls_from_table(name)
 
     def calls_of_kept(self, function: str, among: Container[libcst.CSTNode]) -> Iterator[Site[libcst.Call]]:
         """

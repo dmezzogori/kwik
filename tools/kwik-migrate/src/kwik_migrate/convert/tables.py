@@ -160,7 +160,9 @@ class Tables:
         self._calls: dict[libcst.BaseExpression, list[Site[libcst.Call]]] = {}
         self._asking: dict[libcst.BaseExpression, set[str]] = {}
         self._read_calls()
-        self._gone: dict[libcst.BaseExpression, dict[str, Gone]] = {}
+        self._gone: dict[libcst.BaseExpression, dict[str, list[Gone]]] = {}
+        """Where the code of each function gives one of a table away, by the name that puts it there."""
+        self._given: dict[libcst.BaseExpression, set[libcst.BaseExpression]] = {}
         self._walked: set[str] = set()
         """The modules that have been read for what leaves them."""
 
@@ -300,8 +302,25 @@ class Tables:
         self._walked |= modules
         if modules:
             _Uses(self, self._gone).read(modules)
-        found = [gone for holder, gone in self._gone.get(name, {}).items() if holder not in without]
+        found = [gone for holder, (gone, *_) in self._gone.get(name, {}).items() if holder not in without]
         return min(found, key=self._place, default=None)
+
+    def given_to(self, name: libcst.BaseExpression) -> list[libcst.Call]:
+        """Return the calls that get the function itself from there: of ``partial``, a thread and code not in sight."""
+        self.given_away(name, without=frozenset())  # reads the modules
+        gone = sorted((one for some in self._gone.get(name, {}).values() for one in some), key=self._place)
+        found = [one.call for one in gone if one.call is not None and self.gives(one.node, one.scope, name)]
+        return [*self._in_partial.get(name, ()), *found]
+
+    @cached_property
+    def _in_partial(self) -> dict[libcst.BaseExpression, list[libcst.Call]]:
+        """The calls of ``partial``, by the names that put their functions in a table."""
+        found: dict[libcst.BaseExpression, list[libcst.Call]] = {}
+        for site in self._code.calls:
+            if not site.is_quoted and self._symbols.resolve(site.node.func, site.scope) == names.PARTIAL:
+                for thing in self._read(argument(site.node, 0) or site.node.func, site.scope):
+                    found.setdefault(thing.node, []).append(site.node)
+        return found
 
     def _related(self, cls: str) -> list[str]:
         """Return the classes that may share their attributes with one: the bases of all that an object of it may be."""
@@ -332,7 +351,7 @@ class Tables:
                 return gone, attribute
         given = [gone for cls in related if (gone := self._given_objects.get(cls)) is not None]
         calls = [call for one in self._names_of(name) if one in self._objects for call in self._objects[one][1]]
-        given += [gone for call in calls for gone in self._gone.get(call, {}).values() if gone.call is not None]
+        given += [gone for call in calls for gone, *_ in self._gone.get(call, {}).values() if gone.call is not None]
         return (min(given, key=self._place), "") if given else None
 
     @cached_property
@@ -922,7 +941,9 @@ class Tables:
 
     def gives(self, node: libcst.BaseExpression, scope: Scope, name: libcst.BaseExpression) -> bool:
         """Tell whether an expression gives the function that ``name`` puts somewhere, and not something with it."""
-        return any(thing.node is name for thing in self._read(node, scope))
+        if node not in self._given:
+            self._given[node] = {thing.node for thing in self._read(node, scope)}
+        return name in self._given[node]
 
     def all_in(self, things: Iterable[Thing], *, with_objects: bool) -> Iterator[Thing]:
         """Yield some things and all that is in them, also what their objects have ``with_objects``."""
@@ -1124,7 +1145,7 @@ def _gives(value: libcst.BaseExpression, node: libcst.BaseExpression) -> bool:
 class _Uses:
     """Goes through the code of a project for what leaves it."""
 
-    def __init__(self, tables: Tables, gone: dict[libcst.BaseExpression, dict[str, Gone]]) -> None:
+    def __init__(self, tables: Tables, gone: dict[libcst.BaseExpression, dict[str, list[Gone]]]) -> None:
         self._tables = tables
         self._symbols = tables.symbols
         self._gone = gone
@@ -1151,7 +1172,7 @@ class _Uses:
     ) -> None:
         """Note all that an expression gives, and what is in it, as given away here; also what its objects have."""
         for thing in self._tables.all_in(self._tables.read(node, scope), with_objects=with_objects):
-            self._gone.setdefault(thing.node, {}).setdefault(scope.name, Gone(scope, node, call))
+            self._gone.setdefault(thing.node, {}).setdefault(scope.name, []).append(Gone(scope, node, call))
 
     def _visit(self, node: libcst.CSTNode, scope: Scope, *, is_known: bool = False) -> None:  # noqa: C901, PLR0912
         """Read some code; with ``is_known``, what an expression gives is followed, or only looked at."""

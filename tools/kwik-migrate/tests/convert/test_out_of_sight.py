@@ -42,6 +42,23 @@ def line_of(source: str, text: str) -> int:
         (f"{PUT}{GO.format('made(put, ctx)')}", "made(put, ctx)"),
         (f"{PUT}T = {{'a': put}}\n{GO.format('T[made()](session, 1)')}", "T[made()](session"),
         (f"{PUT}STEPS = (put,)\n{GO.format('for step in STEPS: step(session, 1)')}", "step(session"),
+        # A thread, or other code, that gets it from there.
+        (f"{PUT}T = {{'a': put}}\n{GO.format('asyncio.to_thread(T[made()], session, 1)')}", "to_thread(T[made()]"),
+        (
+            f"{PUT}T = {{'a': put}}\n{GO.format('asyncio.to_thread(partial(T[made()]), session, 1)')}",
+            "partial(T[made()])",
+        ),
+        (f"{PUT}T = [put]\n{GO.format('for step in T: made(step, session)')}", "made(step, session)"),
+        (f"{PUT}T = [put]\n{GO.format('made(T[0]); asyncio.to_thread(T[0], session, 1)')}", "made(T[0])"),
+        (f"{PUT}T = [put]\n{ROUTE}made(T[0])\n    session.scalar(1)\n    made(T[0], session)\n", "made(T[0], session)"),
+        (f"{PUT}T = [put]\n{GO.format('job = partial(T[0], session); made(job, 1)')}", "partial(T[0], session)"),
+        (
+            (
+                f"{PUT}class Spec:\n    def __init__(self, work): self.work = work\nT = [Spec(put)]\n"
+                f"{GO.format('asyncio.to_thread(partial(T[0].work, session), 1)')}"
+            ),
+            "partial(T[0].work, session)",
+        ),
         (
             f"{PUT}{RETRY}def go(db: Session):\n    with_retry(put, db, 1)\n{GO.format('go(session)')}",
             "with_retry(put, db",
@@ -77,6 +94,14 @@ def line_of(source: str, text: str) -> int:
                 f"{GO.format('one = Spec(put); loose(one, session)')}"
             ),
             "one.work(db, 1)",
+        ),
+        (
+            (
+                f"{PUT}class Spec:\n    def __init__(self, work): self.work = work\n"
+                f"def loose(one, db: Session):\n    asyncio.to_thread(partial(one.work, db), 1)\n"
+                f"{GO.format('one = Spec(put); loose(one, session)')}"
+            ),
+            "partial(one.work, db)",
         ),
         # What gets both is used from a script too.
         (
@@ -135,6 +160,8 @@ def test_a_function_that_may_be_given_an_async_session(tmp_path: Path, source: s
         f"{PUT}{RETRY}def main():\n    with_retry(put, Session(eng), 1)\n",
         f"{PUT}T = {{'a': put}}\ndef main():\n    T['a'](Session(eng), 1)\n",
         f"{PUT}T = {{'a': put}}\n",
+        f"{PUT}T = {{'a': put}}\n{GO.format('made(T, session)')}",
+        f"{PUT}T = {{'a': put}}\n{GO.format('asyncio.to_thread(T[made()], 1)')}",
         f"{SERVICE}def main(svc):\n    svc.put(Session(eng), 1)\n",
         f"{SERVICE}{GO.format('made().get(session)')}",
         f"{SERVICE}def go(**options):\n    options = options or {{'a': 1}}\n    return options.put('a')\n",
@@ -220,6 +247,7 @@ WITH_SYNC = "def main():\n    with Session(eng) as s:\n        {}\n"
         (BY_KEY, "ALL[made()]({}, 1)", "ALL[made()]({}, 1)"),
         (BY_KEY, "fn = ALL.get(1); fn({}, 1)", "fn({}, 1)"),
         (BY_KEY, "[fn({}, 1) for fn in ALL.values()]", "fn({}, 1)"),
+        (BY_KEY, "asyncio.to_thread(ALL[made()], {}, 1)", "asyncio.to_thread(ALL[made()], {}, 1)"),
         (IN_OBJECT, "BUS.emit({}, 'a')", "one(session, 1)"),
         (SPECS, "for spec in ALL: spec.run({}, 1)", "spec.run({}, 1)"),
         (
@@ -244,6 +272,92 @@ def test_a_registry_that_code_in_sight_calls_from(tmp_path: Path, decorator: str
         )
         assert [entry.severity for entry in found] == ["review"] * len(found), found
         assert any("`app.m.put`" in entry.message for entry in found)
+
+
+OF_SPEC = "class Spec:\n    def __init__(self, work): self.work = work\nALL = [Spec(put)]\n"
+
+
+@pytest.mark.parametrize(
+    "use",
+    [
+        "event.listen(session, 'before_flush', {})",
+        "await session.run_sync({})",
+        "await session.run_sync(partial({}, x=1))",
+        "await call_sync(session, {}, 1)",
+        "await call_sync(session, partial({}, x=1))",
+    ],
+)
+@pytest.mark.parametrize(
+    ("keeps", "item"),
+    [(f"{PUT}ALL = {{'a': put}}\n", "ALL['a']"), (f"{PUT}{OF_SPEC}", "ALL[0].work"), (f"{BY_KEY}{PUT}", "ALL[1]")],
+)
+def test_a_function_of_a_table_that_gets_the_sync_session(tmp_path: Path, keeps: str, item: str, use: str) -> None:
+    """It is right there, so that is no more than a question. A thread that gives it the async one is named."""
+    start = f"from kwik.bridge import call_sync\n{keeps}async def go(session: Session):\n    {KWIK}\n"
+    source = f"{start}    {use.format(item)}\n"
+    [entry] = kept(source_analysis(tmp_path / "a", source))
+    assert entry.severity == "review", entry.message
+    thread = f"await asyncio.to_thread({item}, session, 1)"
+    [entry] = kept(source_analysis(tmp_path / "b", f"{source}    {thread}\n"))
+    line = line_of(f"{source}    {thread}\n", thread)
+    assert (entry.severity, entry.message.endswith(f"in line {line}")) == ("edit", True), entry.message
+
+
+EACH_ITEM, EACH_NAME = ("for key, one in ALL.items():", "one"), ("for key in ('a', 'b'):", "put")
+LISTENING = "class Listening:\n    def __init__(self, session: Session): self.session = session\n"
+
+
+@pytest.mark.parametrize(
+    ("before", "use"),
+    [
+        ("", "{0} event.listen(session, key, {1})\n    session.flush()\n    {0} event.remove(session, key, {1})"),
+        (
+            "",
+            (
+                "{0} event.listen(session, key, {1})\n    try:\n        session.flush()\n"
+                "    finally:\n        {0} event.remove(session, key, {1})"
+            ),
+        ),
+        (
+            "",
+            "{0}\n        if not event.contains(session, key, {1}):\n            event.listen(session, key, {1})",
+        ),
+        (
+            (
+                f"{LISTENING}    def start(self):\n        {{0}} event.listen(self.session, key, {{1}})\n"
+                "    def stop(self):\n        {0} event.remove(self.session, key, {1})\n"
+            ),
+            "one = Listening(session)\n    one.start()\n    session.flush()\n    one.stop()",
+        ),
+    ],
+)
+@pytest.mark.parametrize(("item", "found"), [(EACH_ITEM, ["review"]), (EACH_NAME, [])])
+def test_a_listener_that_is_removed_again(
+    tmp_path: Path, before: str, use: str, item: tuple[str, str], found: list[str]
+) -> None:
+    """What looks a listener up, or removes it, has the session for that, and does not call it."""
+    source = f"{PUT}ALL = {{'a': put}}\n{before.format(*item)}async def go(session: Session):\n    {KWIK}\n"
+    entries = kept(source_analysis(tmp_path, f"{source}    {use.format(*item)}\n"))
+    assert [entry.severity for entry in entries] == found, entries
+
+
+@pytest.mark.parametrize("item", ["ALL['a']", "put"])
+@pytest.mark.parametrize(
+    "use",
+    [
+        "event.listen(session, 'before_flush', {})",
+        "await session.run_sync({})",
+        "await call_sync(session, {})",
+    ],
+)
+def test_a_function_that_has_the_async_session_before_it_is_lent_one(tmp_path: Path, use: str, item: str) -> None:
+    """What is inside such a call gives it the async session all the same."""
+    source = (
+        f"from kwik.bridge import call_sync\n{PUT}ALL = {{'a': put}}\nasync def go(session: Session):\n    {KWIK}\n"
+    )
+    source += f"    {use.format(f'made({item}, session)')}\n"
+    [entry] = kept(source_analysis(tmp_path, source))
+    assert (entry.severity, entry.message.endswith(f"in line {line_of(source, 'made(')}")) == ("edit", True)
 
 
 LATER = "ALL = {}\n"

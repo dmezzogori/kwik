@@ -420,6 +420,17 @@ def test_a_sync_session_that_a_coroutine_gives_on(  # noqa: PLR0913, PLR0917
     assert "`kwik.database.create_async_session`" in (entry.fix or "")
 
 
+def test_a_coroutine_of_a_registry_that_a_thread_gets(tmp_path: Path) -> None:
+    """A thread runs nothing of it, so the entry is for that, and there is none for the session that it is given."""
+    source = "JOBS = {}\ndef job(fn):\n    JOBS[fn.__name__] = fn\n    return fn\n"
+    source += "@job\nasync def later(s: Session):\n    await s.scalar(1)\n"
+    a = source_analysis(
+        tmp_path, f"{source}async def go():\n    await asyncio.to_thread(JOBS['later'], Session(eng))\n"
+    )
+    [entry] = a.entries
+    assert (entry.code, "a decorator keeps it" in entry.message) == ("CV022", True)
+
+
 @pytest.mark.parametrize(
     ("source", "places"),
     [
