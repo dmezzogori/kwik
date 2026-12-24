@@ -260,6 +260,8 @@ with session_scope(session=create_session(engine), commit=True) as session:
     print(session.scalar(select(func.count(Project.id))))
 ```
 
+An `env.py` that takes its engine from `create_engine` needs no URI. One that gives the URI to Alembic’s `config.set_main_option` has to double each `%` in it, since Alembic reads a single one as the beginning of a variable: `settings.SQLALCHEMY_DATABASE_URI.replace("%", "%%")`. There is a `%` in the URI when the password contains an `@`, for example, which Kwik writes percent-encoded.
+
 Do not use them in a coroutine, where they block the event loop. The CRUD classes need an async session, and `Context` refuses a synchronous one. The async counterparts are `create_async_engine`, `create_async_session_factory`, `create_async_session` and `async_session_scope`.
 
 ## Watching the engines {#on-engine-created}

@@ -196,7 +196,7 @@ if __name__ == "__main__":
     runner.script(main)
 ```
 
-Install Kwik with `pip install kwik` and save the two files as `main.py` and `first_run.py`. Point Kwik at an empty PostgreSQL database with the variables `KWIK_POSTGRES_SERVER`, `KWIK_POSTGRES_PORT`, `KWIK_POSTGRES_USER`, `KWIK_POSTGRES_PASSWORD` and `KWIK_POSTGRES_DB`. Set `KWIK_SECRET_KEY` too, to a random text of at least 32 bytes: without it Kwik makes a new key at every start, and all tokens stop working. Then:
+Install Kwik with `pip install kwik` and save the two files as `main.py` and `first_run.py`. Point Kwik at an empty PostgreSQL database with the variables `KWIK_POSTGRES_SERVER`, `KWIK_POSTGRES_PORT`, `KWIK_POSTGRES_USER`, `KWIK_POSTGRES_PASSWORD` and `KWIK_POSTGRES_DB`. The user, the password and the name of the database may have any character: Kwik encodes a value that would break the database URI (a user with `:` or `/`, a password with `@`, a name with `?`) and leaves every other one as it is, so `p%40ss` stands for `p@ss` there, and a `%` before two hexadecimal digits is written `%25`. Set `KWIK_SECRET_KEY` too, to a random text of at least 32 bytes: without it Kwik makes a new key at every start, and all tokens stop working. Then:
 
 ```console
 $ python first_run.py

@@ -22,6 +22,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - **A statement does not outlive its task for long.** When a task of `AsyncRunner` was interrupted, or its process killed, while the database worked on a statement, PostgreSQL could go on with it and hold the locks of its transaction until it ended. The connections of `AsyncRunner` now set `client_connection_check_interval` to ten seconds, with which PostgreSQL 14 and newer end such a statement. A value of your own stays, unless it is 0 for the role, the database or the server. It costs one round trip for each `transaction()` block. ([Tasks and scripts](https://davide.mezzogori.com/kwik/database/#tasks-and-scripts))
+### Fixed
+
+- **A database password with an `@` works.** kwik put `POSTGRES_USER`, `POSTGRES_PASSWORD` and `POSTGRES_DB` into the URI as they are, so what follows the `@` was read as the name of the host. Now a password with an `@`, a user with a `:` or `/` and a database with a `?` in its name are taken as they are written, and percent-encoded in `SQLALCHEMY_DATABASE_URI`. Every other value goes into the URI as before: one that you have percent-encoded yourself, as `p%40ss`, is still decoded, and options after the name of the database, as in `shop?sslmode=require`, stay options. If you pass the URI to Alembic's `config.set_main_option`, double each `%` in it.
+- **The log at the start hides the password of the database also after a user with an `@`, `?` or `#` in the name.** The dump of the settings, which kwik logs at the level `DEBUG`, showed it there.
 
 ## [2.0.0] - 2026-12-24
 

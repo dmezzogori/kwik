@@ -16,7 +16,7 @@ import anyio
 import anyio.lowlevel
 import pytest
 from sqlalchemy import delete, event, func, select, text
-from sqlalchemy.exc import IllegalStateChangeError, IntegrityError, InvalidRequestError
+from sqlalchemy.exc import IllegalStateChangeError, IntegrityError, InvalidRequestError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, AsyncSessionTransaction, async_scoped_session
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import AsyncAdaptedQueuePool, NullPool
@@ -36,6 +36,7 @@ from kwik.database import (
     session_scope,
 )
 from kwik.models import Role
+from kwik.settings import BaseKwikSettings
 from tests.shared import marker_name
 
 if TYPE_CHECKING:
@@ -44,7 +45,6 @@ if TYPE_CHECKING:
     from sqlalchemy.engine import Engine
 
     from kwik.models import User
-    from kwik.settings import BaseKwikSettings
 
 POOL_SIZE = 3
 MAX_OVERFLOW = 2
@@ -63,6 +63,9 @@ DEADLINE_SECONDS = 0.05
 ROLLBACK = "rollback"
 CLOSE = "close"
 MISSING_USER_ID = -1
+CURRENT_USER = text("SELECT current_user")
+# Each of the characters that a URI knows, and a `%` with and without the digits of an escape.
+ODD_CHARACTERS = "a@b/c:d?e#f[g]h%i%41j +&=é€"
 
 
 def _add_marker(session: Session | AsyncSession, admin_user: User, names: list[str]) -> None:
@@ -115,6 +118,33 @@ async def test_async_engine_uses_configured_pool(settings: BaseKwikSettings) -> 
     finally:
         await engine.dispose()
         sync_engine.dispose()
+
+
+async def test_login_with_special_characters(settings: BaseKwikSettings, engine: AsyncEngine) -> None:
+    """Both engines give PostgreSQL the name of the role and its password as they stand in the settings."""
+    role = f"{marker_name()}@/%41"  # PostgreSQL cuts a name after 63 bytes
+    values = settings.model_dump() | {
+        "SQLALCHEMY_DATABASE_URI": "",
+        "POSTGRES_USER": role,
+        "POSTGRES_PASSWORD": ODD_CHARACTERS,
+    }
+    odd, wrong = (BaseKwikSettings(**values | other) for other in ({}, {"POSTGRES_PASSWORD": f"{ODD_CHARACTERS}2"}))
+    quoted = engine.dialect.identifier_preparer.quote_identifier(role)
+    password = ODD_CHARACTERS.replace("%", "%%")  # psycopg reads one alone as a placeholder; `quoted` has two already
+    async with engine.begin() as connection:
+        await connection.exec_driver_sql(f"CREATE ROLE {quoted} LOGIN PASSWORD '{password}'")
+    async_engine, sync_engine = create_async_engine(odd, poolclass=NullPool), create_engine(odd)
+    try:
+        async with async_engine.connect() as connection:
+            assert await connection.scalar(CURRENT_USER) == role
+        with sync_engine.connect() as connection:
+            assert connection.scalar(CURRENT_USER) == role
+        with pytest.raises(OperationalError, match="password authentication failed"):
+            await create_async_engine(wrong, poolclass=NullPool).connect()
+    finally:
+        sync_engine.dispose()
+        async with engine.begin() as connection:
+            await connection.exec_driver_sql(f"DROP ROLE {quoted}")
 
 
 async def test_null_pool_and_database_override(settings: BaseKwikSettings) -> None:

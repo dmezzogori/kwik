@@ -17,6 +17,7 @@ from pydantic import (
     field_validator,
 )
 from pydantic_settings import InitSettingsSource
+from sqlalchemy.engine import make_url
 
 from kwik.settings import REDACTED, SECRET_KEY_MIN_BYTES, BaseKwikSettings, ServerSettings, redacted_settings_dump
 
@@ -36,6 +37,9 @@ WEEK_MINUTES = 10_080
 HOUR_MINUTES = 60
 SESSION_MINUTES = 15
 SHORT_MINUTES = 5
+# Each of the characters that a URI knows, and a `%` with and without the digits of an escape.
+ODD_TEXT = "a@b/c:d?e#f[g]h%i%41j +&=é€"
+ODD_NAME = ODD_TEXT.replace("=", "")
 WORKERS_WARNING = "each of the 4 workers generates its own"
 
 
@@ -315,6 +319,46 @@ class TestDatabaseUri:
 
         assert [error["loc"] for error in caught.value.errors()] == [("POSTGRES_USER",)]
 
+    @pytest.mark.parametrize(
+        ("part", "value", "written"),
+        [
+            ("USER", "a@b?c#d[e] %zz+é", "a@b?c#d[e] %zz+é"),
+            ("USER", "a%2Fb", "a%2Fb"),
+            ("USER", "a/b%20c", "a%2Fb%2520c"),
+            ("USER", "a:b", "a%3Ab"),
+            ("PASSWORD", "a/b:c?d#e[f] %zz+é", "a/b:c?d#e[f] %zz+é"),
+            ("PASSWORD", "p%40ss", "p%40ss"),
+            ("PASSWORD", "p@ss/word", "p%40ss%2Fword"),
+            ("PASSWORD", "p@ss%40", "p%40ss%2540"),
+            ("DB", "a@b/c:d#e[f] %zz+é", "a@b/c:d#e[f] %zz+é"),
+            ("DB", "a%3Fb", "a%3Fb"),
+            ("DB", "a?b%20c", "a%3Fb%2520c"),
+        ],
+    )
+    def test_a_part_is_encoded_only_where_it_would_break_the_uri(self, part: str, value: str, written: str) -> None:
+        """Another part goes into the URI as it is, so one that is already percent-encoded is still decoded."""
+        values = {"USER": "clerk", "PASSWORD": "s3cret", "DB": "shop", part: written}
+        expected = "postgresql+psycopg://{USER}:{PASSWORD}@db.internal:6432/{DB}".format_map(values)
+
+        assert expected == ShopSettings(**{f"POSTGRES_{part}": value}).SQLALCHEMY_DATABASE_URI
+
+    def test_sqlalchemy_reads_the_parts_as_they_were_given(self) -> None:
+        """Also with every special character in each of them, and with a secret password."""
+
+        class SecretSettings(ShopSettings):
+            POSTGRES_PASSWORD: SecretStr = SecretStr(ODD_TEXT)
+
+        url = make_url(SecretSettings(POSTGRES_USER=ODD_TEXT, POSTGRES_DB=ODD_NAME).SQLALCHEMY_DATABASE_URI)
+
+        assert url.set(username="clerk", password="s3cret", database="shop") == make_url(SHOP_URI)
+        assert (url.username, url.password, url.database) == (ODD_TEXT, ODD_TEXT, ODD_NAME)
+
+    def test_options_after_the_name_of_the_database_stay_options(self) -> None:
+        """There is no field for them, so they are given with the name."""
+        settings = ShopSettings(POSTGRES_DB="shop?sslmode=require&application_name=till")
+
+        assert f"{SHOP_URI}?sslmode=require&application_name=till" == settings.SQLALCHEMY_DATABASE_URI
+
 
 class TestProduction:
     """What depends on `APP_ENV`."""
@@ -528,6 +572,26 @@ class TestRedactedDump:
 
         assert dump["SERVICE"] == logged
         assert dump["SERVICES"] == [logged]
+
+    @pytest.mark.parametrize("password", ["p@ss/word", "p%40ss", "p/ss:w?rd#", ODD_TEXT])
+    def test_a_password_with_special_characters(self, password: str) -> None:
+        """It is hidden as a whole, as it was given and as it stands in the URI."""
+        dump = redacted_settings_dump(ShopSettings(POSTGRES_PASSWORD=password))
+
+        assert dump["POSTGRES_PASSWORD"] == REDACTED
+        assert dump["SQLALCHEMY_DATABASE_URI"] == SHOP_URI.replace("s3cret", REDACTED)
+
+    @pytest.mark.parametrize("user", ["clerk@shop", "clerk?", "clerk#1", "clerk:/@"])
+    @pytest.mark.parametrize("password", ["s3cret", "s3cret@/", "s3cret%40"])
+    def test_a_password_after_a_name_with_special_characters(self, user: str, password: str) -> None:
+        """The name can have an @ of its own, and the password is hidden all the same."""
+        settings = ShopSettings(POSTGRES_USER=user, POSTGRES_PASSWORD=password)
+
+        logged = redacted_settings_dump(settings)["SQLALCHEMY_DATABASE_URI"]
+
+        assert "s3cret" in settings.SQLALCHEMY_DATABASE_URI
+        assert "s3cret" not in logged
+        assert logged.endswith(f"{REDACTED}@db.internal:6432/shop")
 
     def test_values_that_are_no_strings(self) -> None:
         """The URL types of pydantic hide their password, and other values stay what they are."""

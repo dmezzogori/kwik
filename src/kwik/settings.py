@@ -10,6 +10,7 @@ import json
 import re
 import secrets
 from typing import TYPE_CHECKING, Annotated, Final, Literal, Self
+from urllib.parse import quote
 
 from pydantic import (
     AliasChoices,
@@ -43,6 +44,8 @@ _DATABASE_URI: Final = "SQLALCHEMY_DATABASE_URI"
 _DATABASE_PARTS: Final[tuple[str, ...]] = tuple(
     f"POSTGRES_{part}" for part in ("USER", "PASSWORD", "SERVER", "PORT", "DB")
 )
+# The characters at which SQLAlchemy ends a part of the URI, and reads what follows as another one.
+_ENDS_OF_PARTS: Final = {"POSTGRES_USER": ":/", "POSTGRES_PASSWORD": "@", "POSTGRES_DB": "?"}
 
 
 def _derive(settings: BaseSettings, name: str, value: object) -> None:
@@ -91,6 +94,20 @@ def _with_empty_uri(cls: type[BaseSettings], data: dict[str, object]) -> dict[st
 def _plain(value: object) -> object:
     """Return the value of a field that a subclass may have declared as a `SecretStr`."""
     return value.get_secret_value() if isinstance(value, SecretStr) else value
+
+
+def _uri_part(name: str, value: object) -> str:
+    """
+    Return the value of a field as a part of the URI: as it is, or encoded as a whole if a character would end it.
+
+    SQLAlchemy decodes the parts, so a value without such a character may be percent-encoded already. What follows the
+    name of the database as `?name=value` are options of the connection, which have no field of their own.
+    """
+    text = str(_plain(value))
+    has_options = name == "POSTGRES_DB" and "=" in text.partition("?")[2]
+    if has_options or not any(end in text for end in _ENDS_OF_PARTS[name]):
+        return text
+    return quote(text, safe="")
 
 
 _KWIK_SETTINGS_CONFIG: Final = SettingsConfigDict(
@@ -280,7 +297,8 @@ class BaseKwikSettings(ServerSettings, UploadSettings):
         if v or not parts.keys() >= set(_DATABASE_PARTS):
             # A part is missing when its own validation has failed, which is reported then.
             return v
-        user, password, server, port, database = (_plain(parts[part]) for part in _DATABASE_PARTS)
+        user, password, database = (_uri_part(name, parts[name]) for name in _ENDS_OF_PARTS)
+        server, port = (_plain(parts[name]) for name in ("POSTGRES_SERVER", "POSTGRES_PORT"))
         address = f"{server}:{port}" if port else server
         return f"postgresql+psycopg://{user}:{password}@{address}/{database}"
 
@@ -345,6 +363,8 @@ _SECRET_NAME_PARTS = (
 )
 # The credentials of a URL: a password after the name of a user, which stays, or a name alone, which is then the secret.
 _URL_CREDENTIALS = re.compile(r"([A-Za-z][\w+.-]*://)(?:([^:@/?#]*:)(?!@).+|[^@/?#]+)@")
+# The same in the URI of a PostgreSQL database whose user has a character in the name that ends it in other URLs.
+_DATABASE_CREDENTIALS = re.compile(r"(postgres\w*(?:\+\w+)?://)([^:/]*[@?#][^:/]*:).+@")
 
 
 def _redact_value(name: str, value: object) -> object:
@@ -361,7 +381,9 @@ def _redact_value(name: str, value: object) -> object:
         return REDACTED
     # The URL types of pydantic are no strings, and show their password too.
     text = str(value)
-    redacted = _URL_CREDENTIALS.sub(rf"\g<1>\g<2>{REDACTED}@", text)
+    redacted = text
+    for credentials in (_DATABASE_CREDENTIALS, _URL_CREDENTIALS):
+        redacted = credentials.sub(rf"\g<1>\g<2>{REDACTED}@", redacted)
     return value if redacted == text else redacted
 
 

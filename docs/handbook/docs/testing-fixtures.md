@@ -362,6 +362,8 @@ async def kwik_schema(settings: BaseKwikSettings) -> None:
     await run_blocking(run_migrations, settings.SQLALCHEMY_DATABASE_URI)  # your function that calls Alembic
 ```
 
+If that function calls Alembic’s `config.set_main_option`, it has to [double each `%`](database.md#sync-factories) of the URI.
+
 ### Seed custom data or modify users
 
 ```python
