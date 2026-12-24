@@ -1,4 +1,9 @@
-"""An application with one database connection goes on answering while a forgotten password is replaced."""
+"""
+An application with one database connection: a password that is hashed holds none, and may then get none.
+
+Others go on being answered. When the method finds no connection afterwards, it has failed, and nothing that the caller
+does later writes its password.
+"""
 
 from __future__ import annotations
 
@@ -7,22 +12,31 @@ from typing import TYPE_CHECKING
 
 import pytest
 from fastapi import APIRouter
-from sqlalchemy import text
+from sqlalchemy import select, text, update
+from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
 import kwik.crud.users as users_module
 from kwik.api.api import build_api_router
 from kwik.applications import Kwik
+from kwik.crud import Context, crud_users
 from kwik.dependencies import Session  # noqa: TC001 - FastAPI resolves endpoint annotations at runtime
-from kwik.security import generate_password_reset_token, hash_password
+from kwik.exceptions import AuthenticationFailedError
+from kwik.exceptions.base import TokenValidationError
+from kwik.models import Role, User
+from kwik.schemas import UserPasswordChange
+from kwik.security import generate_password_reset_token, hash_password, verify_password, verify_password_reset_token
+from tests.shared import marker_name
 
 if TYPE_CHECKING:
-    from kwik.models import User
     from kwik.settings import BaseKwikSettings
     from kwik.testing.client import KwikClient
 
 API = "/api/v1"
 ONE_CONNECTION = {"POSTGRES_POOL_SIZE": 1, "POSTGRES_MAX_OVERFLOW": 0, "POSTGRES_POOL_TIMEOUT": 0.1}
+# The one that the seed gives to `regular_user`.
+OLD_PASSWORD = "regularpassword123"
 NEW_PASSWORD = "the-password-of-later"
+OTHER_PASSWORD = "the-password-of-meanwhile"
 
 router = APIRouter()
 router.include_router(build_api_router())
@@ -63,3 +77,56 @@ async def test_another_request_is_answered_during_the_hashing(
     assert meanwhile == [HTTPStatus.OK]
     assert reset.status_code == HTTPStatus.OK
     assert login.status_code == HTTPStatus.OK
+
+
+@pytest.mark.parametrize(("with_token", "refusal"), [(False, AuthenticationFailedError), (True, TokenValidationError)])
+async def test_a_password_without_a_connection_is_not_written_later(  # noqa: PLR0913
+    concurrent_client: KwikClient,
+    regular_user: User,
+    settings: BaseKwikSettings,
+    monkeypatch: pytest.MonkeyPatch,
+    refusal: type[Exception],
+    *,
+    with_token: bool,
+) -> None:
+    """The caller goes on after the error, and after that of a second try, and commits what else it has."""
+    sessions = concurrent_client.app.state.SessionLocal
+    names = [marker_name(), marker_name()]
+    other_hash = await hash_password(OTHER_PASSWORD)
+
+    async with sessions() as holder, sessions() as session:
+        context = Context(session=session, user=None)
+
+        async def hash_and_lose(password: str) -> str:
+            monkeypatch.setattr(users_module, "hash_password", hash_password)
+            await holder.execute(update(User).where(User.id == regular_user.id).values(hashed_password=other_hash))
+            await holder.commit()
+            await holder.execute(text("SELECT 1"))
+            return await hash_password(password)
+
+        async def change() -> None:
+            if with_token:
+                await crud_users.reset_password(email=regular_user.email, password=NEW_PASSWORD, context=context)
+            else:
+                passwords = UserPasswordChange(old_password=OLD_PASSWORD, new_password=NEW_PASSWORD)
+                await crud_users.change_password(user_id=regular_user.id, obj_in=passwords, context=context)
+
+        user = await session.get(User, regular_user.id)
+        await session.commit()
+        if with_token:
+            token = generate_password_reset_token(
+                email=user.email, settings=settings, password_hash=user.hashed_password
+            )
+            assert await verify_password_reset_token(token, settings=settings, context=context) == user.email
+        monkeypatch.setattr(users_module, "hash_password", hash_and_lose)
+
+        for name, error in zip(names, (PoolTimeoutError, refusal), strict=True):
+            with pytest.raises(error):
+                await change()
+            await holder.rollback()
+            session.add(Role(name=name, is_active=True, creator_user_id=user.id))
+            await session.commit()
+
+        assert set(await session.scalars(select(Role.name).where(Role.name.in_(names)))) == set(names)
+        written = await session.scalar(select(User.hashed_password).where(User.id == user.id))
+    assert verify_password(OTHER_PASSWORD, written)

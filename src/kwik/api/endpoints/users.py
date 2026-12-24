@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING
 from kwik.auth import revoke_user_sessions
 from kwik.core.enum import Permissions
 from kwik.crud import crud_users
-from kwik.crud.users import _account_held
+from kwik.crud.users import _hold_account
 from kwik.dependencies import (
     AuthSessions,
     ListQuery,
@@ -34,7 +34,6 @@ from kwik.schemas import (
 from kwik.security import check_password
 
 if TYPE_CHECKING:
-    from kwik.crud.users import _Account
     from kwik.models import Permission, Role, User
 
 users_router = AuthenticatedRouter(prefix="/users")
@@ -88,21 +87,16 @@ async def update_myself(user: current_user, user_in: UserSelfUpdate, context: Us
         DuplicatedEntityError: If another user has the email.
 
     """
-    changes = UserProfileUpdate(**user_in.model_dump(exclude_unset=True, exclude={"current_password"}))
-    if user_in.email is None or user_in.email == user.email:
-        return await crud_users.update(entity_id=user.id, obj_in=changes, context=context)
-
-    checked = user.hashed_password
-    refusal = AccessDeniedError(detail="Changing the email requires the current password")
-    if user_in.current_password is None or not await check_password(user_in.current_password, checked):
-        raise refusal
-
-    def refuse(now: _Account) -> None:
+    if user_in.email is not None and user_in.email != user.email:
+        checked = user.hashed_password
+        refusal = AccessDeniedError(detail="Changing the email requires the current password")
+        if user_in.current_password is None or not await check_password(user_in.current_password, checked):
+            raise refusal
+        now = await _hold_account(user, context.session)
         if now.was_deactivated or now.hashed_password != checked:
             raise refusal
-
-    async with _account_held(user, context.session, refuse):
-        return await crud_users.update(entity_id=user.id, obj_in=changes, context=context)
+    changes = UserProfileUpdate(**user_in.model_dump(exclude_unset=True, exclude={"current_password"}))
+    return await crud_users.update(entity_id=user.id, obj_in=changes, context=context)
 
 
 @users_router.get("/me/permissions", response_model=list[PermissionProfile])
