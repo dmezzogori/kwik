@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, cast
 
 import libcst
 
-from kwik_migrate.convert import names
+from kwik_migrate.convert import names, signatures
 from kwik_migrate.convert.annotations import RETURN
 from kwik_migrate.convert.arguments import direct_call, keyword_of
 from kwik_migrate.convert.brackets import Listed
@@ -414,12 +414,18 @@ def report(analysis: Analysis, config: Config) -> list[Entry]:  # noqa: ARG001
     Return an entry for each call of a function of kwik that lacks a parameter added in 2.0, converted or not.
 
     So has one of a method in the place of such a function, which has to take the parameter as well.
-    A call that a thread makes counts as one: it takes the place of the thread.
+    A call that a thread makes counts as one: it takes the place of the thread. So does one of the function that a
+    ``Depends`` of kwik has, which may take other arguments in 2.0.
     ``**kwargs`` does not count as giving it: what fills the mapping was written before the parameter was there.
     """
     symbols = analysis.facts.symbols
     manifest, found = symbols.manifest, []
     for site in CallGraph.build(symbols).code.calls:
+        function = analysis.facts.fixtures.calls.get(site.node, "")
+        if function in names.OTHER_PARAMETERS and (lacking := _lacking(site.node, function)):
+            path, line = symbols.index.modules[site.module].path, symbols.span_of(site.module, site.node).line
+            message = f"`{function}` takes {lacking} in 2.0, which this call does not give"
+            found.append(entry("CV023", path, line, message, names.OTHER_PARAMETERS[function][1]))
         call = call_in_thread(site.node, site.scope, symbols) or site.node
         target = resolve_call(call, module=site.module, function=site.owner, symbols=symbols, manifest=manifest)
         if not isinstance(target, Resolved) or site.is_quoted:
@@ -445,6 +451,14 @@ def report(analysis: Analysis, config: Config) -> list[Entry]:  # noqa: ARG001
             message = f"{takes}, which this call does not give"
             found.append(entry("CV023", symbols.index.modules[site.module].path, line, message, fix))
     return found
+
+
+def _lacking(call: libcst.Call, function: str) -> str:
+    """Return the new parameters of a dependency of kwik that a call does not give, nothing for one that is right."""
+    now, before = signatures.read(names.OTHER_PARAMETERS[function][0]), signatures.of_kwik(function) or ()
+    given = {*(one.name for one in before), *(keyword_of(arg) for arg in call.args)}
+    new = [f"`{one.name}`" for one in now if one.name not in given]
+    return "" if signatures.fits(call, now) else " and ".join(new)
 
 
 def _given_to_override(

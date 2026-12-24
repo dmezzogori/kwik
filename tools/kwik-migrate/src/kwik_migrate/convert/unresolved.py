@@ -20,7 +20,7 @@ from kwik_migrate.convert.contexts import VARIANT
 from kwik_migrate.convert.coroutines import Coroutines
 from kwik_migrate.convert.hidden_names import HiddenNames, root_of
 from kwik_migrate.convert.inference import PROPERTIES, WITHOUT_MEMBERS
-from kwik_migrate.convert.markers import DEPENDENCY
+from kwik_migrate.convert.markers import DEPENDENCY, functions_of_kwik
 from kwik_migrate.convert.receivers import SESSION_NAMES, ReceiverReader
 from kwik_migrate.convert.resolve import Resolved, resolve_call
 from kwik_migrate.convert.scopes import LOCALS, Defined, Entered, Imported, Received
@@ -487,13 +487,22 @@ class UnresolvedCalls:
         holders = self.reader.read(func.value, site.scope)
         if holders and not any(map(self._may_be_marker, holders)):
             return []
-        return [name for name, parameters in self._dependencies if signatures.fits(called.call, parameters)]
+        is_of_kwik = bool(holders) and all(thing.name.startswith("kwik.") for thing in holders)
+        found = [] if is_of_kwik else self._dependencies
+        of_kwik = names.OF_ROUTERS if is_of_kwik else self._markers_of_kwik
+        found = [*found, *((name, signatures.of_kwik(name)) for name in sorted(of_kwik))]
+        return [name for name, parameters in found if parameters and signatures.fits(called.call, parameters)]
 
     def _may_be_marker(self, thing: Thing) -> bool:
-        """Tell whether something may be a ``Depends`` of the application; those of kwik have functions of kwik."""
+        """Tell whether something may be a ``Depends``."""
         if thing.kind == "instance":
             return any(self._symbols.is_subclass(thing.name, marker) for marker in names.DEPENDENCY_MARKERS)
-        return thing.kind in {"unknown", "made", "outside"} and not thing.name.startswith("kwik.")
+        return thing.kind in {"unknown", "made", "outside"}
+
+    @cached_property
+    def _markers_of_kwik(self) -> frozenset[str]:
+        """The coroutine functions of kwik that a ``Depends`` in the application has, or that it takes out of a type."""
+        return functions_of_kwik(self._symbols, self._code) - names.SESSION_GENERATORS
 
     def _find_dependencies(self) -> list[tuple[str, tuple[Parameter, ...]]]:
         """Return the functions of the application that a ``Depends`` has and that are coroutines, by name."""

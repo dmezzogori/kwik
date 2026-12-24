@@ -3385,14 +3385,24 @@ class _Outcome:
         is_bound = call is not None and facts.symbols.resolve(call.func, scope) == names.PARTIAL
         return reference.use == "value" or is_bound
 
+    def _place_unproven_of_kwik(self) -> None:
+        """Record the calls that may run a coroutine of kwik; what they do with one of the project has its edge."""
+        facts = self.facts
+        sites = {site.node: site for site in facts.graph.code.calls}
+        for node, targets in facts.fixtures.unproven.items():
+            code = sites[node]
+            for target in (name for name in targets if name not in facts.symbols.functions):
+                detail, fix = findings.UNPROVEN, facts.fixtures.fix_of_unproven(node, code.module, facts.test_modules)
+                if target in names.SESSION_GENERATORS:
+                    detail, fix = findings.IS_ITERATED, findings.READ_IT
+                elif target in names.OTHER_PARAMETERS:
+                    fix = f"{fix}; {findings.TAKES_OTHERS.format(names.OTHER_PARAMETERS[target][1])}"
+                self._block(code, target, _at(facts, code), detail=detail, fix=fix)
+
     def place_passed_on(self) -> None:
         """Record what a fixture gives where nothing says what calls it, or where a call may lead to a coroutine."""
         sites = {site.node: site for site in self.facts.graph.code.calls}
-        for node, targets in self.facts.fixtures.unproven.items():
-            code = sites[node]
-            for target in (name for name in targets if name not in self.facts.symbols.functions):
-                site = _at(self.facts, code)
-                self._block(code, target, site, detail=findings.UNPROVEN, fix=findings.AWAIT_OF_FIXTURE)
+        self._place_unproven_of_kwik()
         for node, functions in self.facts.fixtures.unnamed.items():
             code = sites[node]
             target = next(filter(self._becomes_coroutine, functions), None)

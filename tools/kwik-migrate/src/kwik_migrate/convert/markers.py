@@ -4,7 +4,9 @@ The functions that a ``Depends(...)`` was given, and the calls that the code of 
 FastAPI awaits a dependency that becomes a coroutine function. Whoever else calls the function gets the coroutine, and
 the source of such a call does not name the function: ``limit("user").dependency(request)``, where ``limit`` is a
 function of the project that gives a ``Depends``. ``MarkerReader`` reads what ``Depends`` or ``Security`` was given out
-of it, in the application and in the tests, whose fixtures ``tests_graph`` adds.
+of it, in the application and in the tests, whose fixtures ``tests_graph`` adds. A ``Depends`` may also be one of kwik,
+whose functions are coroutines in 2.0: ``has_permission("a")`` gives one, and ``current_user`` and the other
+``Annotated`` names have one, which code reads as ``current_user.__metadata__[0]`` or ``get_args(current_user)[1]``.
 
 ``find_given_calls`` has the calls in the application, with what they run:
 
@@ -27,25 +29,36 @@ from typing import TYPE_CHECKING, override
 import libcst
 
 from kwik_migrate.convert import names
-from kwik_migrate.convert.callables import GIVEN_BACK, UNKNOWN, CallableReader, LimitedReader, Passing, Thing
+from kwik_migrate.convert.callables import (
+    GIVEN_BACK,
+    MAX_FRAMES,
+    UNKNOWN,
+    CallableReader,
+    LimitedReader,
+    Passing,
+    Thing,
+)
 from kwik_migrate.convert.calls import reference_to
-from kwik_migrate.convert.inference import argument
+from kwik_migrate.convert.inference import TYPING, argument
 from kwik_migrate.convert.resolve import Resolved, _is_certain, resolve_call
-from kwik_migrate.convert.scopes import Assigned, Received
+from kwik_migrate.convert.scopes import Assigned, Derived, Received
 from kwik_migrate.convert.tables import Tables
 from kwik_migrate.convert.tables import Thing as Taken
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Iterator, Mapping, Sequence
+    from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 
     from kwik_migrate.convert.callables import _Frame
     from kwik_migrate.convert.calls import CallGraph, ValueReference
-    from kwik_migrate.convert.scopes import RawFunction, Scope
-    from kwik_migrate.convert.sites import Site, Use
+    from kwik_migrate.convert.scopes import Binding, RawFunction, Scope
+    from kwik_migrate.convert.sites import Code, Site, Use
     from kwik_migrate.convert.symbols import SymbolIndex
 
 DEPENDENCY = "dependency"
 """The attribute of ``Depends(...)`` with the function that it was given."""
+METADATA = "__metadata__"
+GET_ARGS = frozenset(f"{module}.get_args" for module in TYPING)
+"""What gives the parts of an ``Annotated`` type, besides its attribute ``METADATA``."""
 MARKER = Thing("made", "fastapi.Depends")
 """What stands for a ``Depends(...)`` while its function is looked for."""
 KEEPING = frozenset(f"builtins.{name}" for name in ("classmethod", "dict", "setattr", "staticmethod"))
@@ -63,7 +76,7 @@ class MarkerReader(CallableReader):
         """Whether what was read last goes through a marker."""
         self._untyped: libcst.BaseExpression | None = None
         """The expression whose own value is wanted, and not the class of it."""
-        self._markers: list[tuple[libcst.BaseExpression, Scope, tuple[_Frame, ...]]] | None = None
+        self._markers: list[tuple[libcst.BaseExpression | Thing, Scope, tuple[_Frame, ...]]] | None = None
         """What the ``Depends(...)`` were given that were met while one is looked for."""
 
     def things(self, expression: libcst.BaseExpression, scope: Scope) -> list[Thing]:
@@ -91,6 +104,17 @@ class MarkerReader(CallableReader):
             name = self.symbols.find_method(thing.name, "__call__")
         return name if name in self.symbols.functions else None
 
+    def coroutine_of_kwik(self, thing: Thing) -> str | None:
+        """Return the coroutine function of kwik that a call of a thing runs."""
+        is_coroutine = thing.kind == "outside" and self.symbols.manifest.is_coroutine(thing.name)
+        return self.symbols.canonical(thing.name) if is_coroutine else None
+
+    def runs(self, thing: Thing) -> str | None:
+        """Return the function of the project or of kwik that a call of a thing runs, also a generator of kwik."""
+        if thing.kind == "outside" and (name := self.symbols.canonical(thing.name)) in names.SESSION_GENERATORS:
+            return name
+        return self.function_of(thing) or self.coroutine_of_kwik(thing)
+
     @override
     def _read(
         self, expression: libcst.BaseExpression, scope: Scope, frames: tuple[_Frame, ...], seen: set[object]
@@ -106,7 +130,43 @@ class MarkerReader(CallableReader):
                 seen.add(key)
                 if (found := self._given_to_marker(marker, scope, frames, seen)) is not None:
                     return found
+            case libcst.Subscript(value=value) if self._markers is not None and self._note_metadata(value, scope, seen):
+                return [MARKER]  # what is asked for its ``dependency`` is no other part of the annotation
         return super()._read(expression, scope, frames, seen)
+
+    def _note_metadata(self, parts: libcst.BaseExpression, scope: Scope, seen: set[object]) -> bool:
+        """Note the ``Depends`` in ``alias.__metadata__`` or ``get_args(alias)``, and tell whether there is one."""
+        match parts:
+            case libcst.Attribute(value=alias, attr=libcst.Name(value=attribute)) if attribute == METADATA:
+                pass
+            case libcst.Call(func=func, args=[libcst.Arg(value=alias, star="")]) if (
+                self.symbols.resolve(func, scope) in GET_ARGS
+            ):
+                pass
+            case _:
+                return False
+        noted, outer = [], self._markers
+        for one, at in self._marked(alias, scope):
+            self._markers = []
+            things = [MARKER] if isinstance(one, Thing) else self._read(one, at, (), {*seen})
+            if things and all(thing == MARKER for thing in things):
+                noted += [(one, at, ())] if isinstance(one, Thing) else self._markers
+        self._markers = [*(outer or ()), *noted]
+        return bool(noted)
+
+    def _marked(self, alias: libcst.BaseExpression, scope: Scope) -> list[tuple[libcst.BaseExpression | Thing, Scope]]:
+        """Return what an ``Annotated`` type has besides the type; of one of kwik, the function of its ``Depends``."""
+        node, at = alias, scope
+        for _ in range(MAX_FRAMES):  # an alias may be another name for one
+            name = self.symbols.canonical(self.symbols.resolve(node, at) or "")
+            if name in names.MARKED_BY_KWIK:
+                return [(Thing("outside", names.MARKED_BY_KWIK[name]), at)]
+            match self.symbols.variable_bindings(name):
+                case [Assigned(value=libcst.Name() | libcst.Attribute() as value, scope=evaluated)]:
+                    node, at = value, evaluated
+                case _:
+                    break
+        return [*self.symbols.annotation_metadata(alias, scope)]
 
     def _given_to_marker(
         self, marker: libcst.BaseExpression, scope: Scope, frames: tuple[_Frame, ...], seen: set[object]
@@ -118,7 +178,11 @@ class MarkerReader(CallableReader):
         if not things or any(one != MARKER for one in things):
             return None
         self.is_through = True
-        return [thing for value, at, inside in given for thing in self._read(value, at, inside, seen)]
+        return [
+            thing
+            for value, at, inside in given
+            for thing in ([value] if isinstance(value, Thing) else self._read(value, at, inside, seen))
+        ]
 
     def _wants_value(self) -> bool:
         """Tell whether what gives a value is looked for, whatever its annotation says."""
@@ -148,6 +212,24 @@ class MarkerReader(CallableReader):
         self._untyped = call if self._wants_value() else None  # a function may give back a marker
         return super()._result(call, scope, frames, seen)
 
+    @override
+    def _called(self, callee: Thing, passing: Passing, frames: tuple[_Frame, ...], seen: set[object]) -> list[Thing]:
+        function = names.GIVE_MARKERS.get(self.symbols.canonical(callee.name)) if callee.kind == "outside" else None
+        if self._markers is None or function is None:
+            return super()._called(callee, passing, frames, seen)
+        self._markers.append((Thing("outside", function), passing.scope, frames))
+        return [MARKER]
+
+    @override
+    def _bound(self, binding: Binding, frames: tuple[_Frame, ...], seen: set[object]) -> Iterable[Thing]:
+        if (
+            isinstance(binding, Derived)
+            and self._markers is not None
+            and self._note_metadata(binding.source, binding.scope, seen)
+        ):
+            return [MARKER]
+        return super()._bound(binding, frames, seen)
+
 
 class MarkerTables(Tables):
     """Finds what tables and loops give, for the markers in them."""
@@ -169,11 +251,11 @@ class MarkerTables(Tables):
     def functions(
         self, markers: Sequence[tuple[libcst.BaseExpression, Scope]], reader: MarkerReader
     ) -> dict[str, None]:
-        """Return the functions of the project that the markers have which some expressions take out of a table."""
+        """Return the functions that the markers have which some expressions take out of a table."""
         found = dict[str, None]()
         for one in (one for marker, scope in markers for one in self.markers(marker, scope)):
             things = reader.things(libcst.Attribute(one.node, libcst.Name(DEPENDENCY)), one.scope)
-            found |= dict.fromkeys(filter(None, map(reader.function_of, things)))
+            found |= dict.fromkeys(filter(None, map(reader.runs, things)))
         return found
 
 
@@ -188,6 +270,31 @@ def markers_behind(
             for one in symbols.possible_bindings(name, scope)[1]:
                 if isinstance(one, Assigned) and isinstance(one.value, libcst.Attribute):
                     yield from markers_behind(one.value, one.scope, symbols)
+
+
+def functions_of_kwik(symbols: SymbolIndex, code: Code) -> frozenset[str]:
+    """
+    Return the functions of kwik that the markers of an application have, whatever it does with them.
+
+    These are the ones that it gives to ``Depends`` or that ``has_permission`` gives, and those of the ``Annotated``
+    names that it uses for something else than an annotation.
+    """
+    found = set[str]()
+    for site in code.calls:
+        name = symbols.canonical(symbols.resolve(site.node.func, site.scope) or "")
+        if site.module in symbols.test_modules or site.is_quoted:
+            continue
+        found |= {names.GIVE_MARKERS[name]} if name in names.GIVE_MARKERS else set()
+        if name in names.DEPENDENCY_MARKERS and (given := argument(site.node, 0, DEPENDENCY)) is not None:
+            function = symbols.canonical(symbols.resolve(given, site.scope) or "")
+            found |= {function} if function in names.MARKED_BY_KWIK.values() else set()
+    used = [(site.node, site) for site, _, _ in code.named]
+    used += [(site.node.value, site) for site in code.reads if site.node.attr.value == METADATA]
+    for node, site in used:
+        if site.module not in symbols.test_modules:
+            function = names.MARKED_BY_KWIK.get(symbols.canonical(symbols.resolve(node, site.scope) or ""))
+            found |= set() if function is None else {function}
+    return frozenset(found)
 
 
 # -- in the application ----------------------------------------------------------------------------------------
@@ -308,7 +415,7 @@ class _Finder:
                 continue
             func, scope = self._symbols.callee(site.node.func, site.scope)
             things = self._reader.things(func, scope)
-            functions = list(dict.fromkeys(filter(None, map(self._reader.function_of, things))))
+            functions = list(dict.fromkeys(filter(None, map(self._reader.runs, things))))
             is_through = self._reader.is_through
             if functions and is_through and self._is_certain(things, functions):
                 calls[site.node] = functions[0]
@@ -327,7 +434,9 @@ class _Finder:
         return isinstance(found, Resolved)
 
     def _is_certain(self, things: Sequence[Thing], functions: Sequence[str]) -> bool:
-        """Tell whether a call runs one function, whatever happens, and gives what that one does."""
+        """Tell whether a call runs one function, whatever happens, and gives what that one does; or some of kwik."""
+        if all(map(self._reader.coroutine_of_kwik, things)):
+            return True
         return (
             len(functions) == 1
             and all(self._reader.function_of(thing) for thing in things)
@@ -366,7 +475,7 @@ class _Finder:
     ) -> Iterator[ValueReference]:
         """Yield the functions that an expression takes out of a marker."""
         things = self._reader.things(site.node, site.scope)
-        functions = dict.fromkeys(filter(None, map(self._reader.function_of, things)))
+        functions = dict.fromkeys(filter(None, map(self._reader.runs, things)))
         for function in functions if self._reader.is_through else ():
             yield reference_to(function, site, use, call, self._graph.code, self._symbols)
 

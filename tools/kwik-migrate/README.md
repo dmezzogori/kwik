@@ -557,8 +557,10 @@ Of the `prepare` commands:
   `check` itself, as in `limit("user")(request, session)` (`CV022`); when the function of the guard goes to other code,
   as in `run_in_threadpool(limit("user").dependency, ...)` (`CV011`); and when nothing shows what `x` is in
   `x.dependency(...)`, where the arguments fit one of your dependencies (`CV010`). Until you add the `await`, such a
-  guard refuses nothing. There is no entry for a guard of kwik: `has_permission(...)` gives a coroutine function in 2.0,
-  so look for calls of `has_permission(...).dependency(...)` yourself, and await them.
+  guard refuses nothing. The same holds for what kwik gives: `has_permission("read").dependency(user)`, and the function
+  in one of its annotated names, as in `current_user.__metadata__[0].dependency(...)`. Five of these take other
+  arguments in 2.0, and a call without them has a `CV023` besides the `await`: those of `has_permission(...)`,
+  `AuthSessions`, `current_token`, `current_user` and `resolved_user`.
 - The static list does not see relationships declared with `backref=` (the reverse side), relationships declared
   under `@declared_attr` on mixins, assignments to several targets (`a = b = relationship(...)`), or a relationship that
   a statement after the class gives it (`Shelf.books = relationship(...)`). The recorder finds them only when the tests

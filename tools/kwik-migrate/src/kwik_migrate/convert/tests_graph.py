@@ -887,8 +887,7 @@ class _Builder:
         if thing.kind == "fixture":
             fixture = self._reader.found[thing.name]
             return None if fixture is None else fixture.kwik
-        is_coroutine = thing.kind == "outside" and self._manifest.is_coroutine(thing.name)
-        return self._symbols.canonical(thing.name) if is_coroutine else None
+        return self._reader.coroutine_of_kwik(thing)
 
     def _is_transparent(self, function: str) -> bool:
         """Tell whether a call of a function runs it, and gives its result."""

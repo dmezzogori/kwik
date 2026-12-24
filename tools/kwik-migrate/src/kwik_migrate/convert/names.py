@@ -367,6 +367,59 @@ GET_SESSION = "kwik.dependencies.session._get_session"
 """The dependency that gives a request its session."""
 SESSION_GENERATORS = frozenset({GET_SESSION, "kwik.dependencies.session._commit_session"})
 """The dependencies of kwik that are generators: async ones in 2.0."""
+MARKED_BY_KWIK = {
+    "kwik.dependencies.api_key.ApiKeyContext": "kwik.dependencies.api_key._verify_api_key",
+    "kwik.dependencies.context.NoUserContext": "kwik.dependencies.context._get_no_user_context",
+    "kwik.dependencies.context.UserContext": "kwik.dependencies.context._get_user_context",
+    "kwik.dependencies.filter_query.Filters": "kwik.dependencies.filter_query._filters",
+    "kwik.dependencies.list_query.ListQuery": "kwik.dependencies.list_query._list_query",
+    "kwik.dependencies.pagination.Pagination": "kwik.dependencies.pagination._parse_pagination_parameters",
+    "kwik.dependencies.session.Session": GET_SESSION,
+    "kwik.dependencies.settings.Settings": "kwik.dependencies.settings._get_settings",
+    "kwik.dependencies.sorting_query.Sorting": "kwik.dependencies.sorting_query._parse_sorting_query",
+    "kwik.dependencies.token.AuthSessions": "kwik.dependencies.token._get_auth_session_store",
+    "kwik.dependencies.token.current_token": "kwik.dependencies.token.get_token",
+    "kwik.dependencies.users.current_user": "kwik.dependencies.users._get_current_user",
+    "kwik.dependencies.users.resolved_user": "kwik.dependencies.users._resolve_current_user",
+}
+"""The ``Annotated`` names of kwik, each with the function that its ``Depends`` has."""
+GIVE_MARKERS = {
+    "kwik.dependencies.permissions.has_permission": (
+        "kwik.dependencies.permissions.has_permission.<locals>.check_permissions"
+    )
+}
+"""The functions of kwik that give a ``Depends``, each with the function that this has."""
+OF_ROUTERS = frozenset({"kwik.dependencies.api_key._verify_api_key", "kwik.dependencies.token.get_token"})
+"""The functions in the ``dependencies`` of kwik's routers."""
+OTHER_PARAMETERS = {
+    GIVE_MARKERS["kwik.dependencies.permissions.has_permission"]: ("user, session", "pass the session after the user"),
+    "kwik.dependencies.token._get_auth_session_store": (
+        "request, session, settings",
+        "pass the session and the settings after the request",
+    ),
+    "kwik.dependencies.token.get_token": (
+        "payload",
+        (
+            "take the payload as a parameter of the route or dependency, `token: current_token` of "
+            "`kwik.dependencies`; elsewhere, `decode_token` of `kwik.security` reads a token"
+        ),
+    ),
+    "kwik.dependencies.users._get_current_user": (
+        "user",
+        (
+            "take the user as a parameter of the route or dependency, `user: current_user` of `kwik.dependencies`; "
+            "elsewhere, await `authenticate_from_token` of `kwik.security`"
+        ),
+    ),
+    "kwik.dependencies.users._resolve_current_user": (
+        "request, user",
+        (
+            "take the user as a parameter of the route or dependency, `user: resolved_user` of `kwik.dependencies`; "
+            "elsewhere, await `authenticate_from_token` of `kwik.security`"
+        ),
+    ),
+}
+"""Those of these functions that take other arguments in 2.0: their parameters now, and what to do about a call."""
 
 SYNC_FIXTURES = frozenset({"sync_session", "sync_engine"})
 """The fixtures of kwik that stay sync in 2.0."""

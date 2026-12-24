@@ -298,6 +298,7 @@ AWAIT_OF_FACTORY = (
     "await the call, in an `async def` function, and make each function that it may get there from a `Depends(...)`, a "
     "table or another function a coroutine function"
 )
+TAKES_OTHERS = "that of kwik takes other arguments in 2.0: {}"
 USE_SYNC = "use `{}` in the place of `{}`"
 OWN_FIXTURE = "give this test a fixture of its own on `{}`"
 INSTEAD = " in the place of {}"

@@ -50,16 +50,16 @@ FREE = Annotated[None, plain_one(1)]
 """
 ROUTES = """import functools
 import threading
-from typing import Annotated
+from typing import Annotated, get_args
 from fastapi import APIRouter, Depends, Request
 from fastapi.concurrency import run_in_threadpool
-from kwik.dependencies import has_permission
 from sqlalchemy.orm import Session
 from app import guards
 from app.guards import BARE, CHECK, CHECKS, GUARDS, USER
 from app.guards import Maker, bare, either, filled, free, limit, plain, through, typed
 from vendor import wrap
 router = APIRouter()
+Guarded = Annotated[None, limit("user")]
 @router.post("/", dependencies=[limit(1), typed(1), either(1), filled(1), free(1), Maker().limit(1), Depends(bare(1))])
 def create(session: Session): return session.scalar(1)
 """
@@ -97,6 +97,8 @@ def with_lines(tmp_path: Path, lines: str) -> tuple[str, list[Entry]]:
         ("", "through('user').dependency"),
         ("", "Maker().limit('user').dependency"),
         ("", "filled('user').dependency"),
+        ("", "Guarded.__metadata__[0].dependency"),
+        ("", "get_args(Annotated[int, 'a user', limit('user')])[-1].dependency"),
         ("", "(limit('a') if request else limit('b')).dependency"),
         ("", "USER.dependency"),
         ("", "guards.USER.dependency"),
@@ -248,7 +250,7 @@ def test_each_place_that_gives_a_guard_away(tmp_path: Path) -> None:
     assert (first.code, second.code, second.line - first.line) == ("CV011", "CV011", 1)
 
 
-@pytest.mark.parametrize("marker", ["request.state.guard", "wrap(request)", "Annotated[int, limit(1)].__metadata__[0]"])
+@pytest.mark.parametrize("marker", ["request.state.guard", "wrap(request)", "vars(request)['guard']"])
 def test_a_marker_that_is_not_known(tmp_path: Path, marker: str) -> None:
     """The entry names the dependencies whose parameters fit the call, and asks to look."""
     text, [entry] = with_lines(tmp_path, f"{marker}.dependency{CALL}")
@@ -265,7 +267,6 @@ def test_a_marker_that_is_not_known(tmp_path: Path, marker: str) -> None:
         f"Node(print).dependency{CALL}",
         "print(limit(1).dependency)",
         "request.app.dependency_overrides[limit(1).dependency] = lambda: None",
-        f"has_permission('read').dependency{CALL}",
     ],
 )
 def test_what_is_no_call_of_a_coroutine(tmp_path: Path, line: str) -> None:
