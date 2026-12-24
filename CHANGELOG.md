@@ -115,6 +115,16 @@ An import of one of these names raises an `ImportError` that links to [Removed n
 3. [Migrate the tables of kwik](https://davide.mezzogori.com/kwik/migration-2.0/#tables) before 2.0 starts on a database, and remove the duplicates in the same revision; the guide has the SQL and the operations for Alembic. Release it together with a change of your seeds: the names in the `filters` of `create_if_not_exist` in lower case and without spaces around them.
 4. Run the tests and a type checker, then start the application: it names the endpoints and dependencies that still have to become `async def`, and does not start with them. The guide has a [table of errors](https://davide.mezzogori.com/kwik/migration-2.0/#errors) with cause and remedy.
 
+## [1.18.1] - 2026-12-24
+
+### Fixed
+
+- **The testing plugin's `settings` always point at its own container.** With `KWIK_SQLALCHEMY_DATABASE_URI` in the environment, the fixtures used the database that it names, and dropped its tables at the end of the run.
+
+### Migration
+
+- A `settings` fixture of your own that passes `POSTGRES_*` values needs the same line: add `SQLALCHEMY_DATABASE_URI=""` to its arguments, or make sure that the variable is not set where the tests run. The line works with 1.18.0 too.
+
 ## [1.18.0] - 2026-12-18
 
 The testing fixtures become a single plugin that a project can use as it is, and the test suite runs faster. Read Migration if your project has its own copies of these fixtures. It also fixes a 1.17.0 regression that stopped `python -m kwik <module>` from starting in production when the secret key comes from a secrets directory.
