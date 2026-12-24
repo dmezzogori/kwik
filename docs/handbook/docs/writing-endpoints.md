@@ -258,6 +258,8 @@ from myapp.permissions import ProjectPermissions
 dependencies = (has_permission(ProjectPermissions.project_read),)
 ```
 
+Write the names as Kwik stores them, in lower case and without spaces around them. `has_permission("Project:Read")` asks for the permission with exactly this name, if the database has one, and otherwise for `project:read`, with one query more. The two never stand for each other.
+
 ### ListQuery (pagination, sorting, filters)
 
 `ListQuery` combines pagination, sorting, and filters into a single input dict (`src/kwik/dependencies/list_query.py`).

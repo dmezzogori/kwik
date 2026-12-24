@@ -29,7 +29,8 @@ def has_permission(*permissions: str) -> Depends:
     ``ApiKeyRouter`` (API key) endpoints. Uses ``resolved_user`` which
     checks ``request.state.api_key_user`` first, then falls back to the bearer token.
     The check goes through the ``crud_users`` instance, so a class that replaces its
-    ``has_permissions`` is honoured.
+    ``has_permissions`` is honoured. That method says which permission a name means that is
+    not written as the schemas write it.
 
     Raises:
         AccessDeniedError: if the user does not have the required permissions.
@@ -61,10 +62,11 @@ async def forbid_privilege_escalation(
     right to administer access control.)
     Pass the ``target`` account being acted on (the actor must hold every permission it
     holds, and those of its inactive roles, which count again once somebody activates them), the
-    ``permissions`` being handed out (the actor must hold each), or both. Acting on oneself is
-    always allowed, and whoever holds the right to administer access control needs nothing of what
-    only inactive roles grant. A refusal writes a line in the log with the ids of the two accounts
-    and the missing permissions. ``PRIVILEGE_ESCALATION_GUARD=False`` switches the check off.
+    ``permissions`` being handed out (the actor must hold each), or both. Their names are compared
+    exactly as they are, unlike those of ``has_permission``. Acting on oneself is always allowed,
+    and whoever holds the right to administer access control needs nothing of what only inactive
+    roles grant. A refusal writes a line in the log with the ids of the two accounts and the
+    missing permissions. ``PRIVILEGE_ESCALATION_GUARD=False`` switches the check off.
     The permissions are read through ``context``'s session. What the roles of the target grant
     protects it, and what ``crud_users.get_permissions`` gives: a class that replaces that method can
     add to it, and not take from it. What the actor holds is asked of ``crud_users.has_permissions``.

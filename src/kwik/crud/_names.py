@@ -15,9 +15,24 @@ from pydantic import EmailStr, TypeAdapter, ValidationError
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-__all__ = ["by_each_spelling", "email_spelling", "schema_spelling"]
+__all__ = ["ExactName", "by_each_spelling", "email_spelling", "schema_spelling"]
 
 _EMAIL: Final[TypeAdapter[str]] = TypeAdapter(EmailStr)
+
+
+class ExactName(str):
+    """
+    The name of a permission that no other one stands for in `crud_users.has_permissions`.
+
+    A class that replaces the method gets an ordinary string, and hands it on as it is when it calls the original.
+    """
+
+    __slots__ = ()
+
+    @classmethod
+    def of(cls, name: str) -> ExactName:
+        """Return `name`, which may be the member of an enum, as an exact name."""
+        return cls(str.__str__(name))
 
 
 def schema_spelling(name: str) -> str:

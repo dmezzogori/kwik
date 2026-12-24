@@ -352,7 +352,7 @@ The guard compares permissions. A role that grants none is not protected, so let
 
 The `detail` of the answer says which of these rules refused the request, and that an inactive role of the user is the reason when it is, since `GET /users/{id}/roles` does not list those. A warning in the log names the ids of the caller and of the user, role or permission, and the permissions that the caller lacks.
 
-Your own endpoints can apply the rule with `await kwik.dependencies.forbid_privilege_escalation(actor=..., target=..., permissions=..., settings=..., context=...)`. `PRIVILEGE_ESCALATION_GUARD=False` switches it off, there and in kwik's endpoints: each route then asks only for its permissions, and an impersonation only for `impersonification`.
+Your own endpoints can apply the rule with `await kwik.dependencies.forbid_privilege_escalation(actor=..., target=..., permissions=..., settings=..., context=...)`. Give the `permissions` by their names as they are in the database: the guard compares them exactly, and refuses one that does not exist. `PRIVILEGE_ESCALATION_GUARD=False` switches it off, there and in kwik's endpoints: each route then asks only for its permissions, and an impersonation only for `impersonification`.
 
 ## API keys {#api-keys}
 

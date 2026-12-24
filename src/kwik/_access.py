@@ -13,6 +13,7 @@ from sqlalchemy import select
 
 from kwik.core.enum import Permissions
 from kwik.crud import crud_users
+from kwik.crud._names import ExactName
 from kwik.exceptions import AccessDeniedError
 from kwik.logging import logger
 from kwik.models import Permission, Role, RolePermission, UserRole
@@ -69,6 +70,17 @@ async def _protecting_permissions(user: User, context: MaybeUserCtx) -> tuple[se
     return held, {name for name, _ in grants} - held
 
 
+async def _holds_exactly(user: User, names: set[str], context: MaybeUserCtx) -> bool:
+    """
+    Return whether `user` holds the permissions with exactly these names.
+
+    One that protects an account or is handed out is never replaced by another, also when the database does not have
+    it: a class that replaces ``crud_users.get_permissions`` may have added it.
+    """
+    exact = [ExactName.of(name) for name in sorted(names)]
+    return await crud_users.has_permissions(user=user, permissions=exact, context=context)
+
+
 async def _refusal(  # noqa: PLR0913
     *,
     actor: User,
@@ -93,9 +105,9 @@ async def _refusal(  # noqa: PLR0913
         if target.id != actor.id:
             held, dormant = await _protecting_permissions(target, context)
             needed |= held
-    if await crud_users.has_permissions(user=actor, permissions=sorted(needed | dormant), context=context):
+    if await _holds_exactly(actor, needed | dormant, context):
         return None
-    if dormant and await crud_users.has_permissions(user=actor, permissions=sorted(needed), context=context):
+    if dormant and await _holds_exactly(actor, needed, context):
         if await administers_access(actor, context):
             return None
         detail = INACTIVE_ROLE

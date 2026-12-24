@@ -31,7 +31,7 @@ from kwik.schemas import UserPasswordChange, UserProfileUpdate, UserRegistration
 
 from ._duplicates import refuse_duplicate
 from ._loading import roles_with_user_count
-from ._names import by_each_spelling, email_spelling
+from ._names import ExactName, by_each_spelling, email_spelling, schema_spelling
 from .autocrud import AutoCRUD
 from .context import MaybeUserCtx
 
@@ -270,11 +270,15 @@ class _CRUDUsers(AutoCRUD[MaybeUserCtx, User, UserRegistration, UserProfileUpdat
         A deactivated role is held by no one, so its permissions do not count. Runs a single aggregate query over the
         users_roles/roles_permissions association tables through the context's session, whatever the user object has
         loaded and whichever session, if any, it belongs to. No permissions asked: no query, and the answer is True.
+
+        A name means the permission with exactly this name. When the database has none, it means the one with the name
+        as the schemas write it, in lower case and without spaces around it: ``Docs:Read`` then asks for ``docs:read``.
+        Only names that the schemas would write in another way need a second query for this.
         """
         if not permissions:
             return True
 
-        required = set(permissions)
+        required = await self._names_meant(set(permissions), context)
         stmt = (
             select(func.count(distinct(Permission.name)))
             .select_from(Permission)
@@ -285,6 +289,16 @@ class _CRUDUsers(AutoCRUD[MaybeUserCtx, User, UserRegistration, UserProfileUpdat
         )
         matched = (await context.session.execute(stmt)).scalar_one()
         return matched == len(required)
+
+    @staticmethod
+    async def _names_meant(names: set[str], context: MaybeUserCtx) -> set[str]:
+        """Return the names of the permissions that `names` mean, as `has_permissions` describes."""
+        spellings = {name: schema_spelling(name) for name in names if not isinstance(name, ExactName)}
+        others = {name for name, spelling in spellings.items() if spelling != name}
+        if not others:
+            return names
+        exist = set(await context.session.scalars(select(Permission.name).where(Permission.name.in_(others))))
+        return {spellings[name] if name in others - exist else name for name in names}
 
     async def has_roles(self, *, user: User, roles: Sequence[str], context: MaybeUserCtx) -> bool:
         """Check if the user holds all the roles provided; inactive roles are held by no one."""
