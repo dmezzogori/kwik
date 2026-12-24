@@ -141,8 +141,10 @@ AND conrelid NOT IN ('roles_permissions'::regclass, 'users_roles'::regclass);
 
 Move the rows of each table that it lists to the row that stays. For a table that refers to `permissions`, copy the
 first `UPDATE` of the SQL below, for one that refers to `roles` the `UPDATE` of `users_roles`. Put the name of your table
-and of its column into the copy, and place it right after the original. A reference to a row of `roles_permissions` or
-`users_roles` itself needs an `UPDATE` of your own before the `DELETE` on that table.
+and of its column into the copy, and place it right after the original. If the column is part of something unique, such
+as `(project, role_id)`, two of your rows can become equal, and the copy fails without changing anything: put a `DELETE`
+before it that removes the row that would become a double. A reference to a row of `roles_permissions` or `users_roles`
+itself needs an `UPDATE` of your own before the `DELETE` on that table.
 
 Then run this in one transaction, or in a revision of Alembic with `op.execute("""...""")`. Nobody gains or loses a
 permission by it:
