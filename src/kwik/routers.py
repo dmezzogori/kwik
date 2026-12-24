@@ -29,6 +29,9 @@ class AuthenticatedRouter(APIRouter):
     to handlers, and the one behind ``current_user``, which loads the user. A route that asks for
     the user, a ``UserContext`` or a permission shares that load, so it costs a statement only
     where the route asks for none of them.
+
+    It is for HTTP routes: a WebSocket route belongs on a plain ``APIRouter`` and authenticates
+    with ``kwik.security.authenticate_from_token``.
     """
 
     def __init__(self, prefix: str) -> None:

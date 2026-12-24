@@ -37,7 +37,9 @@ from kwik.routers import AuthenticatedRouter
 projects_router = AuthenticatedRouter(prefix="/projects")
 ```
 
-Under the hood, this attaches a token dependency to all routes. If the token is missing or invalid, requests are rejected before hitting your handler.
+Under the hood, this attaches dependencies to all routes that check the token and its account. If the token is missing or invalid, or the account inactive, requests are rejected before hitting your handler.
+
+The router is for HTTP routes: a WebSocket route belongs on a plain `APIRouter` and authenticates with `authenticate_from_token`, see [WebSocket Routes](#websockets).
 
 
 ## Defining Routes with Schemas {#defining-routes}
