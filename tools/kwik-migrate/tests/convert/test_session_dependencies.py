@@ -490,6 +490,86 @@ def test_a_function_that_is_called_and_run_in_a_thread(tmp_path: Path, order: tu
     assert fix.count(", line ") == len(order)
 
 
+SEVERAL = (
+    "def guard(subject):\n    if subject == 'address':\n        {}\n"
+    "    def by_user(request, context: UserContext): ...\n    return by_user\n"
+    "def limit(subject):\n    return Depends(guard(subject))\n"
+    "limited = guard('address')\n"
+)
+"""A factory that gives one of several functions, and what it gives."""
+OTHERS = {
+    "def by_address(request): ...\n        return by_address": "`app.deps.guard.<locals>.by_address`",
+    "return lambda request: None": "a lambda",
+    "return other": "`vendor.other`",
+    "return subject": "something else",
+}
+FIRST_OF_EITHER = "that of `limited` in `app.deps.wrong`, line"
+GIVES_IT = "is one only if `app.deps.guard` gives it there, which may also give"
+
+
+@pytest.mark.parametrize("given", OTHERS)
+@pytest.mark.parametrize(
+    ("code", "says"),
+    [
+        ("def wrong(request):\n    limited(request)\n", "and await each call of it (that of"),
+        (
+            "async def wrong(request):\n    await asyncio.to_thread(limited, request)\n",
+            "and await a call of it in the place of each thread (that of",
+        ),
+    ],
+)
+def test_a_call_of_one_of_several_functions(tmp_path: Path, given: str, code: str, says: str) -> None:
+    """Only a call of this one is to be awaited, so the entry says what else it may be, and what decides that."""
+    result = convert_(tmp_path, f"{SEVERAL.format(given)}{code}{ROUTE.format('a=limit(1)')}")
+    [entry] = [one for one in result.entries if one.code == "CV021"]
+    fix = entry.fix or ""
+    assert "`app.deps.guard.<locals>.by_user` gets the session" in entry.message
+    assert (says in fix, FIRST_OF_EITHER in fix) == (True, True)
+    assert f"{GIVES_IT} {OTHERS[given]})" in fix
+
+
+@pytest.mark.parametrize(
+    "given", ["def by_address(request): ...\n        return by_address", "return lambda request: None"]
+)
+def test_a_test_that_calls_one_of_several_functions(tmp_path: Path, given: str) -> None:
+    """What a test takes out of the marker is of the factory too."""
+    source = f"{SEVERAL.format(given)}limits = limit('address').dependency\n{ROUTE.format('a=limit(1)')}"
+    test = "from app.deps import limits\ndef test_address(request):\n    limits(request)\n"
+    [entry] = [one for one in convert_(tmp_path, source, tests__test_a=test).entries if one.code == "CV021"]
+    says = f"and await each call of it (that of `limits` in `tests.test_a.test_address`, line 3, {GIVES_IT}"
+    assert f"{says} {OTHERS[given]})" in (entry.fix or "")
+
+
+def test_a_call_that_is_certain_beside_one_of_several_functions(tmp_path: Path) -> None:
+    """The first is named as one to await, wherever it is, and the other one with what decides."""
+    guard = SEVERAL.format("return other")
+    other = "def by_name(request, context: UserContext): ...\ndef pick(n):\n    return by_name if n else made\n"
+    calls = "picked = pick(1)\ndef wrong(request):\n    picked(request)\ndef certain(request):\n    by_name(request)\n"
+    source = f"{guard}{other}{calls}{ROUTE.format('a=Depends(by_name), b=Depends(picked)')}"
+    [entry] = [one for one in convert_(tmp_path, source).entries if "by_name" in one.message]
+    fix = entry.fix or ""
+    assert "and await each call of it, as that in `app.deps.certain`, line" in fix
+    assert "(that of `picked` in `app.deps.wrong`, line" in fix
+    assert "is one only if `app.deps.pick` gives it there, which may also give `vendor.made`)" in fix
+
+
+def test_a_variable_with_one_of_several_functions(tmp_path: Path) -> None:
+    """No factory decides then, but the value of the variable."""
+    made = "def by_name(context: UserContext): ...\nused = by_name if other else made\n"
+    source = f"{made}def wrong(context):\n    used(context)\n{ROUTE.format('a=Depends(by_name)')}"
+    [entry] = [one for one in convert_(tmp_path, source).entries if one.code == "CV021"]
+    assert "is one only if `used` is it there, which may also be `vendor.made`)" in (entry.fix or "")
+
+
+def test_what_gets_one_of_several_functions(tmp_path: Path) -> None:
+    """It has to await only this one."""
+    guard = SEVERAL.format("def by_address(request): ...\n        return by_address")
+    source = f"{guard}made(guard('address'))\n{ROUTE.format('a=limit(1)')}"
+    [entry] = [one for one in convert_(tmp_path, source).entries if one.code == "CV021"]
+    says = "awaits it (`guard('address')` is it only if `app.deps.guard` gives it there, which may also give"
+    assert says in (entry.fix or "")
+
+
 @pytest.mark.parametrize(
     "function",
     [

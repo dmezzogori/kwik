@@ -112,9 +112,13 @@ KEEP_OUT_OF_LOOP = (
     "`kwik.concurrency` for the work on that engine"
 )
 """What to do about one that has another database beside that of the request."""
-AWAIT_CALLS = ", and await each call of it, as that in `{}`, line {}"
-AWAIT_WITHOUT_THREAD = ", and await a call of it in the place of each thread, as in `{}`, line {}"
+AWAIT_CALLS = ", and await each call of it", ", as that in `{}`, line {}"
+AWAIT_WITHOUT_THREAD = ", and await a call of it in the place of each thread", ", as in `{}`, line {}"
 AWAIT_GIVEN = ", once what gets it in `{}`, line {}, awaits it"
+ONE_OF_SEVERAL = " (that of `{}` in `{}`, line {}, is one only if "
+GIVEN_OF_SEVERAL = " (`{}` is it only if "
+OF_FACTORY = "`{}` gives it there, which may also give {})"
+OF_VALUE = "`{}` is it there, which may also be {})"
 ADD_ROOT = "add it to `async_roots` when async code runs it"
 ONLY_TASKS = "only tasks of Celery that stay sync lead to it"
 AWAIT_THERE = (
@@ -936,18 +940,33 @@ class _Rules:
         Return what else to do for the uses of a dependency that are not right once this is a coroutine function.
 
         It names the first call and the first one of a thread, and without both the first place that hands it on. A call
-        is right when something awaits its coroutine already, but for that of a thread, which does not run it.
+        is right when something awaits its coroutine already, but for that of a thread, which does not run it. Where
+        there may be another function in its place, as when a factory gives one of several, it says what decides that.
         """
-        first: dict[str, str] = {}
+        first: dict[tuple[str, bool], OtherUse] = {}
         for use in uses:
-            text, call = AWAIT_GIVEN, use.call
-            if call is not None:
-                text = AWAIT_WITHOUT_THREAD if call.kind == "thread" else AWAIT_CALLS
+            call = use.call
+            key = "given" if call is None else "thread" if call.kind == "thread" else "call", use.doubt is None
             is_run = call is not None and call.kind in RUN_AT_ONCE
-            if text not in first and not (is_run and self._fates.is_used(call.node, call.module, call.caller)):
-                first[text] = text.format(use.holder, use.line)
-        calls = [first[text] for text in (AWAIT_CALLS, AWAIT_WITHOUT_THREAD) if text in first]
-        return "".join(calls) or first.get(AWAIT_GIVEN, "")
+            if key not in first and not (is_run and self._fates.is_used(call.node, call.module, call.caller)):
+                first[key] = use
+        text = ""
+        for kind, (what, where) in (("call", AWAIT_CALLS), ("thread", AWAIT_WITHOUT_THREAD)):
+            certain, other = first.get((kind, True)), first.get((kind, False))
+            text += what if certain or other else ""
+            text += where.format(certain.holder, certain.line) if certain else ""
+            text += self._if_it_is(ONE_OF_SEVERAL, other) if other else ""
+        if not text and (use := first.get(("given", True)) or first.get(("given", False))):
+            text = AWAIT_GIVEN.format(use.holder, use.line) + self._if_it_is(GIVEN_OF_SEVERAL, use)
+        return text
+
+    def _if_it_is(self, form: str, use: OtherUse) -> str:
+        """Return what decides whether a place is about a function, nothing when it is for certain."""
+        if (doubt := use.doubt) is None:
+            return ""
+        shown, others = self._shown(doubt.module, doubt.node), findings.listed(doubt.others)
+        condition = OF_FACTORY.format(doubt.factory, others) if doubt.factory else OF_VALUE.format(shown, others)
+        return form.format(shown, use.holder, use.line) + condition
 
     @cached_property
     def _fates(self) -> Coroutines:

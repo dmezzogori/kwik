@@ -19,7 +19,7 @@ import libcst
 from libcst.metadata import ParentNodeProvider
 
 from kwik_migrate.convert import names
-from kwik_migrate.convert.callables import CallableReader
+from kwik_migrate.convert.callables import CallableReader, Thing
 from kwik_migrate.convert.inference import argument
 from kwik_migrate.convert.mentions import count_mentions
 from kwik_migrate.convert.resolve import is_transparent
@@ -58,12 +58,29 @@ RUN_AT_ONCE = frozenset({"call", "unproven", "implicit"})
 
 
 @dataclass(frozen=True)
+class Doubt:
+    """
+    An expression of ``module`` that may stand for something else than a function, as what a factory gives.
+
+    ``factory`` is the function of the project that gives one or the other, empty when there is none that gives all.
+    """
+
+    module: str
+    node: libcst.BaseExpression
+    others: tuple[str, ...]
+    """What else it may stand for, as a sentence names it."""
+    factory: str
+
+
+@dataclass(frozen=True)
 class OtherUse:
     """A place that calls a dependency or a route itself, or hands it on to something else than FastAPI."""
 
     holder: str
     line: int
     call: CallEdge | None = None
+    doubt: Doubt | None = None
+    """Why it may be a use of something else, None when nothing says so."""
 
 
 @dataclass(frozen=True)
@@ -157,6 +174,11 @@ class _SyncWork:
         return any(self._symbols.origins.value(one, site.scope).is_sync for one in used)
 
 
+def _said(thing: Thing) -> str:
+    """Return a thing as a sentence names it."""
+    return "a lambda" if thing.kind == "lambda" else f"`{thing.name}`" if thing.name else "something else"
+
+
 class _Registered:
     """Tells what is given to ``Depends``, or is a route, and nothing else."""
 
@@ -168,7 +190,7 @@ class _Registered:
         self._places: dict[libcst.CSTNode, str] = {}
         """The arguments of ``Depends`` and what registers a route, each with the name that it resolves to."""
         self._in_partial: set[str] = set()
-        reader, found = CallableReader(symbols, graph.code, graph.callers), set[str]()
+        self._reader, found = CallableReader(symbols, graph.code, graph.callers), set[str]()
         for site in graph.code.calls:
             if (route := _registered_route(site, symbols)) is not None:
                 self._places[route] = symbols.resolve(route, site.scope) or ""
@@ -177,26 +199,69 @@ class _Registered:
                 continue
             self._places[given] = symbols.resolve(given, site.scope) or ""
             is_partial = isinstance(given, libcst.Call) and symbols.resolve(given.func, site.scope) == names.PARTIAL
-            for thing in reader.read(given, site.scope):
-                is_object = thing.kind == "instance" and thing.name in symbols.classes
-                name = symbols.find_method(thing.name, "__call__") if is_object else thing.name
-                if (is_object or thing.kind == "function") and name in symbols.functions:
-                    found.add(name or "")
-                    self._in_partial |= {name or ""} if is_partial else set()
+            functions = set(filter(None, map(self._function, self._reader.read(given, site.scope))))
+            found |= functions
+            self._in_partial |= functions if is_partial else set()
         self.functions = sorted(found | routes)
         """The functions of the project that FastAPI calls for them; for an object, its ``__call__``."""
+
+    def _function(self, thing: Thing) -> str | None:
+        """Return the function of the project that a call of a thing runs."""
+        is_object = thing.kind == "instance" and thing.name in self._symbols.classes
+        name = self._symbols.find_method(thing.name, CALL) if is_object else thing.name
+        return name if (is_object or thing.kind == "function") and name in self._symbols.functions else None
 
     def other_uses(self, family: Iterable[str]) -> Iterator[OtherUse]:
         """Yield the calls in sight of the functions of a family, and then the places that hand one of them on."""
         family = [*family]
         calls = [edge for name in family for edge in self._graph.edges if edge.callee == name]
-        yield from (OtherUse(edge.caller, edge.span.line, edge) for edge in calls)
         nodes = {edge.node for edge in calls}
-        called = [site for site in self._graph.code.calls if site.node in nodes]
+        called = {site.node: site for site in self._graph.code.calls if site.node in nodes}
+        for edge in calls:
+            yield OtherUse(edge.caller, edge.span.line, edge, self._doubt_of(edge, called.get(edge.node), family))
         for name in family:
-            yield from self._handed_on(name, called)
+            yield from self._handed_on(name, [*called.values()], family)
 
-    def _handed_on(self, function: str, called: Sequence[Site[libcst.Call]]) -> Iterator[OtherUse]:
+    def _doubt_of(self, edge: CallEdge, site: Site[libcst.Call] | None, family: Sequence[str]) -> Doubt | None:
+        """Return what else a call, or a thread, may run in the place of a function."""
+        node = site and (argument(site.node, 0, "func") if edge.kind == "thread" else site.node.func)
+        if site is None or node is None or edge.kind not in {"unproven", "thread"}:
+            return None
+        beside = [one for one in self._graph.edges_from(edge.caller) if one.node is edge.node and one.kind == edge.kind]
+        return self._doubt(edge.callee, node, site, family, [one.callee for one in beside])
+
+    def _doubt(
+        self,
+        function: str,
+        node: libcst.BaseExpression,
+        site: Site[libcst.Call],
+        family: Sequence[str],
+        alike: Iterable[str] = (),
+    ) -> Doubt | None:
+        """
+        Return what else an expression may stand for than a function; ``alike`` has what the graph knows of it.
+
+        Where the expression itself does not lead to the function, it is all that the function around it may give: one
+        that is defined in another one is had from there.
+        """
+
+        def has_it(things: Sequence[Thing]) -> bool:
+            return any(self._function(thing) in family for thing in things)
+
+        things, around = self._reader.read(node, site.scope), function.rpartition(f".{LOCALS}.")[0]
+        if not has_it(things):
+            things = [*(Thing("function", name) for name in alike), *self._reader.returned(around)]
+        others = [thing for thing in dict.fromkeys(things) if self._function(thing) not in family]
+        if not others:
+            return None
+        holders = (around, *(one.holder for one in self._references if one.function == function))
+        given = ((name, self._reader.returned(name)) for name in dict.fromkeys(holders))
+        factory = next((name for name, found in given if has_it(found) and {*others} <= {*found}), "")
+        return Doubt(site.module, node, tuple(dict.fromkeys(map(_said, others))), factory)
+
+    def _handed_on(
+        self, function: str, called: Sequence[Site[libcst.Call]], family: Sequence[str]
+    ) -> Iterator[OtherUse]:
         """Yield the places that hand a function on to something else than FastAPI, besides those that call it."""
         makers: set[str] = set()
         for one in self._references:
@@ -212,7 +277,8 @@ class _Registered:
             makers = {info.class_name, *self._symbols.subclasses(info.class_name)}
         for site in self._graph.code.calls if makers else ():
             if self._symbols.resolve(site.node.func, site.scope) in makers and self._is_handed_on(site, called):
-                yield OtherUse(site.caller, self._symbols.span_of(site.module, site.node).line)
+                line = self._symbols.span_of(site.module, site.node).line
+                yield OtherUse(site.caller, line, doubt=self._doubt(function, site.node, site, family))
 
     def is_in_sight(self, function: str) -> bool:
         """
