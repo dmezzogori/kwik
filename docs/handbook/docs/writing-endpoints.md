@@ -258,7 +258,7 @@ from myapp.permissions import ProjectPermissions
 dependencies = (has_permission(ProjectPermissions.project_read),)
 ```
 
-Write the names as Kwik stores them, in lower case and without spaces around them. `has_permission("Project:Read")` asks for the permission with exactly this name, if the database has one, and otherwise for `project:read`, with one query more. The two never stand for each other.
+Write the names as Kwik stores them, in lower case and without spaces around them. `has_permission("Project:Read")` asks for the permission with exactly this name, if the database has one, and otherwise for `project:read`, with one query more. While both exist, neither stands for the other. When somebody deletes `Project:Read`, though, the holders of `project:read` pass, so rename such a permission, or the route, rather than keep both. A class that [replaces `has_permissions`](autocrud.md#overriding) gets the name as the route has written it.
 
 ### ListQuery (pagination, sorting, filters)
 

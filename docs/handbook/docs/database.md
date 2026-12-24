@@ -81,7 +81,9 @@ database at the same time. The others wait in line.
   transaction that has begun stays open, with its connection, because it may hold work of
   yours, or settings such as those of `SET LOCAL`. So the routes that need the user of a bearer
   token keep their connection while they hash. In a route of your own you can call
-  `await context.session.commit()` first, if nothing speaks against it.
+  `await context.session.commit()` first, if nothing that was written so far has to be lost
+  when the route fails, and if no setting such as those of `SET LOCAL` has to hold for what
+  follows.
 - A [WebSocket](writing-endpoints.md#websockets) or a [stream](writing-endpoints.md#streaming)
   keeps its connection until it commits.
 
