@@ -191,7 +191,7 @@ class BaseKwikSettings(ServerSettings, UploadSettings):
     BACKEND_CORS_ORIGINS: Annotated[list[AnyHttpUrl], NoDecode] = []
     # Refuse to act on an account, or to change who holds what, beyond the caller's own permissions:
     # impersonation, admin password reset, user update; assigning, activating, deactivating, renaming
-    # and emptying a role; renaming and deleting a permission.
+    # and emptying a role; deleting a permission. Off, the routes ask only for their permissions.
     PRIVILEGE_ESCALATION_GUARD: bool = True
     # Largest `limit` a list endpoint accepts.
     PAGINATION_MAX_LIMIT: PositiveInt = 1000

@@ -54,7 +54,6 @@ ADDED_DEPENDENCIES = {
     ("POST", "/login/refresh"): ["_get_no_user_context"],
     ("GET", "/users/me/permissions"): ["_get_user_context"],
     ("GET", "/users/me/roles"): ["_get_user_context"],
-    ("PUT", "/permissions/{permission_id}"): ["_get_settings"],
     ("DELETE", "/permissions/{permission_id}"): ["_get_settings"],
     ("DELETE", "/permissions/{permission_id}/roles"): ["_get_settings"],
     ("DELETE", "/roles/{role_id}/permissions"): ["_get_settings"],

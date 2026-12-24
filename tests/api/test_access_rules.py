@@ -44,6 +44,7 @@ SPELLED_NAME = "Kwik-Test-Spelled"
 NEW_PASSWORD = "a-brand-new-password"
 BEYOND_USER = "The user holds permissions that you lack"
 INACTIVE_ROLE = "An inactive role of the user grants permissions that you lack"
+NAME_NEEDS_BOTH = "A new name for a permission needs role_update as well as permission_update"
 DUPLICATED = {"detail": "Entity already exists"}
 
 
@@ -87,10 +88,23 @@ async def strong_user(user_factory: UserFactory, strong_role: Role, admin_contex
 class TestPermissionNames:
     """Permissions are checked by name, so a new name is a matter of access control."""
 
-    async def test_new_name_needs_the_right_to_administer_access_control(
-        self, identity_aware_client: IdentityAwareTestClient, holder_of: HolderFactory, admin_context: UserCtx
+    @pytest.mark.parametrize("guard", [True, False])
+    async def test_new_name_needs_the_right_to_administer_access_control(  # noqa: PLR0913
+        self,
+        identity_aware_client: IdentityAwareTestClient,
+        holder_of: HolderFactory,
+        admin_context: UserCtx,
+        settings: BaseKwikSettings,
+        monkeypatch: pytest.MonkeyPatch,
+        *,
+        guard: bool,
     ) -> None:
-        """With `permission_update` alone the name stays as it is, and the request that keeps it succeeds."""
+        """
+        With `permission_update` alone the name stays as it is, and the request that keeps it succeeds.
+
+        The right is a permission of the route, so PRIVILEGE_ESCALATION_GUARD does not switch it off.
+        """
+        monkeypatch.setattr(settings, "PRIVILEGE_ESCALATION_GUARD", guard)
         holder = await holder_of(Permissions.permission_update, Permissions.permission_read)
         own = await _built_in(Permissions.permission_read, admin_context)
         url = f"{API}/permissions/{own.id}"
@@ -99,6 +113,7 @@ class TestPermissionNames:
         kept = await identity_aware_client.put_as(holder, url, json={"name": Permissions.permission_read})
 
         assert renamed.status_code == HTTPStatus.FORBIDDEN
+        assert renamed.json() == {"detail": NAME_NEEDS_BOTH}
         assert kept.status_code == HTTPStatus.OK
         assert kept.json() == {"id": own.id, "name": Permissions.permission_read}
 
@@ -118,25 +133,6 @@ class TestPermissionNames:
 
         assert response.status_code == HTTPStatus.OK
         assert response.json()["name"] == NEW_NAME
-
-    async def test_guard_switched_off_leaves_the_name_to_permission_update(
-        self,
-        identity_aware_client: IdentityAwareTestClient,
-        holder_of: HolderFactory,
-        permission_factory: PermissionFactory,
-        settings: BaseKwikSettings,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        """With PRIVILEGE_ESCALATION_GUARD off, `permission_update` is enough for a new name."""
-        holder = await holder_of(Permissions.permission_update)
-        permission = await permission_factory(name=FREE_PERMISSION)
-        monkeypatch.setattr(settings, "PRIVILEGE_ESCALATION_GUARD", False)
-
-        response = await identity_aware_client.put_as(
-            holder, f"{API}/permissions/{permission.id}", json={"name": NEW_NAME}
-        )
-
-        assert response.status_code == HTTPStatus.OK
 
     @pytest.mark.parametrize("guard", [True, False])
     async def test_name_of_another_permission_is_refused(  # noqa: PLR0913

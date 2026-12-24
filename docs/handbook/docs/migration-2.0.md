@@ -365,8 +365,10 @@ These rules of authentication and access are new:
   permission that the user holds, on each request and whichever route began the impersonation. If your application
   starts one itself, with `open_session` or `create_token` and `impersonator_user_id=`, grant these permissions to those
   who may use that route.
-- The privilege escalation guard refuses more: a new name for a permission, and taking away from others what the caller
-  lacks. See [Privilege escalation guard](authentication.md#escalation-guard).
+- A new name for a permission takes `role_update` as well as `permission_update`, with the privilege escalation guard on
+  or off.
+- The privilege escalation guard refuses more: taking away from others what the caller lacks, and a new name for a role
+  that grants it. See [Privilege escalation guard](authentication.md#escalation-guard).
 
 `ApiKey.last_used_at` is no longer exact: it may be a minute old, because a request writes it only when the stored time
 is older than that. It does so when the key is accepted, before the endpoint runs, so a request that fails then counts
@@ -1238,7 +1240,8 @@ are worth a test each, one that expects the refusal.
 | 400 with `Invalid filter field` or `Invalid sort field` | The CRUD class does not allow the field. Without `list_allowed_fields` it allows none. | [Name the fields](#crud), or use `ALL_FIELDS`. |
 | `could not create unique index "ix_roles_name"` or another one, when the migration runs | The table has duplicates. | [Remove them](#prepare). |
 | `UniqueViolation: ... "ix_roles_name"` or `"ix_permissions_name"` when 1.18 starts on the migrated tables, or `MultipleResultsFound` when it starts on the old ones | A seed looks for a name with capitals or spaces around it, or for one that has duplicates. | [Correct the filter](#tables), and remove the duplicates in the revision that adds the constraints. |
-| 403 with `... permissions that you lack`, `Roles have the permission, and you lack it`, `The action reaches beyond your own permissions` or `A new name for a permission needs ...`, and `The privilege escalation guard refused user ...` in the log | The guard [covers more](#endpoints): new names, inactive roles, and taking away what others hold. | The line in the log names the missing permissions; [the rules](authentication.md#escalation-guard) say who may act. |
+| 403 with `... permissions that you lack`, `Roles have the permission, and you lack it` or `The action reaches beyond your own permissions`, and `The privilege escalation guard refused user ...` in the log | The guard [covers more](#endpoints): names of roles, inactive roles, and taking away what others hold. | The line in the log names the missing permissions; [the rules](authentication.md#escalation-guard) say who may act. |
+| 403 with `A new name for a permission needs role_update as well as permission_update` | The caller lacks `role_update`. The guard has no part in it. | Grant both to those who [administer access control](authentication.md#escalation-guard). |
 | 401 with `Inactive user` on a route that asks only for the token | Every route of an `AuthenticatedRouter` [checks the account](#endpoints) now. | Nothing, if the account should not get in. Else a plain `APIRouter` with `current_token`. |
 | 401 with `Impersonation no longer allowed` | The impersonator does not hold `impersonification`, or lacks a permission that the user holds; then the log also has `The privilege escalation guard refused user ...`. | [Grant them](#endpoints) to those who may impersonate. `POST /login/stop_impersonating` works all the same. |
 | Users have to log in again after 15 minutes | With an auth session store the access token is short, and the client does not refresh it. | Call `/login/refresh`, or [set the lifetime](#application-settings). |
@@ -1346,7 +1349,7 @@ after a request of this client, so the test calls `await session.refresh(x)` bef
 | `kwik.api.endpoints.permissions.read_permission_by_id` | function | coroutine |  |
 | `kwik.api.endpoints.permissions.read_permissions` | function | coroutine |  |
 | `kwik.api.endpoints.permissions.read_roles_by_permission` | function | coroutine |  |
-| `kwik.api.endpoints.permissions.update_permission` | function | coroutine | New parameters, passed by keyword: `settings`. |
+| `kwik.api.endpoints.permissions.update_permission` | function | coroutine |  |
 | `kwik.api.endpoints.roles.assign_permission_to_role` | function | coroutine |  |
 | `kwik.api.endpoints.roles.assign_user_to_role` | function | coroutine |  |
 | `kwik.api.endpoints.roles.available_users_for_role` | function | coroutine |  |

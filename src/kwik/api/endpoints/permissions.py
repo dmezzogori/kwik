@@ -4,12 +4,12 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from kwik._access import ACCESS_ADMINISTRATION, administers_access, refuse_beyond
+from kwik._access import administers_access, refuse_beyond
 from kwik.core.enum import Permissions
 from kwik.crud import crud_permissions
 from kwik.crud._names import schema_spelling
 from kwik.dependencies import ListQuery, Settings, UserContext, has_permission
-from kwik.exceptions import DuplicatedEntityError
+from kwik.exceptions import AccessDeniedError, DuplicatedEntityError
 from kwik.routers import AuthenticatedRouter
 from kwik.schemas import Paginated, PermissionDefinition, PermissionProfile, PermissionUpdate, RoleProfile
 
@@ -87,15 +87,14 @@ async def read_permission_by_id(permission_id: int, context: UserContext) -> Per
     response_model=PermissionProfile,
     dependencies=(has_permission(Permissions.permission_update),),
 )
-async def update_permission(
-    permission_id: int, permission_in: PermissionUpdate, context: UserContext, settings: Settings
-) -> Permission:
+async def update_permission(permission_id: int, permission_in: PermissionUpdate, context: UserContext) -> Permission:
     """
     Update a permission.
 
     Permissions are checked by name, so a new name changes what the roles with the permission grant. That takes the
-    right to administer access control, `role_update` together with `permission_update`. A name that differs from the
-    stored one only in case is the name as this API shows it: it stays as it is.
+    right to administer access control, `role_update` together with `permission_update`, whether the privilege
+    escalation guard is on or off. A name that differs from the stored one only in case is the name as this API shows
+    it: it stays as it is.
 
     Raises:
         EntityNotFoundError: If the provided permission does not exist
@@ -110,15 +109,8 @@ async def update_permission(
     permission = await crud_permissions.get_if_exist(entity_id=permission_id, context=context)
     if permission_in.name == schema_spelling(permission.name):
         permission_in = without_name(permission_in)
-    else:
-        await refuse_beyond(
-            actor=context.user,
-            permissions=ACCESS_ADMINISTRATION,
-            settings=settings,
-            context=context,
-            subject=f"the name of permission {permission.id}",
-            detail="A new name for a permission needs role_update as well as permission_update",
-        )
+    elif not await administers_access(context.user, context):
+        raise AccessDeniedError(detail="A new name for a permission needs role_update as well as permission_update")
     return await crud_permissions.update(entity_id=permission_id, obj_in=permission_in, context=context)
 
 

@@ -343,15 +343,16 @@ Some permissions act on other accounts: `impersonification`, `password_reset`, `
 - `POST /login/impersonate`, `PUT /users/{id}` and `PUT /users/{id}/reset-password` answer `403` when the target user holds a permission the caller lacks. The permissions of the inactive roles of the target count too, because somebody may activate the role again.
 - `POST /roles/{id}/users`, and `PUT /roles/{id}` when it activates an inactive role, answer `403` when the role grants a permission the caller lacks.
 - `PUT /roles/{id}` with a new name or `"is_active": false`, `DELETE /roles/{id}/permissions`, `DELETE /roles/{id}/users` and `DELETE /roles/{id}/users/{user_id}` answer `403` in the same case, and `DELETE /permissions/{id}` and `DELETE /permissions/{id}/roles` when the caller lacks the permission and a role has it: what others hold protects their accounts.
-- `PUT /permissions/{id}` with a new name answers `403` without `role_update`, because permissions are checked by name.
 
-Acting on oneself is always allowed. `role_update` with `permission_update` is the right to administer access control: whoever holds both can assign any permission to a role, which is not covered because a newly created permission is held by nobody. So the last two rules do not stop them, nor does an inactive role of the target. Grant that pair to administrators only.
+Acting on oneself is always allowed. `role_update` with `permission_update` is the right to administer access control: whoever holds both can assign any permission to a role, which is not covered because a newly created permission is held by nobody. So the last rule does not stop them, nor does an inactive role of the target. Grant that pair to administrators only.
+
+`PUT /permissions/{id}` with a new name needs the pair too, because permissions are checked by name. That is a permission of the route and no comparison of two accounts: it holds with the guard on or off.
 
 The guard compares permissions. A role that grants none is not protected, so let your code check a permission, and not the name of a role, for what matters.
 
 The `detail` of the answer says which of these rules refused the request, and that an inactive role of the user is the reason when it is, since `GET /users/{id}/roles` does not list those. A warning in the log names the ids of the caller and of the user, role or permission, and the permissions that the caller lacks.
 
-Your own endpoints can apply the rule with `await kwik.dependencies.forbid_privilege_escalation(actor=..., target=..., permissions=..., settings=..., context=...)`. `PRIVILEGE_ESCALATION_GUARD=False` switches it off.
+Your own endpoints can apply the rule with `await kwik.dependencies.forbid_privilege_escalation(actor=..., target=..., permissions=..., settings=..., context=...)`. `PRIVILEGE_ESCALATION_GUARD=False` switches it off, there and in kwik's endpoints: each route then asks only for its permissions, and an impersonation only for `impersonification`.
 
 ## API keys {#api-keys}
 
