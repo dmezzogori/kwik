@@ -545,6 +545,11 @@ Of the `prepare` commands:
 
 ## Limits
 
+- `CV046` is for an `except` that names `IntegrityError`, alone, in a tuple or through variables that assignments give
+  such a tuple, also with `*` and `+`, when the body of its `try` calls the method itself. There is no entry for a `try`
+  around a function of yours that calls the method, for `contextlib.suppress(IntegrityError)` and
+  `pytest.raises(IntegrityError)`, for a handler of a wider class, such as `SQLAlchemyError`, or for errors that a call
+  gives, as in `except errors_of(db):`. Look for these yourself.
 - The static list does not see relationships declared with `backref=` (the reverse side), relationships declared
   under `@declared_attr` on mixins, assignments to several targets (`a = b = relationship(...)`), or a relationship that
   a statement after the class gives it (`Shelf.books = relationship(...)`). The recorder finds them only when the tests

@@ -547,8 +547,10 @@ alone brings the roles without their permissions. The methods of `crud_roles` th
 **A taken email.** `create`, `update` and `create_if_not_exist` of `crud_users` raise `DuplicatedEntityError`, of
 `kwik.exceptions`, for an email that another user has, where they raised an `IntegrityError`. An `except IntegrityError`
 around them no longer gets it, and the client gets the 409 of kwik in the place of your answer. Catch the new error
-there; only the write is rolled back then, so the handler needs no `rollback()`. The report has a `CV046` for such a
-handler.
+there too, before any handler of `KwikError`. For this error no `rollback()` is needed, since only the write is rolled
+back; keep the one that is there if something else in the `try` writes. The report has a `CV046` for such a handler, but
+not for each form of it: a `try` around a function of yours that calls the method has none, and the "Limits" in the
+[README][tool] of the tool name the others.
 
 **What `get` does.** Without `select_options` it returns an object that the session holds without a query, as in 1.x.
 With them it always reads the row, and brings an object that the session holds up to date. Like `update`, it unloads
