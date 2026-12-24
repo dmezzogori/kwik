@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING
 from uuid import uuid4
 
 import pytest
-from fastapi import APIRouter, FastAPI, Request
+from fastapi import APIRouter, FastAPI, Request, Response
 from fastapi.responses import JSONResponse
 from sqlalchemy import make_url, text
 from sqlalchemy.exc import DBAPIError, OperationalError, SQLAlchemyError
@@ -21,7 +21,7 @@ from starlette.testclient import TestClient, WebSocketDenialResponse
 
 from kwik.applications import Kwik
 from kwik.dependencies import Session  # noqa: TC001 - FastAPI resolves endpoint annotations at runtime
-from kwik.exceptions import pool_timeout_handler
+from kwik.exceptions import operational_error_handler, pool_timeout_handler
 from kwik.testing.client import KwikClient
 from tests.support import running
 
@@ -34,6 +34,7 @@ if TYPE_CHECKING:
 
 ONE_CONNECTION = {"POSTGRES_POOL_SIZE": 1, "POSTGRES_MAX_OVERFLOW": 0, "POSTGRES_POOL_TIMEOUT": 0.1}
 POOL_MESSAGE = "QueuePool limit of size 1 overflow 0 reached"
+ANSWERED = "Answered with 503"
 BUSY = {"detail": "The server is busy, try again later"}
 # Nothing listens on it, and only root could.
 CLOSED_PORT = 1
@@ -110,7 +111,7 @@ async def assert_no_connection(settings: BaseKwikSettings, reason: str, messages
     assert response.status_code == HTTPStatus.SERVICE_UNAVAILABLE
     assert int(response.headers["Retry-After"]) > 0
     assert response.json() == BUSY
-    lines = [line for message in messages for line in message.splitlines() if "503" in line]
+    lines = [line for message in messages for line in message.splitlines() if ANSWERED in line]
     assert len(lines) == 1
     assert "ERROR" in lines[0]
     assert f"No database connection for GET {path}: " in lines[0]
@@ -204,34 +205,57 @@ async def test_a_handler_for_every_exception_gets_what_nobody_answers(settings: 
     assert response.status_code == HTTPStatus.SERVICE_UNAVAILABLE
 
 
-def starved_application(_settings: BaseKwikSettings) -> tuple[FastAPI, str]:
-    """Return an application whose socket gets no connection of the pool, and the path of the socket."""
+@pytest.mark.parametrize("error_class", [OperationalError, SQLAlchemyError])
+async def test_a_handler_of_the_application_can_call_that_of_kwik(
+    settings: BaseKwikSettings, error_class: type[SQLAlchemyError], loguru_messages: list[str]
+) -> None:
+    """As one does that answers some errors itself and leaves the rest."""
+    calls: list[SQLAlchemyError] = []
+
+    async def leave_it_to_kwik(request: Request, exc: OperationalError) -> Response:
+        calls.append(exc)
+        return await operational_error_handler(request, exc)
+
+    app = Kwik(settings=connecting_with(settings, port=CLOSED_PORT), api_router=router).app
+    app.add_exception_handler(error_class, leave_it_to_kwik)
+
+    async with running(app), KwikClient(app) as client:
+        response = await client.get(f"{settings.API_V1_STR}/number")
+
+    assert response.status_code == HTTPStatus.SERVICE_UNAVAILABLE
+    assert len(calls) == 1
+    assert len([message for message in loguru_messages if ANSWERED in message]) == 1
+
+
+def test_a_websocket_is_refused_the_same_way() -> None:
+    """Before it is accepted, a socket can take an HTTP answer."""
     socket_app = FastAPI(exception_handlers={PoolTimeoutError: pool_timeout_handler})
 
     @socket_app.websocket("/socket")
     async def refuse() -> None:
         raise PoolTimeoutError(POOL_MESSAGE)
 
-    return socket_app, "/socket"
-
-
-def cut_off_application(settings: BaseKwikSettings) -> tuple[FastAPI, str]:
-    """Return an application whose database is not there, and the path of its socket."""
-    return Kwik(settings=connecting_with(settings, port=CLOSED_PORT), api_router=router).app, "/api/v1/socket"
-
-
-@pytest.mark.parametrize("application", [starved_application, cut_off_application])
-def test_a_websocket_is_refused_the_same_way(
-    settings: BaseKwikSettings, application: Callable[[BaseKwikSettings], tuple[FastAPI, str]]
-) -> None:
-    """Before it is accepted, a socket can take an HTTP answer."""
-    socket_app, path = application(settings)
-
     with (
         TestClient(socket_app) as client,
         pytest.raises(WebSocketDenialResponse) as caught,
-        client.websocket_connect(path),
+        client.websocket_connect("/socket"),
     ):
         pass
 
     assert caught.value.status_code == HTTPStatus.SERVICE_UNAVAILABLE
+
+
+def test_a_websocket_without_a_connection_keeps_its_error(
+    settings: BaseKwikSettings, loguru_messages: list[str]
+) -> None:
+    """The error goes on to the server, whose log has its traceback."""
+    app = Kwik(settings=connecting_with(settings, port=CLOSED_PORT), api_router=router).app
+
+    with (
+        TestClient(app) as client,
+        pytest.raises(OperationalError),
+        client.websocket_connect(f"{settings.API_V1_STR}/socket"),
+    ):
+        pass
+
+    assert not [message for message in loguru_messages if ANSWERED in message]

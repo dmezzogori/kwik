@@ -7,23 +7,25 @@ from http import HTTPStatus
 from typing import TYPE_CHECKING
 
 import pytest
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, FastAPI, Request, WebSocket
 from fastapi.responses import JSONResponse
 from sqlalchemy import delete, text
 from sqlalchemy.exc import DBAPIError, IntegrityError, SQLAlchemyError
 from sqlalchemy.orm.exc import StaleDataError
+from starlette.testclient import TestClient, WebSocketDenialResponse
 
 from kwik.applications import Kwik
 from kwik.dependencies import Session  # noqa: TC001 - FastAPI resolves endpoint annotations at runtime
+from kwik.exceptions import integrity_error_handler, stale_data_error_handler
 from kwik.models import Role, UserRole
 from kwik.testing.client import KwikClient
 from tests.crud.models_for_tests import Parent
 from tests.support import admin_headers_for, running, until_one_waits
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Awaitable, Callable
 
-    from fastapi import FastAPI
+    from fastapi import Response
 
     from kwik.models import User
     from kwik.settings import BaseKwikSettings
@@ -31,6 +33,7 @@ if TYPE_CHECKING:
 
 ROLES_PATH = "/api/v1/roles/"
 CONFLICTS = {"detail": "The request conflicts with other data"}
+ANSWERED = "Answered with 409"
 CHANGED = {"detail": "The data has changed meanwhile, read it again"}
 NAME = "a-name"
 OTHER_NAME = "another-name"
@@ -75,6 +78,16 @@ async def write(kind: str, session: Session) -> None:
         await session.execute(statement)
 
 
+@router.websocket("/socket/{moment}")
+async def violate_on_a_socket(websocket: WebSocket, moment: str, session: Session) -> None:
+    """Violate the foreign key before the socket is accepted, while it is open, or in the commit after its end."""
+    if moment != "before":
+        await websocket.accept()
+    if moment == "last":
+        await websocket.close()
+    await write("deferred" if moment == "last" else "immediate", session)
+
+
 def application(settings: BaseKwikSettings) -> FastAPI:
     """Return an application with the paths above."""
     return Kwik(settings=settings.model_copy(update={"API_V1_STR": ""}), api_router=router).app
@@ -92,7 +105,7 @@ async def answer_async(request: Request, exc: SQLAlchemyError) -> JSONResponse:
 
 def assert_one_line(messages: list[str], *parts: str) -> None:
     """Assert that the log has one warning of an answer with 409, with these parts, and no traceback."""
-    lines = [line for message in messages for line in message.splitlines() if "409" in line]
+    lines = [line for message in messages for line in message.splitlines() if ANSWERED in line]
     assert len(lines) == 1
     assert all(part in lines[0] for part in ("WARNING", *parts))
     assert "Traceback" not in "".join(messages)
@@ -180,7 +193,7 @@ async def test_another_constraint_stays_an_error(
         response = await client.sibling(raise_server_exceptions=False).post(path)
 
     assert response.status_code == HTTPStatus.INTERNAL_SERVER_ERROR
-    assert not [message for message in loguru_messages if "409" in message]
+    assert not [message for message in loguru_messages if ANSWERED in message]
 
 
 @pytest.mark.parametrize("path", [*FOREIGN_KEY_PATHS, *OTHER_PATHS])
@@ -216,3 +229,119 @@ async def test_a_handler_of_the_application_answers_a_stale_row(
 
     assert response.status_code == HTTPStatus.IM_A_TEAPOT
     assert response.json() == StaleDataError.__name__
+
+
+FOREIGN_KEY_HANDLER = ("/immediate", integrity_error_handler)
+STALE_HANDLER = (STALE_PATH, stale_data_error_handler)
+
+
+@pytest.mark.usefixtures("kwik_schema")
+@pytest.mark.parametrize(
+    ("error_class", "path", "of_kwik"),
+    [
+        (IntegrityError, *FOREIGN_KEY_HANDLER),
+        (SQLAlchemyError, *FOREIGN_KEY_HANDLER),
+        (StaleDataError, *STALE_HANDLER),
+        (SQLAlchemyError, *STALE_HANDLER),
+    ],
+)
+async def test_a_handler_of_the_application_can_call_that_of_kwik(
+    settings: BaseKwikSettings,
+    error_class: type[SQLAlchemyError],
+    path: str,
+    of_kwik: Callable[..., Awaitable[Response]],
+    loguru_messages: list[str],
+) -> None:
+    """As one does that answers some errors itself and leaves the rest."""
+    calls: list[SQLAlchemyError] = []
+
+    async def leave_it_to_kwik(request: Request, exc: SQLAlchemyError) -> Response:
+        calls.append(exc)
+        return await of_kwik(request, exc)
+
+    app = application(settings)
+    app.add_exception_handler(error_class, leave_it_to_kwik)
+
+    async with running(app), KwikClient(app) as client:
+        response = await client.post(path)
+
+    assert response.status_code == HTTPStatus.CONFLICT
+    assert len(calls) == 1
+    assert_one_line(loguru_messages, f"POST {path}")
+
+
+@pytest.mark.parametrize("error_class", [IntegrityError, SQLAlchemyError])
+async def test_what_kwik_does_not_answer_comes_back_to_the_application(
+    settings: BaseKwikSettings, error_class: type[SQLAlchemyError]
+) -> None:
+    """The handler of kwik raises the error again to the one that has called it."""
+
+    async def answer_the_rest(request: Request, exc: IntegrityError) -> Response:
+        try:
+            return await integrity_error_handler(request, exc)
+        except IntegrityError:
+            return answer(request, exc)
+
+    app = application(settings)
+    app.add_exception_handler(error_class, answer_the_rest)
+
+    async with running(app), KwikClient(app) as client:
+        response = await client.post("/unique")
+
+    assert response.status_code == HTTPStatus.IM_A_TEAPOT
+
+
+@pytest.mark.parametrize(
+    ("moment", "messages"),
+    [("before", []), ("open", ["websocket.accept"]), ("last", ["websocket.accept", "websocket.close"])],
+)
+async def test_an_error_on_a_websocket_stays_as_it_is(
+    settings: BaseKwikSettings, moment: str, messages: list[str], loguru_messages: list[str]
+) -> None:
+    """It goes on to the server, whose log has its traceback: an open or a closed socket takes no answer of HTTP."""
+    app = application(settings)
+    path = f"/socket/{moment}"
+    scope = {"type": "websocket", "path": path, "raw_path": path.encode(), "query_string": b"", "headers": []}
+    sent: list[str] = []
+
+    async def receive() -> dict[str, str]:
+        return {"type": "websocket.connect"}
+
+    async def send(message: dict[str, object]) -> None:
+        sent.append(str(message["type"]))
+
+    async with running(app):
+        with pytest.raises(IntegrityError):
+            await app(scope, receive, send)
+
+    assert sent == messages
+    assert not [message for message in loguru_messages if ANSWERED in message]
+
+
+def test_a_handler_of_the_application_answers_a_websocket(settings: BaseKwikSettings) -> None:
+    """One for a wider class got the error there too."""
+    app = application(settings)
+    app.add_exception_handler(SQLAlchemyError, answer)
+
+    with (
+        TestClient(app) as client,
+        pytest.raises(WebSocketDenialResponse) as caught,
+        client.websocket_connect("/socket/before"),
+    ):
+        pass
+
+    assert caught.value.status_code == HTTPStatus.IM_A_TEAPOT
+
+
+async def test_an_application_without_the_handlers_can_call_one() -> None:
+    """As a plain FastAPI application that has one handler for everything."""
+    app = FastAPI(exception_handlers={Exception: stale_data_error_handler})
+
+    @app.get("/")
+    async def fail() -> None:
+        raise StaleDataError
+
+    async with KwikClient(app, raise_server_exceptions=False) as client:
+        response = await client.get("/")
+
+    assert response.status_code == HTTPStatus.CONFLICT

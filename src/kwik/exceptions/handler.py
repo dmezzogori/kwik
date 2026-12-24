@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from functools import partial
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Any, Final
 
 from sqlalchemy.exc import SQLAlchemyError
 from starlette.responses import JSONResponse
@@ -24,11 +24,13 @@ if TYPE_CHECKING:
     from sqlalchemy.orm.exc import StaleDataError
     from starlette.responses import Response
 
-    type AsyncHandler = Callable[[Request, SQLAlchemyError], Awaitable[Response]]
+    type AsyncHandler = Callable[[Request, Any], Awaitable[Response]]
 
 RETRY_AFTER_SECONDS: Final[int] = 5
 """After how long a client that got no database connection is asked to come back."""
 
+# The attribute that marks an error while a handler of the application answers it.
+_HANDED_OVER: Final = "_kwik_handed_over"
 # The SQLSTATE codes of a violated foreign key. Since PostgreSQL 18 one with RESTRICT has a code of its own.
 _FOREIGN_KEY_CODES: Final = frozenset({"23503", "23001"})
 
@@ -70,22 +72,47 @@ async def value_error_handler(request: Request, exc: ValueError) -> JSONResponse
     return JSONResponse(status_code=400, content={"detail": str(exc) if type(exc) is ValueError else "Invalid request"})
 
 
-def _handler_of_the_application(
-    request: Request, exc: SQLAlchemyError, own: Callable[..., Awaitable[Response]]
-) -> AsyncHandler | None:
+def _handler_of_the_application(request: Request, exc: SQLAlchemyError, own: AsyncHandler) -> AsyncHandler | None:
     """
-    Return the handler that the application has registered for the class of `exc` or for a wider one, if there is any.
+    Return the handler that the application has for a wider class than `own`, if Starlette has called `own` before it.
 
-    Starlette calls the handler of the closest class, and that is `own`, one of kwik. An application with a handler for
-    `SQLAlchemyError` or `DBAPIError` answers these errors itself, so kwik leaves them to it. One for `Exception` is for
-    what nobody else answers, and is not looked for.
+    Starlette calls the handler of the closest class. An application with one for `SQLAlchemyError` or `DBAPIError`
+    answers these errors itself, so kwik leaves them to it. One for `Exception` is for what nobody else answers, and is
+    not looked for.
+
+    When the application has called `own`, there is none: `own` must not call back. It has a handler for the closest
+    class then, or `exc` was handed over to the one for a wider class and is still marked.
     """
+    if getattr(exc, _HANDED_OVER, False):
+        return None
     handlers = request.app.exception_handlers
-    for error_class in type(exc).__mro__:
-        handler = handlers.get(error_class) if issubclass(error_class, SQLAlchemyError) else None
-        if handler is not None and handler is not own:
-            return handler if is_coroutine_callable(handler) else partial(run_blocking, handler)
-    return None
+    found = [handlers[each] for each in type(exc).__mro__ if issubclass(each, SQLAlchemyError) and each in handlers]
+    closest, wider = found[:1], found[1:]
+    if closest != [own] or not wider:
+        return None
+    return wider[0] if is_coroutine_callable(wider[0]) else partial(run_blocking, wider[0])
+
+
+async def _answer[Error: SQLAlchemyError](
+    request: Request, exc: Error, own: AsyncHandler, answer: Callable[[Request, Error], Response | None]
+) -> Response:
+    """
+    Answer an error of the database for `own`, a handler of kwik, with what `answer` returns, or raise the error again.
+
+    A handler that the application has for a wider class comes first. An error for which `answer` has None is raised
+    again, as one that nobody caught. So is each on a WebSocket: once it is accepted it takes no HTTP response, and what
+    would be sent then hides the error.
+    """
+    if handler := _handler_of_the_application(request, exc, own):
+        setattr(exc, _HANDED_OVER, True)
+        try:
+            return await handler(request, exc)
+        finally:
+            delattr(exc, _HANDED_OVER)
+    response = None if request.scope["type"] == "websocket" else answer(request, exc)
+    if response is None:
+        raise exc
+    return response
 
 
 def _answer_no_connection(request: Request, reason: str) -> JSONResponse:
@@ -107,6 +134,11 @@ async def pool_timeout_handler(request: Request, exc: PoolTimeoutError) -> JSONR
     return _answer_no_connection(request, exc.args[0])
 
 
+def _answer_operational_error(request: Request, exc: OperationalError) -> Response | None:
+    """Answer an error of opening a connection; the text of libpq has several lines, and the log gets one."""
+    return _answer_no_connection(request, " ".join(str(exc.orig).split())) if _is_not_connected(exc) else None
+
+
 async def operational_error_handler(request: Request, exc: OperationalError) -> Response:
     """
     Answer 503 with ``Retry-After`` when PostgreSQL refused the connection or could not be reached, and log one line.
@@ -116,14 +148,20 @@ async def operational_error_handler(request: Request, exc: OperationalError) -> 
     that does not exist cannot be told from a server that is full, and gets the same answer.
 
     Any other `OperationalError` is raised again, as one that nobody caught: a connection that is lost during a
-    statement or a commit leaves open whether the write took effect. A handler that the application has registered for a
-    wider class, such as `SQLAlchemyError`, answers in the place of this one.
+    statement or a commit leaves open whether the write took effect. So is each on a WebSocket. A handler that the
+    application has registered for a wider class, such as `SQLAlchemyError`, answers in the place of this one, and may
+    call it for what it does not answer itself.
     """
-    if handler := _handler_of_the_application(request, exc, operational_error_handler):
-        return await handler(request, exc)
-    if not _is_not_connected(exc):
-        raise exc
-    return _answer_no_connection(request, " ".join(str(exc.orig).split()))
+    return await _answer(request, exc, operational_error_handler, _answer_operational_error)
+
+
+def _answer_integrity_error(request: Request, exc: IntegrityError) -> Response | None:
+    """Answer a violated foreign key, and no other constraint."""
+    if getattr(exc.orig, "sqlstate", None) not in _FOREIGN_KEY_CODES:
+        return None
+    constraint = getattr(getattr(exc.orig, "diag", None), "constraint_name", None)
+    logger.warning("{} violates the foreign key {}. Answered with 409", _describe_request(request), constraint)
+    return JSONResponse(status_code=409, content={"detail": "The request conflicts with other data"})
 
 
 async def integrity_error_handler(request: Request, exc: IntegrityError) -> Response:
@@ -133,16 +171,17 @@ async def integrity_error_handler(request: Request, exc: IntegrityError) -> Resp
     The client wanted to delete a row that others refer to, or to refer to one that does not exist. It gets a text
     without names and values; the warning has the name of the constraint.
 
-    Any other `IntegrityError` is raised again, as one that nobody caught. A handler that the application has registered
-    for a wider class, such as `SQLAlchemyError`, answers in the place of this one.
+    Any other `IntegrityError` is raised again, as one that nobody caught, and so is each on a WebSocket. A handler that
+    the application has registered for a wider class, such as `SQLAlchemyError`, answers in the place of this one, and
+    may call it for what it does not answer itself.
     """
-    if handler := _handler_of_the_application(request, exc, integrity_error_handler):
-        return await handler(request, exc)
-    if getattr(exc.orig, "sqlstate", None) not in _FOREIGN_KEY_CODES:
-        raise exc
-    constraint = getattr(getattr(exc.orig, "diag", None), "constraint_name", None)
-    logger.warning("{} violates the foreign key {}. Answered with 409", _describe_request(request), constraint)
-    return JSONResponse(status_code=409, content={"detail": "The request conflicts with other data"})
+    return await _answer(request, exc, integrity_error_handler, _answer_integrity_error)
+
+
+def _answer_stale_data(request: Request, exc: StaleDataError) -> Response:
+    """Answer a change of a row that is gone."""
+    logger.warning("Stale data in {}: {} Answered with 409", _describe_request(request), exc)
+    return JSONResponse(status_code=409, content={"detail": "The data has changed meanwhile, read it again"})
 
 
 async def stale_data_error_handler(request: Request, exc: StaleDataError) -> Response:
@@ -152,10 +191,7 @@ async def stale_data_error_handler(request: Request, exc: StaleDataError) -> Res
     Another transaction has deleted it since the request read it. For a model with a version (``version_id_col``) it may
     also have changed it. The warning has what SQLAlchemy says, with the name of the table.
 
-    A handler that the application has registered for a wider class, such as `SQLAlchemyError`, answers in the place of
-    this one.
+    On a WebSocket the error is raised again. A handler that the application has registered for a wider class, such as
+    `SQLAlchemyError`, answers in the place of this one, and may call it for what it does not answer itself.
     """
-    if handler := _handler_of_the_application(request, exc, stale_data_error_handler):
-        return await handler(request, exc)
-    logger.warning("Stale data in {}: {} Answered with 409", _describe_request(request), exc)
-    return JSONResponse(status_code=409, content={"detail": "The data has changed meanwhile, read it again"})
+    return await _answer(request, exc, stale_data_error_handler, _answer_stale_data)
