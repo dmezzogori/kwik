@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.18.1] - 2026-12-24
+
 ### Fixed
 
 - **The testing plugin's `settings` always point at its own container.** With `KWIK_SQLALCHEMY_DATABASE_URI` in the environment, the fixtures used the database that it names, and dropped its tables at the end of the run.
