@@ -95,8 +95,11 @@ def test_a_crud_class_of_a_test(tmp_path: Path) -> None:
         "class Shelves",
     ]
     assert {(entry.path.name, entry.severity) for entry in entries} == {("test_a.py", "review")}
-    says = "where a client can filter or sort a list of the class, or code of the project passes filters or `sort` to "
-    assert all((entry.fix or "").startswith(f"{says}`get_multi`, name the fields in it") for entry in entries)
+    says = (
+        "where a client can filter or sort a list of the class, or code of the project passes filters or `sort` to "
+        "`get_multi`, name the fields in `list_allowed_fields`, or"
+    )
+    assert all((entry.fix or "").startswith(says) for entry in entries)
 
 
 @pytest.mark.parametrize(

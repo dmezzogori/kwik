@@ -363,8 +363,8 @@ NO_FIELDS = "has no `list_allowed_fields`, and 2.0 lets clients filter and sort 
 NONE_AS_FIELDS = "sets `list_allowed_fields` to None, and 2.0 lets clients filter and sort by no field then"
 NAME_FIELDS = (
     "where a client can filter or sort a list of the class, or code of the project passes filters or `sort` to "
-    "`get_multi`, name the fields in it, or set it to `ALL_FIELDS`, of `kwik.crud`, to allow those of 1.18; there is "
-    "nothing to do otherwise"
+    "`get_multi`, name the fields in `list_allowed_fields`, or set it to `ALL_FIELDS`, of `kwik.crud`, to allow those "
+    "of 1.18; there is nothing to do otherwise"
 )
 UNFIT = "give it another name, or make it a coroutine"
 SEED_IT = "make it an `async def` function without `yield`"
