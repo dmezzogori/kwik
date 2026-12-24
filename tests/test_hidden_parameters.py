@@ -9,9 +9,12 @@ import pytest
 from sqlalchemy import select, text
 from sqlalchemy.exc import DBAPIError, IntegrityError
 
-from kwik.database import create_async_engine, create_engine
+from kwik.crud import Context, crud_users
+from kwik.database import create_async_engine, create_async_session, create_engine
+from kwik.exceptions import DuplicatedEntityError
 from kwik.models import User
 from kwik.runner import AsyncRunner
+from kwik.schemas import UserRegistration
 from kwik.settings import BaseKwikSettings
 
 if TYPE_CHECKING:
@@ -21,6 +24,7 @@ if TYPE_CHECKING:
 
 EMAIL = "somebody@example.com"
 PASSWORD_HASH = "a-hash-of-a-password"
+BCRYPT_HASH = "$2b$"  # what each begins with
 ROW = {"email": EMAIL, "hash": PASSWORD_HASH, "name": "Some"}
 WITHOUT_NAME = {**ROW, "name": None}
 PEOPLE = text("CREATE TEMPORARY TABLE people (email text UNIQUE, hash text, name text NOT NULL) ON COMMIT DROP")
@@ -213,6 +217,25 @@ def test_the_engine_of_a_runner_hides_them_too(settings: BaseKwikSettings) -> No
 
     assert EMAIL not in told(caught.value)
     assert PASSWORD_HASH not in told(caught.value)
+
+
+@pytest.mark.usefixtures("kwik_schema")
+async def test_a_refused_duplicate_names_the_constraint_and_not_the_row(settings: BaseKwikSettings) -> None:
+    """The error that kwik raises in place of that of the database has it as its cause, so a log has both."""
+    somebody = UserRegistration(name="Some", surname="Body", email=EMAIL, password="password1234")
+    engine = create_async_engine(with_parameters(settings, hidden=True))
+    try:
+        async with create_async_session(engine) as session:
+            context = Context(session=session, user=None)
+            await crud_users.create(obj_in=somebody, context=context)
+            with pytest.raises(DuplicatedEntityError) as caught:
+                await crud_users.create(obj_in=somebody, context=context)
+    finally:
+        await engine.dispose()
+
+    assert "User: ix_users_email" in told(caught.value)
+    assert EMAIL not in told(caught.value)
+    assert BCRYPT_HASH not in told(caught.value)
 
 
 def test_the_plugin_shows_them(settings: BaseKwikSettings) -> None:
