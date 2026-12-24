@@ -658,7 +658,8 @@ def upgrade() -> None:
 If the time zone of your database is not UTC, write its name there, as in `'Europe/Rome'`: 1.18 stored the times in it.
 
 Keep the names: by them kwik knows a duplicate from other errors, and at start it logs a warning that names those that
-are missing. `create` and `update` of `crud_roles` and `crud_permissions` raise `DuplicatedEntityError` for a name that
+are missing. That goes for `ix_users_email` too, the unique index that 1.18 has on the emails. If yours has another
+name, as from a migration written by hand, rename it: `ALTER INDEX ... RENAME TO ix_users_email`. `create` and `update` of `crud_roles` and `crud_permissions` raise `DuplicatedEntityError` for a name that
 is taken, and those of `crud_users` for an email, where they raised an `IntegrityError`. The routes answer 409, also when
 two requests come at the same time. An assignment that exists already is no error, as before.
 
@@ -1226,7 +1227,7 @@ are worth a test each, one that expects the refusal.
 | 503 with `The server is busy, try again later`, and `No database connection for ...` in the log | All connections of the pool were taken until `POSTGRES_POOL_TIMEOUT`; it was a 500. | See [what the size limits](database.md#pool-size), and look for requests that [wait with a connection](#blocking). |
 | `(hidden, see POSTGRES_HIDE_PARAMETERS)` or `[SQL parameters hidden due to hide_parameters=True]` in an error | The errors of the database leave out the values of the row. | [`POSTGRES_HIDE_PARAMETERS=False`](#application-settings) for local work. |
 | `AttributeError: 'super' object has no attribute 'validate_interdependent_fields'`, or `'derive_hotreload'` | Your settings class calls a validator of kwik that is gone. | [Remove the call](#application-settings). |
-| `there is no unique or exclusion constraint matching the ON CONFLICT specification` when the application starts, or `The tables of kwik lack the unique indexes or constraints ...` in its log | The database still has the tables of 1.18. | [Migrate them](#tables). |
+| `there is no unique or exclusion constraint matching the ON CONFLICT specification` when the application starts, or `The tables of kwik lack the unique indexes or constraints ...` in its log | The database still has the tables of 1.18, or an index of its tables has another name. | [Migrate them](#tables), or rename the index. |
 | `DuplicatedEntityError` from a factory, a scenario or `crud_roles.create` in a test | The name or the email exists already, as the role `admin` does from `admin_user` on. | [Give another one](#tests-client). |
 | ``the database `...` on ... has tables already``, and the run of the tests stops | `kwik_schema` drops the tables at the end of a run, and it has not created these. | An [empty database](testing-fixtures.md#use-an-existing-database-no-container) only for tests, one for each worker of pytest-xdist; or an [override of `kwik_schema`](#tests-client), if your own code creates the tables. |
 | `ResponseValidationError` with `get_attribute_error` and the name of a field | The response model reads a relationship that is not loaded. | Name it in `select_options`, or in the options of the query. |

@@ -2,7 +2,8 @@
 The check that the tables of kwik have the unique indexes and constraints of 2.0.
 
 It runs at start-up with one statement, on the connection of the time zone check. Without them the application starts
-and seems to work, but nothing keeps a name or an assignment from being written twice.
+and seems to work, but nothing keeps a name or an assignment from being written twice. Where an index refuses that under
+another name, as one from a migration written by hand, kwik does not know the refusal for a duplicate.
 """
 
 from __future__ import annotations
@@ -14,7 +15,7 @@ from sqlalchemy import text
 from kwik._removed_names import MIGRATION_GUIDE
 from kwik.crud._duplicates import _unique_names
 from kwik.logging import logger
-from kwik.models import Permission, Role, RolePermission, UserRole
+from kwik.models import Permission, Role, RolePermission, User, UserRole
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -23,12 +24,12 @@ if TYPE_CHECKING:
 
 _NAMES = [
     (model.__tablename__, name)
-    for model in (Permission, Role, RolePermission, UserRole)
+    for model in (Permission, Role, RolePermission, User, UserRole)
     for name in sorted(_unique_names(model))
 ]
 
 # `to_regclass` finds a table by the search path, as a statement does, and gives null for none. An application without
-# the tables of kwik may have a `roles` or `permissions` of its own, so nothing is missing unless all four exist. A
+# the tables of kwik may have a `roles` or `permissions` of its own, so nothing is missing unless all of them exist. A
 # unique constraint is an index of its name, so one look at the indexes covers both.
 _MISSING_NAMES = text("""
     SELECT wanted.name
@@ -52,8 +53,9 @@ def _warn_if_names_are_missing(missing: Sequence[str]) -> None:
     """Warn that the unique indexes and constraints `missing` are not in the database, if there are any."""
     if missing:
         logger.warning(
-            "The tables of kwik lack the unique indexes or constraints {}. Until a migration adds them, a name or an "
-            "assignment can be written twice, and requests that read it fail; see the migration guide: {}",
+            "The tables of kwik lack the unique indexes or constraints {}. Without them a name, an email or an "
+            "assignment can be written twice, and requests that read it fail. If they are there under other names, a "
+            "duplicate is answered with 500 and not with 409. See the migration guide: {}",
             ", ".join(missing),
             f"{MIGRATION_GUIDE}#tables",
         )

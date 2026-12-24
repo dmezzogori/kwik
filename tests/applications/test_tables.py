@@ -21,6 +21,7 @@ if TYPE_CHECKING:
 WARNING = "The tables of kwik lack"
 GUIDE = "migration-2.0/#tables"
 INDEXES = ("ix_permissions_name", "ix_roles_name")
+EMAIL_INDEX = "ix_users_email"
 CONSTRAINTS = {
     "users_roles": "uq_users_roles_user_id_role_id",
     "roles_permissions": "uq_roles_permissions_role_id_permission_id",
@@ -70,7 +71,18 @@ async def test_only_what_is_missing_is_named(
     [warning] = await warnings_at_start(concurrent_client, settings, loguru_messages, statements)
 
     assert forgotten in warning
-    assert not any(name in warning for name in [*INDEXES, other])
+    assert not any(name in warning for name in [*INDEXES, EMAIL_INDEX, other])
+
+
+async def test_a_unique_index_with_another_name_is_reported(
+    concurrent_client: KwikClient, settings: BaseKwikSettings, loguru_messages: list[str]
+) -> None:
+    """It refuses a second user with an email, but kwik knows that refusal by the name of the index only."""
+    statements = [f"ALTER INDEX {EMAIL_INDEX} RENAME TO users_email_key"]
+
+    [warning] = await warnings_at_start(concurrent_client, settings, loguru_messages, statements)
+
+    assert f"constraints {EMAIL_INDEX}. " in warning
 
 
 @pytest.mark.parametrize(
@@ -103,7 +115,7 @@ async def test_tables_in_a_schema_of_the_search_path_are_found(
     concurrent_client: KwikClient, settings: BaseKwikSettings, loguru_messages: list[str]
 ) -> None:
     """The check looks at the tables that the statements of the application reach."""
-    tables = ("roles", "users_roles", "permissions", "roles_permissions")
+    tables = ("roles", "users_roles", "permissions", "roles_permissions", "users")
     moved = ["CREATE SCHEMA own", *(f"ALTER TABLE {table} SET SCHEMA own" for table in tables)]
     async with concurrent_client.app.state.SessionLocal() as session:
         name = await session.scalar(text("SELECT current_database()"))
