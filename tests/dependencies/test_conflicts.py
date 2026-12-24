@@ -38,6 +38,9 @@ CHANGED = {"detail": "The data has changed meanwhile, read it again"}
 NAME = "a-name"
 OTHER_NAME = "another-name"
 STALE_PATH = "/stale"
+REQUESTS_AT_ONCE = 3
+# Only ends a test that would otherwise hang.
+MEETING_TIMEOUT = 5.0
 TABLES = [
     text("CREATE TEMPORARY TABLE shelves (id int PRIMARY KEY) ON COMMIT DROP"),
     text(
@@ -268,6 +271,61 @@ async def test_a_handler_of_the_application_can_call_that_of_kwik(
     assert response.status_code == HTTPStatus.CONFLICT
     assert len(calls) == 1
     assert_one_line(loguru_messages, f"POST {path}")
+
+
+@pytest.mark.usefixtures("kwik_schema")
+@pytest.mark.parametrize(
+    ("path", "of_kwik", "renew"),
+    [
+        (*FOREIGN_KEY_HANDLER, lambda exc: IntegrityError("hidden", None, exc.orig)),
+        (*STALE_HANDLER, lambda exc: StaleDataError(str(exc))),
+    ],
+)
+async def test_a_handler_of_the_application_can_pass_on_another_error(
+    settings: BaseKwikSettings,
+    path: str,
+    of_kwik: Callable[..., Awaitable[Response]],
+    renew: Callable[[SQLAlchemyError], SQLAlchemyError],
+) -> None:
+    """As one does that takes the statement out of the error first; it is not called again for the new one."""
+    calls: list[SQLAlchemyError] = []
+
+    async def pass_on_another(request: Request, exc: SQLAlchemyError) -> Response:
+        calls.append(exc)
+        return await of_kwik(request, renew(exc))
+
+    app = application(settings)
+    app.add_exception_handler(SQLAlchemyError, pass_on_another)
+
+    async with running(app), KwikClient(app) as client:
+        response = await client.post(path)
+
+    assert response.status_code == HTTPStatus.CONFLICT
+    assert len(calls) == 1
+
+
+async def test_requests_that_share_an_error_are_all_answered_by_the_application(settings: BaseKwikSettings) -> None:
+    """As when they wait for one task that fails: each of them gets the same error object."""
+    shared = StaleDataError("shared")
+    meeting = asyncio.Barrier(REQUESTS_AT_ONCE)
+    failing = APIRouter()
+
+    @failing.get("/")
+    async def fail() -> None:
+        raise shared
+
+    async def answer_when_all_are_here(request: Request, exc: SQLAlchemyError) -> JSONResponse:
+        async with asyncio.timeout(MEETING_TIMEOUT):
+            await meeting.wait()
+        return answer(request, exc)
+
+    app = Kwik(settings=settings, api_router=failing).app
+    app.add_exception_handler(SQLAlchemyError, answer_when_all_are_here)
+
+    async with running(app), KwikClient(app, raise_server_exceptions=False) as client:
+        responses = await asyncio.gather(*(client.get(f"{settings.API_V1_STR}/") for _ in range(REQUESTS_AT_ONCE)))
+
+    assert [response.status_code for response in responses] == [HTTPStatus.IM_A_TEAPOT] * REQUESTS_AT_ONCE
 
 
 @pytest.mark.parametrize("error_class", [IntegrityError, SQLAlchemyError])

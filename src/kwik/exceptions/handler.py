@@ -29,7 +29,7 @@ if TYPE_CHECKING:
 RETRY_AFTER_SECONDS: Final[int] = 5
 """After how long a client that got no database connection is asked to come back."""
 
-# The attribute that marks an error while a handler of the application answers it.
+# The key in the scope of a request that says that a handler of the application answers it now.
 _HANDED_OVER: Final = "_kwik_handed_over"
 # The SQLSTATE codes of a violated foreign key. Since PostgreSQL 18 one with RESTRICT has a code of its own.
 _FOREIGN_KEY_CODES: Final = frozenset({"23503", "23001"})
@@ -81,9 +81,9 @@ def _handler_of_the_application(request: Request, exc: SQLAlchemyError, own: Asy
     not looked for.
 
     When the application has called `own`, there is none: `own` must not call back. It has a handler for the closest
-    class then, or `exc` was handed over to the one for a wider class and is still marked.
+    class then, or the request was handed over to the one for a wider class, which may pass on another error.
     """
-    if getattr(exc, _HANDED_OVER, False):
+    if request.scope.get(_HANDED_OVER, False):
         return None
     handlers = request.app.exception_handlers
     found = [handlers[each] for each in type(exc).__mro__ if issubclass(each, SQLAlchemyError) and each in handlers]
@@ -104,11 +104,11 @@ async def _answer[Error: SQLAlchemyError](
     would be sent then hides the error.
     """
     if handler := _handler_of_the_application(request, exc, own):
-        setattr(exc, _HANDED_OVER, True)
+        request.scope[_HANDED_OVER] = True
         try:
             return await handler(request, exc)
         finally:
-            delattr(exc, _HANDED_OVER)
+            del request.scope[_HANDED_OVER]
     response = None if request.scope["type"] == "websocket" else answer(request, exc)
     if response is None:
         raise exc
