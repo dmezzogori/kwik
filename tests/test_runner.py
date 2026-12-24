@@ -29,7 +29,9 @@ from typing import TYPE_CHECKING, Any, NoReturn
 
 import anyio
 import anyio.from_thread
+import psycopg
 import pytest
+from psycopg.pq import TransactionStatus
 from sqlalchemy import delete, event, func, select, text
 from sqlalchemy.pool import NullPool
 
@@ -46,6 +48,7 @@ if TYPE_CHECKING:
     from types import CodeType, FrameType
 
     from sqlalchemy.engine import Engine
+    from sqlalchemy.engine.interfaces import DBAPIConnection
     from sqlalchemy.ext.asyncio import AsyncEngine
 
     from kwik.models import User
@@ -85,6 +88,16 @@ MONITORING_TOOL = 4
 # Limit on waits that end much sooner unless something is broken.
 WAIT_LIMIT = 30.0
 SLOW_STATEMENT = f"SELECT pg_sleep({WAIT_LIMIT})"
+# Ends long before the statement would by itself.
+END_LIMIT = WAIT_LIMIT / 3
+RUNNING = text("SELECT count(*) FROM pg_stat_activity WHERE state = 'active' AND query = :statement")
+SHORT_CHECK = 0.1
+CHECK_INTERVAL = text("SELECT current_setting('client_connection_check_interval')")
+KWIK_INTERVAL = "10s"
+OWN_INTERVAL = "7s"
+REFUSED_INTERVAL = -1.0
+NO_CHECK = "0"
+UNKNOWN_PARAMETER = "client_connection_check_of_a_newer_server"
 
 request_id: contextvars.ContextVar[str] = contextvars.ContextVar("request_id", default=UNSET)
 
@@ -250,6 +263,17 @@ async def count_roles(runner: AsyncRunner, name: str) -> int:
     """Return how many roles named `name` a transaction of `runner` sees."""
     async with runner.transaction(commit=False) as session:
         return await session.scalar(select(func.count()).select_from(Role).where(Role.name == name)) or 0
+
+
+async def check_interval(runner: AsyncRunner) -> str:
+    """Return how often the server looks for the client of a transaction of `runner`."""
+    async with runner.transaction() as session:
+        return await session.scalar(CHECK_INTERVAL)
+
+
+def listen_to_connections(listener: Callable[[DBAPIConnection, object], None]) -> Callable[[], None]:
+    """Call `listener` with each connection of the engines kwik creates, as an application can; return the way back."""
+    return on_engine_created(lambda engine: event.listen(engine.sync_engine, "connect", listener))
 
 
 async def add_role(runner: AsyncRunner, name: str, admin_user: User, *, commit: bool = True) -> None:
@@ -516,6 +540,127 @@ def test_an_interruption_cancels_and_rolls_back(
         assert steps == [INTERRUPTED, CANCELLED]
     finally:
         runner.run(clean_up)
+
+
+def test_the_server_ends_the_statement_of_an_interrupted_run(
+    runner: AsyncRunner, set_signal_handler: SetSignalHandler, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When the request to cancel has no effect, the server ends the statement soon after the connection is closed."""
+    monkeypatch.setattr(kwik.runner, "CLIENT_CHECK_INTERVAL", SHORT_CHECK)
+    set_signal_handler(signal.SIGALRM, exceed_limit_while_waiting)
+    requests: list[psycopg.AsyncConnection] = []
+
+    async def request_nothing(connection: psycopg.AsyncConnection, **_timeout: float) -> None:
+        requests.append(connection)
+
+    async def body() -> None:
+        async with runner.transaction() as session:
+            await session.execute(select(1))
+            send_alarm_soon()
+            await session.execute(text(SLOW_STATEMENT))
+
+    async def statement_ends() -> bool:
+        deadline = time.monotonic() + END_LIMIT
+        while time.monotonic() < deadline:
+            # A transaction of its own each time: the view is a snapshot taken once per transaction.
+            async with runner.transaction() as session:
+                if not await session.scalar(RUNNING, {"statement": SLOW_STATEMENT}):
+                    return True
+            await asyncio.sleep(SIGNAL_INTERVAL)
+        return False
+
+    async def clean_up() -> None:
+        async with runner.transaction() as session:
+            await end_statement(session, SLOW_STATEMENT)
+
+    monkeypatch.setattr(psycopg.AsyncConnection, "cancel_safe", request_nothing)
+    try:
+        with pytest.raises(TimeLimitError):
+            runner.run(body)
+
+        # psycopg asks only while the server works on a statement.
+        assert requests
+        assert runner.run(statement_ends)
+    finally:
+        runner.run(clean_up)
+
+
+def test_the_connections_of_a_run_come_as_they_were(runner: AsyncRunner) -> None:
+    """The server looks for the client every ten seconds; no transaction is open, and autocommit is still off."""
+    states: list[tuple[TransactionStatus, bool]] = []
+
+    def note(connection: DBAPIConnection, _record: object) -> None:
+        states.append((connection.driver_connection.info.transaction_status, connection.autocommit))
+
+    unregister = listen_to_connections(note)
+    try:
+        assert runner.run(check_interval, runner) == KWIK_INTERVAL
+    finally:
+        unregister()
+
+    assert states == [(TransactionStatus.IDLE, False)]
+
+
+def test_a_rollback_keeps_the_check(runner: AsyncRunner) -> None:
+    """The setting belongs to the connection, not to its first transaction."""
+
+    async def body() -> str:
+        async with runner.transaction() as session:
+            await session.execute(select(1))
+            await session.rollback()
+            return await session.scalar(CHECK_INTERVAL)
+
+    assert runner.run(body) == KWIK_INTERVAL
+
+
+def test_an_interval_of_the_database_stays(runner: AsyncRunner) -> None:
+    """A role, a database or the server may have a value of its own, which kwik does not replace."""
+
+    async def execute(statement: str) -> None:
+        async with runner.transaction() as session:
+            await session.execute(text(statement))
+
+    runner.run(execute, f"ALTER ROLE CURRENT_USER SET client_connection_check_interval = '{OWN_INTERVAL}'")
+    try:
+        assert runner.run(check_interval, runner) == OWN_INTERVAL
+    finally:
+        runner.run(execute, "ALTER ROLE CURRENT_USER RESET client_connection_check_interval")
+
+
+def test_an_interval_of_the_application_stays(runner: AsyncRunner) -> None:
+    """The listener with which an application sets a value on its connections comes after kwik's."""
+
+    def set_own(connection: DBAPIConnection, _record: object) -> None:
+        cursor = connection.cursor()
+        cursor.execute(f"SET client_connection_check_interval = '{OWN_INTERVAL}'")
+        cursor.close()
+        connection.commit()
+
+    unregister = listen_to_connections(set_own)
+    try:
+        assert runner.run(check_interval, runner) == OWN_INTERVAL
+    finally:
+        unregister()
+
+
+def test_a_server_that_does_not_know_the_check(runner: AsyncRunner, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A server before PostgreSQL 14 has no such parameter: the run works, and nothing is set."""
+    monkeypatch.setattr(kwik.runner, "_CLIENT_CHECK", UNKNOWN_PARAMETER)
+
+    assert runner.run(check_interval, runner) == NO_CHECK
+
+
+def test_a_server_that_refuses_the_check_is_asked_once(
+    runner: AsyncRunner, monkeypatch: pytest.MonkeyPatch, loguru_messages: list[str]
+) -> None:
+    """A run works on a system without the check, and the later connections do not ask, which the server would log."""
+    monkeypatch.setattr(kwik.runner, "CLIENT_CHECK_INTERVAL", REFUSED_INTERVAL)
+
+    assert runner.run(check_interval, runner) == NO_CHECK
+
+    monkeypatch.setattr(kwik.runner, "CLIENT_CHECK_INTERVAL", SHORT_CHECK)
+    assert runner.run(check_interval, runner) == NO_CHECK
+    assert loguru_messages == []
 
 
 @pytest.mark.usefixtures("set_signal_handler")

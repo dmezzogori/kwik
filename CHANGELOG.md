@@ -19,6 +19,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **An update of a row that another request has just deleted answers 409**, with `The data has changed meanwhile, read it again`, and a warning in the log. It was a 500 with a traceback, a `StaleDataError` of SQLAlchemy. With a `version_id_col` in the model, so does an update of a row that has changed since the request read it. As for the foreign keys, an `except` and an exception handler of your own go on working. ([Errors of the database](https://davide.mezzogori.com/kwik/writing-endpoints/#database-errors))
 - **A release of SQLAlchemy that changes what kwik needs of it gives a clear error.** The testing plugin and `kwik.bridge.wait` rely on a few names that SQLAlchemy does not document. When one of them is gone or works in another way, a `RuntimeError` names it, the version of SQLAlchemy and those that kwik supports, and says what to do. Before, it was an `AttributeError`, or the rules for the sessions of a test were no longer checked, without a sign.
 
+### Fixed
+
+- **A statement does not outlive its task for long.** When a task of `AsyncRunner` was interrupted, or its process killed, while the database worked on a statement, PostgreSQL could go on with it and hold the locks of its transaction until it ended. The connections of `AsyncRunner` now set `client_connection_check_interval` to ten seconds, with which PostgreSQL 14 and newer end such a statement. A value of your own stays. It costs one round trip for each `transaction()` block. ([Tasks and scripts](https://davide.mezzogori.com/kwik/database/#tasks-and-scripts))
+
 ## [2.0.0] - 2026-12-24
 
 kwik is asynchronous throughout. Every function and method that uses the database or the auth session store is a coroutine under the name that it had, and the sessions are SQLAlchemy `AsyncSession` objects. Applications have to change; [Migrating to kwik 2.0](https://davide.mezzogori.com/kwik/migration-2.0/) explains how, with examples, and lists what happens to every public name. The HTTP routes of kwik are those of 1.18. Its tables need one migration.

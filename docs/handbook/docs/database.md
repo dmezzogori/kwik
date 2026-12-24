@@ -213,6 +213,14 @@ if __name__ == "__main__":
 
 **Time limits.** When a signal handler raises, as the soft time limit of Celery does, the coroutine is cancelled at its next `await`, its transaction is rolled back, and `run` raises the exception of the handler. The coroutine itself sees a cancellation, so catch the exception around `run`, not inside. Synchronous code is not interrupted before the next `await`: a task with long computations needs a hard limit too. A commit that was already on its way may still take effect, so a retried task can do its work twice.
 
+**Statements of a task that is gone.** The database can miss that a task was interrupted, or that its process was killed, while it works on a statement. PostgreSQL would then go on and hold the locks of the transaction until the statement ends. The connections of an `AsyncRunner` therefore set `client_connection_check_interval` to ten seconds: the server looks that often whether the client is still there, and ends the statement if not. This costs one round trip for each `transaction()` block.
+
+- A value that is set for the role, the database or the server stays, and so does one that a listener of your application sets on its connections.
+- PostgreSQL before version 14, or on Windows, cannot do this. Tasks work there as before, and such a statement goes on.
+- Behind PgBouncer in the mode `transaction` the setting stays on one of the connections that PgBouncer has to the server. Other clients use that connection later, and a task may get another one, without the setting. Set it for the role there: `ALTER ROLE my_role SET client_connection_check_interval TO '10s'`.
+
+The engine of the application does not set it.
+
 To test such code, see the [`task_runner` fixture](testing-fixtures.md#task_runner).
 
 ## Libraries that call back synchronously {#bridge}

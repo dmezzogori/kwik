@@ -18,6 +18,7 @@ from contextlib import asynccontextmanager, contextmanager
 from typing import TYPE_CHECKING, Any, NoReturn
 
 import anyio.from_thread
+import psycopg
 from sqlalchemy import event
 from sqlalchemy.pool import NullPool
 
@@ -42,6 +43,11 @@ if TYPE_CHECKING:
 # threads of `asyncio.to_thread`, which then go on by themselves. Cancelling a statement on a server that does not
 # answer takes psycopg up to 10 seconds, so the limit is above that. Without an interruption there is no limit.
 CLEANUP_TIMEOUT = 15.0
+
+# How often the server looks, in seconds, whether the client of a running statement is still there.
+CLIENT_CHECK_INTERVAL = 10.0
+# The parameter of PostgreSQL for it, from version 14 on.
+_CLIENT_CHECK = "client_connection_check_interval"
 
 # The exceptions that end the process, not only the task.
 _EXITS = (SystemExit, KeyboardInterrupt)
@@ -107,6 +113,48 @@ def _in_anyio_worker_thread() -> bool:
         # A worker thread whose caller was cancelled.
         return True
     return True
+
+
+class _ClientCheck:
+    """
+    Lets the server end a statement whose client is gone, on each connection of a runner.
+
+    The server drops a request to cancel that arrives before it has read the statement, and a process that is killed
+    sends none. It would go on with the statement, and hold the locks of its transaction, until the statement ends.
+
+    Behind PgBouncer in the mode ``transaction`` the setting stays on the connection to the server that PgBouncer gave
+    the statement. Other clients use that one later, and a transaction of the run may get another one, without it. There
+    only a value of the role, the database or the server is on all of them.
+    """
+
+    def __init__(self) -> None:
+        self._is_refused = False
+
+    def ask(self, connection: DBAPIConnection) -> None:
+        """
+        Set the interval of the check on a new connection, unless the server has one.
+
+        It takes one round trip, and is committed by itself: a rollback does not undo it, and no transaction stays
+        open. PostgreSQL before version 14 does not know the parameter, and the statement then does nothing. On a system
+        that cannot do the check, such as Windows, the server refuses the value and logs that, so it is not asked again.
+        """
+        if self._is_refused:
+            return
+        autocommit = connection.autocommit
+        connection.autocommit = True
+        cursor = connection.cursor()
+        try:
+            cursor.execute(
+                f"SELECT set_config('{_CLIENT_CHECK}', '{round(CLIENT_CHECK_INTERVAL * 1000)}', false) "
+                f"WHERE current_setting('{_CLIENT_CHECK}', true) = '0'"
+            )
+        except psycopg.DatabaseError:
+            if connection.driver_connection.closed:
+                raise
+            self._is_refused = True
+        finally:
+            cursor.close()
+        connection.autocommit = autocommit
 
 
 class _SignalWrapper:
@@ -314,17 +362,19 @@ class _Run:
         finally:
             self._close()
 
-    def engine(self, make_settings: Callable[[], BaseKwikSettings]) -> AsyncEngine:
+    def engine(self, make_settings: Callable[[], BaseKwikSettings], client_check: _ClientCheck) -> AsyncEngine:
         """Return the engine of this run, created by the first call."""
         if self._engine is None:
             engine = create_async_engine(make_settings(), poolclass=NullPool)
             # Not a method: SQLAlchemy keeps the listener as long as a connection is out, and with it an abandoned task.
             connections = self._connections
 
-            def remember(dbapi_connection: DBAPIConnection, _record: object) -> None:
+            def prepare(dbapi_connection: DBAPIConnection, _record: object) -> None:
                 connections.add(dbapi_connection.driver_connection)
+                client_check.ask(dbapi_connection)
 
-            event.listen(engine.sync_engine, "connect", remember)
+            # Before the listeners of the application, whose own interval then counts.
+            event.listen(engine.sync_engine, "connect", prepare, insert=True)
             self._engine = engine
         return self._engine
 
@@ -384,6 +434,7 @@ class AsyncRunner:
         self._settings_factory = settings_factory
         self._settings: BaseKwikSettings | None = None
         self._settings_lock = threading.Lock()
+        self._client_check = _ClientCheck()
         # Its attribute `run` is the `_Run` that is active in the thread that reads it, or None after the first one.
         self._active = threading.local()
 
@@ -416,6 +467,9 @@ class AsyncRunner:
           that breaks the clean-up, and `run` returns only at the limit.
         - A COMMIT already sent when the interruption comes may still take effect, without its ``after_commit``
           callbacks. A task that is retried after its time limit can therefore do its work twice.
+        - The server is asked to cancel the statement that it works on. If the request is lost, the connection is
+          closed, and PostgreSQL 14 and newer end the statement within `CLIENT_CHECK_INTERVAL` seconds after that, as
+          they do when the process is killed. Until then the statement holds its locks.
 
         For this `run` wraps the signal handlers of the process while it works, if it is called in the main thread. A
         handler that the coroutine installs itself is not wrapped, and raises wherever the signal hits.
@@ -497,7 +551,7 @@ class AsyncRunner:
                     "a test that awaits the coroutine itself uses the task_runner fixture"
                 )
                 raise RuntimeError(msg)
-            session = create_async_session(current.engine(self._get_settings))
+            session = create_async_session(current.engine(self._get_settings, self._client_check))
         async with async_session_scope(session=session, commit=commit):
             yield session
 
