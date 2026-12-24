@@ -119,6 +119,11 @@ async def _log_found_admin(session: AsyncSession, admin: User, reason: str) -> N
     )
 
 
+def _has_default_password(settings: BaseKwikSettings) -> bool:
+    """Return whether the settings leave the password of the first administrator to kwik's default."""
+    return _plain(settings.FIRST_SUPERUSER_PASSWORD) == _DEFAULT_PASSWORD
+
+
 async def _register_first_administrator(session: AsyncSession, settings: BaseKwikSettings) -> User:
     """
     Create the user of the first administrator, without a role.
@@ -128,8 +133,7 @@ async def _register_first_administrator(session: AsyncSession, settings: BaseKwi
             or the password of the settings cannot be used. It does not quote the password.
 
     """
-    password = _plain(settings.FIRST_SUPERUSER_PASSWORD)
-    if settings.APP_ENV == "production" and password == _DEFAULT_PASSWORD:
+    if settings.APP_ENV == "production" and _has_default_password(settings):
         msg = (
             "the first administrator cannot be created in production with the default password: "
             "set FIRST_SUPERUSER_PASSWORD, for example with the environment variable KWIK_FIRST_SUPERUSER_PASSWORD"
@@ -142,7 +146,7 @@ async def _register_first_administrator(session: AsyncSession, settings: BaseKwi
                 "name": "admin",
                 "surname": "admin",
                 "email": settings.FIRST_SUPERUSER,
-                "password": password,
+                "password": _plain(settings.FIRST_SUPERUSER_PASSWORD),
                 "is_active": True,
             },
             context={"password_policy": False},
@@ -187,8 +191,8 @@ async def seed_admin_user(session: AsyncSession, settings: BaseKwikSettings) -> 
     are created, and no role gets them. So an administrator who has another email, or fewer permissions, stays like
     that.
 
-    One line in the log says who was created, or who was found and by what. It is a warning when nobody can administer
-    access control.
+    One line in the log says who was created, or who was found and by what. It is a warning when the one who was created
+    has kwik's default password, or when nobody can administer access control.
 
     Returns:
         The administrator, or the user who was found in place of one, with the roles and their permissions loaded.
@@ -216,10 +220,16 @@ async def seed_admin_user(session: AsyncSession, settings: BaseKwikSettings) -> 
     if not was_active:
         role = await crud_roles.update(entity_id=role.id, obj_in=RoleUpdate(is_active=True), context=context)
     await crud_roles.assign_user(role=role, user=admin, context=context)
-    logger.info(
-        "Created the first administrator, user {}, with the role `{}`{}.",
+    has_default_password = _has_default_password(settings)
+    logger.log(
+        "WARNING" if has_default_password else "INFO",
+        "Created the first administrator, user {}, with the role `{}`{}.{}",
         admin.id,
         ADMIN_ROLE,
         "" if was_active else ", which was inactive and is active now",
+        " It has the default password of kwik, which anybody can look up: change it if others can reach the "
+        "application. APP_ENV=production refuses that password."
+        if has_default_password
+        else "",
     )
     return await load_user(session, admin.id)

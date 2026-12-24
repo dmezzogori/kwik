@@ -45,6 +45,7 @@ CREATED = "Created the first administrator"
 NOT_CREATED = "No administrator created"
 NOBODY = "nobody can administer access control"
 WAS_INACTIVE = "was inactive"
+DEFAULT_PASSWORD = "the default password of kwik"
 SIGN_IN_PATH = "/api/v1/login/access-token"
 USERS_PATH = "/api/v1/users/"
 
@@ -329,6 +330,28 @@ async def test_an_inactive_role_admin_that_nobody_has_is_activated(
     [line] = loguru_messages
     assert CREATED in line
     assert WAS_INACTIVE in line
+
+
+@pytest.mark.parametrize(("password", "warns"), [(None, True), (OWN_PASSWORD, False)], ids=["default", "own"])
+async def test_the_default_password_is_a_warning(
+    sessions: async_sessionmaker[AsyncSession],
+    settings: BaseKwikSettings,
+    loguru_messages: list[str],
+    *,
+    password: str | None,
+    warns: bool,
+) -> None:
+    """Whoever creates the administrator with it reads how to change that; the password itself is in no line."""
+    own = settings.model_copy(update={"FIRST_SUPERUSER_PASSWORD": password} if password else {})
+    loguru_messages.clear()
+
+    async with sessions.begin() as session:
+        await seed_admin_user(session, own)
+
+    [line] = loguru_messages
+    assert CREATED in line
+    assert ("WARNING" in line, DEFAULT_PASSWORD in line) == (warns, warns)
+    assert OWN_PASSWORD not in line
 
 
 async def test_production_refuses_the_default_password(
