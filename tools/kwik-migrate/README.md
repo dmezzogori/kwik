@@ -492,6 +492,7 @@ Of `convert`; each entry says what it found and, where it can, what to do about 
 | `CV043` | edit | conversion | per runner, or per task without one | no runner configured, one whose settings cannot be read, or one with other settings than the tasks |
 | `CV044` | edit | test | per test | test patches engine/session factories on a task module |
 | `CV045` | edit | prepare | per access | relationship access without loader option, receiver class proven |
+| `CV046` | review | conversion | per handler | `except IntegrityError` around a method of `crud_users` that raises `DuplicatedEntityError` for a taken email |
 | `CV050` | review | test | per patch | patch target unresolvable or a string path |
 | `CV051` | edit | test | per patch | `monkeypatch.setattr` of a coroutine with a lambda |
 | `CV052` | edit | test | per call | `getfixturevalue` of a fixture that became async |

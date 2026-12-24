@@ -537,6 +537,12 @@ The other way is to name the relationship in `select_options`, with all that you
 alone brings the roles without their permissions. The methods of `crud_roles` that assign and remove, such as
 `assign_user`, keep what was loaded.
 
+**A taken email.** `create`, `update` and `create_if_not_exist` of `crud_users` raise `DuplicatedEntityError`, of
+`kwik.exceptions`, for an email that another user has, where they raised an `IntegrityError`. An `except IntegrityError`
+around them no longer gets it, and the client gets the 409 of kwik in the place of your answer. Catch the new error
+there; only the write is rolled back then, so the handler needs no `rollback()`. The report has a `CV046` for such a
+handler.
+
 **What `get` does.** Without `select_options` it returns an object that the session holds without a query, as in 1.x.
 With them it always reads the row, and brings an object that the session holds up to date. Like `update`, it unloads
 the relationships that the options do not name. Changes that are not flushed yet are flushed first and stay. Under
@@ -1254,6 +1260,7 @@ are worth a test each, one that expects the refusal.
 | `AttributeError: 'super' object has no attribute 'validate_interdependent_fields'`, or `'derive_hotreload'` | Your settings class calls a validator of kwik that is gone. | [Remove the call](#application-settings). |
 | `KeyError: 'SQLALCHEMY_DATABASE_URI'` when the settings are made | A validator of yours reads the value before kwik has built it. | [A validator after the model](#application-settings) |
 | `there is no unique or exclusion constraint matching the ON CONFLICT specification` when the application starts, or `The tables of kwik lack the unique indexes or constraints ...` in its log | The database still has the tables of 1.18, or an index of its tables has another name. | [Migrate them](#tables), or rename the index. |
+| 409 with `Entity already exists` where your code has an answer of its own for a taken email | An `except IntegrityError` around a method of `crud_users`, which raises `DuplicatedEntityError` now. | [Catch that](#crud) |
 | `DuplicatedEntityError` from a factory, a scenario or `crud_roles.create` in a test | The name or the email exists already, as the role `admin` does from `admin_user` on. | [Give another one](#tests-client). |
 | ``the database `...` on ... already has tables ...``, or types or sequences, and the run of the tests stops | `kwik_schema` drops them at the end of a run, and it has not created these. | An [empty database](testing-fixtures.md#use-an-existing-database-no-container) only for tests, one for each worker of pytest-xdist; or an [override of `kwik_schema`](#tests-client), if your own code creates the tables. |
 | `ResponseValidationError` with `get_attribute_error` and the name of a field | The response model reads a relationship that is not loaded. | Name it in `select_options`, or in the options of the query. |

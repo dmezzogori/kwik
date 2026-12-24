@@ -67,7 +67,7 @@ def class_checks(
                 if annotations.changes(type_, site.node, site.scope, site.caller):
                     changed.append(at(site, type_))
     for site, subject, classes in _checks(symbols, code):
-        asked = [(node, cls) for node in classes for cls in _classes_of(node, site.scope, symbols)]
+        asked = [(node, cls) for node in classes for cls in classes_of(node, site.scope, symbols)]
         for node, cls in asked:
             if cls not in RETYPED or names.ASYNC_CLASSES[cls] in {one for _, one in asked}:
                 continue
@@ -120,7 +120,7 @@ def _registered(symbols: SymbolIndex, code: Code) -> Iterator[Check]:
                     yield replace(site, scope=info.scope, owner=info), subject, [*classes_named(classes)]
 
 
-def _classes_of(node: libcst.BaseExpression, scope: Scope, symbols: SymbolIndex) -> list[str]:
+def classes_of(node: libcst.BaseExpression, scope: Scope, symbols: SymbolIndex) -> list[str]:
     """Return the class that a node names, or those in the tuple or ``A | B`` that is the only value of a variable."""
     value = value_behind(node, scope, symbols)
     named = [node] if isinstance(value, libcst.Name | libcst.Attribute) else classes_named(value)

@@ -93,6 +93,12 @@ CODES: dict[str, CodeSpec] = {
     "CV045": CodeSpec(
         "edit", "prepare", "per access", "relationship access without loader option, receiver class proven"
     ),
+    "CV046": CodeSpec(
+        "review",
+        "conversion",
+        "per handler",
+        "`except IntegrityError` around a method of `crud_users` that raises `DuplicatedEntityError` for a taken email",
+    ),
     "CV050": CodeSpec("review", "test", "per patch", "patch target unresolvable or a string path"),
     "CV051": CodeSpec("edit", "test", "per patch", "`monkeypatch.setattr` of a coroutine with a lambda"),
     "CV052": CodeSpec("edit", "test", "per call", "`getfixturevalue` of a fixture that became async"),

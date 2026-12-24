@@ -12,6 +12,7 @@ import libcst
 
 from kwik_migrate.convert import (
     celery,
+    dead_handlers,
     doubles,
     held_reads,
     purity,
@@ -64,6 +65,7 @@ REPORTS: tuple[Callable[[Analysis, Config], list[Entry]], ...] = (
     celery.report,
     doubles.report,
     held_reads.report,
+    dead_handlers.report,
 )
 """What adds entries without an edit: each reads the original source, and returns its entries in the order of it."""
 
@@ -78,6 +80,7 @@ CODES_OF: dict[Callable[..., list[Entry]], str] = {
     celery.report: "CV040, CV041, CV042 and CV043",
     doubles.report: "CV050 for the mocks and fakes of the tests",
     held_reads.report: "CV053",
+    dead_handlers.report: "CV046",
 }
 """The codes of each of them, which are missing when it fails."""
 MAX_REASON = 300
