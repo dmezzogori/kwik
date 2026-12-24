@@ -14,6 +14,8 @@ from sqlalchemy import event, inspect, select, tuple_
 from sqlalchemy.exc import InvalidRequestError
 from sqlalchemy.orm.attributes import set_committed_value
 
+from kwik._sqlalchemy_private import is_query_expression
+
 if TYPE_CHECKING:
     from collections.abc import Iterable
 
@@ -27,8 +29,6 @@ REFRESH_OPTION = "kwik_refresh"
 _ORM_EXECUTE = "do_orm_execute"
 # The values of `relationship(lazy=...)` with which every load of an object loads the relationship too.
 _EAGER = frozenset({"joined", False, "selectin", "subquery", "immediate"})
-# What SQLAlchemy puts into the strategy key of an attribute made with `query_expression()`.
-_QUERY_EXPRESSION = ("query_expression", True)
 
 
 def is_refresh(context: ExecutionContext | None) -> bool:
@@ -86,9 +86,7 @@ async def _refresh_instances(session: AsyncSession, mapper: Mapper[Any], instanc
     statement = select(mapper.class_).where(matches).execution_options(populate_existing=True, kwik_refresh=True)
     # `unique`: a relationship the mapping loads with a join repeats its parent's row.
     found = {id(instance) for instance in (await session.scalars(statement)).unique()}
-    query_expressions = [
-        attribute.key for attribute in mapper.column_attrs if _QUERY_EXPRESSION in attribute.strategy_key
-    ]
+    query_expressions = [attribute.key for attribute in mapper.column_attrs if is_query_expression(attribute)]
     for instance in instances:
         if id(instance) in found:
             _expire(session, instance, query_expressions)
@@ -103,7 +101,7 @@ async def _refresh_or_drop(session: AsyncSession, mapper: Mapper[Any], instance:
     loaded = [
         attribute.key
         for attribute in mapper.column_attrs
-        if not (attribute.deferred or _QUERY_EXPRESSION in attribute.strategy_key) and key.isdisjoint(attribute.columns)
+        if not (attribute.deferred or is_query_expression(attribute)) and key.isdisjoint(attribute.columns)
     ]
     loaded += [name for name, relationship in mapper.relationships.items() if relationship.lazy in _EAGER]
     kept = {attribute.key for attribute in mapper.column_attrs if not key.isdisjoint(attribute.columns)}

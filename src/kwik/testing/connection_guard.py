@@ -19,16 +19,16 @@ from __future__ import annotations
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from functools import wraps
 from typing import TYPE_CHECKING
 from weakref import WeakSet
 
 import pytest
 from sqlalchemy import event
-from sqlalchemy.orm.session import SessionTransactionState
+
+from kwik._sqlalchemy_private import guard_transactions, is_connecting, release_connections
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Generator, Sequence
+    from collections.abc import Generator, Sequence
 
     from sqlalchemy.engine import Connection, ExecutionContext
     from sqlalchemy.ext.asyncio import AsyncSession
@@ -40,10 +40,6 @@ _SIBLINGS_KEY = "kwik_siblings"
 _REQUESTS_KEY = "kwik_requests"
 # The key under which a test's session keeps the `_TaskBlocks` that `task_runner` puts on its connection.
 _TASKS_KEY = "kwik_tasks"
-# The methods with which a `SessionTransaction` uses the connection: a flush or a nested transaction begins with the
-# first, and a statement or `Session.connection` gets the connection from the second. Then those with which it ends.
-_USES = ("_begin", "_connection_for_bind")
-_ENDS = ("commit", "rollback", "close")
 # How the statements begin that write nothing: queries, and what the transactions themselves send.
 _NO_WRITES = ("select", "savepoint", "release", "rollback")
 
@@ -209,30 +205,23 @@ def guard_connection(session: AsyncSession) -> None:
     """
     Fail the test when `session` uses the connection, or ends its transaction, while it is not its turn.
 
-    That is while a request runs, for code outside of it, and while a sibling is in a transaction. Every use and every
-    end is a call of a method of the session's transaction, so those methods are made to check first. When the check
-    fails, nothing was sent, and changes that are not flushed stay as they are. Only `close()`, `reset()` and
-    `invalidate()` of the session have let go of its objects by then.
+    That is while a request runs, for code outside of it, and while a sibling is in a transaction. When the check fails,
+    nothing was sent, and changes that are not flushed stay as they are. Only `close()`, `reset()` and `invalidate()` of
+    the session have let go of its objects by then.
     """
 
-    def checked[**P, T](method: Callable[P, T]) -> Callable[P, T]:
-        @wraps(method)
-        def check_first(*args: P.args, **kwargs: P.kwargs) -> T:
-            # The end of a transaction that has not reached the database does nothing to the connection, and nothing
-            # can be lost once the test's outer transaction is over.
-            if (method.__name__ in _USES or has_savepoint(session)) and session.bind.in_transaction():
-                _fail_out_of_turn(session)
-            if method.__name__ in _USES:
-                _last_user.set(session)
-            return method(*args, **kwargs)
+    def before_use() -> None:
+        if session.bind.in_transaction():
+            _fail_out_of_turn(session)
+        _last_user.set(session)
 
-        return check_first
+    def before_end() -> None:
+        # The end of a transaction that has not reached the database does nothing to the connection, and nothing can be
+        # lost once the test's outer transaction is over.
+        if has_savepoint(session) and session.bind.in_transaction():
+            _fail_out_of_turn(session)
 
-    def guard_transaction(_session: Session, transaction: SessionTransaction) -> None:
-        for name in _USES + _ENDS:
-            setattr(transaction, name, checked(getattr(transaction, name)))
-
-    event.listen(session.sync_session, "after_transaction_create", guard_transaction)
+    guard_transactions(session.sync_session, before_use=before_use, before_end=before_end)
 
 
 def _fail_out_of_turn(session: AsyncSession) -> None:
@@ -274,18 +263,14 @@ def has_savepoint(session: AsyncSession) -> bool:
     It has as soon as its first statement is on its way: what is sent from then on is inside its savepoint.
     """
     transaction = session.sync_session.get_transaction()
-    return transaction is not None and (
-        bool(transaction.connections) or transaction._state is SessionTransactionState.PROVISIONING_CONNECTION  # noqa: SLF001
-    )
+    return transaction is not None and (bool(transaction.connections) or is_connecting(session.sync_session))
 
 
 def release_savepoints(session: Session) -> None:
     """Release the savepoints of the transactions of `session`, which go on as if they had sent nothing yet."""
     transaction = session.get_nested_transaction() or session.get_transaction()
     while transaction is not None:
-        for _, savepoint, _, _ in set(transaction._connections.values()):  # noqa: SLF001 - the public one has no savepoints
-            savepoint.commit()
-        transaction._connections.clear()  # noqa: SLF001
+        release_connections(transaction)
         transaction = transaction.parent
 
 

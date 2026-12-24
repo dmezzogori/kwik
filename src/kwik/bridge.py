@@ -44,6 +44,7 @@ from typing import TYPE_CHECKING, NoReturn
 from greenlet import getcurrent
 from sqlalchemy.util import await_
 
+from kwik._sqlalchemy_private import is_flushing
 from kwik.database import _session_itself
 
 if TYPE_CHECKING:
@@ -152,11 +153,11 @@ def wait[T](awaitable: Awaitable[T]) -> T:
     call = _innermost.get()
     if call is None:
         _refuse(awaitable, "kwik.bridge.wait() works only in a sync function run by kwik.bridge.call_sync()")
-    # SQLAlchemy has no public flag for this, and its events do not delimit a flush: a `before_flush` handler of the
-    # `Session` class runs before any listener of the session, and a flush that a handler stops, or that finds nothing
-    # to write, ends without an event. The flag is wrong in one case, for SQLAlchemy's own checks too: a legacy bulk
-    # method (`bulk_insert_mappings` and the like) called in a flush handler clears it for the rest of that flush.
-    if call.session._flushing:  # noqa: SLF001
+    try:
+        flushing = is_flushing(call.session)
+    except RuntimeError as error:
+        _refuse(awaitable, str(error))
+    if flushing:
         _refuse(awaitable, "kwik.bridge.wait() cannot run during a flush of the session")
     # The greenlet differs in a coroutine run by `wait`, in the handlers of a flush such a coroutine awaits, in a worker
     # thread and in another task. Only the task differs in the first step of a task that the function creates on a loop

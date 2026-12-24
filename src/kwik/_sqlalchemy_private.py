@@ -1,0 +1,183 @@
+"""
+What kwik needs of SQLAlchemy and nothing public gives, each in one function, which says what it reads and why.
+
+A release of SQLAlchemy can change these names, also one that kwik's requirement allows. A function that does not find
+what it knows raises `RuntimeError`, which names the versions and says what to do. It never goes on with a guess.
+
+`is_flushing` is for `kwik.bridge`, the others are for the testing plugin.
+"""
+
+from __future__ import annotations
+
+from functools import cache, wraps
+from typing import TYPE_CHECKING, NoReturn
+
+import sqlalchemy
+from sqlalchemy import Transaction, event
+from sqlalchemy.orm import SessionTransaction, query_expression
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from sqlalchemy.engine import Connection
+    from sqlalchemy.orm import ColumnProperty, Session
+
+# As `pyproject.toml` has it, which a test compares.
+SUPPORTED_VERSIONS = ">=2.1.7,<2.2"
+
+# The methods of a `SessionTransaction` with which it uses the connection: a flush or a nested transaction begins with
+# the first, and a statement or `Session.connection` gets the connection from the second. Then those with which it ends.
+_BEGIN = "_begin"
+_CONNECT = "_connection_for_bind"
+_ENDS = ("close", "commit", "rollback")
+# The key of `session.info` under which `guard_transactions` keeps the `_GuardedCalls`.
+_CALLS_KEY = "kwik_transaction_calls"
+
+
+def _fail_changed(name: str) -> NoReturn:
+    """Raise the error for a `name` of SQLAlchemy that is gone, or is not used as kwik knows it."""
+    msg = (
+        f"kwik relies on how SQLAlchemy uses {name}, which SQLAlchemy does not document, and SQLAlchemy "
+        f"{sqlalchemy.__version__} has removed or changed it. This kwik is made for SQLAlchemy {SUPPORTED_VERSIONS}, "
+        "but a new release in that range can still change such a name. Update kwik; if its newest version has the same "
+        "error, install an older release of SQLAlchemy from that range, and report it at "
+        "https://github.com/dmezzogori/kwik/issues"
+    )
+    raise RuntimeError(msg)
+
+
+def is_flushing(session: Session) -> bool:
+    """
+    Return whether `session` is in a flush.
+
+    Reads `Session._flushing`. SQLAlchemy has no public flag for this, and its events do not delimit a flush: a
+    ``before_flush`` handler of the `Session` class runs before any listener of the session, and a flush that a handler
+    stops, or that finds nothing to write, ends without an event. The flag is wrong in one case, for SQLAlchemy's own
+    checks too: a legacy bulk method (`bulk_insert_mappings` and the like) called in a flush handler clears it for the
+    rest of that flush.
+    """
+    flushing = getattr(session, "_flushing", None)
+    if not isinstance(flushing, bool):
+        _fail_changed("Session._flushing")
+    return flushing
+
+
+class _GuardedCalls:
+    """The checks of `guard_transactions`, and the names of the guarded methods that are running."""
+
+    def __init__(self, before_use: Callable[[], None], before_end: Callable[[], None]) -> None:
+        self.checks = {_BEGIN: before_use, _CONNECT: before_use} | dict.fromkeys(_ENDS, before_end)
+        self.running: list[str] = []
+
+    def checked[**P, T](self, name: str, method: Callable[P, T]) -> Callable[P, T]:
+        """Return `method`, which has the `name`, with its check before it."""
+
+        @wraps(method)
+        def check_first(*args: P.args, **kwargs: P.kwargs) -> T:
+            self.checks[name]()
+            self.running.append(name)
+            try:
+                return method(*args, **kwargs)
+            finally:
+                self.running.remove(name)
+
+        return check_first
+
+    def expect(self, *names: str) -> None:
+        """Fail unless one of the methods `names` is running, without which SQLAlchemy has gone past the checks."""
+        if not any(name in self.running for name in names):
+            _fail_changed(f"SessionTransaction.{names[0]}")
+
+    def on_create(self, _session: Session, transaction: SessionTransaction) -> None:
+        """Put the checks on a new transaction, which began with `_begin` when it is inside another one."""
+        for name in self.checks:
+            setattr(transaction, name, self.checked(name, getattr(transaction, name)))
+        if transaction.parent is not None:
+            self.expect(_BEGIN)
+
+    def on_connection(self, _session: Session, _transaction: SessionTransaction, _connection: Connection) -> None:
+        """Check where a transaction got its connection from."""
+        self.expect(_CONNECT)
+
+    def on_end(self, _session: Session, _transaction: SessionTransaction) -> None:
+        """Check with what a transaction ended."""
+        self.expect(*_ENDS)
+
+
+def guard_transactions(session: Session, *, before_use: Callable[[], None], before_end: Callable[[], None]) -> None:
+    """
+    Call `before_use` before each use of the connection by `session`, and `before_end` before each end of a transaction.
+
+    What they raise stops the call before it has sent or changed anything.
+
+    Every use and every end is a call of a method of a `SessionTransaction`: of `_begin`, `_connection_for_bind`, or the
+    public `commit`, `rollback` and `close`. Each transaction gets functions in their place that check first. The events
+    of a session come too late for that: by then a flush has begun its transaction, or the savepoint has been sent.
+
+    But they show whether SQLAlchemy still calls these methods: a transaction that begins, gets its connection or ends
+    without one of them raises an error, since the checks would be left out without a sign.
+    """
+    calls = session.info[_CALLS_KEY] = _GuardedCalls(before_use, before_end)
+    for name in calls.checks:
+        if not callable(getattr(SessionTransaction, name, None)):
+            _fail_changed(f"SessionTransaction.{name}")
+    event.listen(session, "after_transaction_create", calls.on_create)
+    event.listen(session, "after_begin", calls.on_connection)
+    event.listen(session, "after_transaction_end", calls.on_end)
+
+
+def is_connecting(session: Session) -> bool:
+    """
+    Return whether a transaction of `session`, which `guard_transactions` guards, is getting its connection.
+
+    Its savepoint can be on its way to the database then. The public `SessionTransaction.connections` has the connection
+    only afterwards, and `is_active` is false then, but also in other states.
+    """
+    return _CONNECT in session.info[_CALLS_KEY].running
+
+
+def release_connections(transaction: SessionTransaction) -> None:
+    """
+    Commit what `transaction` has begun on its connections, and let it go on as if it had sent nothing yet.
+
+    Reads and empties `SessionTransaction._connections`. The public `connections` leaves out what was begun on them,
+    a savepoint in a test, and nothing public takes a connection from a transaction that goes on: a commit of the
+    session would end it, and with it the `begin()` or `begin_nested()` block that the test is in.
+    """
+    name = "SessionTransaction._connections"
+    held = getattr(transaction, "_connections", None)
+    try:
+        begun = {connection: inner for connection, inner, *_ in held.values()}
+    except (AttributeError, TypeError, ValueError):
+        _fail_changed(name)
+    if begun.keys() != transaction.connections or not all(isinstance(inner, Transaction) for inner in begun.values()):
+        _fail_changed(name)
+    for inner in begun.values():
+        inner.commit()
+    held.clear()
+    if transaction.connections:
+        _fail_changed(name)
+
+
+def is_query_expression(attribute: ColumnProperty[object]) -> bool:
+    """
+    Return whether a mapped attribute was made with `query_expression()`.
+
+    Compares its `strategy_key` with that of a new one. The name has no underscore, but SQLAlchemy documents neither it
+    nor what it holds, and a mapper has nothing else that tells such an attribute from a `column_property()`.
+    """
+    return _strategy_key(attribute) == _query_expression_key()
+
+
+def _strategy_key(attribute: ColumnProperty[object]) -> tuple[object, ...]:
+    """Return what SQLAlchemy chooses the loader of `attribute` by."""
+    key = getattr(attribute, "strategy_key", None)
+    if not isinstance(key, tuple):
+        _fail_changed("ColumnProperty.strategy_key")
+    return key
+
+
+@cache
+def _query_expression_key() -> tuple[object, ...]:
+    """Return the strategy key that `query_expression()` gives."""
+    return _strategy_key(query_expression())

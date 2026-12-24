@@ -1,0 +1,280 @@
+"""
+What kwik reads of SQLAlchemy that is not public: each part is as `kwik._sqlalchemy_private` knows it, or it says so.
+
+The first tests of each group use the installed SQLAlchemy as it is. When a release changes one of these names, they
+fail with the error that an application would get. They need no database server.
+"""
+
+from __future__ import annotations
+
+import re
+import tomllib
+from pathlib import Path
+from types import SimpleNamespace
+from typing import TYPE_CHECKING
+
+import pytest
+import sqlalchemy
+from sqlalchemy import create_engine, event, literal, select
+from sqlalchemy.orm import (
+    DeclarativeBase,
+    Mapped,
+    Session,
+    SessionTransaction,
+    column_property,
+    mapped_column,
+    query_expression,
+)
+from sqlalchemy.pool import StaticPool
+
+from kwik import _sqlalchemy_private as private
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Generator
+
+USE = "use"
+END = "end"
+REFUSED = "refused by the test"
+ANSWER = 42
+FLUSH_EVENTS = ("before_flush", "after_flush", "after_flush_postexec")
+
+
+class Base(DeclarativeBase):
+    """The base of the model of this module, whose table is in a database in memory."""
+
+
+class Item(Base):
+    """A row to flush, with one attribute of each kind that `is_query_expression` tells apart."""
+
+    __tablename__ = "kwik_test_private_item"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    note: Mapped[str | None] = mapped_column(deferred=True)
+    answer: Mapped[int] = column_property(literal(ANSWER))
+    score: Mapped[int | None] = query_expression()
+
+
+@pytest.fixture
+def session() -> Generator[Session, None, None]:
+    """Return a session of SQLAlchemy on an empty table."""
+    engine = create_engine("sqlite://", poolclass=StaticPool)
+    Base.metadata.create_all(engine)
+    with Session(engine) as session:
+        yield session
+    engine.dispose()
+
+
+def has_changed(name: str) -> str:
+    """Return the pattern of the error about `name`: the versions, and what to do."""
+    version, supported = re.escape(sqlalchemy.__version__), re.escape(private.SUPPORTED_VERSIONS)
+    return rf"(?s){re.escape(name)}.*SQLAlchemy {version} .*{supported}.*[Uu]pdate kwik.*older release"
+
+
+def watch_calls(session: Session) -> list[str]:
+    """Guard the transactions of `session`, and return the list in which each check notes that it was called."""
+    calls: list[str] = []
+    private.guard_transactions(session, before_use=lambda: calls.append(USE), before_end=lambda: calls.append(END))
+    return calls
+
+
+def test_the_supported_versions_are_those_of_the_requirement() -> None:
+    """The error names the versions that `pyproject.toml` requires."""
+    project = tomllib.loads((Path(__file__).parents[1] / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+
+    assert f"sqlalchemy[asyncio]{private.SUPPORTED_VERSIONS}" in project["dependencies"]
+
+
+# Whether a session flushes.
+
+
+@pytest.mark.parametrize("event_name", FLUSH_EVENTS)
+def test_a_session_is_flushing_in_the_events_of_a_flush(session: Session, event_name: str) -> None:
+    """`Session._flushing` is true from the first event of a flush to the last, and false before and after."""
+    seen: list[bool] = []
+    event.listen(session, event_name, lambda flushed, *_: seen.append(private.is_flushing(flushed)))
+    session.add(Item())
+
+    assert not private.is_flushing(session)
+    session.flush()
+
+    assert seen == [True]
+    assert not private.is_flushing(session)
+
+
+@pytest.mark.parametrize("changed", [SimpleNamespace(), SimpleNamespace(_flushing=lambda: False)], ids=["gone", "call"])
+def test_a_flag_of_another_shape_is_refused(changed: Session) -> None:
+    """A session without the flag, or with one that is no bool, is neither flushing nor not."""
+    with pytest.raises(RuntimeError, match=has_changed("Session._flushing")):
+        private.is_flushing(changed)
+
+
+# The calls with which a transaction uses its connection and ends.
+
+
+def test_each_use_and_each_end_is_checked_first(session: Session) -> None:
+    """A statement, a flush and a nested transaction use the connection; a commit and a rollback end a transaction."""
+    calls = watch_calls(session)
+
+    def new_calls() -> set[str]:
+        found = set(calls)
+        calls.clear()
+        return found
+
+    session.execute(select(1))
+    assert new_calls() == {USE}
+    session.add(Item())
+    session.flush()
+    assert USE in new_calls()
+    nested = session.begin_nested()
+    assert USE in new_calls()
+    nested.rollback()
+    assert new_calls() == {END}
+    session.commit()
+    assert new_calls() == {END}
+
+
+@pytest.mark.parametrize("use", [Session.begin_nested, Session.flush, Session.connection])
+def test_a_refused_use_sends_nothing(session: Session, use: Callable[[Session], object]) -> None:
+    """The check comes before the connection is used: the transaction has none, and what is pending stays pending."""
+
+    def refuse() -> None:
+        raise ValueError(REFUSED)
+
+    private.guard_transactions(session, before_use=refuse, before_end=lambda: None)
+    item = Item()
+    session.add(item)
+
+    with pytest.raises(ValueError, match=REFUSED):
+        use(session)
+
+    assert item in session.new
+    assert not session.get_transaction().connections
+
+
+def test_a_transaction_is_connecting_until_it_has_its_connection(session: Session) -> None:
+    """It is while the savepoint or the transaction begins on the connection, and not before or after."""
+    watch_calls(session)
+    seen: list[bool] = []
+    event.listen(session.get_bind(), "begin", lambda _connection: seen.append(private.is_connecting(session)))
+
+    session.begin()
+    assert not private.is_connecting(session)
+    session.execute(select(1))
+
+    assert seen == [True]
+    assert not private.is_connecting(session)
+
+
+@pytest.mark.parametrize("name", ["_begin", "_connection_for_bind", "commit", "rollback", "close"])
+def test_a_missing_method_is_refused(session: Session, monkeypatch: pytest.MonkeyPatch, name: str) -> None:
+    """Transactions are not guarded in part: without one of the methods there is an error at once."""
+    monkeypatch.setattr(SessionTransaction, name, None)
+
+    with pytest.raises(RuntimeError, match=has_changed(f"SessionTransaction.{name}")):
+        watch_calls(session)
+
+
+def go_past(name: str) -> Callable[..., object]:
+    """Return a method of `Session` or `SessionTransaction` that calls `name` of the class, not of the transaction."""
+
+    def call(self: Session | SessionTransaction, *args: object, **kwargs: object) -> object:
+        transaction = self if isinstance(self, SessionTransaction) else self.get_transaction()
+        return getattr(SessionTransaction, name)(transaction, *args, **kwargs)
+
+    return call
+
+
+def connect(session: Session) -> None:
+    """Get the connection as a statement does, past what is put on the transaction."""
+    session.begin()
+    go_past("_connection_for_bind")(session, session.get_bind(), None)
+
+
+def nest(session: Session) -> None:
+    """Begin a nested transaction past what is put on the transaction around it."""
+    session.begin()
+    go_past("_begin")(session, nested=True)
+
+
+def end(session: Session) -> None:
+    """End a transaction past what is put on it."""
+    session.begin()
+    go_past("close")(session)
+
+
+@pytest.mark.parametrize(
+    ("use", "name"),
+    [(connect, "_connection_for_bind"), (nest, "_begin"), (end, "close")],
+    ids=["connection", "nested", "end"],
+)
+def test_a_way_past_the_checks_is_refused(session: Session, use: Callable[[Session], None], name: str) -> None:
+    """When SQLAlchemy no longer calls the methods that are checked, the next use or end fails, and is not missed."""
+    calls = watch_calls(session)
+
+    with pytest.raises(RuntimeError, match=has_changed(f"SessionTransaction.{name}")):
+        use(session)
+
+    assert calls == []
+
+
+# The connections that a transaction holds.
+
+
+def test_a_transaction_gives_its_connections_back_and_goes_on(session: Session) -> None:
+    """What it has begun on the connection has ended, and its next statement begins anew, in the same transaction."""
+    ended: list[object] = []
+    begun: list[object] = []
+    event.listen(session.get_bind(), "commit", ended.append)
+    transaction = session.begin()
+    connection = session.connection()
+
+    private.release_connections(transaction)
+
+    assert ended == [connection]
+    assert not transaction.connections
+    assert session.get_transaction() is transaction
+    event.listen(session, "after_begin", lambda _session, began, _connection: begun.append(began))
+    session.execute(select(1))
+    assert begun == [transaction]
+
+
+class OtherTransaction:
+    """A transaction with the public `connections` of one that holds `held`, which it keeps in another shape."""
+
+    def __init__(self, held: object, connections: frozenset[object] = frozenset()) -> None:
+        """Keep both."""
+        self._connections = held
+        self.connections = connections
+
+
+@pytest.mark.parametrize(
+    "changed",
+    [
+        SimpleNamespace(connections=frozenset()),
+        OtherTransaction([]),
+        OtherTransaction({"engine": "connection"}, frozenset({"connection"})),
+        OtherTransaction({"engine": ("connection", "no transaction")}, frozenset({"connection"})),
+        OtherTransaction({}, frozenset({"connection"})),
+    ],
+    ids=["gone", "a list", "no pair", "another pair", "elsewhere"],
+)
+def test_connections_of_another_shape_are_refused(changed: SessionTransaction) -> None:
+    """A transaction that keeps its connections in another way is not taken for one that holds none."""
+    with pytest.raises(RuntimeError, match=has_changed("SessionTransaction._connections")):
+        private.release_connections(changed)
+
+
+# The kind of an attribute.
+
+
+def test_only_a_query_expression_is_one() -> None:
+    """The strategy key tells it from the primary key, a deferred column and a `column_property()`."""
+    attributes = sqlalchemy.inspect(Item).column_attrs
+
+    assert [attribute.key for attribute in attributes if private.is_query_expression(attribute)] == ["score"]
+
+
+def test_an_attribute_without_a_strategy_key_is_refused() -> None:
+    """Without the key nothing tells what the attribute is."""
+    with pytest.raises(RuntimeError, match=has_changed("ColumnProperty.strategy_key")):
+        private.is_query_expression(SimpleNamespace())

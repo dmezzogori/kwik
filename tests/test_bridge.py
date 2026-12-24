@@ -295,6 +295,15 @@ async def test_wait_during_a_flush_is_refused(
     assert handled == [event_name]
 
 
+async def test_wait_is_refused_when_the_flag_of_a_flush_has_changed(
+    session: KwikAsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Without SQLAlchemy's flag nothing tells whether the session flushes; `wait` does not take that for a no."""
+    monkeypatch.setattr(session.sync_session, "_flushing", None)
+
+    await bridge.call_sync(session, _check_wait_raises, "SQLAlchemy")
+
+
 async def test_wait_during_another_flush_of_a_coroutine_is_refused(
     session: KwikAsyncSession, engine: AsyncEngine, admin_user: User
 ) -> None:

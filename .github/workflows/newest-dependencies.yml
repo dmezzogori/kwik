@@ -2,6 +2,7 @@ name: Newest dependencies
 
 # The lock file hides from the other workflows what a new release of a dependency breaks. The testing plugin and
 # `kwik.bridge` rely on parts of SQLAlchemy that are not public, so such a release would first fail in applications.
+# `kwik._sqlalchemy_private` reads them all, and a step of its own checks them.
 #
 # GitHub disables the schedule of a public repository after 60 days without activity in it, and reports a failure only
 # to the user who last changed the cron line. In a quiet time, look at the workflow, or start it by hand.
@@ -44,6 +45,10 @@ jobs:
 
     - name: Check for missed awaits
       run: uv run --no-sync python scripts/check_coroutines.py src tests
+
+    - name: Check what is not public in SQLAlchemy
+      # Before the other tests, of which hundreds would fail with the same error.
+      run: uv run --no-sync pytest --no-cov -n 0 tests/test_sqlalchemy_private.py
 
     - name: Run tests
       run: uv run --no-sync pytest --no-cov
