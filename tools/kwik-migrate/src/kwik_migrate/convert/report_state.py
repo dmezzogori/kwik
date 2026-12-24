@@ -20,6 +20,7 @@ from kwik_migrate.convert import findings, names
 from kwik_migrate.convert.advice import FIXES
 from kwik_migrate.convert.codes import entry
 from kwik_migrate.convert.contexts import EVENT_HANDLER, RUN_SYNC, STORE_FACTORY, WITH_SYNC_SESSION
+from kwik_migrate.convert.coroutines import Coroutines
 from kwik_migrate.convert.fixpoint import nearest
 from kwik_migrate.convert.given_to_sync import context_session
 from kwik_migrate.convert.held_reads import GET_PERMISSIONS, HeldReads
@@ -42,6 +43,7 @@ from kwik_migrate.convert.resolve import Resolved, method_of, resolve_call
 from kwik_migrate.convert.roots import EXTERNAL_OVERRIDE, OUTSIDE_TESTS
 from kwik_migrate.convert.scopes import Assigned, bound_names
 from kwik_migrate.convert.session_calls import ASYNC_SESSION, SessionCalls, is_inside, shown
+from kwik_migrate.convert.session_dependencies import RUN_AT_ONCE
 from kwik_migrate.convert.symbols import FunctionInfo
 from kwik_migrate.convert.tables import parameter_given
 from kwik_migrate.convert.tests_graph import FixtureGraph
@@ -59,6 +61,7 @@ if TYPE_CHECKING:
     from kwik_migrate.convert.objects import Found
     from kwik_migrate.convert.scopes import Scope
     from kwik_migrate.convert.session_calls import SessionCall
+    from kwik_migrate.convert.session_dependencies import OtherUse
     from kwik_migrate.convert.sites import Site
     from kwik_migrate.report import Entry
 
@@ -110,6 +113,7 @@ KEEP_OUT_OF_LOOP = (
 )
 """What to do about one that has another database beside that of the request."""
 AWAIT_CALLS = ", and await each call of it, as that in `{}`, line {}"
+AWAIT_WITHOUT_THREAD = ", and await a call of it in the place of each thread, as in `{}`, line {}"
 AWAIT_GIVEN = ", once what gets it in `{}`, line {}, awaits it"
 ADD_ROOT = "add it to `async_roots` when async code runs it"
 ONLY_TASKS = "only tasks of Celery that stay sync lead to it"
@@ -911,12 +915,12 @@ class _Rules:
         analysis, facts = self._analysis, self._facts
         told = {*told, *analysis.split_needed}
         told |= {item.holder for item in analysis.blocked if item.code in OWN_FINDINGS}
-        for name, other in facts.session_dependencies.others.items():
+        for name, others in facts.session_dependencies.others.items():
             if name in analysis.to_async or name in told:
                 continue
             info, message, fix, more = self._symbols.functions[name], STOPS_START.format(name), MAKE_ASYNC, ""
-            if other is not None:
-                more = (AWAIT_CALLS if other.is_call else AWAIT_GIVEN).format(other.holder, other.line)
+            if others:
+                more = self._about_first(others)
             elif (reason := analysis.sync_only.get(name)) in FIXES:
                 more = f"; {FIXES[reason]}"
             if (work := facts.session_dependencies.with_sync.get(name)) is None:
@@ -926,6 +930,25 @@ class _Rules:
                 message = STOPS_START_WITH_SYNC.format(name, f"`{self._shown(work.module, work.node.func)}`{place}")
                 fix = KEEP_OUT_OF_LOOP.format(more)
             yield replace(self._entry("CV021", info.module, info.span.line, message, fix), severity="edit")
+
+    def _about_first(self, uses: Iterable[OtherUse]) -> str:
+        """
+        Return what else to do for the first use of a dependency that is not right once this is a coroutine function.
+
+        A call is right when something awaits its coroutine already, but for that of a thread, which does not run it.
+        """
+        for use in uses:
+            text, call = AWAIT_GIVEN, use.call
+            if call is not None:
+                if call.kind in RUN_AT_ONCE and self._fates.is_used(call.node, call.module, call.caller):
+                    continue
+                text = AWAIT_WITHOUT_THREAD if call.kind == "thread" else AWAIT_CALLS
+            return text.format(use.holder, use.line)
+        return ""
+
+    @cached_property
+    def _fates(self) -> Coroutines:
+        return Coroutines(self._facts, self._analysis.to_async)
 
     def _values_of(self, node: libcst.BaseExpression, scope: Scope) -> Iterator[tuple[str, libcst.BaseExpression]]:
         """Yield what a variable or an attribute is assigned in sight, each with its module."""

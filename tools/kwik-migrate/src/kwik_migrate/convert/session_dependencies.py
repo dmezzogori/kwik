@@ -27,9 +27,9 @@ from kwik_migrate.convert.roots import ADDERS, BUILDERS, DECORATORS, OVERRIDES, 
 from kwik_migrate.convert.scopes import LOCALS, Assigned, TypeAliased
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Iterator, Mapping
+    from collections.abc import Iterable, Iterator, Mapping, Sequence
 
-    from kwik_migrate.convert.calls import CallGraph, ValueReference
+    from kwik_migrate.convert.calls import CallEdge, CallGraph, ValueReference
     from kwik_migrate.convert.families import Families
     from kwik_migrate.convert.roots import Roots
     from kwik_migrate.convert.scopes import RawFunction, Scope
@@ -63,15 +63,15 @@ class OtherUse:
 
     holder: str
     line: int
-    is_call: bool
+    call: CallEdge | None = None
 
 
 @dataclass(frozen=True)
 class SessionDependencies:
     """The plain functions that kwik refuses when nothing changes them."""
 
-    others: dict[str, OtherUse | None]
-    """Each of them, with the first place in sight that uses it in another way."""
+    others: dict[str, tuple[OtherUse, ...]]
+    """Each of them, with the places in sight that use it in another way: the calls first."""
     alone: frozenset[str]
     """Those that nothing else uses, as far as their code tells it, and that only hand on what they get."""
     with_sync: Mapping[str, Site[libcst.Call]]
@@ -99,13 +99,13 @@ def find_session_dependencies(
     registered = _Registered(symbols, graph, routes, in_tests)
     getting = [name for name in registered.functions if _gets_session(name, symbols)]
     asked = [name for name in getting if _is_plain(name, symbols, graph)]
-    others = {name: next(filter(None, map(registered.other_use, families.of(name))), None) for name in asked}
+    others = {name: tuple(registered.other_uses(families.of(name))) for name in asked}
     work = _SyncWork(symbols, graph)
     with_sync = {name: site for name in others if (site := next(filter(None, map(work.of, families.of(name))), None))}
     alone = (
         name
         for name, other in others.items()
-        if other is None and name not in with_sync and all(registered.is_in_sight(one) for one in families.of(name))
+        if not other and name not in with_sync and all(registered.is_in_sight(one) for one in families.of(name))
     )
     return SessionDependencies(others, frozenset(alone), with_sync, frozenset(getting))
 
@@ -186,25 +186,33 @@ class _Registered:
         self.functions = sorted(found | routes)
         """The functions of the project that FastAPI calls for them; for an object, its ``__call__``."""
 
-    def other_use(self, function: str) -> OtherUse | None:
-        """Return the first call of a function in sight, or else the first place that hands it on."""
-        for edge in self._graph.edges:
-            if edge.callee == function:
-                return OtherUse(edge.caller, edge.span.line, is_call=True)
+    def other_uses(self, family: Iterable[str]) -> Iterator[OtherUse]:
+        """Yield the calls in sight of the functions of a family, and then the places that hand one of them on."""
+        family = [*family]
+        calls = [edge for name in family for edge in self._graph.edges if edge.callee == name]
+        yield from (OtherUse(edge.caller, edge.span.line, edge) for edge in calls)
+        nodes = {edge.node for edge in calls}
+        called = [site for site in self._graph.code.calls if site.node in nodes]
+        for name in family:
+            yield from self._handed_on(name, called)
+
+    def _handed_on(self, function: str, called: Sequence[Site[libcst.Call]]) -> Iterator[OtherUse]:
+        """Yield the places that hand a function on to something else than FastAPI, besides those that call it."""
         makers: set[str] = set()
         for one in self._references:
             if one.function != function or self._is_for_fastapi(one.node, one.module):
                 continue
             is_inside = function.startswith(f"{one.holder}.{LOCALS}.")
             if not is_inside or not isinstance(self._parents(one.module)[one.node], libcst.Return):
-                return OtherUse(one.holder, one.span.line, is_call=False)
-            makers.add(one.holder)
+                yield OtherUse(one.holder, one.span.line)
+            else:
+                makers.add(one.holder)
         info = self._symbols.functions[function]
         if info.class_name is not None and info.node.name.value == CALL:
             makers = {info.class_name, *self._symbols.subclasses(info.class_name)}
-        calls = self._graph.code.calls if makers else ()
-        made = (site for site in calls if self._symbols.resolve(site.node.func, site.scope) in makers)
-        return next((use for site in made if (use := self._other_use_of(site)) is not None), None)
+        for site in self._graph.code.calls if makers else ():
+            if self._symbols.resolve(site.node.func, site.scope) in makers and self._is_handed_on(site, called):
+                yield OtherUse(site.caller, self._symbols.span_of(site.module, site.node).line)
 
     def is_in_sight(self, function: str) -> bool:
         """
@@ -226,10 +234,14 @@ class _Registered:
             if site.node not in known
         )
 
-    def _other_use_of(self, made: Site[libcst.Call]) -> OtherUse | None:
-        """Return where the result of a call goes, unless that is for FastAPI, at once or by a variable of a module."""
-        if self._is_for_fastapi(made.node, made.module):
-            return None
+    def _is_handed_on(self, made: Site[libcst.Call], called: Sequence[Site[libcst.Call]]) -> bool:
+        """
+        Tell whether the result of a call goes to something else than FastAPI and the calls of it.
+
+        Either gets it at once or by a variable of a module.
+        """
+        if self._is_for_fastapi(made.node, made.module) or any(site.node.func is made.node for site in called):
+            return False
         around = self._parents(made.module)[made.node]
         match around:
             case (
@@ -237,10 +249,10 @@ class _Registered:
                 | libcst.AnnAssign(target=libcst.Name(value=name))
             ) if made.scope is self._symbols.module_scopes[made.module]:
                 variable = f"{made.module}.{name}"
+                known = [*self._places.values(), *(self._symbols.resolve(one.node.func, one.scope) for one in called)]
                 # One of the places that name it is where it gets the object.
-                if count_mentions(self._symbols, {variable})[variable] == [*self._places.values()].count(variable) + 1:
-                    return None
-        return OtherUse(made.caller, self._symbols.span_of(made.module, made.node).line, is_call=False)
+                return count_mentions(self._symbols, {variable})[variable] != known.count(variable) + 1
+        return True
 
     def _is_for_fastapi(self, node: libcst.BaseExpression, module: str) -> bool:
         """Tell whether a place gives something to FastAPI, or names what an application overrides."""

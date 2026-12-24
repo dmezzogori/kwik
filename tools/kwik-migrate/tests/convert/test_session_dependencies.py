@@ -444,6 +444,39 @@ def test_a_second_database_in_what_code_calls_as_well(tmp_path: Path) -> None:
     assert "and `await run_blocking(...)`" in (entry.fix or "")
 
 
+RIGHT = {
+    "awaited": "async def right(context):\n    await other_one(context)\n",
+    "awaited later": "async def right(context):\n    job = other_one(context)\n    return await job\n",
+    "awaited with others": "async def right(context):\n    await asyncio.gather(other_one(context))\n",
+    "run": "def right(context):\n    asyncio.run(other_one(context))\n",
+}
+"""Calls that need no change once the function is a coroutine function."""
+WRONG = {
+    "called": (
+        "def wrong(context):\n    allowed(context)\n",
+        "await each call of it, as that in `app.deps.wrong`, line",
+    ),
+    "called in a thread": (
+        "async def wrong(context):\n    await asyncio.to_thread(allowed, context)\n",
+        "await a call of it in the place of each thread, as in `app.deps.wrong`, line",
+    ),
+    "given": ("def wrong():\n    made(allowed)\n", "once what gets it in `app.deps`, line"),
+    "nothing": ("", "make it `async def`, also when it only hands on what it gets"),
+}
+"""What has to change for that, with what the entry says of it."""
+
+
+@pytest.mark.parametrize("right", RIGHT)
+@pytest.mark.parametrize("wrong", WRONG)
+def test_the_call_that_the_entry_names(tmp_path: Path, right: str, wrong: str) -> None:
+    """Of the calls of the functions that one factory makes, it is the first that nothing awaits yet, if any."""
+    made, (code, says) = "allowed = allow('a')\nother_one = allow('b')\n", WRONG[wrong]
+    result = convert_(tmp_path, f"{ALLOW}{made}{RIGHT[right]}{code}{ROUTE.format('a = Depends(allowed)')}")
+    [entry] = [one for one in result.entries if one.code == "CV021"]
+    fix = entry.fix or ""
+    assert (says in fix, "line" in fix, "app.deps.right" in fix) == (True, wrong != "nothing", False)
+
+
 @pytest.mark.parametrize(
     "function",
     [
