@@ -36,6 +36,15 @@ DO $$ BEGIN RAISE 'no' USING ERRCODE = '{code}', DETAIL = concat('Key (email)=(s
 UPDATE = """
 DO $$ BEGIN EXECUTE concat('UPDATE users SET email = ''somebody', '@example.com'' WHERE id = {id}'); END $$
 """
+RAISE_ITS_ARGUMENT = """
+CREATE FUNCTION pg_temp.refuse(email text, hash text) RETURNS void LANGUAGE plpgsql
+AS $$ BEGIN RAISE 'no' USING DETAIL = email; END $$
+"""
+CALL_WITH_VALUES = """
+DO $$ BEGIN
+EXECUTE format('SELECT pg_temp.refuse(%L, %L)', concat('somebody', '@example.com'), concat('a-hash-of', '-a-password'));
+END $$
+"""
 SHORT_LOCK_TIMEOUT = "SET lock_timeout = '10ms'"
 
 
@@ -150,6 +159,16 @@ async def test_a_detail_that_can_quote_a_row_is_hidden(settings: BaseKwikSetting
     # Where the error was raised is no value.
     assert "PL/pgSQL function inline_code_block line 1 at RAISE" in str(error)
     assert error.orig.diag.message_detail == QUOTED_DETAIL
+
+
+async def test_a_detail_that_is_part_of_the_context(settings: BaseKwikSettings) -> None:
+    """As when a function gives its argument as the detail, and another one has sent the call."""
+    error = await error_of(settings, RAISE_ITS_ARGUMENT, CALL_WITH_VALUES)
+
+    assert EMAIL not in told(error)
+    assert PASSWORD_HASH not in told(error)
+    assert "PL/pgSQL function inline_code_block line 2 at EXECUTE" in str(error)
+    assert PASSWORD_HASH in error.orig.diag.context
 
 
 async def test_what_depends_on_a_table_is_named(settings: BaseKwikSettings) -> None:

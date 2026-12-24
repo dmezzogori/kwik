@@ -142,18 +142,24 @@ def _engine_arguments(settings: BaseKwikSettings, poolclass: type[Pool] | None) 
     return arguments
 
 
-def _without_values(diagnostics: Diagnostic) -> Generator[tuple[str, str], None, None]:
-    """Yield what PostgreSQL adds to the text of an error and can hold values, each part with what replaces it."""
+def _without_values(diagnostics: Diagnostic) -> list[tuple[str, str]]:
+    """
+    Return what PostgreSQL adds to the text of an error and can hold values, each part with what replaces it.
+
+    The longest part comes first: the other one can be a piece of it, and would not leave it as it is searched for.
+    """
+    parts = []
     code = diagnostics.sqlstate or ""
     if diagnostics.message_detail and (code[:2] not in _CLASSES_WITHOUT_VALUES or code == _SYNTAX_ERROR):
-        yield diagnostics.message_detail, _HIDDEN_VALUES
+        parts.append((diagnostics.message_detail, _HIDDEN_VALUES))
     if diagnostics.context:
         lines = (
             line if _CONTEXT_WITHOUT_VALUES.fullmatch(line) else _HIDDEN_VALUES
             for line in diagnostics.context.split("\n")
         )
         # A statement can have many lines.
-        yield diagnostics.context, "\n".join(line for line, _ in groupby(lines))
+        parts.append((diagnostics.context, "\n".join(line for line, _ in groupby(lines))))
+    return sorted(parts, key=lambda part: len(part[0]), reverse=True)
 
 
 def _hide_row_values(context: ExceptionContext) -> None:
