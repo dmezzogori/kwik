@@ -705,16 +705,19 @@ with something else, say so where you make them: `ApiKey(..., prefix="tbk_")`.
 - A default for `SQLALCHEMY_DATABASE_URI` counts only if the environment, the `.env` file and the arguments give none of
   `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_SERVER`, `POSTGRES_PORT` and `POSTGRES_DB`. An application whose
   environment names the database there stays on the one that it had in 1.x.
-- One of these five as an argument wins over a `SQLALCHEMY_DATABASE_URI` in the environment or the `.env` file:
-  `BaseKwikSettings(POSTGRES_DB="shop_test")` builds the URI, where in 1.x the one of the environment won. The parts that
-  are no arguments come from the `POSTGRES_*` variables, and not from that URI. If your code makes the settings with some
-  of them and relies on the URI of the environment, take the arguments out.
+- One of these five as an argument wins over a `SQLALCHEMY_DATABASE_URI` from every source that comes after the
+  arguments: the environment, the `.env` file, a secrets directory, or a source of your own.
+  `BaseKwikSettings(POSTGRES_DB="shop_test")` builds the URI, where in 1.x the one that was there won. The parts that are
+  no arguments come from the `POSTGRES_*` variables, and not from that URI. If your code makes the settings with some of
+  them and relies on that URI, take the arguments out.
 - The validators `BaseKwikSettings.validate_interdependent_fields` and `ServerSettings.derive_hotreload` are gone. A class
   that calls one of them with `super()` gets an `AttributeError`: remove the call. What your own method does still counts,
   but it runs before kwik derives a value. One that reads what kwik had put there, such as
   `values["SQLALCHEMY_DATABASE_URI"]`, raises a `KeyError`: make it a `model_validator(mode="after")`, which reads the
-  final values from `self`. kwik switches `HOTRELOAD` and `DEBUG` off after the fields are validated, so a field
-  validator of yours can still see them on in production.
+  final values from `self`. One that builds the URI itself has to ask `if not values.get("SQLALCHEMY_DATABASE_URI")`,
+  and not whether the key is there, as `setdefault` does: with one of those five as an argument the key is there, with an
+  empty string, and kwik would build its own URI. kwik switches `HOTRELOAD` and `DEBUG` off after the fields are
+  validated, so a field validator of yours can still see them on in production.
 - `ACCESS_TOKEN_EXPIRE_MINUTES` has to be positive and `BACKEND_WORKERS` a number, or the settings raise a
   `ValidationError`. A test that needs an expired token passes `expires_at=` to `create_token`.
 - With an auth session store, an access token lives for `SESSION_ACCESS_TOKEN_EXPIRE_MINUTES`, which is new: 15 minutes
@@ -1272,7 +1275,7 @@ are worth a test each, one that expects the refusal.
 | 401 with `Inactive user` on a route that asks only for the token | Every route of an `AuthenticatedRouter` [checks the account](#endpoints) now. | Nothing, if the account should not get in. Else a plain `APIRouter` with `current_token`. |
 | 401 with `Impersonation no longer allowed` | The impersonator does not hold `impersonification`, or lacks a permission that the user holds; then the log also has `The privilege escalation guard refused user ...`. | [Grant them](#endpoints) to those who may impersonate. `POST /login/stop_impersonating` works all the same. |
 | Users have to log in again after 15 minutes | With an auth session store the access token is short, and the client does not refresh it. | Call `/login/refresh`, or [set the lifetime](#application-settings). |
-| `The access tokens of auth sessions live 15 minutes, longer than ...` in the log at the start | `ACCESS_TOKEN_EXPIRE_MINUTES` is lower, and no longer counts for them. | [Set `SESSION_ACCESS_TOKEN_EXPIRE_MINUTES`](#application-settings). |
+| `The access tokens of auth sessions live 15 minutes, longer than ...` in the log at the start | `ACCESS_TOKEN_EXPIRE_MINUTES` is lower, and no longer counts for them. | [Set `SESSION_ACCESS_TOKEN_EXPIRE_MINUTES`](#application-settings), and take the other one out. |
 | 503 with `The server is busy, try again later`, and `No database connection for ...` in the log | All connections of the pool were taken until `POSTGRES_POOL_TIMEOUT`; it was a 500. | See [what the size limits](database.md#pool-size), and look for requests that [wait with a connection](#blocking). |
 | `(hidden, see POSTGRES_HIDE_PARAMETERS)` or `[SQL parameters hidden due to hide_parameters=True]` in an error | The errors of the database leave out the values of the row. | [`POSTGRES_HIDE_PARAMETERS=False`](#application-settings) for local work. |
 | `AttributeError: 'super' object has no attribute 'validate_interdependent_fields'`, or `'derive_hotreload'` | Your settings class calls a validator of kwik that is gone. | [Remove the call](#application-settings). |

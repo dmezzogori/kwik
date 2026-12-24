@@ -64,7 +64,7 @@ Creates the tables on `engine` with `Base.metadata.create_all(...)` the first ti
 
 It drops only what it has created: the tables, and the enum types, domains and sequences of the models. If the database has one of them already, the run stops at the first test that needs the database, with a message that names the database, its host and what is there.
 
-Import the modules of your models before that, for example with the application in `conftest.py`, or their tables are missing.
+Import the modules of your models before that, for example with the application in `conftest.py`, or their tables are missing. The types and sequences of a model that is imported only while a test runs are dropped at the end too, also when the database had them before.
 
 Override: If your project requires Alembic migrations instead of `create_all`, override this fixture and run them there, see [below](#run-migrations-instead-of-create_all). An override may do nothing when the tables exist.
 
@@ -341,7 +341,7 @@ def settings() -> BaseKwikSettings:
     )
 ```
 
-These arguments name the database, also when the environment has a `KWIK_SQLALCHEMY_DATABASE_URI` for the application. Give all five: one that is missing comes from the environment.
+These arguments name the database, also when the environment has a `KWIK_SQLALCHEMY_DATABASE_URI` for the application. Give all five: one that is missing comes from the environment. The defaults of a settings class lose to that URI, and `model_copy(update={"POSTGRES_DB": ...})` does not build the URI again: with either, the tests can run on the database of the application.
 
 Use an empty database that is only for tests. The run creates the tables and drops them at its end. If one of them, or of their types and sequences, is there at the beginning, the run stops and leaves the database as it is:
 
