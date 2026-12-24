@@ -926,13 +926,13 @@ def trace_engine(engine: Engine | AsyncEngine) -> None:
 on_engine_created(trace_engine)
 ```
 
+Do this once per process, before the application starts. `EngineTracer` is not documented as public by its package, so
+pin the version of `opentelemetry-instrumentation-sqlalchemy`.
+
 Code that replaces a private name of kwik for this, such as `kwik.database._create_engine`, raises no error in 2.0, and
 the application makes its engine without it. The same can happen with any name of kwik that begins with an underscore,
 and with a function that a module of kwik only imports, such as `kwik.applications.kwik.create_engine`. Look for such
 replacements in your code.
-
-Do this once per process, before the application starts. `EngineTracer` is not documented as public by its package, so
-pin the version of `opentelemetry-instrumentation-sqlalchemy`.
 
 ### Streaming responses {#streaming}
 
