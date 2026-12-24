@@ -146,8 +146,8 @@ as `(project, role_id)`, two of your rows can become equal, and the copy fails w
 before it that removes the row that would become a double. A reference to a row of `roles_permissions` or `users_roles`
 itself needs an `UPDATE` of your own before the `DELETE` on that table.
 
-Then run this in one transaction, or in a revision of Alembic with `op.execute("""...""")`. Nobody gains or loses a
-permission by it:
+Then run this in one transaction, best in the revision that adds [the constraints](#tables), before them, with
+`op.execute("""...""")`. Nobody gains or loses a permission by it:
 
 ```sql
 LOCK TABLE permissions, roles, roles_permissions, users_roles IN SHARE ROW EXCLUSIVE MODE;
@@ -623,10 +623,20 @@ the time of the database. Set the time zone to UTC, and convert the old values i
 
 ### The tables of kwik {#tables}
 
-Remove the [duplicates](#prepare) first. The migration can run while the application is still on 1.18, but not in tests
-on 1.18 that run your migrations: `user_factory(admin=True)` makes a second role `admin` there, which the database then
-refuses. With 2.0 installed `alembic revision --autogenerate` finds the same changes, but without the last argument,
-which reads the times that are stored as UTC:
+Remove the [duplicates](#prepare) and add the constraints in one revision, or 1.18 can write new duplicates in between.
+The revision can run while the application is still on 1.18, with two exceptions:
+
+- **A seed that calls `create_if_not_exist` with capitals or spaces around the name in `filters`**, such as
+  `filters={"name": "Editor"}`. 1.18 does not find the row with it and writes another one at each start. The database
+  refuses that after the migration, and the application does not start. Write such names in lower case and without the
+  spaces, which 1.18 finds too. Release that together with the revision, which has to run before the application starts:
+  while there are duplicates, the corrected filter ends the start with `MultipleResultsFound`. A version with the old
+  filter does not start any more on the migrated tables, so do not go back to one.
+- **Tests on 1.18 that run your migrations**: `user_factory(admin=True)` makes a second role `admin` there, which the
+  database refuses.
+
+With 2.0 installed `alembic revision --autogenerate` finds the same changes, but without the last argument, which reads
+the times that are stored as UTC:
 
 ```python
 def upgrade() -> None:
@@ -1208,6 +1218,7 @@ are worth a test each, one that expects the refusal.
 | `InvalidRequestError: 'User.roles' is not available due to lazy='raise'` | A relationship with `lazy="raise"` is read and not loaded. | [Load it](#relationships) with the query or with `await session.refresh(user, ["roles"])`. |
 | 400 with `Invalid filter field` or `Invalid sort field` | The CRUD class does not allow the field. Without `list_allowed_fields` it allows none. | [Name the fields](#crud), or use `ALL_FIELDS`. |
 | `could not create unique index "ix_roles_name"` or another one, when the migration runs | The table has duplicates. | [Remove them](#prepare). |
+| `UniqueViolation: ... "ix_roles_name"` or `"ix_permissions_name"` when 1.18 starts on the migrated tables, or `MultipleResultsFound` when it starts on the old ones | A seed looks for a name with capitals or spaces around it, or for one that has duplicates. | [Correct the filter](#tables), and remove the duplicates in the revision that adds the constraints. |
 | 403 with `... permissions that you lack` or `A new name for a permission needs ...`, and `The privilege escalation guard refused user ...` in the log | The guard [covers more](#endpoints): new names, inactive roles, and taking away what others hold. | The line in the log names the missing permissions; [the rules](authentication.md#escalation-guard) say who may act. |
 | 401 with `Inactive user` on a route that asks only for the token | Every route of an `AuthenticatedRouter` [checks the account](#endpoints) now. | Nothing, if the account should not get in. Else a plain `APIRouter` with `current_token`. |
 | 401 with `Impersonation no longer allowed` | The impersonator does not hold `impersonification`. | [Grant it](#endpoints) to those who may impersonate. |
