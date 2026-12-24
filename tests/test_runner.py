@@ -26,19 +26,20 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING, Any, NoReturn
+from uuid import uuid4
 
 import anyio
 import anyio.from_thread
 import psycopg
 import pytest
 from psycopg.pq import TransactionStatus
-from sqlalchemy import delete, event, func, select, text
+from sqlalchemy import delete, event, func, make_url, select, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.pool import NullPool, Pool
 
 import kwik.runner
 from kwik.concurrency import run_blocking
-from kwik.database import KwikAsyncSession, after_commit, on_engine_created
+from kwik.database import KwikAsyncSession, after_commit, create_engine, on_engine_created
 from kwik.models import Role
 from kwik.runner import AsyncRunner
 from tests.shared import marker_name
@@ -48,6 +49,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Generator
     from types import CodeType, FrameType
 
+    from sqlalchemy.engine import URL
     from sqlalchemy.engine.interfaces import DBAPIConnection
     from sqlalchemy.ext.asyncio import AsyncEngine
 
@@ -243,6 +245,30 @@ def created_engines() -> Generator[list[Engine | AsyncEngine], None, None]:
 async def seeded_role(role_factory: RoleFactory) -> Role:
     """Return a role flushed in the test's session and committed nowhere."""
     return await role_factory(name=SEEDED_ROLE)
+
+
+@pytest.fixture
+def settings_without_set_config(settings: BaseKwikSettings) -> Generator[BaseKwikSettings, None, None]:
+    """Return the settings of a role that may not call `set_config`, as on some servers, in a database of its own."""
+    name = f"kwik_test_denied_{uuid4().hex}"
+    url = make_url(settings.SQLALCHEMY_DATABASE_URI).set(database=name)
+
+    def with_url(url: URL) -> BaseKwikSettings:
+        return settings.model_copy(update={"SQLALCHEMY_DATABASE_URI": url.render_as_string(hide_password=False)})
+
+    def execute(settings: BaseKwikSettings, *statements: str) -> None:
+        engine = create_engine(settings)
+        with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as connection:
+            for statement in statements:
+                connection.execute(text(statement))
+        engine.dispose()
+
+    execute(settings, f"CREATE ROLE {name} LOGIN PASSWORD '{name}'", f"CREATE DATABASE {name}")
+    try:
+        execute(with_url(url), "REVOKE EXECUTE ON FUNCTION set_config(text, text, boolean) FROM PUBLIC")
+        yield with_url(url.set(username=name, password=name))
+    finally:
+        execute(settings, f"DROP DATABASE {name} WITH (FORCE)", f"DROP ROLE {name}")
 
 
 def wait_for_child(child: int) -> int | None:
@@ -680,6 +706,19 @@ def test_a_server_that_refuses_the_check_is_asked_once(
 
     monkeypatch.setattr(kwik.runner, "CLIENT_CHECK_INTERVAL", SHORT_CHECK)
     assert runner.run(check_interval, runner) == NO_CHECK
+    [message] = loguru_messages
+    assert REFUSED in message
+
+
+def test_a_role_that_may_not_ask_for_the_check_asks_once(
+    settings_without_set_config: BaseKwikSettings, loguru_messages: list[str]
+) -> None:
+    """The denial stays, so it counts as a refusal of the server: the runs work, and one message says it."""
+    runner = AsyncRunner(lambda: settings_without_set_config)
+
+    assert runner.run(check_interval, runner) == NO_CHECK
+    assert runner.run(check_interval, runner) == NO_CHECK
+
     [message] = loguru_messages
     assert REFUSED in message
 

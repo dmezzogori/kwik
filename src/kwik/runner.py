@@ -18,7 +18,7 @@ from contextlib import asynccontextmanager, contextmanager
 from typing import TYPE_CHECKING, Any, NoReturn
 
 import anyio.from_thread
-from psycopg.errors import DatabaseError, InvalidParameterValue
+from psycopg.errors import DatabaseError, InsufficientPrivilege, InvalidParameterValue
 from psycopg.pq import TransactionStatus
 from sqlalchemy import event
 from sqlalchemy.pool import NullPool
@@ -137,8 +137,9 @@ class _ClientCheck:
 
         It takes one round trip, and is committed by itself: a rollback does not undo it, and no transaction stays
         open. PostgreSQL before version 14 does not know the parameter, and the statement then does nothing. On a system
-        that cannot do the check, such as Windows, the server refuses the value and logs that, so it is not asked again.
-        After any other error this connection has no check.
+        that cannot do the check, such as Windows, the server refuses the value, and a server can deny the role the use
+        of `set_config`. It logs either as an error, so it is not asked again. After any other error this connection has
+        no check.
 
         A connection that is in a transaction gets none either. A listener on the class `Engine` or `Pool`, which comes
         before kwik's, can have begun one, and an error of the statement would abort it.
@@ -154,7 +155,7 @@ class _ClientCheck:
                 f"SELECT set_config('{_CLIENT_CHECK}', '{round(CLIENT_CHECK_INTERVAL * 1000)}', false) "
                 f"WHERE current_setting('{_CLIENT_CHECK}', true) = '0'"
             )
-        except InvalidParameterValue as error:
+        except (InvalidParameterValue, InsufficientPrivilege) as error:
             self._is_refused = True
             logger.debug(
                 "The server refuses {}, so it does not look for clients that are gone: {}", _CLIENT_CHECK, error
