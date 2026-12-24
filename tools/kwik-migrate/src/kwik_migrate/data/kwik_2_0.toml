@@ -2588,6 +2588,19 @@ blocking = false
 note = ""
 
 [[symbol]]
+name = "kwik.exceptions.handler.integrity_error_handler"
+kind = "function"
+fate = "new"
+aliases = ["kwik.exceptions.integrity_error_handler"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Since 2.1. Answers 409 when a foreign key is violated"
+
+[[symbol]]
 name = "kwik.exceptions.handler.kwik_exception_handler"
 kind = "function"
 fate = "unchanged"

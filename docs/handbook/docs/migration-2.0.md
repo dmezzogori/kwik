@@ -1558,6 +1558,7 @@ after a request of this client, so the test calls `await session.refresh(x)` bef
 | `kwik.exceptions.base.FileTooLargeError` | class | unchanged | Bases: `kwik.exceptions.base.KwikError`. Also importable as `kwik.exceptions.FileTooLargeError`. |
 | `kwik.exceptions.base.KwikError` | class | unchanged | Bases: `builtins.Exception`. Also importable as `kwik.exceptions.KwikError`. |
 | `kwik.exceptions.base.TokenValidationError` | class | unchanged | Bases: `kwik.exceptions.base.KwikError`. |
+| `kwik.exceptions.handler.integrity_error_handler` | function | new | Since 2.1. Answers 409 when a foreign key is violated. Also importable as `kwik.exceptions.integrity_error_handler`. |
 | `kwik.exceptions.handler.kwik_exception_handler` | function | unchanged | Also importable as `kwik.exceptions.kwik_exception_handler`. |
 | `kwik.exceptions.handler.operational_error_handler` | function | new | Since 2.1. Answers 503 with Retry-After when PostgreSQL refuses the connection or cannot be reached. Also importable as `kwik.exceptions.operational_error_handler`. |
 | `kwik.exceptions.handler.pool_timeout_handler` | function | new | Answers 503 with Retry-After when a request gets no database connection in time. Also importable as `kwik.exceptions.pool_timeout_handler`. |

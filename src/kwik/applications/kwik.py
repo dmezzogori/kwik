@@ -10,7 +10,7 @@ import anyio
 from fastapi import Depends, FastAPI
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.routing import iter_route_contexts
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from starlette.middleware.cors import CORSMiddleware
 from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
@@ -32,6 +32,7 @@ from kwik.dependencies.session import _commit_session, _get_session
 from kwik.dependencies.token import _get_auth_session_store
 from kwik.exceptions import (
     KwikError,
+    integrity_error_handler,
     kwik_exception_handler,
     operational_error_handler,
     pool_timeout_handler,
@@ -374,6 +375,7 @@ class Kwik:
         app.exception_handler(ValueError)(value_error_handler)
         app.exception_handler(PoolTimeoutError)(pool_timeout_handler)
         app.exception_handler(OperationalError)(operational_error_handler)
+        app.exception_handler(IntegrityError)(integrity_error_handler)
 
         return app
 

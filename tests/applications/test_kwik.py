@@ -26,7 +26,7 @@ from fastapi.middleware.gzip import GZipMiddleware
 from pydantic import SecretStr
 from sqlalchemy import create_engine as sqlalchemy_create_engine
 from sqlalchemy import delete, event, select, text
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 from sqlalchemy.pool import AsyncAdaptedQueuePool
@@ -61,6 +61,7 @@ from kwik.dependencies.settings import _get_settings
 from kwik.dependencies.token import _get_auth_session_store, bearer_scheme
 from kwik.exceptions import (
     KwikError,
+    integrity_error_handler,
     kwik_exception_handler,
     operational_error_handler,
     pool_timeout_handler,
@@ -241,6 +242,7 @@ class TestKwikApplicationCreation:
         assert app.exception_handlers[ValueError] is value_error_handler
         assert app.exception_handlers[PoolTimeoutError] is pool_timeout_handler
         assert app.exception_handlers[OperationalError] is operational_error_handler
+        assert app.exception_handlers[IntegrityError] is integrity_error_handler
 
 
 async def async_store_factory(*_: object) -> AuthSessionStore:

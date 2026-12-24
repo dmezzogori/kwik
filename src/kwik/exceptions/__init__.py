@@ -22,6 +22,7 @@ from .base import (
     KwikError,
 )
 from .handler import (
+    integrity_error_handler,
     kwik_exception_handler,
     operational_error_handler,
     pool_timeout_handler,
@@ -43,6 +44,7 @@ __all__ = [
     "MissingBearerTokenError",
     "SessionRevokedError",
     "UserNotFoundError",
+    "integrity_error_handler",
     "kwik_exception_handler",
     "operational_error_handler",
     "pool_timeout_handler",

@@ -19,7 +19,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
     from fastapi import Request
-    from sqlalchemy.exc import OperationalError
+    from sqlalchemy.exc import IntegrityError, OperationalError
     from sqlalchemy.exc import TimeoutError as PoolTimeoutError
     from starlette.responses import Response
 
@@ -27,6 +27,9 @@ if TYPE_CHECKING:
 
 RETRY_AFTER_SECONDS: Final[int] = 5
 """After how long a client that got no database connection is asked to come back."""
+
+# The SQLSTATE codes of a violated foreign key. Since PostgreSQL 18 one with RESTRICT has a code of its own.
+_FOREIGN_KEY_CODES: Final = frozenset({"23503", "23001"})
 
 
 def _describe_request(request: Request) -> str:
@@ -120,3 +123,22 @@ async def operational_error_handler(request: Request, exc: OperationalError) -> 
     if not _is_not_connected(exc):
         raise exc
     return _answer_no_connection(request, " ".join(str(exc.orig).split()))
+
+
+async def integrity_error_handler(request: Request, exc: IntegrityError) -> Response:
+    """
+    Answer 409 when a statement or a commit violated a foreign key and nobody caught the error, and log a warning.
+
+    The client wanted to delete a row that others refer to, or to refer to one that does not exist. It gets a text
+    without names and values; the warning has the name of the constraint.
+
+    Any other `IntegrityError` is raised again, as one that nobody caught. A handler that the application has registered
+    for a wider class, such as `SQLAlchemyError`, answers in the place of this one.
+    """
+    if handler := _handler_of_the_application(request, exc, integrity_error_handler):
+        return await handler(request, exc)
+    if getattr(exc.orig, "sqlstate", None) not in _FOREIGN_KEY_CODES:
+        raise exc
+    constraint = getattr(getattr(exc.orig, "diag", None), "constraint_name", None)
+    logger.warning("{} violates the foreign key {}. Answered with 409", _describe_request(request), constraint)
+    return JSONResponse(status_code=409, content={"detail": "The request conflicts with other data"})

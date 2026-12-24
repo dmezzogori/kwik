@@ -349,8 +349,26 @@ Some errors of the database are no mistake in your code. When nobody catches the
 |---|---|
 | The pool has no free connection in time (`sqlalchemy.exc.TimeoutError`) | 503 Service Unavailable with `Retry-After` |
 | PostgreSQL [refuses the connection](database.md#no-connection) or cannot be reached (`OperationalError`) | 503 Service Unavailable with `Retry-After` |
+| A foreign key is violated, as by the deletion of a row that others refer to (`IntegrityError`) | 409 Conflict |
 
-Every other error of these classes stays a 500 with its traceback. What your code catches does not get this far. An exception handler that you register for `OperationalError`, or for a wider class such as `SQLAlchemyError`, answers in the place of Kwik’s; for the timeout of the pool, register one for `sqlalchemy.exc.TimeoutError`. A handler for `Exception` gets only what no other handler answers.
+Every other error of these classes stays a 500 with its traceback. What your code catches does not get this far. An exception handler that you register for one of these classes, or for a wider one such as `SQLAlchemyError`, answers in the place of Kwik’s. Only the timeout of the pool needs one for `sqlalchemy.exc.TimeoutError` itself. A handler for `Exception` gets only what no other handler answers.
+
+The client reads `The request conflicts with other data`, without the names of tables. The log has the name of the constraint. To say more, catch the error where you know what it means. `delete()` sends its statement at once, so an `except` around it gets the error:
+
+```python
+from fastapi import status
+from sqlalchemy.exc import IntegrityError
+
+from kwik.exceptions import KwikError
+
+
+@projects_router.delete("/{project_id}", response_model=ProjectProfile)
+async def delete_project(project_id: int, context: UserContext) -> Project:
+    try:
+        return await crud_projects.delete(entity_id=project_id, context=context)
+    except IntegrityError:
+        raise KwikError(status.HTTP_409_CONFLICT, "The project still has tasks") from None
+```
 
 
 ## Complete Walkthrough: Projects {#example-projects}
