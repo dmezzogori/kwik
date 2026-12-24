@@ -28,7 +28,6 @@ __all__ = [
     "ACCESS_ADMINISTRATION",
     "administers_access",
     "impersonation_may_go_on",
-    "may_impersonate",
     "refuse_beyond",
 ]
 
@@ -47,11 +46,6 @@ _ROLE_VERSION = cast(literal_column(f"{Role.__tablename__}.xmin"), String).label
 async def administers_access(user: User, context: MaybeUserCtx) -> bool:
     """Return whether `user` holds the right to administer access control."""
     return await crud_users.has_permissions(user=user, permissions=ACCESS_ADMINISTRATION, context=context)
-
-
-async def may_impersonate(user: User, context: MaybeUserCtx) -> bool:
-    """Return whether `user` holds the permission to impersonate."""
-    return await crud_users.has_permissions(user=user, permissions=(Permissions.impersonification,), context=context)
 
 
 async def _protecting_permissions(user: User, context: MaybeUserCtx) -> tuple[set[str], set[str]]:
@@ -161,18 +155,17 @@ async def refuse_beyond(  # noqa: PLR0913
 
 
 async def impersonation_may_go_on(
-    *, impersonator_user_id: int, user_id: int, settings: BaseKwikSettings, context: MaybeUserCtx
+    *, impersonator: User, target: User, settings: BaseKwikSettings, context: MaybeUserCtx
 ) -> bool:
     """
     Return whether what allowed an impersonation still holds.
 
-    Both accounts exist, the impersonator is active and holds the permission to impersonate, and with the privilege
-    escalation guard on, it lets the impersonator act on the target.
+    The impersonator is active and holds the permission to impersonate, and with the privilege escalation guard on, it
+    lets them act on the target.
     """
-    impersonator = await crud_users.get(entity_id=impersonator_user_id, context=context)
-    target = await crud_users.get(entity_id=user_id, context=context)
-    if impersonator is None or target is None or not impersonator.is_active:
-        return False
-    if not await may_impersonate(impersonator, context):
+    permission = (Permissions.impersonification,)
+    if not impersonator.is_active or not await crud_users.has_permissions(
+        user=impersonator, permissions=permission, context=context
+    ):
         return False
     return await _refusal(actor=impersonator, target=target, settings=settings, context=context) is None

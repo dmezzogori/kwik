@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from http import HTTPStatus
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock
 
@@ -20,7 +21,7 @@ from kwik.auth import (
     require_active_session,
     revoke_session,
 )
-from kwik.crud import Context
+from kwik.crud import Context, crud_users
 from kwik.exceptions import (
     AuthSessionsNotConfiguredError,
     InvalidBearerTokenError,
@@ -34,6 +35,7 @@ from kwik.security import SECONDS_PER_MINUTE, decode_token
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterator
 
+    from kwik.models import User
     from kwik.schemas import Token
     from kwik.settings import BaseKwikSettings
 
@@ -42,8 +44,20 @@ ADMIN_ID = 1
 ONE_SECOND = timedelta(seconds=1)
 ONE_HOUR = timedelta(hours=1)
 ROTATIONS = 3
-# Only the refresh of an impersonation reads anything with it, and the tests that do one replace that check.
+# Only the refresh of an impersonation reads anything with it, and the tests that do one replace that check and `users`.
 CONTEXT = Context(session=AsyncSession(), user=None)
+
+
+@pytest.fixture
+def users(monkeypatch: pytest.MonkeyPatch) -> set[int]:
+    """Return the ids of the accounts that the service finds, without a database: those of the tests at first."""
+    ids = {USER_ID, ADMIN_ID}
+
+    async def get(*, entity_id: int, context: object) -> SimpleNamespace | None:  # noqa: ARG001
+        return SimpleNamespace(id=entity_id) if entity_id in ids else None
+
+    monkeypatch.setattr(crud_users, "get", get)
+    return ids
 
 
 def _grace(settings: BaseKwikSettings) -> timedelta:
@@ -223,6 +237,7 @@ async def test_refresh_stores_whole_second_expiry(settings: BaseKwikSettings, st
     assert record.expires_at.microsecond == 0
 
 
+@pytest.mark.usefixtures("users")
 async def test_refresh_keeps_impersonation_claim(
     settings: BaseKwikSettings, store: InMemoryAuthSessionStore, now: datetime, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -357,14 +372,15 @@ async def test_refresh_child_refused_when_parent_revoked_without_cascade(
     assert (await _record(store, _sid(child, settings))).revoked_at == later
 
 
+@pytest.mark.usefixtures("users")
 async def test_refresh_of_an_impersonation_that_may_not_go_on_revokes_it(
     settings: BaseKwikSettings, store: InMemoryAuthSessionStore, now: datetime, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """What the check of the accounts refuses is revoked; the session of the impersonator goes on, without a check."""
     asked: list[tuple[int, int]] = []
 
-    async def refuse(*, impersonator_user_id: int, user_id: int, settings: object, context: object) -> bool:  # noqa: ARG001
-        asked.append((impersonator_user_id, user_id))
+    async def refuse(*, impersonator: User, target: User, settings: object, context: object) -> bool:  # noqa: ARG001
+        asked.append((impersonator.id, target.id))
         return False
 
     monkeypatch.setattr("kwik.auth.service.impersonation_may_go_on", refuse)
@@ -380,6 +396,22 @@ async def test_refresh_of_an_impersonation_that_may_not_go_on_revokes_it(
     assert asked == [(ADMIN_ID, USER_ID)]
     assert (await _record(store, _sid(child, settings))).revoked_at == now
     assert (await _record(store, _sid(own, settings))).revoked_at is None
+
+
+@pytest.mark.parametrize("deleted", [USER_ID, ADMIN_ID])
+async def test_refresh_of_an_impersonation_without_one_of_its_accounts_revokes_it(
+    settings: BaseKwikSettings, store: InMemoryAuthSessionStore, now: datetime, users: set[int], deleted: int
+) -> None:
+    """Neither a user who is gone can be impersonated, nor does somebody who is gone impersonate."""
+    users.remove(deleted)
+    _, child = await _impersonation(settings, store, now)
+
+    with pytest.raises(SessionRevokedError):
+        await refresh_session(
+            refresh_token=child.refresh_token, settings=settings, store=store, context=CONTEXT, now=now
+        )
+
+    assert (await _record(store, _sid(child, settings))).revoked_at == now
 
 
 async def test_refresh_child_refused_when_parent_expired(

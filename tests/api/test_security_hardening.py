@@ -45,6 +45,10 @@ OTHER_ORIGIN = "https://app.example.com"
 NEGATIVE = -1
 BEYOND_BIGINT = 2**63
 SMALL_MAX_LIMIT = 3
+IMPERSONATION_ENDED = "Impersonation no longer allowed"
+OWN_TOKEN_STATEMENTS = 1
+# Both accounts, whether the impersonator may impersonate, and twice what the user holds.
+IMPERSONATION_STATEMENTS = 5
 
 
 def _bearer(token: str) -> dict[str, str]:
@@ -68,6 +72,14 @@ async def _is_accepted(client: KwikClient, token: str) -> bool:
     """Return whether ``token`` still authenticates."""
     response = await client.post(TEST_TOKEN_URL, headers=_bearer(token))
     return response.status_code == HTTPStatus.OK
+
+
+async def _promote(client: KwikClient, admin: dict[str, str], user: User) -> None:
+    """Put ``user`` in the role of the administrators, with the headers of one."""
+    found = await client.get(f"{API}/roles/", headers=admin, params={"filter_key": "name", "value": "admin"})
+    role_id = found.json()["data"][0]["id"]
+    promoted = await client.post(f"{API}/roles/{role_id}/users", headers=admin, json={"user_id": user.id})
+    assert promoted.status_code == HTTPStatus.OK, promoted.text
 
 
 async def _limited_user(client: KwikClient, admin_token: str, *permissions: Permissions) -> tuple[int, int, str]:
@@ -303,19 +315,59 @@ class TestImpersonationEnds:
         guard: bool,
         expected: HTTPStatus,
     ) -> None:
-        """A target who gained more than the impersonator holds is out of reach from the next refresh on."""
+        """A target who gained more than the impersonator holds is out of reach, unless the guard is off."""
         admin, _, pair = impersonation
-        found = await client.get(f"{API}/roles/", headers=admin, params={"filter_key": "name", "value": "admin"})
-        admin_role_id = found.json()["data"][0]["id"]
-        promoted = await client.post(
-            f"{API}/roles/{admin_role_id}/users", headers=admin, json={"user_id": regular_user.id}
-        )
-        assert promoted.status_code == HTTPStatus.OK
+        await _promote(client, admin, regular_user)
         monkeypatch.setattr(settings, "PRIVILEGE_ESCALATION_GUARD", guard)
 
+        requested = await client.post(TEST_TOKEN_URL, headers=_bearer(pair["access_token"]))
         refreshed = await client.post(REFRESH_URL, json={"refresh_token": pair["refresh_token"]})
 
+        assert requested.status_code == expected
         assert refreshed.status_code == expected
+
+    async def test_each_request_checks_the_permissions_of_the_target_again(
+        self, legacy_client: KwikClient, settings: BaseKwikSettings, regular_user: User, loguru_messages: list[str]
+    ) -> None:
+        """Without a store there is no refresh, so the request has to; each refusal is one line in the log."""
+        admin_token = await _admin_login(legacy_client, settings)
+        impersonator_id, _, token = await _limited_user(legacy_client, admin_token, Permissions.impersonification)
+        started = await legacy_client.post(IMPERSONATE_URL, params={"user_id": regular_user.id}, headers=_bearer(token))
+        impersonation = _bearer(started.json()["access_token"])
+        assert await _is_accepted(legacy_client, started.json()["access_token"])
+
+        await _promote(legacy_client, _bearer(admin_token), regular_user)
+        loguru_messages.clear()
+        refused = [
+            await legacy_client.post(TEST_TOKEN_URL, headers=impersonation),
+            await legacy_client.get(f"{API}/roles/", headers=impersonation),
+        ]
+        stopped = await legacy_client.post(STOP_IMPERSONATING_URL, headers=impersonation)
+
+        assert [response.status_code for response in refused] == [HTTPStatus.UNAUTHORIZED] * len(refused)
+        assert [response.json()["detail"] for response in refused] == [IMPERSONATION_ENDED] * len(refused)
+        assert len(loguru_messages) == len(refused)
+        line = f"refused user {impersonator_id} an action on user {regular_user.id}: missing permissions"
+        assert all(line in message for message in loguru_messages)
+        assert stopped.status_code == HTTPStatus.OK
+
+    async def test_only_an_impersonation_asks_what_the_accounts_hold(
+        self,
+        client: KwikClient,
+        settings: BaseKwikSettings,
+        impersonation: tuple[dict[str, str], str, dict],
+        count_statements: Callable[[], int],
+    ) -> None:
+        """A request with a token of one's own loads the user, and sends no statement more."""
+        own = await _admin_login(client, settings)
+        statements = []
+
+        for token in (own, impersonation[2]["access_token"]):
+            before = count_statements()
+            assert await _is_accepted(client, token)
+            statements.append(count_statements() - before)
+
+        assert statements == [OWN_TOKEN_STATEMENTS, IMPERSONATION_STATEMENTS]
 
     async def test_refresh_of_an_own_session_reads_no_account(
         self, client: KwikClient, settings: BaseKwikSettings, count_statements: Callable[[], int]

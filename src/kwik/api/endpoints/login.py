@@ -170,8 +170,8 @@ async def stop_impersonating(
     for the impersonator, which is as old as the impersonator's own session and expires no later;
     that one, which may be in use elsewhere, is left alone. Otherwise it returns a plain access
     token for the impersonator, which expires when the impersonation token would have. Either way,
-    impersonating and stopping does not renew a token. An impersonator who no longer holds the
-    permission to impersonate can stop all the same.
+    impersonating and stopping does not renew a token. An impersonator who may not go on
+    impersonating can stop all the same.
 
     Raises:
         TokenValidationError: If the token is not an impersonation token.
@@ -185,9 +185,9 @@ async def stop_impersonating(
     impersonator = await crud_users.get(entity_id=impersonator_user_id, context=context)
     if impersonator is None:
         raise InvalidBearerTokenError
-    # Whoever lost the permission to impersonate may still go back, so the impersonator is checked as their own user.
+    # Whoever may not go on impersonating may still go back, so the impersonator is checked as their own user.
     own = token.model_copy(update={"kwik_impersonate": ""})
-    await _assert_acting_account_active(user=impersonator, payload=own, session=context.session)
+    await _assert_acting_account_active(user=impersonator, payload=own, session=context.session, settings=settings)
     if store is None:
         return create_token(
             user_id=impersonator.id,

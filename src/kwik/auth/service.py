@@ -25,6 +25,7 @@ from kwik.auth._records import (  # noqa: F401
     _refresh_expiry,
     _whole_seconds,
 )
+from kwik.crud import crud_users
 from kwik.exceptions.auth import InvalidBearerTokenError, SessionRevokedError
 from kwik.exceptions.base import TokenValidationError
 
@@ -59,8 +60,9 @@ async def open_session(  # noqa: PLR0913
 
     An impersonation session passes the impersonator and the impersonator's own session, so
     revoking that session also revokes this one. The impersonator has to hold the permission
-    ``impersonification``, whichever route opens the session: kwik refuses each request with a
-    token of the session otherwise.
+    ``impersonification`` and, with the privilege escalation guard on, those that the user holds,
+    whichever route opens the session: kwik refuses each request with a token of the session
+    otherwise.
 
     ``continues`` is a session of the user that this one goes on from, instead of a login: it
     takes over the ``created_at``, by which a store limits the age of a session, and expires no
@@ -107,8 +109,12 @@ async def _impersonation_ended(
             return True
     if record.impersonator_user_id is None:
         return False
+    impersonator = await crud_users.get(entity_id=record.impersonator_user_id, context=context)
+    target = await crud_users.get(entity_id=record.user_id, context=context)
+    if impersonator is None or target is None:
+        return True
     return not await impersonation_may_go_on(
-        impersonator_user_id=record.impersonator_user_id, user_id=record.user_id, settings=settings, context=context
+        impersonator=impersonator, target=target, settings=settings, context=context
     )
 
 
@@ -128,9 +134,9 @@ async def refresh_session(
     token for the session is reuse and revokes the session and its impersonation children.
 
     ``context`` is the CRUD context (``NoUserContext`` in an endpoint) with which an impersonation
-    session is checked again: the impersonator still holds the permission to impersonate, and the
-    privilege escalation guard, when it is on, still lets them act on the user. For any other
-    session nothing is read with it.
+    session is checked again, as each request with its access token is: the impersonator still
+    holds the permission to impersonate, and the privilege escalation guard, when it is on, still
+    lets them act on the user. For any other session nothing is read with it.
 
     Raises:
         SessionRevokedError: After revoking the session, if the token was reused, or if it is an

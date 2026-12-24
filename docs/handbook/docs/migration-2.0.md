@@ -361,9 +361,10 @@ These rules of authentication and access are new:
   one statement more than before, and holds a connection of the pool from its start, as a route that asks for the user
   always did. If it then waits for something else, call `await session.commit()` first, which gives the connection back
   ([the pool](database.md#pool-size)). A route that asked for the user already sends the same statements.
-- Whoever impersonates has to hold the permission `impersonification`, on each request and whichever route began the
-  impersonation. If your application starts one itself, with `open_session` or `create_token` and
-  `impersonator_user_id=`, grant the permission to those who may use that route.
+- Whoever impersonates has to hold the permission `impersonification` and, with the privilege escalation guard on, each
+  permission that the user holds, on each request and whichever route began the impersonation. If your application
+  starts one itself, with `open_session` or `create_token` and `impersonator_user_id=`, grant these permissions to those
+  who may use that route.
 - The privilege escalation guard refuses more: a new name for a permission, and taking away from others what the caller
   lacks. See [Privilege escalation guard](authentication.md#escalation-guard).
 
@@ -1239,7 +1240,7 @@ are worth a test each, one that expects the refusal.
 | `UniqueViolation: ... "ix_roles_name"` or `"ix_permissions_name"` when 1.18 starts on the migrated tables, or `MultipleResultsFound` when it starts on the old ones | A seed looks for a name with capitals or spaces around it, or for one that has duplicates. | [Correct the filter](#tables), and remove the duplicates in the revision that adds the constraints. |
 | 403 with `... permissions that you lack`, `Roles have the permission, and you lack it`, `The action reaches beyond your own permissions` or `A new name for a permission needs ...`, and `The privilege escalation guard refused user ...` in the log | The guard [covers more](#endpoints): new names, inactive roles, and taking away what others hold. | The line in the log names the missing permissions; [the rules](authentication.md#escalation-guard) say who may act. |
 | 401 with `Inactive user` on a route that asks only for the token | Every route of an `AuthenticatedRouter` [checks the account](#endpoints) now. | Nothing, if the account should not get in. Else a plain `APIRouter` with `current_token`. |
-| 401 with `Impersonation no longer allowed` | The impersonator does not hold `impersonification`. | [Grant it](#endpoints) to those who may impersonate. |
+| 401 with `Impersonation no longer allowed` | The impersonator does not hold `impersonification`, or lacks a permission that the user holds; then the log also has `The privilege escalation guard refused user ...`. | [Grant them](#endpoints) to those who may impersonate. `POST /login/stop_impersonating` works all the same. |
 | Users have to log in again after 15 minutes | With an auth session store the access token is short, and the client does not refresh it. | Call `/login/refresh`, or [set the lifetime](#application-settings). |
 | 503 with `The server is busy, try again later`, and `No database connection for ...` in the log | All connections of the pool were taken until `POSTGRES_POOL_TIMEOUT`; it was a 500. | See [what the size limits](database.md#pool-size), and look for requests that [wait with a connection](#blocking). |
 | `(hidden, see POSTGRES_HIDE_PARAMETERS)` or `[SQL parameters hidden due to hide_parameters=True]` in an error | The errors of the database leave out the values of the row. | [`POSTGRES_HIDE_PARAMETERS=False`](#application-settings) for local work. |
@@ -1567,7 +1568,7 @@ after a request of this client, so the test calls `await session.refresh(x)` bef
 | `kwik.schemas.user.UserSelfUpdate` | class | unchanged | Bases: `pydantic.main.BaseModel`. Also importable as `kwik.schemas.UserSelfUpdate`. |
 | `kwik.security.ALGORITHM` | attribute | unchanged |  |
 | `kwik.security.SECONDS_PER_MINUTE` | attribute | unchanged |  |
-| `kwik.security._assert_acting_account_active` | function | coroutine | Awaited; takes an AsyncSession. |
+| `kwik.security._assert_acting_account_active` | function | coroutine | Awaited; takes an AsyncSession. New parameters, passed by keyword: `settings`. |
 | `kwik.security.authenticate_from_token` | function | coroutine | Awaited; takes an AsyncSession. |
 | `kwik.security.burn_password_check` | function | unchanged | Sync and blocking; burn_password_check_async is the coroutine. Blocks the calling thread. |
 | `kwik.security.burn_password_check_async` | function | new | Coroutine; burn_password_check in a worker thread. |

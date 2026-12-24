@@ -63,8 +63,8 @@ def create_token(  # noqa: PLR0913
     A token without a session cannot be revoked, so kwik's own endpoints always pass it.
 
     ``impersonator_user_id`` makes it the token of an impersonation. The impersonator has to hold
-    the permission ``impersonification``, whichever route makes the token: kwik refuses each
-    request with it otherwise.
+    the permission ``impersonification`` and, with the privilege escalation guard on, those that
+    the user holds, whichever route makes the token: kwik refuses each request with it otherwise.
     """
     has_session = session_id is not None
     minutes = settings.SESSION_ACCESS_TOKEN_EXPIRE_MINUTES if has_session else settings.ACCESS_TOKEN_EXPIRE_MINUTES

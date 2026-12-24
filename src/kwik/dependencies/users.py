@@ -21,17 +21,19 @@ from kwik.models import User
 from kwik.security import _assert_acting_account_active
 
 from .session import Session  # noqa: TC001
+from .settings import Settings  # noqa: TC001
 from .token import _BearerPayload  # noqa: TC001
 
 
-async def _bearer_user(payload: _BearerPayload, session: Session) -> User | KwikError | None:
+async def _bearer_user(payload: _BearerPayload, session: Session, settings: Settings) -> User | KwikError | None:
     """
     Load the user of the request's bearer token, once per request.
 
     Returns None when there is no bearer payload (no token, or an API key authenticated the
     request), the token's own error when it was refused, ``AccessDeniedError`` when the token
     names no user or a user that does not exist, the ``InvalidBearerTokenError`` of an acting
-    account that is missing or inactive or whose password changed, and otherwise the user.
+    account that is missing or inactive, whose password changed or which may not impersonate the
+    user any more, and otherwise the user.
     It never raises an authentication error; any other error propagates.
     """
     if payload is None or isinstance(payload, KwikError):
@@ -42,7 +44,7 @@ async def _bearer_user(payload: _BearerPayload, session: Session) -> User | Kwik
     if user is None:
         return AccessDeniedError()
     try:
-        await _assert_acting_account_active(user=user, payload=payload, session=session)
+        await _assert_acting_account_active(user=user, payload=payload, session=session, settings=settings)
     except InvalidBearerTokenError as error:
         return error
     return user
