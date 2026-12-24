@@ -311,6 +311,14 @@ async def test_get_by_name_finds_the_name_that_the_schema_wrote(admin_context: U
     assert await crud.get_by_name(name=TAKEN, context=admin_context) is created
 
 
+@both
+async def test_get_by_name_without_a_name_finds_nothing(admin_context: UserCtx, named: Named) -> None:
+    """Code that passes on an optional value gets None, as for a name that nobody has."""
+    crud, _, _ = named
+
+    assert await crud.get_by_name(name=None, context=admin_context) is None
+
+
 async def test_create_if_not_exist_refuses_a_name_that_its_filters_do_not_find(admin_context: UserCtx) -> None:
     """A role of the name that the filters leave out is not returned for the one that was asked for."""
     await create_role(admin_context)
