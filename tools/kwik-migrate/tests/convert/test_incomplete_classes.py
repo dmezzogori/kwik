@@ -80,6 +80,24 @@ def test_a_crud_class_without_the_fields_for_lists(tmp_path: Path, classes: str,
     assert found(tmp_path, "CV029", f"{CRUD}\n{classes}\n") == expected
 
 
+def test_a_crud_class_of_a_test(tmp_path: Path) -> None:
+    """Its lists are refused as those of the application are; the entry says when that matters."""
+    source = (
+        f"{CRUD}class Books(AutoCRUD[int, int, int, int, int]): ...\n"
+        "def test_a(context):\n    class Shelves(AutoCRUD[int, int, int, int, int]): ...\n"
+        "    Shelves().get_multi(name='a', context=context)\n"
+    )
+    result = convert_files(tmp_path, {"src/app/m.py": "", "tests/test_a.py": source})
+    entries = [entry for entry in result.entries if entry.code == "CV029"]
+    assert [source.splitlines()[entry.line - 1].split("(")[0].strip() for entry in entries] == [
+        "class Books",
+        "class Shelves",
+    ]
+    assert {(entry.path.name, entry.severity) for entry in entries} == {("test_a.py", "review")}
+    says = "where a client can filter or sort a list of the class, or code of the project passes filters or `sort` to "
+    assert all((entry.fix or "").startswith(f"{says}`get_multi`, name the fields in it") for entry in entries)
+
+
 @pytest.mark.parametrize(
     ("store", "expected"),
     [

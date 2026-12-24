@@ -361,7 +361,11 @@ ADD_METHOD = "add the coroutine method, which ends the sessions of a user: the m
 FIELDS = "list_allowed_fields"
 NO_FIELDS = "has no `list_allowed_fields`, and 2.0 lets clients filter and sort by no field then, not by most as 1.18"
 NONE_AS_FIELDS = "sets `list_allowed_fields` to None, and 2.0 lets clients filter and sort by no field then"
-NAME_FIELDS = "name the fields there, or set it to `ALL_FIELDS`, of `kwik.crud`, to allow those of 1.18"
+NAME_FIELDS = (
+    "where a client can filter or sort a list of the class, or code of the project passes filters or `sort` to "
+    "`get_multi`, name the fields in it, or set it to `ALL_FIELDS`, of `kwik.crud`, to allow those of 1.18; there is "
+    "nothing to do otherwise"
+)
 UNFIT = "give it another name, or make it a coroutine"
 SEED_IT = "make it an `async def` function without `yield`"
 GIVE_SEED = "give it an `async def` function: 2.0 refuses any other"
@@ -736,7 +740,7 @@ class Findings:
         for name in unlisted:
             sets_none = bool(self._values_in(name, FIELDS))
             is_first = sets_none or set(symbols.order_behind(name)[1:]).isdisjoint(unlisted)
-            if is_first and symbols.classes[name].module not in self._facts.test_modules:
+            if is_first:
                 message = f"`{name}` {NONE_AS_FIELDS if sets_none else NO_FIELDS}"
                 yield self._at_class("CV029", name, message, NAME_FIELDS)
 
