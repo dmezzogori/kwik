@@ -62,29 +62,24 @@ async def _protecting_permissions(user: User, context: MaybeUserCtx) -> tuple[se
     because they hold it again as soon as somebody activates the role.
 
     No lock keeps a role from being switched while this runs: it would let guards that come one after another hold up
-    a change of the role, and two transactions that each check and then write could end in a deadlock. Instead, a role
-    that was active at first and whose permissions the user does not hold is read again. If its row or its assignment
-    has changed since, it was switched off or taken away in between, and counts as an inactive one.
+    a change of the role, and two transactions that each check and then write could end in a deadlock. Instead, when a
+    role that was active at first grants what the user does not hold, all is read again. What has changed since counts
+    as well: the grants of a role that was switched, and those of an assignment that was taken away or made, to the
+    user or to the role.
     """
-    assigned = await context.session.execute(
-        select(Role.id, _ROLE_VERSION, Role.is_active, Permission.name)
+    assigned = (
+        select(Role.id, _ROLE_VERSION, Role.is_active, UserRole.id, RolePermission.id, Permission.name)
         .join(UserRole, UserRole.role_id == Role.id)
         .join(RolePermission, RolePermission.role_id == Role.id)
         .join(Permission, Permission.id == RolePermission.permission_id)
         .where(UserRole.user_id == user.id)
     )
-    grants = assigned.all()
+    grants = set((await context.session.execute(assigned)).all())
     held = {permission.name for permission in await crud_users.get_permissions(user=user, context=context)}
-    not_held = [grant for grant in grants if grant.name not in held]
-    dormant = {grant.name for grant in not_held if not grant.is_active}
-    if len(dormant) < len({grant.name for grant in not_held}):
-        now = await context.session.execute(
-            select(Role.id, _ROLE_VERSION)
-            .join(UserRole, UserRole.role_id == Role.id)
-            .where(UserRole.user_id == user.id)
-        )
-        unchanged = {(role.id, role.version) for role in now}
-        dormant |= {grant.name for grant in not_held if (grant.id, grant.version) not in unchanged}
+    dormant = {grant.name for grant in grants if not grant.is_active} - held
+    if any(grant.name not in held | dormant for grant in grants):
+        now = set((await context.session.execute(assigned)).all())
+        dormant |= {grant.name for grant in grants | now if not grant.is_active or grant not in grants & now} - held
     return held, dormant
 
 

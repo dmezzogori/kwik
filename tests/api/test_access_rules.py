@@ -11,16 +11,18 @@ from http import HTTPStatus
 from typing import TYPE_CHECKING
 
 import pytest
-from sqlalchemy import update
+from sqlalchemy import delete, update
 
 from kwik.core.enum import Permissions
 from kwik.crud import Context, crud_permissions, crud_roles, crud_users
-from kwik.models import Role
+from kwik.models import Role, RolePermission, UserRole
 from kwik.schemas import PermissionDefinition, RoleDefinition, UserRegistration
 from tests.support import admin_headers_for
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
+
+    from httpx2 import Response
 
     from kwik.crud import MaybeUserCtx, UserCtx
     from kwik.database import KwikAsyncSession
@@ -432,19 +434,64 @@ async def rival_ids(concurrent_client: KwikClient, admin_user: User) -> dict[str
             )
             await crud_roles.assign_permission(role=role, permission=row, context=context)
             await crud_roles.assign_user(role=role, user=user, context=context)
-            ids |= {name: user.id, f"{name} role": role.id}
+            ids |= {name: user.id, f"{name} role": role.id, f"{name} permission": row.id}
         return ids
+
+
+type Change = Callable[[KwikAsyncSession, dict[str, int]], Awaitable[object]]
+
+
+async def _reset_while(
+    client: KwikClient, rival_ids: dict[str, int], monkeypatch: pytest.MonkeyPatch, before: Change, after: Change
+) -> Response:
+    """
+    Have `actor` reset the password of `target`, with changes right before and after the guard reads its permissions.
+
+    The wrapper around that read commits each change in a transaction of its own, so the order does not depend on the
+    time.
+    """
+
+    async def commit(change: Change) -> None:
+        async with client.app.state.SessionLocal() as other, other.begin():
+            await change(other, rival_ids)
+
+    read = crud_users.get_permissions
+
+    async def read_between(*, user: User, context: MaybeUserCtx) -> list[Permission]:
+        if user.id != rival_ids["target"]:
+            return await read(user=user, context=context)
+        await commit(before)
+        permissions = await read(user=user, context=context)
+        await commit(after)
+        return permissions
+
+    async with client.app.state.SessionLocal() as session:
+        actor = await crud_users.get_if_exist(entity_id=rival_ids["actor"], context=Context(session=session, user=None))
+    headers = await admin_headers_for(client, actor)
+    monkeypatch.setattr(crud_users, "get_permissions", read_between)
+    return await client.put(
+        f"{API}/users/{rival_ids['target']}/reset-password", headers=headers, json={"new_password": NEW_PASSWORD}
+    )
+
+
+def _switch(*, on: bool) -> Change:
+    """Return the change that switches the role of the target on or off."""
+    return lambda session, ids: session.execute(update(Role).where(Role.id == ids["target role"]).values(is_active=on))
+
+
+async def _nothing(session: KwikAsyncSession, ids: dict[str, int]) -> None:
+    """Change nothing."""
 
 
 @pytest.mark.parametrize(
     ("at_first", "before", "after"),
     [
-        pytest.param(True, False, None, id="off before the read"),
-        pytest.param(True, None, False, id="off after the read"),
-        pytest.param(False, True, None, id="on before the read"),
-        pytest.param(False, None, True, id="on after the read"),
-        pytest.param(True, False, True, id="off during the read"),
-        pytest.param(False, True, False, id="on during the read"),
+        pytest.param(True, _switch(on=False), _nothing, id="off before the read"),
+        pytest.param(True, _nothing, _switch(on=False), id="off after the read"),
+        pytest.param(False, _switch(on=True), _nothing, id="on before the read"),
+        pytest.param(False, _nothing, _switch(on=True), id="on after the read"),
+        pytest.param(True, _switch(on=False), _switch(on=True), id="off during the read"),
+        pytest.param(False, _switch(on=True), _switch(on=False), id="on during the read"),
     ],
 )
 async def test_role_switched_while_the_guard_reads_protects_the_account(  # noqa: PLR0913, PLR0917
@@ -452,37 +499,65 @@ async def test_role_switched_while_the_guard_reads_protects_the_account(  # noqa
     rival_ids: dict[str, int],
     monkeypatch: pytest.MonkeyPatch,
     at_first: bool,  # noqa: FBT001
-    before: bool | None,  # noqa: FBT001
-    after: bool | None,  # noqa: FBT001
+    before: Change,
+    after: Change,
 ) -> None:
-    """
-    Another transaction switches the role of the target right before or after the guard reads what the target holds.
+    """Another transaction switches the role of the target right before or after the guard reads what it holds."""
+    async with concurrent_client.app.state.SessionLocal() as session, session.begin():
+        await _switch(on=at_first)(session, rival_ids)
 
-    The wrapper around that read commits the change itself, so the order does not depend on the time.
-    """
+    response = await _reset_while(concurrent_client, rival_ids, monkeypatch, before, after)
 
-    async def switch(value: bool | None) -> None:  # noqa: FBT001
-        if value is not None:
-            async with concurrent_client.app.state.SessionLocal() as other, other.begin():
-                await other.execute(update(Role).where(Role.id == rival_ids["target role"]).values(is_active=value))
+    assert response.status_code == HTTPStatus.FORBIDDEN
 
-    read = crud_users.get_permissions
 
-    async def read_between(*, user: User, context: MaybeUserCtx) -> list[Permission]:
-        of_target = user.id == rival_ids["target"]
-        await switch(before if of_target else None)
-        permissions = await read(user=user, context=context)
-        await switch(after if of_target else None)
-        return permissions
+def _take(link: type[UserRole | RolePermission]) -> Change:
+    """Return the change that takes the user, or the permission, away from the role of the target."""
+    return lambda session, ids: session.execute(delete(link).where(link.role_id == ids["target role"]))
 
-    async with concurrent_client.app.state.SessionLocal() as session:
-        actor = await crud_users.get_if_exist(entity_id=rival_ids["actor"], context=Context(session=session, user=None))
-    headers = await admin_headers_for(concurrent_client, actor)
-    await switch(at_first)
-    monkeypatch.setattr(crud_users, "get_permissions", read_between)
 
-    response = await concurrent_client.put(
-        f"{API}/users/{rival_ids['target']}/reset-password", headers=headers, json={"new_password": NEW_PASSWORD}
+async def _give_user(session: KwikAsyncSession, ids: dict[str, int], role: str = "target role") -> None:
+    """Assign the role to the target."""
+    session.add(UserRole(user_id=ids["target"], role_id=ids[role], creator_user_id=ids["target"]))
+
+
+async def _give_permission(session: KwikAsyncSession, ids: dict[str, int]) -> None:
+    """Assign the permission to the role of the target."""
+    session.add(
+        RolePermission(
+            role_id=ids["target role"], permission_id=ids["target permission"], creator_user_id=ids["target"]
+        )
     )
+
+
+async def _move_permission(session: KwikAsyncSession, ids: dict[str, int]) -> None:
+    """Take the permission from the role of the target, and give it to an inactive one that the target gets."""
+    await _take(RolePermission)(session, ids)
+    role = Role(name=OTHER_ROLE, is_active=False, creator_user_id=ids["target"])
+    session.add(role)
+    await session.flush()
+    moved = ids | {"target role": role.id}
+    await _give_user(session, moved)
+    await _give_permission(session, moved)
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        pytest.param(_take(UserRole), _give_user, id="user taken from the role and given back"),
+        pytest.param(_take(RolePermission), _give_permission, id="permission taken from the role and given back"),
+        pytest.param(_take(RolePermission), _nothing, id="permission taken from the role"),
+        pytest.param(_move_permission, _nothing, id="permission moved to an inactive role"),
+    ],
+)
+async def test_assignment_changed_while_the_guard_reads_protects_the_account(
+    concurrent_client: KwikClient,
+    rival_ids: dict[str, int],
+    monkeypatch: pytest.MonkeyPatch,
+    before: Change,
+    after: Change,
+) -> None:
+    """What the target held when the guard began to look counts, as does what an inactive role grants at the end."""
+    response = await _reset_while(concurrent_client, rival_ids, monkeypatch, before, after)
 
     assert response.status_code == HTTPStatus.FORBIDDEN
