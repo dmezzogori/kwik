@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 import pytest
-from fastapi import APIRouter, WebSocket
+from fastapi import APIRouter, Depends, WebSocket
 from sqlalchemy import delete, select
 
 from kwik.applications import Kwik
@@ -170,6 +170,10 @@ async def greet(websocket: WebSocket) -> None:
     await websocket.send_text("hello")
 
 
+async def check_ticket(websocket: WebSocket) -> None:
+    """Take the place of a check that needs a WebSocket."""
+
+
 async def greet_over_http() -> str:
     """Return one text."""
     return "hello"
@@ -251,6 +255,21 @@ class TestSocketsOnRoutersThatAuthenticate:
         plain.include_router(router)
 
         assert loguru_messages == []
+
+
+def test_a_router_with_dependencies_of_its_own_does_not_warn(loguru_messages: list[str]) -> None:
+    """A subclass can authenticate in another way, which works for a WebSocket too."""
+
+    class TicketRouter(AuthenticatedRouter):
+        def __init__(self, prefix: str) -> None:
+            super().__init__(prefix)
+            self.dependencies = [Depends(check_ticket)]
+
+    router = TicketRouter(GUARDED_PREFIX)
+    by_decorator(router)
+    by_inclusion(router)
+
+    assert loguru_messages == []
 
 
 async def test_a_socket_that_asks_for_the_user_gets_the_same_error(settings: BaseKwikSettings) -> None:

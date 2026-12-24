@@ -16,18 +16,29 @@ from kwik.logging import logger
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from fastapi import params
+
+
+# What the two routers put on each of their routes. It needs an HTTP request.
+_AUTHENTICATING = (get_token, _get_current_user, verify_api_key)
+
 
 class _WarnsAboutWebSockets:
     """
     What a router does that authenticates HTTP requests: it warns about a WebSocket route, to which no client connects.
 
-    It is a warning and no error, since the route works where ``app.dependency_overrides`` replaces the authentication.
+    A router whose class has replaced the dependencies of kwik by others does not warn, since these may take a
+    WebSocket. It is a warning and no error, since the route works where ``app.dependency_overrides`` replaces the
+    authentication.
     The connection fails with an error that says the same, see ``kwik.dependencies.token._http_request``.
     """
 
     prefix: str
+    dependencies: list[params.Depends]
 
     def _warn_about_websocket(self, path: str, endpoint: Callable[..., Any]) -> None:
+        if not any(each.dependency in _AUTHENTICATING for each in self.dependencies):
+            return
         logger.warning(
             "The WebSocket route {} ({}) is on a router of the class {}, whose dependencies need an HTTP request to "
             "authenticate: every connection fails, unless dependency overrides replace them. {}",
