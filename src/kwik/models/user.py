@@ -95,6 +95,8 @@ class UserRole(Base, RecordInfoMixin):
 
     __tablename__ = "users_roles"
     __table_args__ = (UniqueConstraint("user_id", "role_id", name="uq_users_roles_user_id_role_id"),)
+    # Another transaction may remove the assignment first, and then the deletion finds no row, which is no mistake.
+    __mapper_args__ = {"confirm_deleted_rows": False}  # noqa: RUF012 - as SQLAlchemy reads it
 
     id: Mapped[int] = mapped_column(primary_key=True, index=True)
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), nullable=False)
@@ -131,6 +133,8 @@ class RolePermission(Base, RecordInfoMixin):
 
     __tablename__ = "roles_permissions"
     __table_args__ = (UniqueConstraint("role_id", "permission_id", name="uq_roles_permissions_role_id_permission_id"),)
+    # Another transaction may remove the assignment first, and then the deletion finds no row, which is no mistake.
+    __mapper_args__ = {"confirm_deleted_rows": False}  # noqa: RUF012 - as SQLAlchemy reads it
 
     id: Mapped[int] = mapped_column(primary_key=True, index=True)
     role_id: Mapped[int] = mapped_column(ForeignKey("roles.id"), nullable=False)

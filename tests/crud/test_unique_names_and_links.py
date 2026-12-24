@@ -444,10 +444,11 @@ async def test_an_assignment_at_the_same_time_reaches_the_loaded_collections(
     assert roles == [role.id]
 
 
+@pytest.mark.filterwarnings("error::sqlalchemy.exc.SAWarning")
 async def test_a_user_is_removed_at_the_same_time(
     writers: Writers, concurrent_client: KwikClient, admin_user: User, regular_user: User
 ) -> None:
-    """Of two removals at the same time both succeed."""
+    """Of two removals at the same time both succeed, and the second does not warn that the row is gone."""
     role = await writers.commit(create_role)
     await writers.commit(lambda context: crud_roles.assign_user(role=role, user=regular_user, context=context))
 
@@ -460,6 +461,29 @@ async def test_a_user_is_removed_at_the_same_time(
 
     assert response.status_code == HTTPStatus.OK
     assert response.json()["user_count"] == NO_USER
+
+
+@pytest.mark.filterwarnings("error::sqlalchemy.exc.SAWarning")
+async def test_a_permission_is_removed_at_the_same_time(
+    writers: Writers, concurrent_client: KwikClient, admin_user: User
+) -> None:
+    """The same for the permission of a role."""
+    role = await writers.commit(create_role)
+    permission = await writers.commit(create_permission)
+    before = await writers.count(RolePermission)
+    await writers.commit(
+        lambda context: crud_roles.assign_permission(role=role, permission=permission, context=context)
+    )
+
+    response = await writers.meet(
+        lambda context: crud_roles.remove_permission(role=role, permission=permission, context=context),
+        IdentityAwareTestClient(concurrent_client).delete_as(
+            admin_user, f"{ROLES_PATH}{role.id}/permissions/{permission.id}"
+        ),
+    )
+
+    assert response.status_code == HTTPStatus.OK
+    assert await writers.count(RolePermission) == before
 
 
 @pytest.mark.parametrize(
