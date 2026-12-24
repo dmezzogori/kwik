@@ -281,11 +281,89 @@ async def test_a_database_with_tables_is_left_alone(
     assert result.ret == pytest.ExitCode.TESTS_FAILED
     result.assert_outcomes(errors=1)
     address = f"{settings.POSTGRES_SERVER}:{settings.POSTGRES_PORT}"
-    result.stdout.fnmatch_lines([f"the database `{pytester_database}` on {address} has tables already: roles, users."])
+    result.stdout.fnmatch_lines([f"the database `{pytester_database}` on {address} already has tables roles, users."])
     assert f":{settings.POSTGRES_PASSWORD}@" not in result.stdout.str()
     assert await tables_of(pytester_engine) == {"roles", "users"}
     async with pytester_engine.connect() as connection:
         assert await connection.scalar(text("SELECT email FROM users")) == REGULAR_USER_EMAIL
+
+
+# A model whose table comes with an enum type and a sequence, and with a type that the application makes itself.
+MODEL_WITH_A_TYPE = """
+
+from sqlalchemy import Enum, Sequence
+from sqlalchemy.dialects.postgresql import ENUM
+from sqlalchemy.orm import Mapped, mapped_column
+
+from kwik.models import Base
+
+
+class Shelf(Base):
+    __tablename__ = "shelves"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    mood: Mapped[str] = mapped_column(Enum("good", "bad", name="mood"))
+    number: Mapped[int] = mapped_column(Sequence("numbers"))
+    size: Mapped[str] = mapped_column(ENUM("small", "large", name="size", create_type=False))
+"""
+OWN_TYPE = "CREATE TYPE size AS ENUM ('small', 'large')"
+
+
+async def names_in(engine: AsyncEngine) -> set[str]:
+    """Return the names of the tables, enum types and sequences in the engine's database."""
+    statement = (
+        "SELECT relname FROM pg_class WHERE relkind IN ('r', 'S') AND relnamespace = 'public'::regnamespace "
+        "UNION SELECT typname FROM pg_type WHERE typtype = 'e' AND typnamespace = 'public'::regnamespace"
+    )
+    async with engine.connect() as connection:
+        return set(await connection.scalars(text(statement)))
+
+
+@pytest.mark.parametrize(
+    ("statement", "name", "found"),
+    [
+        ("CREATE TYPE mood AS ENUM ('good')", "mood", "types mood"),
+        ("CREATE SEQUENCE numbers", "numbers", "sequences numbers"),
+    ],
+)
+async def test_a_type_or_a_sequence_is_left_alone_too(  # noqa: PLR0913, PLR0917 - fixtures and parameters
+    pytester: Pytester,
+    settings: BaseKwikSettings,
+    pytester_database: str,
+    pytester_engine: AsyncEngine,
+    statement: str,
+    name: str,
+    found: str,
+) -> None:
+    """The end of a run drops those of the models with the tables."""
+    async with pytester_engine.begin() as connection:
+        await connection.execute(text(OWN_TYPE))
+        await connection.execute(text(statement))
+    pytester.makeini(INI)
+    pytester.makeconftest(_database_conftest(settings, pytester_database) + MODEL_WITH_A_TYPE)
+    pytester.makepyfile("def test_first(session): pass")
+
+    result = await asyncio.to_thread(pytester.runpytest_subprocess, "-p", "no:cacheprovider", timeout=LIMIT_SECONDS)
+
+    result.assert_outcomes(errors=1)
+    result.stdout.fnmatch_lines([f"the database `{pytester_database}` on * already has {found}."])
+    assert await names_in(pytester_engine) == {"size", name}
+
+
+async def test_a_run_leaves_nothing_but_what_it_found(
+    pytester: Pytester, settings: BaseKwikSettings, pytester_database: str, pytester_engine: AsyncEngine
+) -> None:
+    """The types and sequences of the models go with the tables; a type with `create_type=False` is none of them."""
+    async with pytester_engine.begin() as connection:
+        await connection.execute(text(OWN_TYPE))
+    pytester.makeini(INI)
+    pytester.makeconftest(_database_conftest(settings, pytester_database) + MODEL_WITH_A_TYPE)
+    pytester.makepyfile("def test_first(session): pass")
+
+    result = await asyncio.to_thread(pytester.runpytest_subprocess, "-p", "no:cacheprovider", timeout=LIMIT_SECONDS)
+
+    result.assert_outcomes(passed=1)
+    assert await names_in(pytester_engine) == {"size"}
 
 
 # The one worker holds the tables until the other one has been refused.

@@ -62,7 +62,7 @@ Creates a pooled SQLAlchemy `AsyncEngine` from `settings` with `kwik.database.cr
 
 Creates the tables on `engine` with `Base.metadata.create_all(...)` the first time a test requests the database, and drops them at the end of the session. Every fixture that uses the database requests it.
 
-It drops only what it has created. If the database has one of the tables already, the run stops at the first test that needs the database, with a message that names the database, its host and the tables.
+It drops only what it has created: the tables, and the enum types, domains and sequences of the models. If the database has one of them already, the run stops at the first test that needs the database, with a message that names the database, its host and what is there.
 
 Import the modules of your models before that, for example with the application in `conftest.py`, or their tables are missing.
 
@@ -341,7 +341,7 @@ def settings() -> BaseKwikSettings:
 
 These arguments name the database, also when the environment has a `KWIK_SQLALCHEMY_DATABASE_URI` for the application. Give all five: one that is missing comes from the environment.
 
-Use an empty database that is only for tests. The run creates the tables and drops them at its end. If one of them is there at the beginning, the run stops and leaves the database as it is:
+Use an empty database that is only for tests. The run creates the tables and drops them at its end. If one of them, or of their types and sequences, is there at the beginning, the run stops and leaves the database as it is:
 
 - After a run that was killed, drop the tables, or the database.
 - With several workers of pytest-xdist, name another database for each, for example with the fixture `worker_id` of pytest-xdist.
@@ -400,6 +400,6 @@ The IdentityAwareTestClient mints a token for the user you pass, so these fixtur
 - “Permission not found” during `Scenario.build`: make sure you passed `admin_user` and that roles/permissions exist or are created by the scenario.
 - “the test's session has changes that are not flushed”: add `await session.flush()` before the request.
 - `MissingGreenlet`, or “is not available due to lazy='raise'”, when a test reads a relationship: it is not loaded, or a request has unloaded it; `await session.refresh(project, ["creator"])` loads it.
-- “has tables already”: the run would drop the tables of that database at its end, so it stops; see [Use an existing database](#use-an-existing-database-no-container).
+- “the database ... already has tables ...”, or types or sequences: the run would drop them at its end, so it stops; see [Use an existing database](#use-an-existing-database-no-container).
 - “cannot drop the tables, which connections still use”: a test or fixture left a session of its own open.
 - Excess containers with xdist: reduce workers, or override `settings` to use one server, with a database for each worker.

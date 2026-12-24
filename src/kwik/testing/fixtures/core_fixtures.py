@@ -25,8 +25,10 @@ from typing import TYPE_CHECKING
 import anyio
 import pytest
 from psycopg.errors import LockNotAvailable
-from sqlalchemy import func, inspect, select, text
+from sqlalchemy import Sequence, func, inspect, select, text
+from sqlalchemy.dialects.postgresql import NamedType
 from sqlalchemy.exc import OperationalError
+from sqlalchemy.types import SchemaType
 from testcontainers.community.postgres import PostgresContainer
 
 from kwik.crud import Context
@@ -40,7 +42,7 @@ from kwik.testing.seed import seed_admin_user, seed_regular_user
 from kwik.testing.shared_users import put_back
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Generator, Sequence
+    from collections.abc import AsyncGenerator, Generator
 
     from sqlalchemy import Connection, Table
     from sqlalchemy.engine import Engine
@@ -60,7 +62,7 @@ _REGULAR_EMAIL = "regular@example.com"
 _SHARED_USERS = ("admin_user", "regular_user")
 # The key of the advisory lock that a worker holds while it looks for the tables and creates them.
 _SCHEMA_LOCK = int.from_bytes(b"kwiktest")
-_TABLES_IN_MESSAGE = 5
+_NAMES_IN_MESSAGE = 5
 # The seeded admin's email, passed to the settings explicitly so the environment cannot change it.
 _ADMIN_EMAIL = BaseKwikSettings.model_fields["FIRST_SUPERUSER"].default
 
@@ -112,40 +114,71 @@ async def engine(
         await engine.dispose()
 
 
+def _existing_names(connection: Connection) -> dict[str, list[str]]:
+    """
+    Return the tables, types and sequences of the models that the database has already, by kind.
+
+    They are those that `create_all` leaves out because they exist, and that `drop_all` drops all the same.
+    """
+    metadata, inspector = Base.metadata, inspect(connection)
+    # A type can be in a schema that no table is in.
+    schemas = {None, *metadata.schemas, *inspector.get_schema_names()}
+    types = [
+        declared.dialect_impl(connection.dialect)
+        for schema in schemas
+        for declared in metadata.get_schema_objects(SchemaType, schema=schema)
+    ]
+    sequences = [one for schema in schemas for one in metadata.get_schema_objects(Sequence, schema=schema)]
+    kinds = {
+        "tables": (metadata.tables.values(), inspector.has_table),
+        # An enum can be a column of text, and `create_type=False` leaves the type to the application.
+        "types": ([one for one in types if isinstance(one, NamedType) and one.create_type], inspector.has_type),
+        "sequences": ([one for one in sequences if not one.optional], inspector.has_sequence),
+    }
+    existing = {
+        kind: sorted(
+            {
+                f"{one.schema}.{one.name}" if one.schema else str(one.name)
+                for one in wanted
+                if exists(one.name, schema=connection.schema_for_object(one))
+            }
+        )
+        for kind, (wanted, exists) in kinds.items()
+    }
+    return {kind: names for kind, names in existing.items() if names}
+
+
 def _create_tables(connection: Connection) -> str | None:
     """
     Create the tables of the models, unless the database has one of them; then create none, and return what to do.
 
-    Of several workers on one database, the first one creates the tables, and the others wait and then find them.
+    The same goes for their types and sequences. Of several workers on one database, the first one creates the tables,
+    and the others wait and then find them.
     """
     connection.execute(select(func.pg_advisory_xact_lock(_SCHEMA_LOCK)))
-    inspector = inspect(connection)
-    # Looked for as `create_all` does, which leaves out a table that exists.
-    existing = sorted(
-        table.fullname
-        for table in Base.metadata.tables.values()
-        if inspector.has_table(table.name, schema=connection.schema_for_object(table))
-    )
+    existing = _existing_names(connection)
     if not existing:
         Base.metadata.create_all(connection)
         return None
     # Where the connection really leads, since a URI can leave out what libpq reads from the environment.
     server = connection.connection.driver_connection.info
-    names = ", ".join(existing[:_TABLES_IN_MESSAGE])
-    if len(existing) > _TABLES_IN_MESSAGE:
-        names += f" and {len(existing) - _TABLES_IN_MESSAGE} more"
+    found = "; ".join(
+        f"{kind} {', '.join(names[:_NAMES_IN_MESSAGE])}"
+        + (f" and {len(names) - _NAMES_IN_MESSAGE} more" if len(names) > _NAMES_IN_MESSAGE else "")
+        for kind, names in existing.items()
+    )
     return (
-        f"the database `{server.dbname}` on {server.host}:{server.port} has tables already: {names}.\n"
-        "The run stops here, and nothing was changed: `kwik_schema` drops the tables at the end of a run, and never "
-        "those that it has not created.\n"
+        f"the database `{server.dbname}` on {server.host}:{server.port} already has {found}.\n"
+        "The run stops here, and nothing was changed: `kwik_schema` drops the tables at the end of a run, with their "
+        "types and sequences, and never what it has not created.\n"
         "- Give the fixture `settings` an empty database that is only for tests.\n"
-        "- If an interrupted run has left the tables there, drop them.\n"
+        "- If an interrupted run has left them there, drop them.\n"
         "- With several workers of pytest-xdist, give each a database of its own.\n"
         "- If your own code creates the tables, as with migrations, do that in an override of `kwik_schema`."
     )
 
 
-async def _drop_tables(engine: AsyncEngine, tables: Sequence[Table]) -> None:
+async def _drop_tables(engine: AsyncEngine, tables: list[Table]) -> None:
     """Drop the tables, or fail within a few seconds, naming the connections with a transaction that may use one."""
     try:
         async with engine.begin() as connection:
@@ -171,13 +204,14 @@ async def kwik_schema(request: pytest.FixtureRequest, engine: AsyncEngine) -> As
     """
     Create kwik's tables on `engine` and drop them at the end of the test session.
 
-    When the database has one of them already, the run stops, and the database is left as it is.
+    When the database already has one of them, or one of their types or sequences, the run stops, and the database is
+    left as it is.
     """
     async with engine.begin() as connection:
         refusal = await connection.run_sync(_create_tables)
     if refusal:
         # Not `pytest.exit`: pytest-xdist does not show its text.
-        request.session.shouldfail = "the database of the tests has tables already"
+        request.session.shouldfail = "the database of the tests is not empty"
         pytest.fail(refusal, pytrace=False)
     created = list(Base.metadata.tables.values())
     try:

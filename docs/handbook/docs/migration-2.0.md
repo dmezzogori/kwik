@@ -1023,8 +1023,8 @@ def kwik_schema(settings: BaseKwikSettings) -> None:
 ```
 
 `kwik_schema` drops at the end only what it has created, where the fixtures of 1.18 dropped the tables of any database
-that they were given. If one of the tables is there at the beginning, the run stops and leaves the database as it is.
-So if your `settings` name a database that has the tables, give the tests
+that they were given. If one of the tables, or of their types and sequences, is there at the beginning, the run stops
+and leaves the database as it is. So if your `settings` name a database that has the tables, give the tests
 [an empty one](testing-fixtures.md#use-an-existing-database-no-container), or override `kwik_schema` as above. A
 `KWIK_SQLALCHEMY_DATABASE_URI` in the environment no longer takes the tests to another database than the one that the
 `POSTGRES_*` arguments of your `settings` [name](#application-settings).
@@ -1246,7 +1246,7 @@ are worth a test each, one that expects the refusal.
 | `KeyError: 'SQLALCHEMY_DATABASE_URI'` when the settings are made | A validator of yours reads the value before kwik has built it. | [A validator after the model](#application-settings) |
 | `there is no unique or exclusion constraint matching the ON CONFLICT specification` when the application starts, or `The tables of kwik lack the unique indexes or constraints ...` in its log | The database still has the tables of 1.18, or an index of its tables has another name. | [Migrate them](#tables), or rename the index. |
 | `DuplicatedEntityError` from a factory, a scenario or `crud_roles.create` in a test | The name or the email exists already, as the role `admin` does from `admin_user` on. | [Give another one](#tests-client). |
-| ``the database `...` on ... has tables already``, and the run of the tests stops | `kwik_schema` drops the tables at the end of a run, and it has not created these. | An [empty database](testing-fixtures.md#use-an-existing-database-no-container) only for tests, one for each worker of pytest-xdist; or an [override of `kwik_schema`](#tests-client), if your own code creates the tables. |
+| ``the database `...` on ... already has tables ...``, or types or sequences, and the run of the tests stops | `kwik_schema` drops them at the end of a run, and it has not created these. | An [empty database](testing-fixtures.md#use-an-existing-database-no-container) only for tests, one for each worker of pytest-xdist; or an [override of `kwik_schema`](#tests-client), if your own code creates the tables. |
 | `ResponseValidationError` with `get_attribute_error` and the name of a field | The response model reads a relationship that is not loaded. | Name it in `select_options`, or in the options of the query. |
 | 400 with "Invalid request", and `ValidationError in GET ...` as a warning in the log | `model_validate` in your endpoint reads a relationship that is not loaded. Its error is a `ValueError`, which kwik answers with a 400. | Name it in `select_options`, or in the options of the query. |
 | `ValueError in POST ...: answered with 400. kwik 3 will answer with 500` in the log | Your code, or a library, raised a `ValueError`. | [`BadRequestError`](#endpoints) for a mistake of the client; else correct the code. |
