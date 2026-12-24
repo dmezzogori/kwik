@@ -933,18 +933,21 @@ class _Rules:
 
     def _about_first(self, uses: Iterable[OtherUse]) -> str:
         """
-        Return what else to do for the first use of a dependency that is not right once this is a coroutine function.
+        Return what else to do for the uses of a dependency that are not right once this is a coroutine function.
 
-        A call is right when something awaits its coroutine already, but for that of a thread, which does not run it.
+        It names the first call and the first one of a thread, and without both the first place that hands it on. A call
+        is right when something awaits its coroutine already, but for that of a thread, which does not run it.
         """
+        first: dict[str, str] = {}
         for use in uses:
             text, call = AWAIT_GIVEN, use.call
             if call is not None:
-                if call.kind in RUN_AT_ONCE and self._fates.is_used(call.node, call.module, call.caller):
-                    continue
                 text = AWAIT_WITHOUT_THREAD if call.kind == "thread" else AWAIT_CALLS
-            return text.format(use.holder, use.line)
-        return ""
+            is_run = call is not None and call.kind in RUN_AT_ONCE
+            if text not in first and not (is_run and self._fates.is_used(call.node, call.module, call.caller)):
+                first[text] = text.format(use.holder, use.line)
+        calls = [first[text] for text in (AWAIT_CALLS, AWAIT_WITHOUT_THREAD) if text in first]
+        return "".join(calls) or first.get(AWAIT_GIVEN, "")
 
     @cached_property
     def _fates(self) -> Coroutines:

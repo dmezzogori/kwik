@@ -477,6 +477,19 @@ def test_the_call_that_the_entry_names(tmp_path: Path, right: str, wrong: str) -
     assert (says in fix, "line" in fix, "app.deps.right" in fix) == (True, wrong != "nothing", False)
 
 
+@pytest.mark.parametrize("order", [("called", "called in a thread"), ("called in a thread", "called")])
+def test_a_function_that_is_called_and_run_in_a_thread(tmp_path: Path, order: tuple[str, str]) -> None:
+    """Each of the two has to change in its own way, and the entry names the first of each, whichever comes first."""
+    code = "".join(WRONG[one][0].replace("wrong", f"wrong_{number}") for number, one in enumerate(order))
+    made = f"allowed = allow('a')\nother_one = allow('b')\n{RIGHT['awaited']}"
+    source = f"{ALLOW}{made}{code}{code.replace('wrong', 'later')}{ROUTE.format('a = Depends(allowed)')}"
+    result = convert_(tmp_path, source)
+    [entry] = [one for one in result.entries if one.code == "CV021"]
+    fix = entry.fix or ""
+    assert all(WRONG[one][1].replace("wrong", f"wrong_{order.index(one)}") in fix for one in order)
+    assert fix.count(", line ") == len(order)
+
+
 @pytest.mark.parametrize(
     "function",
     [
