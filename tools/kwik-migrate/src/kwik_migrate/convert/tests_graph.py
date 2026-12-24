@@ -4,7 +4,8 @@ The fixtures of pytest: which one a test gets, what it gives, and what becomes a
 A fixture that reaches a coroutine becomes ``async def``, as every function that a test or pytest runs. What requests it
 gets the value, since pytest awaits it before the test starts, also for a test that stays ``def``. A function that a
 fixture gives is another matter: whoever calls it gets the coroutine. ``FixtureGraph`` finds these calls, which the
-analysis then treats like any other (``fixpoint.FixtureCalls``).
+analysis then treats like any other (``fixpoint.FixtureCalls``). It has those that ``markers`` finds in the application
+too.
 
 **Which fixture a request gets** is decided by ``Inference.fixtures_filling``, as pytest does: the class of the test
 and its bases, its module, the ``conftest.py`` of its directory and of those above, up to the root of the project, and
@@ -47,18 +48,17 @@ from libcst.helpers import get_full_name_for_node
 
 from kwik_migrate.convert import names
 from kwik_migrate.convert.brackets import PRIMARIES
-from kwik_migrate.convert.callables import UNKNOWN, CallableReader, Passing, Thing
+from kwik_migrate.convert.callables import UNKNOWN, Passing, Thing
 from kwik_migrate.convert.calls import CallGraph, ValueReference
 from kwik_migrate.convert.clients import Clients
 from kwik_migrate.convert.codes import entry
 from kwik_migrate.convert.fixpoint import FixtureCalls, callers_in, nearest
 from kwik_migrate.convert.inference import argument
+from kwik_migrate.convert.markers import KEEPING, MarkerReader, MarkerTables, find_given_calls, markers_behind
 from kwik_migrate.convert.models import Models
 from kwik_migrate.convert.origins import ASYNC_CLASSES
 from kwik_migrate.convert.resolve import Resolved, is_transparent, resolve_call
 from kwik_migrate.convert.scopes import GET_FIXTURE, LOCALS, Assigned, Derived, Entered, Received
-from kwik_migrate.convert.tables import Tables
-from kwik_migrate.convert.tables import Thing as Taken
 from kwik_migrate.convert.transform import Hook
 from kwik_migrate.convert.values import Handed, State
 
@@ -74,12 +74,11 @@ if TYPE_CHECKING:
     from kwik_migrate.convert.scopes import Binding, RawFunction, Scope
     from kwik_migrate.convert.sites import Site, Use
     from kwik_migrate.convert.symbols import SymbolIndex
+    from kwik_migrate.convert.tables import Thing as Taken
     from kwik_migrate.convert.transform import ModuleContext
     from kwik_migrate.convert.values import Value
     from kwik_migrate.report import Entry
 
-KEEPING = frozenset(f"builtins.{name}" for name in ("classmethod", "dict", "setattr", "staticmethod"))
-"""The functions of Python that keep what they are given, or give it back in another object; the others look at it."""
 KEEPERS = frozenset({"setattr", "setitem", "append", "add", "insert", "extend", "update", "setdefault"})
 """The functions and methods that put what they are given into an object or a container."""
 SESSION = "session"
@@ -88,10 +87,6 @@ ENGINE = "engine"
 SCHEMA = "kwik_schema"
 """The fixture of kwik that creates the tables, which ``engine`` did before 2.0."""
 CREATE_ALL = "create_all"
-DEPENDENCY = "dependency"
-"""The attribute of ``Depends(...)`` with the function that it was given."""
-MARKER = Thing("made", "fastapi.Depends")
-"""What stands for a ``Depends(...)`` while its function is looked for."""
 
 
 @dataclass(frozen=True)
@@ -373,7 +368,7 @@ def graph_of(analysis: Analysis) -> FixtureGraph:
     return cast("FixtureGraph", analysis.facts.fixtures).after(analysis)
 
 
-class _Reader(CallableReader):
+class _Reader(MarkerReader):
     """
     Finds what expressions in tests stand for, through the fixtures that pytest gives them.
 
@@ -382,12 +377,9 @@ class _Reader(CallableReader):
     """
 
     def __init__(self, symbols: SymbolIndex, graph: CallGraph) -> None:
-        super().__init__(symbols, graph.code, graph.callers)
-        self.symbols = symbols
+        super().__init__(symbols, graph)
         self.found: dict[str, FixtureAt | None] = {}
         """The fixtures met so far, by the name of the thing that stands for each."""
-        self.is_through = False
-        """Whether what was read last goes through a fixture."""
         self.asked: set[libcst.Call] = set()
         """The calls of ``getfixturevalue`` that give what was read last, those with a name that is not literal."""
         self.made: set[libcst.Call] = set()
@@ -395,11 +387,8 @@ class _Reader(CallableReader):
         self.known: dict[libcst.Call, str] = {}
         """The calls that give a response of kwik's client, or another client, each with the class of that."""
         self._stops = False
-        self._untyped: libcst.BaseExpression | None = None
         self._tuples: dict[str, tuple[libcst.Tuple, Scope, tuple[_Frame, ...]]] = {}
         """The tuples met so far, by the name of the thing that stands for each."""
-        self._markers: list[tuple[libcst.BaseExpression, Scope, tuple[_Frame, ...]]] | None = None
-        """What the ``Depends(...)`` were given that were met while one is looked for."""
         self._passing_on: dict[RawFunction, list[Thing]] = {}
         """What each fixture gives, where another fixture may be all it gives."""
 
@@ -451,9 +440,9 @@ class _Reader(CallableReader):
     # -- what expressions stand for ----------------------------------------------------------------------------
 
     def things(self, expression: libcst.BaseExpression, scope: Scope) -> list[Thing]:
-        """Return everything an expression may stand for, and tell in ``is_through`` whether a fixture gives it."""
-        self.is_through, self.asked = False, set()
-        return self.read(expression, scope)
+        """Return the same as for any reader: ``is_through`` tells of a fixture as well."""
+        self.asked = set()
+        return super().things(expression, scope)
 
     def given_by(self, fixture: RawFunction) -> list[Thing]:
         """Return everything a fixture of the project may give."""
@@ -492,19 +481,6 @@ class _Reader(CallableReader):
         self.fixtures_behind(expression, scope)
         self._passing_on = known
         return self.made
-
-    def takes(self, function: RawFunction, passing: Passing, arg: libcst.Arg) -> bool:
-        """Tell whether a function gets an argument of a call as one of its parameters, and not in ``*`` or ``**``."""
-        args = [] if passing.call is None else passing.call.args
-        before = args[: next((place for place, one in enumerate(args) if one is arg), 0)]
-        if arg.star or any(one.star for one in before):
-            return False
-        if arg.keyword is not None:
-            named = [param.name.value for kind, param in function.parameters if not kind.startswith("var_")]
-            return arg.keyword.value in named
-        place = len(before) + self._skipped(function, passing)
-        kinds = [kind for kind, _ in function.parameters]
-        return place < len(kinds) and kinds[: place + 1].count("var_positional") == 0 and kinds[place] != "keyword_only"
 
     def _called(self, callee: Thing, passing: Passing, frames: tuple[_Frame, ...], seen: set[object]) -> list[Thing]:
         if callee.kind == "outside" and passing.call is not None:
@@ -586,29 +562,7 @@ class _Reader(CallableReader):
                 value=value, slice=[libcst.SubscriptElement(slice=libcst.Index(value=libcst.Integer() as index))]
             ) if self._stops and (expression, scope, frames) not in seen:
                 return self._part(value, scope, (index.evaluated_value,), frames, {*seen, (expression, scope, frames)})
-            case libcst.Attribute(value=marker, attr=libcst.Name(value=method)) if (
-                method == DEPENDENCY and self._markers is None  # no marker is what another one was given
-            ):
-                # Each call of a function has a frame of its own, so a marker that is made of itself is known by them.
-                key = expression, tuple(frame.passing.call for frame in frames)
-                if key in seen:
-                    return []
-                seen.add(key)
-                if (found := self._given_to_marker(marker, scope, frames, seen)) is not None:
-                    return found
         return super()._read(expression, scope, frames, seen)
-
-    def _given_to_marker(
-        self, marker: libcst.BaseExpression, scope: Scope, frames: tuple[_Frame, ...], seen: set[object]
-    ) -> list[Thing] | None:
-        """Return what ``Depends(...)`` was given, None when an expression may be something else than that."""
-        outer, self._markers = self._markers, []
-        things, given = self._read(marker, scope, frames, {*seen}), self._markers
-        self._markers = outer
-        if not things or any(one != MARKER for one in things):
-            return None
-        self.is_through = True
-        return [thing for value, at, inside in given for thing in self._read(value, at, inside, seen)]
 
     def _bound(self, binding: Binding, frames: tuple[_Frame, ...], seen: set[object]) -> Iterable[Thing]:
         if self._stops and isinstance(binding, Derived) and binding.path and not binding.is_rest:
@@ -661,12 +615,10 @@ class _Reader(CallableReader):
     ) -> list[Thing]:
         if isinstance(expression, libcst.Name) and (requested := self._requested(expression, scope)) is not None:
             return self._parameter(*requested, frames, seen)
-        self._untyped = expression if self._stops or self._markers is not None else None
         return super()._reference(expression, scope, frames, seen)
 
-    def _type(self, expression: libcst.BaseExpression, scope: Scope) -> str | None:
-        # The fixture is wanted there, and not the class of its value.
-        return None if expression is self._untyped else super()._type(expression, scope)
+    def _wants_value(self) -> bool:
+        return self._stops or super()._wants_value()  # a fixture is wanted there, and not the class of its value
 
     def _parameter(
         self, function: RawFunction, position: int, frames: tuple[_Frame, ...], seen: set[object]
@@ -683,12 +635,6 @@ class _Reader(CallableReader):
     def _result(self, call: libcst.Call, scope: Scope, frames: tuple[_Frame, ...], seen: set[object]) -> list[Thing]:
         if call in self.known:
             return [Thing("made", self.known[call])]
-        if self._markers is not None and self.symbols.resolve(call.func, scope) in names.DEPENDENCY_MARKERS:
-            given = argument(call, 0, DEPENDENCY)
-            self._markers += [] if given is None else [(given, scope, frames)]
-            return [UNKNOWN if given is None else MARKER]
-        # A function may give back what a fixture gave it, or a marker.
-        self._untyped = call if self._stops or self._markers is not None else None
         if isinstance(call.func, libcst.Attribute) and call.func.attr.value == GET_FIXTURE:
             function = self._test_around(scope)
             requested = () if function is None else self._asked_with(call, scope, function)
@@ -718,7 +664,7 @@ class _Reader(CallableReader):
         return None
 
 
-class _TablesOfTests(Tables):
+class _TablesOfTests(MarkerTables):
     """
     Finds what tables, marks and loops give the tests, for the markers in them.
 
@@ -735,17 +681,7 @@ class _TablesOfTests(Tables):
         for site in graph.code.calls:
             if site.node in calls:
                 self._calling.setdefault(calls[site.node], []).append((site.node, site.scope))
-        super().__init__(symbols, graph, lambda *_: None)
-
-    def markers(self, node: libcst.BaseExpression, scope: Scope) -> Iterator[Taken]:
-        """Yield what may give a ``Depends(...)``: names and calls, also of what is called out of a table."""
-        for one in self._read(node, scope):
-            yield one
-            if isinstance(one.node, libcst.Call):
-                # What it is given is of another scope, and seldom says which function the marker has.
-                yield from (
-                    Taken(libcst.Call(other.node), other.scope) for other in self._read(one.node.func, one.scope)
-                )
+        super().__init__(symbols, graph)
 
     def _bound(self, binding: Binding) -> frozenset[Taken]:
         found = super()._bound(binding)
@@ -832,13 +768,14 @@ class _Builder:
         passed_on = tuple(self._passed_on())
         replacing = self._replacing if self._has_kwik else None
         clients = Clients(self._symbols, self._reader, self._graph.code, replacing, unresolved)
+        given = find_given_calls(self._symbols, self._graph, self._modules)
         return FixtureGraph(
-            calls=self._calls | clients.requests,
+            calls=given.calls | self._calls | clients.requests,
             clients=clients,
-            unproven=self._unproven,
+            unproven=given.unproven | self._unproven,
             alike={name: tuple(sorted(others)) for name, others in sorted(self._alike.items())},
             given=frozenset(self._given),
-            passed_on=passed_on,
+            passed_on=(*passed_on, *given.passed_on),
             called_there=self._called_there(passed_on),
             unnamed=self._unnamed(),
             for_client=clients.for_client,
@@ -913,14 +850,14 @@ class _Builder:
     def _read_call(self, site: Site[libcst.Call]) -> None:
         """Note what a call leads to, when a fixture gives its callee."""
         things = self._reader.things(site.node.func, site.scope)
-        functions = list(dict.fromkeys(filter(None, map(self._function, things))))
+        functions = list(dict.fromkeys(filter(None, map(self._reader.function_of, things))))
         of_kwik = list(dict.fromkeys(filter(None, map(self._coroutine_of_kwik, things))))
         if not self._reader.is_through or not (functions or of_kwik):
-            markers = [*self._markers_behind(site.node.func, site.scope)]
+            markers = [*markers_behind(site.node.func, site.scope, self._symbols)]
             self._of_markers += [(site.node, markers)] if markers else []
             return
         self._followed |= self._reader.asked
-        is_known = all(self._function(thing) or self._coroutine_of_kwik(thing) for thing in things)
+        is_known = all(self._reader.function_of(thing) or self._coroutine_of_kwik(thing) for thing in things)
         is_known = is_known and all(map(self._is_transparent, functions))
         if is_known and of_kwik and all(map(self._may_be_coroutine, functions)):
             # The call is awaited for those of kwik, so the others have to be coroutines too.
@@ -942,31 +879,8 @@ class _Builder:
         """
         tables = _TablesOfTests(self._symbols, self._graph, self._reader, self._calls) if self._of_markers else None
         for call, markers in self._of_markers if tables is not None else ():
-            functions = dict[str, None]()
-            for one in (one for marker, scope in markers for one in tables.markers(marker, scope)):
-                things = self._reader.things(libcst.Attribute(one.node, libcst.Name(DEPENDENCY)), one.scope)
-                functions |= dict.fromkeys(filter(None, map(self._function, things)))
-            if functions:
+            if functions := tables.functions(markers, self._reader):
                 self._unproven[call] = tuple(sorted(functions))
-
-    def _markers_behind(
-        self, func: libcst.BaseExpression, scope: Scope
-    ) -> Iterator[tuple[libcst.BaseExpression, Scope]]:
-        """Yield the markers whose ``.dependency`` a call runs, read there or for a variable."""
-        match func:
-            case libcst.Attribute(value=marker, attr=libcst.Name(value=method)) if method == DEPENDENCY:
-                yield marker, scope
-            case libcst.Name(value=name):
-                for one in self._symbols.possible_bindings(name, scope)[1]:
-                    if isinstance(one, Assigned) and isinstance(one.value, libcst.Attribute):
-                        yield from self._markers_behind(one.value, one.scope)
-
-    def _function(self, thing: Thing) -> str | None:
-        """Return the function of the project that a call of a thing runs."""
-        name: str | None = thing.name if thing.kind == "function" else None
-        if thing.kind == "instance" and thing.name in self._symbols.classes:
-            name = self._symbols.find_method(thing.name, "__call__")
-        return name if name in self._symbols.functions else None
 
     def _coroutine_of_kwik(self, thing: Thing) -> str | None:
         """Return the coroutine of kwik that a call of a thing gives."""
@@ -1008,7 +922,7 @@ class _Builder:
         things = self._reader.things(site.node, site.scope) if site.module in self._modules else []
         if not self._reader.is_through:
             return
-        found = dict.fromkeys(self._function(one) or self._coroutine_of_kwik(one) for one in things)
+        found = dict.fromkeys(self._reader.function_of(one) or self._coroutine_of_kwik(one) for one in things)
         for function in dict.fromkeys(name for one in found if one is not None for name in self._with_given(one)):
             span = self._symbols.span_of(site.module, site.node)
             yield ValueReference(function, site.caller, site.module, span, use, site.node, call, call)

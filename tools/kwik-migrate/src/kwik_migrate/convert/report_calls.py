@@ -3,7 +3,7 @@ The calls that may need an ``await`` and get none: those that are not resolved, 
 
 **CV010** is for a call that neither the resolver nor the analysis explains, one entry for each. It is there when a
 coroutine that the conversion makes, or an earlier one has made, may be dropped. There is none when the object is known
-to be another one that has the method, or when everything that gets the coroutine awaits it. It has three rules:
+to be another one that has the method, or when everything that gets the coroutine awaits it. It has four rules:
 
 - the call has the name of a function that becomes a coroutine in the project or in kwik, and its arguments fit the
   parameters. The object of a method is not counted among them, and a text does not fit a parameter that is a number,
@@ -19,6 +19,9 @@ to be another one that has the method, or when everything that gets the coroutin
   many other objects have ``close`` and ``flush``: these only count on an object whose name ends in ``session``,
   ``sess`` or ``db``, or on which the same function makes another call of a session, as ``x.add(book)``. Those of a
   class of the project count in the same way, by the name of the class and its other methods, or with arguments;
+- it is a call of ``x.dependency`` in the application, nothing says what ``x`` is, and the arguments fit a function
+  that a ``Depends`` has and that becomes a coroutine: ``x`` may be this ``Depends``. The analysis awaits or reports the
+  calls of one that is in sight (``markers``);
 - the function is ``async def`` already because of an earlier conversion, or because somebody corrected it by hand as an
   entry says, and its coroutine is lost: no conversion adds the ``await`` any more. Such a function names or awaits what
   only 2.0 has, or it awaits a call that may be one of these coroutines, also through a variable or ``partial``, or

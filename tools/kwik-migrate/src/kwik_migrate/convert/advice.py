@@ -245,8 +245,10 @@ class Advice:
     def of_call(self, found: Found) -> str:
         """Return what to do about a call that may give a coroutine."""
         called = found.called
-        if called.runs is None and called.outer.node in self._facts.fixtures.unproven:
-            return findings.AWAIT_OF_FIXTURE
+        fixtures, tests = self._facts.fixtures, self._facts.test_modules
+        fix = fixtures.fix_of_unproven(called.outer.node, called.site.module, tests) if called.runs is None else None
+        if fix is not None:
+            return fix
         if called.site.module in self._facts.test_modules and self._facts.passes_sync(called.outer.node):
             # Awaiting it is not enough: it needs another session as well.
             return findings.fix_test(called.site.caller, self._symbols)

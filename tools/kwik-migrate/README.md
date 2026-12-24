@@ -464,7 +464,7 @@ Of `convert`; each entry says what it found and, where it can, what to do about 
 | Code | Severity | Family | One entry | Meaning |
 |------|----------|--------|-----------|---------|
 | `CV001` | info | conversion | per function | sync dependency made `async def` (pure) |
-| `CV010` | review | conversion | per call | unresolved receiver; method name of a converted function, signature binds |
+| `CV010` | review | conversion | per call | unresolved receiver; method name of a converted function, or `.dependency` of what may be a `Depends(...)`; signature binds |
 | `CV011` | review | conversion | per registration | route, dependency, callback, test or fixture the tool could not follow to its registration |
 | `CV020` | edit | conversion | per function | reached from an async root and a keep-sync root; split by hand |
 | `CV021` | review | conversion | per function | kept sync and uses `Session`; an edit when kwik gives it the one of the request, or the auth session store, since the application does not start then, and when code gives it an async one, or may do so, or needs one of it |
@@ -550,6 +550,15 @@ Of the `prepare` commands:
   around a function of yours that calls the method, for `contextlib.suppress(IntegrityError)` and
   `pytest.raises(IntegrityError)`, for a handler of a wider class, such as `SQLAlchemyError`, or for errors that a call
   gives, as in `except errors_of(db):`. Look for these yourself.
+- A guard that a function of yours makes, as `limit("user")` that returns `Depends(check)`, becomes a coroutine
+  function. `convert` awaits the calls that your own code makes of it, as `limit("user").dependency(request, session)`,
+  also when a variable, a parameter or an attribute holds the guard. It leaves the call as it is and reports it when
+  another function may run there too, when the guard comes out of a list, a dictionary or a loop, and when `limit` gives
+  `check` itself, as in `limit("user")(request, session)` (`CV022`); when the function of the guard goes to other code,
+  as in `run_in_threadpool(limit("user").dependency, ...)` (`CV011`); and when nothing shows what `x` is in
+  `x.dependency(...)`, where the arguments fit one of your dependencies (`CV010`). Until you add the `await`, such a
+  guard refuses nothing. There is no entry for a guard of kwik: `has_permission(...)` gives a coroutine function in 2.0,
+  so look for calls of `has_permission(...).dependency(...)` yourself, and await them.
 - The static list does not see relationships declared with `backref=` (the reverse side), relationships declared
   under `@declared_attr` on mixins, assignments to several targets (`a = b = relationship(...)`), or a relationship that
   a statement after the class gives it (`Shelf.books = relationship(...)`). The recorder finds them only when the tests

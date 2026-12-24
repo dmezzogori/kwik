@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Literal
 
 import libcst
 
-from kwik_migrate.convert import names
+from kwik_migrate.convert import findings, names
 from kwik_migrate.convert.arguments import call_in_started_thread, run_elsewhere
 from kwik_migrate.convert.by_name import ReadByName
 from kwik_migrate.convert.contexts import (
@@ -105,6 +105,8 @@ class FixtureCalls:
     """
     What the graph of the fixtures adds to what the source shows by itself; the default is nothing.
 
+    So do the functions of the application that a ``Depends(...)`` was given, and that its code calls (``markers``).
+
     A call stands for itself, as the node of the index, and a function by its qualified name.
     """
 
@@ -113,7 +115,8 @@ class FixtureCalls:
     The calls whose callee is the value of a fixture, with what they lead to.
 
     That is the function of the project that the fixture returns, as in ``tests.conftest.make_book.<locals>._make``, or
-    a coroutine of kwik, for which the name of a fixture stands when its value is an async callable.
+    a coroutine of kwik, for which the name of a fixture stands when its value is an async callable. In the application
+    it is the function of a marker, as ``app.guards.limit.<locals>.check`` for ``limit(1).dependency(request)``.
     """
     unproven: Mapping[libcst.Call, tuple[str, ...]] = field(default_factory=dict)
     """Those that may lead to one of these functions or coroutines, or to something else."""
@@ -170,6 +173,12 @@ class FixtureCalls:
     def things(self, expression: libcst.BaseExpression, scope: Scope) -> list[Thing]:  # noqa: ARG002
         """Return everything an expression in a test may stand for, also what a fixture gives."""
         return []
+
+    def fix_of_unproven(self, call: libcst.CSTNode, module: str, tests: Collection[str]) -> str | None:
+        """Return what to do about one of the ``unproven`` calls when it gives a coroutine, None for any other call."""
+        if call not in self.unproven:
+            return None
+        return findings.AWAIT_OF_FIXTURE if module in tests else findings.AWAIT_OF_FACTORY
 
     def without_left(self, graph: CallGraph) -> FixtureCalls:
         """Return the same without what is in the code of the tests that are left, and of the functions in them."""

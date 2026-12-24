@@ -29,7 +29,11 @@ class CodeSpec:
 CODES: dict[str, CodeSpec] = {
     "CV001": CodeSpec("info", "conversion", "per function", "sync dependency made `async def` (pure)"),
     "CV010": CodeSpec(
-        "review", "conversion", "per call", "unresolved receiver; method name of a converted function, signature binds"
+        "review",
+        "conversion",
+        "per call",
+        "unresolved receiver; method name of a converted function, or `.dependency` of what may be a `Depends(...)`; "
+        "signature binds",
     ),
     "CV011": CodeSpec(
         "review",

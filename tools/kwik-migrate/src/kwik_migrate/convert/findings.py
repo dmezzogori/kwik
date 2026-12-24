@@ -294,6 +294,10 @@ OF_ASKED = {False: (ASKED_BY_NAME, AWAIT_ASKED), True: (GIVEN_BY_FIXTURE, AWAIT_
 AWAIT_OF_FIXTURE = (
     "await the call, and make each function that it may get from a fixture or a `Depends(...)` a coroutine function"
 )
+AWAIT_OF_FACTORY = (
+    "await the call, in an `async def` function, and make each function that it may get there from a `Depends(...)`, a "
+    "table or another function a coroutine function"
+)
 USE_SYNC = "use `{}` in the place of `{}`"
 OWN_FIXTURE = "give this test a fixture of its own on `{}`"
 INSTEAD = " in the place of {}"

@@ -105,15 +105,15 @@ def find_session_dependencies(
     graph: CallGraph,
     families: Families,
     roots: Roots,
-    in_tests: Iterable[ValueReference] = (),
+    taken_out: Iterable[ValueReference] = (),
 ) -> SessionDependencies:
     """
     Return the dependencies and routes that get the session or the store from kwik, and are no coroutine functions.
 
-    ``in_tests`` are the places where tests name one without its name, as with ``MARKED.dependency``.
+    ``taken_out`` are the places where code names one without its name, as with ``MARKED.dependency``.
     """
     routes = {name for name, reasons in roots.async_reasons.items() if not ROUTES.isdisjoint(reasons)}
-    registered = _Registered(symbols, graph, routes, in_tests)
+    registered = _Registered(symbols, graph, routes, taken_out)
     getting = [name for name in registered.functions if _gets_session(name, symbols)]
     asked = [name for name in getting if _is_plain(name, symbols, graph)]
     others = {name: tuple(registered.other_uses(families.of(name))) for name in asked}
@@ -183,10 +183,10 @@ class _Registered:
     """Tells what is given to ``Depends``, or is a route, and nothing else."""
 
     def __init__(
-        self, symbols: SymbolIndex, graph: CallGraph, routes: set[str], in_tests: Iterable[ValueReference]
+        self, symbols: SymbolIndex, graph: CallGraph, routes: set[str], taken_out: Iterable[ValueReference]
     ) -> None:
         self._symbols, self._graph = symbols, graph
-        self._references = (*graph.references, *in_tests)
+        self._references = (*graph.references, *taken_out)
         self._places: dict[libcst.CSTNode, str] = {}
         """The arguments of ``Depends`` and what registers a route, each with the name that it resolves to."""
         self._in_partial: set[str] = set()

@@ -20,6 +20,7 @@ from kwik_migrate.convert.contexts import VARIANT
 from kwik_migrate.convert.coroutines import Coroutines
 from kwik_migrate.convert.hidden_names import HiddenNames, root_of
 from kwik_migrate.convert.inference import PROPERTIES, WITHOUT_MEMBERS
+from kwik_migrate.convert.markers import DEPENDENCY
 from kwik_migrate.convert.receivers import SESSION_NAMES, ReceiverReader
 from kwik_migrate.convert.resolve import Resolved, resolve_call
 from kwik_migrate.convert.scopes import LOCALS, Defined, Entered, Imported, Received
@@ -139,12 +140,14 @@ class UnresolvedCalls:
         while True:
             self._before = conversions.with_corrected(corrected)
             self._coroutines = self._find_coroutines(self._before)
+            self._dependencies = self._find_dependencies()
             left = [called for called in left if called.site.caller not in self._before]
             found = {one.site.caller for one in left if self._possible(one) and conversions.is_awaited(one)}
             if not found:
                 break
             corrected |= found
         self._coroutines = self._find_coroutines(filter(self._is_already, self._before))
+        self._dependencies = self._find_dependencies()
         for name in sorted(filter(self._is_already, self._before)):
             for around in self._facts.uses.decorators.of(self._symbols.functions[name]).around:
                 for call in around.calls:
@@ -428,7 +431,7 @@ class UnresolvedCalls:
 
     def _possible(self, called: Called) -> list[str]:
         """Return the coroutines that a call may give by its name and arguments."""
-        found = [*self._functions(called), *self._session_methods(called)]
+        found = [*self._functions(called), *self._session_methods(called), *self._of_marker(called)]
         return [name for name in found if called.method not in CLOSING or self._may_close(called, name)]
 
     def _functions(self, called: Called) -> list[str]:
@@ -466,6 +469,40 @@ class UnresolvedCalls:
             is_open = isinstance(func, libcst.Name) or method in self._put_in_objects
             return [name for name in fitting if is_open or name in self._kept or not self._is_local(name)]
         return [name for name in fitting if name in named]
+
+    def _of_marker(self, called: Called) -> list[str]:
+        """
+        Return the dependencies that a call of ``x.dependency`` may run, by its arguments: ``x`` may be a ``Depends``.
+
+        Where it is known what the marker has, the graph of the calls leads there. A test shows by itself what an
+        unknown object of its own does.
+        """
+        site, func = called.site, called.func
+        if called.method != DEPENDENCY or not isinstance(func, libcst.Attribute):
+            return []
+        things = [] if called.runs is None else self._facts.fixtures.things(func, site.scope)
+        is_known = site.node in self._callees or any(one.kind in {"function", "class", "instance"} for one in things)
+        if is_known or site.module in self._facts.test_modules:
+            return []
+        holders = self.reader.read(func.value, site.scope)
+        if holders and not any(map(self._may_be_marker, holders)):
+            return []
+        return [name for name, parameters in self._dependencies if signatures.fits(called.call, parameters)]
+
+    def _may_be_marker(self, thing: Thing) -> bool:
+        """Tell whether something may be a ``Depends`` of the application; those of kwik have functions of kwik."""
+        if thing.kind == "instance":
+            return any(self._symbols.is_subclass(thing.name, marker) for marker in names.DEPENDENCY_MARKERS)
+        return thing.kind in {"unknown", "made", "outside"} and not thing.name.startswith("kwik.")
+
+    def _find_dependencies(self) -> list[tuple[str, tuple[Parameter, ...]]]:
+        """Return the functions of the application that a ``Depends`` has and that are coroutines, by name."""
+        reasons, functions = self._facts.roots.async_reasons, self._symbols.functions
+        return [
+            (name, signatures.of_function(functions[name]))
+            for name in sorted({*self._analysis.to_async, *filter(self._is_already, self._before)})
+            if DEPENDENCY in reasons.get(name, ()) and not self._facts.is_test_code(name)
+        ]
 
     def _is_dictionary(self, node: libcst.BaseExpression, scope: Scope) -> bool:
         """Tell whether a parameter is asked for texts as its keys, and all else that is done with it fits that."""

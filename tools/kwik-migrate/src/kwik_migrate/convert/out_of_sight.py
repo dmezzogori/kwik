@@ -573,6 +573,7 @@ class OutOfSight:
         one that works on a sync connection, and a class makes an object.
         """
         settled = self._code.awaited | self._facts.uses.run_by.keys() | {site.node for site in self._code.entered}
+        settled |= self._facts.fixtures.calls.keys()  # what these run is known, and has its own finding
         for site in self._sites.values():
             func = site.node.func
             if site.node in settled or not isinstance(func, libcst.Name) or not self._is_callable(func, site.scope):

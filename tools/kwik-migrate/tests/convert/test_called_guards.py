@@ -1,0 +1,332 @@
+"""Tests for the guards that a factory of the application makes and its own code calls: ``limit(1).dependency(...)``."""
+
+import asyncio
+from pathlib import Path
+from textwrap import indent
+from types import SimpleNamespace
+
+import pytest
+from kwik_migrate.report import Entry
+
+from .snippets import convert_files, imported
+
+INNER = """    def check(request: Request, session: Session) -> None:
+        if session.scalar(scope) is None:
+            raise PermissionError(scope)
+"""
+GUARDS = f"""import functools
+from fastapi import Depends, Request, Security, params
+from sqlalchemy.orm import Session
+def limit(scope):
+{INNER}    return Depends(check)
+def typed(scope) -> params.Depends:
+{INNER}    marker = Security(dependency=check, scopes=[])
+    return marker
+def through(scope): return limit(scope)
+def bare(scope):
+{INNER}    return check
+def plain(scope, request: Request, session: Session) -> None:
+    session.scalar(scope)
+def filled(scope): return Depends(functools.partial(plain, scope))
+def free(scope):
+    def check_free(request: Request, session: Session) -> None:
+        return None
+    return Depends(check_free)
+def either(scope): return limit(scope) if scope else free(scope)
+class Maker:
+    def limit(self, scope):
+{indent(INNER, "    ")}        return Depends(check)
+USER = limit("user")
+CHECK = limit("user").dependency
+BARE = bare("user")
+GUARDS = {{"a": limit("user")}}
+CHECKS = {{"a": bare("user")}}
+"""
+PLAIN = """def plain_one(scope):
+    def check(request: Request) -> None:
+        return None
+    return Depends(check)
+FREE = Annotated[None, plain_one(1)]
+"""
+ROUTES = """import functools
+import threading
+from typing import Annotated
+from fastapi import APIRouter, Depends, Request
+from fastapi.concurrency import run_in_threadpool
+from kwik.dependencies import has_permission
+from sqlalchemy.orm import Session
+from app import guards
+from app.guards import BARE, CHECK, CHECKS, GUARDS, USER
+from app.guards import Maker, bare, either, filled, free, limit, plain, through, typed
+from vendor import wrap
+router = APIRouter()
+@router.post("/", dependencies=[limit(1), typed(1), either(1), filled(1), free(1), Maker().limit(1), Depends(bare(1))])
+def create(session: Session): return session.scalar(1)
+"""
+CALL = "(request, session)"
+ELSEWHERE = f"def elsewhere{CALL}:\n    "
+CHECK_OF = "app.guards.{}.<locals>.check"
+UNPROVEN = "it is called in a way that does not prove that its coroutine comes back"
+CLASS = """class Service:
+    {}
+    def run(self, request: Request, session: Session): self.{}(request, session)
+"""
+USED = f"@router.get('/')\ndef read(request: Request, session: Session): return Service().run{CALL}\n"
+
+
+def converted(tmp_path: Path, source: str, *, guards: str = GUARDS, **files: str) -> tuple[str, list[Entry]]:
+    """Convert an application with guards; return what comes after the first route of its module, and its entries."""
+    sources = {"src/app/__init__.py": "", "src/app/guards.py": guards, "src/app/m.py": f"{ROUTES}{source}"} | files
+    found = convert_files(tmp_path, sources)
+    text = found.files["src/app/m.py"].partition("def create(")[2].partition("\n")[2]
+    return text, [entry for entry in found.entries if entry.path.name == "m.py"]
+
+
+def with_lines(tmp_path: Path, lines: str) -> tuple[str, list[Entry]]:
+    """Convert the same with a function that has some lines and that a route calls."""
+    function = f"def elsewhere(request: Request, session: Session):\n{indent(lines, '    ')}\n"
+    return converted(tmp_path, f"{function}@router.get('/')\ndef read{CALL}: return elsewhere{CALL}\n")
+
+
+@pytest.mark.parametrize(
+    ("before", "call"),
+    [
+        ("", "limit('user').dependency"),
+        ("", "guards.limit('user').dependency"),
+        ("", "typed('user').dependency"),
+        ("", "through('user').dependency"),
+        ("", "Maker().limit('user').dependency"),
+        ("", "filled('user').dependency"),
+        ("", "(limit('a') if request else limit('b')).dependency"),
+        ("", "USER.dependency"),
+        ("", "guards.USER.dependency"),
+        ("", "CHECK"),
+        ("", "guards.CHECK"),
+        ("", "Depends(plain).dependency"),
+        ("", "getattr(limit('user'), 'dependency')"),
+        ("guard = limit('user')\n", "guard.dependency"),
+        ("check = limit('user').dependency\n", "check"),
+        ("guard = None\nif request: guard = limit('user')\n", "guard.dependency"),
+        ("run = functools.partial(limit('user').dependency)\n", "run"),
+    ],
+)
+def test_a_guard_that_the_application_calls(tmp_path: Path, before: str, call: str) -> None:
+    """The call is awaited, whatever holds what the factory gives, and so is that of the function around it."""
+    text, entries = with_lines(tmp_path, f"{before}{call}{CALL}")
+    assert f"    await {call}{CALL}\n" in text
+    assert "async def elsewhere(" in text
+    assert f"return await elsewhere{CALL}\n" in text
+    assert entries == []
+
+
+@pytest.mark.parametrize(
+    ("body", "read"),
+    [
+        ("guard = limit('user')", "guard.dependency"),
+        ("def __init__(self): self.guard = limit('user')", "guard.dependency"),
+        ("def __init__(self): self.check = limit('user').dependency", "check"),
+        ("def guard(self): return limit('user')", "guard().dependency"),
+    ],
+)
+def test_a_guard_that_an_object_keeps(tmp_path: Path, body: str, read: str) -> None:
+    """The methods of the class await it, when nothing in sight puts another one in its place."""
+    text, entries = converted(tmp_path, f"{CLASS.format(body, read)}{USED}")
+    assert f"async def run(self, request: Request, session: AsyncSession): await self.{read}{CALL}\n" in text
+    assert (f"return await Service().run{CALL}\n" in text, entries) == (True, [])
+
+
+@pytest.mark.parametrize("given", ["limit('user')", "[limit('user')][0]"])
+def test_a_guard_that_a_function_gets(tmp_path: Path, given: str) -> None:
+    """What the calls in sight pass decides."""
+    helper = f"def run(guard, request: Request, session: Session):\n    guard.dependency{CALL}\n"
+    text, entries = converted(tmp_path, f"{helper}@router.get('/')\ndef read{CALL}: run({given}, request, session)\n")
+    assert (f"    await guard.dependency{CALL}\n" in text, entries == []) == (
+        (True, True) if "[" not in given else (False, False)
+    )
+
+
+def test_a_guard_whose_function_is_passed(tmp_path: Path) -> None:
+    """The function that gets it awaits it: no entry asks what the parameter does with the session."""
+    helper = f"def run(check, request: Request, session: Session):\n    check{CALL}\n"
+    use = "run(limit('user').dependency, request, session)"
+    text, entries = converted(tmp_path, f"{helper}@router.get('/')\ndef read{CALL}: {use}\n")
+    assert (f"    await check{CALL}\n" in text, f"await {use}\n" in text, entries) == (True, True, [])
+
+
+def test_a_guard_that_runs_once_it_is_converted(tmp_path: Path) -> None:
+    """The guard refuses a request that code of the application asks it about, as it did before."""
+    module = "from sqlalchemy.orm import Session\nfrom app.guards import limit\n"
+    module += f"def elsewhere(request, session: Session):\n    limit('user').dependency{CALL}\n    return 'passed'\n"
+    convert_files(tmp_path, {"src/app/__init__.py": "", "src/app/guards.py": GUARDS, "src/app/m.py": module})
+    allowed = dict[object, bool]()
+
+    async def scalar(statement: object) -> object:
+        return allowed.get(statement)
+
+    session = SimpleNamespace(scalar=scalar)
+    with imported(tmp_path) as app:
+        with pytest.raises(PermissionError, match="user"):
+            asyncio.run(app.elsewhere(None, session))
+        allowed["user"] = True
+        assert asyncio.run(app.elsewhere(None, session)) == "passed"
+
+
+@pytest.mark.parametrize(
+    ("lines", "function"),
+    [
+        (f"either('user').dependency{CALL}", "limit"),
+        (f"guard = limit(1)\nif request: guard = free(1)\nguard.dependency{CALL}", "limit"),
+        (f"GUARDS['a'].dependency{CALL}", "limit"),
+        (f"GUARDS.get('a').dependency{CALL}", "limit"),
+        (f"for guard in [limit(1), typed(1)]: guard.dependency{CALL}", "limit"),
+        (f"[guard.dependency{CALL} for guard in (limit(1), limit(2))]", "limit"),
+        (f"CHECKS['a']{CALL}", "bare"),
+        (f"for check in [bare(1), bare(2)]: check{CALL}", "bare"),
+        (f"bare('user'){CALL}", "bare"),
+        (f"check = bare('user')\ncheck{CALL}", "bare"),
+        (f"BARE{CALL}", "bare"),
+        (f"guards.BARE{CALL}", "bare"),
+    ],
+)
+def test_a_call_that_may_run_a_guard(tmp_path: Path, lines: str, function: str) -> None:
+    """It stays as it is, and has an entry: out of a table, one of several, or what a factory gives itself."""
+    text, [entry] = with_lines(tmp_path, lines)
+    assert "await" not in text
+    assert (entry.code, entry.severity) == ("CV022", "edit")
+    assert f"`app.m.elsewhere` uses `{CHECK_OF.format(function)}`" in entry.message
+    assert entry.message.endswith(f"without awaiting: {UNPROVEN}")
+    assert (entry.fix or "").startswith("await the call")
+    before = f"{ROUTES}def elsewhere(request: Request, session: Session):\n{lines}"
+    assert entry.line == len(before.splitlines())
+
+
+@pytest.mark.parametrize(
+    ("body", "read", "after"),
+    [
+        ("guard = limit(1)", "guard.dependency", "class Other(Service):\n    guard = free(1)\n"),
+        ("guard = limit(1)", "guard.dependency", "def change(one: Service): one.guard = free(1)\n"),
+        (
+            "def guard(self): return limit(1)",
+            "guard().dependency",
+            "class Other(Service):\n    def guard(self): return free(1)\n",
+        ),
+        ("check = staticmethod(bare(1))", "check", ""),
+        ("def __init__(self): self.check = bare(1)", "check", ""),
+    ],
+)
+def test_a_guard_that_an_object_may_have(tmp_path: Path, body: str, read: str, after: str) -> None:
+    """A derived class, or an assignment from outside, may put another one there."""
+    text, [entry] = converted(tmp_path, f"{CLASS.format(body, read)}{after}{USED}")
+    assert "await" not in text
+    assert (entry.code, "`app.m.Service.run` uses `app.guards." in entry.message) == ("CV022", True)
+
+
+@pytest.mark.parametrize(
+    ("line", "code"),
+    [
+        ("run_in_threadpool(limit(1).dependency, request, session)", "CV011"),
+        (f"threading.Thread(target=limit(1).dependency, args={CALL}).start()", "CV030"),
+        ("request.state.check = limit(1).dependency", "CV011"),
+        ("wrap(functools.partial(limit(1).dependency, request))", "CV011"),
+        (f"run = lambda: limit(1).dependency{CALL}", "CV030"),
+        (f"any(limit(one).dependency{CALL} for one in (1, 2))", "CV034"),
+    ],
+)
+def test_a_guard_that_goes_elsewhere(tmp_path: Path, line: str, code: str) -> None:
+    """What gets the function, or cannot await it, has the entry of any other coroutine there."""
+    text, [entry] = with_lines(tmp_path, line)
+    assert (f"    {line}\n" in text, entry.code) == (True, code)
+    assert f"`{CHECK_OF.format('limit')}`" in entry.message
+    assert "in the test" not in (entry.fix or "")
+
+
+def test_each_place_that_gives_a_guard_away(tmp_path: Path) -> None:
+    """Each has an entry of its own: any of them may drop the coroutine."""
+    line = "run_in_threadpool(limit(1).dependency, request, session)"
+    _, entries = with_lines(tmp_path, f"{line}\n{line}")
+    first, second = entries
+    assert (first.code, second.code, second.line - first.line) == ("CV011", "CV011", 1)
+
+
+@pytest.mark.parametrize("marker", ["request.state.guard", "wrap(request)", "Annotated[int, limit(1)].__metadata__[0]"])
+def test_a_marker_that_is_not_known(tmp_path: Path, marker: str) -> None:
+    """The entry names the dependencies whose parameters fit the call, and asks to look."""
+    text, [entry] = with_lines(tmp_path, f"{marker}.dependency{CALL}")
+    assert f"    {marker}.dependency{CALL}\n" in text
+    assert (entry.code, entry.severity) == ("CV010", "review")
+    assert f"`{marker}.dependency` in `app.m.elsewhere` may be `app.guards.Maker.limit" in entry.message
+    assert f"it is not known what `{marker}" in entry.message
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "request.state.guard.dependency(1, 2, 3, 4, 5)",
+        f"Node(print).dependency{CALL}",
+        "print(limit(1).dependency)",
+        "request.app.dependency_overrides[limit(1).dependency] = lambda: None",
+        f"has_permission('read').dependency{CALL}",
+    ],
+)
+def test_what_is_no_call_of_a_coroutine(tmp_path: Path, line: str) -> None:
+    """There is no entry and no change: for other objects, and for what only looks at the function of a marker."""
+    source = f"class Node:\n    def __init__(self, dependency): self.dependency = dependency\n{ELSEWHERE}{line}\n"
+    assert converted(tmp_path, source) == (source, [])
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "plain_one(1).dependency(request)",
+        "[one.dependency(request) for one in (plain_one(1), plain_one(2))]",
+        "wrap(plain_one(1).dependency)",
+    ],
+)
+def test_a_guard_that_only_computes(tmp_path: Path, line: str) -> None:
+    """It becomes ``async def`` when nothing else has it, and stays as it is for code that calls it itself."""
+    text, [entry] = converted(tmp_path / "a", PLAIN)
+    assert ("    async def check(request: Request)" in text, entry.code) == (True, "CV001")
+    source = f"{PLAIN}{ELSEWHERE}{line}\n"
+    assert converted(tmp_path / "b", source) == (source, [])
+
+
+def test_a_guard_that_only_hands_its_session_on(tmp_path: Path) -> None:
+    """It has to be a coroutine function for kwik, and the call would miss its ``await``: the entry names it."""
+    source = (
+        "from kwik.dependencies import Session as OfRequest\nclass Kept:\n"
+        "    def __init__(self, session): self.session = session\n"
+        "def kept(scope):\n    def make(session: OfRequest): return Kept(session)\n    return Depends(make)\n"
+        f"KEPT = kept(1)\n{ELSEWHERE}KEPT.dependency(session)\n"
+    )
+    text, [entry] = converted(tmp_path, source)
+    assert (text, entry.code, entry.severity) == (source, "CV021", "edit")
+    assert "await each call of it, as that in `app.m.elsewhere`" in (entry.fix or "")
+
+
+def test_a_guard_that_was_converted_before(tmp_path: Path) -> None:
+    """A call that a conversion has left without an ``await`` is one to correct, wherever it is followed to."""
+    guards = GUARDS.replace("    def check(", "    async def check(").replace("if session", "if await session")
+    guards = guards.replace("sqlalchemy.orm import Session", "sqlalchemy.ext.asyncio import AsyncSession as Session")
+    source = f"async def elsewhere{CALL}:\n    limit('user').dependency{CALL}\n"
+    text, [entry] = converted(tmp_path, source, guards=guards)
+    assert (text, entry.code, entry.severity) == (source, "CV010", "edit")
+    says = f"`limit('user').dependency` in `app.m.elsewhere` is `{CHECK_OF.format('limit')}`, a coroutine already"
+    assert says in entry.message
+
+
+def test_a_guard_in_code_that_stays_sync(tmp_path: Path) -> None:
+    """The function is needed on both sides, as any other that code of ``keep_sync`` calls."""
+    settings = '[tool.kwik-migrate]\nasync_roots = ["app.m"]\nkeep_sync = ["app.kept"]\n'
+    kept = f"from app.guards import limit\ndef work{CALL}: limit('user').dependency{CALL}\n"
+    files = {"src/app/guards.py": GUARDS, "src/app/m.py": ROUTES, "src/app/kept.py": kept, "pyproject.toml": settings}
+    found = convert_files(tmp_path, files)
+    assert found.files["src/app/kept.py"] == kept
+    assert "CV020" in [entry.code for entry in found.entries if CHECK_OF.format("limit") in entry.message]
+
+
+def test_a_guard_that_only_a_test_gives(tmp_path: Path) -> None:
+    """What a test passes says nothing of the application."""
+    helper = f"def run(guard, request, session):\n    guard.dependency{CALL}\n"
+    test = "from app.guards import limit\nfrom app.m import run\ndef test_run(): run(limit(1), None, None)\n"
+    text, [entry] = converted(tmp_path, helper, **{"tests/test_run.py": test})
+    assert (text, entry.code) == (helper, "CV010")

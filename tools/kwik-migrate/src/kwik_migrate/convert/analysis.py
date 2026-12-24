@@ -1716,7 +1716,7 @@ class _Outcome:
                 if isinstance(edge.node.func, libcst.Call) and self._makes_manager(edge.node.func, code.scope):
                     continue  # the function is reported where ``contextmanager`` gets it
                 detail, fix = self._why_hidden(edge.callee, edge.node)
-                fix = findings.AWAIT_OF_FIXTURE if edge.node in facts.fixtures.unproven else fix
+                fix = facts.fixtures.fix_of_unproven(edge.node, edge.module, facts.test_modules) or fix
                 self._block(code, edge.callee, site, detail=detail, fix=fix)
 
     def _place_given(self, edge: CallEdge, code: Site[libcst.Call], site: CallSite, *, is_said: bool) -> None:
@@ -3416,9 +3416,12 @@ class _Outcome:
             # The fixture may be one of several: they have one finding, also for the other places in the function.
             functions = tuple(reference.function for reference in references)
             for function in functions:
-                reason, fix = findings.PASSED_ON, findings.AWAIT_PASSED_ON
+                is_in_test = place.module in self.facts.test_modules
+                reason = findings.PASSED_ON
+                fix = findings.AWAIT_PASSED_ON if is_in_test else findings.AWAIT_VALUE
                 blocked = Blocked(place, function, references[0].holder, "CV011", reason, fix=fix)
-                self._record(blocked, ("value", (blocked.holder, functions)))
+                # In the application, each place is another call that may drop the coroutine.
+                self._record(blocked, ("value", (blocked.holder if is_in_test else place, functions)))
 
     def _called_families(self) -> set[str]:
         """Return the families, by their first member, of the functions that something in sight calls."""
