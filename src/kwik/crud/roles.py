@@ -63,6 +63,8 @@ class CRUDRole(AutoCRUD[UserCtx, Role, RoleDefinition, RoleUpdate, int]):
         `get` reads through it. The role is selected even when the session holds it, so the count is current; what
         else it has loaded stays as it was. ``select_options`` apply to the select.
         """
+        if is_out_of_range(entity_id, Role.id.type):
+            return None
         statement = select(Role).where(Role.id == literal(entity_id, Role.id.type)).options(*self.select_options)
         return one_or_none(await self._all(statement, context))
 

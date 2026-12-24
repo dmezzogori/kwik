@@ -182,16 +182,29 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
         A subclass that reads the row another way overrides `_get`, and may differ from this: `CRUDRole` reads a held
         role without ``populate_existing`` and refreshes only its ``user_count``.
         """
-        # A composite key is a tuple of its values, as for `AsyncSession.get`.
-        values = entity_id if isinstance(entity_id, tuple) else (entity_id,)
-        columns = inspect(self.model).primary_key
-        # The session refuses a key with too many or too few values.
-        if any(is_out_of_range(value, column.type) for value, column in zip(values, columns, strict=False)):
-            return None
         return await self._get(entity_id, context)
+
+    def _key_values(self, entity_id: object) -> Sequence[object]:
+        """
+        Return the values of a key in the order of its columns.
+
+        A composite key is a tuple, or what else `AsyncSession.get` takes: a list, or a dict by the names of the
+        attributes.
+        """
+        if isinstance(entity_id, dict):
+            mapper = inspect(self.model)
+            return [entity_id.get(mapper.get_property_by_column(column).key) for column in mapper.primary_key]
+        return entity_id if isinstance(entity_id, (tuple, list)) else (entity_id,)
 
     async def _get(self, entity_id: PkType, context: Ctx) -> ModelType | None:
         """Read the record with primary key `entity_id`, as `get` describes."""
+        columns = inspect(self.model).primary_key
+        # The session refuses a key with too many or too few values.
+        if any(
+            is_out_of_range(value, column.type)
+            for value, column in zip(self._key_values(entity_id), columns, strict=False)
+        ):
+            return None
         if not self.select_options:
             return await context.session.get(self.model, entity_id)
         # A composite key is a tuple of its values, as for `AsyncSession.get`.

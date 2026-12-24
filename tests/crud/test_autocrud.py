@@ -131,6 +131,14 @@ class ShelfCRUD(AutoCRUD[NoUserCtx, Shelf, ShelfCreate, ShelfUpdate, int]):
     """CRUD for shelves, without loader options: the mapping joins their books."""
 
 
+class NumberedParentCRUD(AutoCRUD[NoUserCtx, Parent, ParentCreate, ParentUpdate, int]):
+    """CRUD for parents that are read by a number that is their name, and not by their key."""
+
+    async def _get(self, entity_id: int, context: NoUserCtx) -> Parent | None:
+        """Read the parent whose name is the number."""
+        return await context.session.scalar(select(Parent).where(Parent.name == str(entity_id)))
+
+
 class SeatCRUD(AutoCRUD[NoUserCtx, Seat, ShelfCreate, ShelfUpdate, tuple[int, int]]):
     """CRUD for seats, whose key has two columns."""
 
@@ -517,6 +525,36 @@ async def test_the_ends_of_the_range_are_looked_up(
     assert await ParentCRUD().get(entity_id=entity_id, context=context) is None
 
     assert count_statements() > NO_STATEMENTS
+
+
+async def test_a_class_that_reads_in_another_way_has_ids_of_its_own(
+    session: KwikAsyncSession, context: NoUserCtx
+) -> None:
+    """The range of the key says nothing about a number that is not compared with it."""
+    crud = NumberedParentCRUD()
+    number = LARGEST_INTEGER + 1
+    parent = await _flushed_parent(session, str(number))
+
+    assert await crud.get(entity_id=number, context=context) is parent
+    assert await crud.get_if_exist(entity_id=number, context=context) is parent
+    assert await crud.delete(entity_id=number, context=context) is parent
+
+
+@pytest.mark.parametrize(
+    "entity_id",
+    [
+        [LARGEST_INTEGER, LARGEST_SMALLINT + 1],
+        {"row": LARGEST_INTEGER, "number": LARGEST_SMALLINT + 1},
+        {"number": LARGEST_SMALLINT, "row": LARGEST_INTEGER + 1},
+    ],
+)
+async def test_a_composite_key_as_the_session_takes_it(
+    context: NoUserCtx, entity_id: list[int] | dict[str, int], count_statements: Callable[[], int]
+) -> None:
+    """`AsyncSession.get` takes a list too, and a dict by the names of the attributes."""
+    assert await SeatCRUD().get(entity_id=entity_id, context=context) is None
+
+    assert count_statements() == NO_STATEMENTS
 
 
 async def test_one_part_of_a_composite_key_out_of_range(session: KwikAsyncSession, context: NoUserCtx) -> None:
