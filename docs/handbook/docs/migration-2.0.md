@@ -686,7 +686,8 @@ with something else, say so where you make them: `ApiKey(..., prefix="tbk_")`.
 
 The methods of a store become `async def`, and `revoke_user`, which 1.18 could do without, is one that every store has:
 kwik calls it when a password is changed or reset, to end the sessions that the user signed in to. `Kwik` refuses a store
-that lacks a method, or has one that is not `async def`; the report has a `CV028` for the first. In SQL `revoke_user` is one `UPDATE`:
+that lacks a method, or has one that is not `async def`; the report has a `CV028` for the first. In SQL `revoke_user` is
+one `UPDATE`:
 
 ```python
 async def revoke_user(self, user_id: int, *, at: datetime, except_session_id: str | None = None) -> None:
@@ -898,8 +899,8 @@ without an error, and what comes after that point does not happen.
 
 ### WebSockets {#websockets}
 
-No WebSocket route worked in a `Kwik` application before 2.0. `UserContext` and the other dependencies that
-authenticate need an HTTP request, so a socket authenticates by hand:
+No WebSocket route worked in a `Kwik` application before 2.0. `UserContext`, the other dependencies that authenticate
+and an `AuthenticatedRouter` need an HTTP request, so a socket is on a plain `APIRouter` and authenticates by hand:
 
 ```python
 @api_router.websocket("/shelves/find")
@@ -1200,16 +1201,25 @@ are worth a test each, one that expects the refusal.
 | `InvalidRequestError: 'User.roles' is not available due to lazy='raise'` | A relationship with `lazy="raise"` is read and not loaded. | [Load it](#relationships) with the query or with `await session.refresh(user, ["roles"])`. |
 | 400 with `Invalid filter field` or `Invalid sort field` | The CRUD class does not allow the field. Without `list_allowed_fields` it allows none. | [Name the fields](#crud), or use `ALL_FIELDS`. |
 | `could not create unique index "ix_roles_name"` or another one, when the migration runs | The table has duplicates. | [Remove them](#prepare). |
+| 403 with `... permissions that you lack` or `A new name for a permission needs ...`, and `The privilege escalation guard refused user ...` in the log | The guard [covers more](#endpoints): new names, inactive roles, and taking away what others hold. | The line in the log names the missing permissions; [the rules](authentication.md#escalation-guard) say who may act. |
+| 401 with `Inactive user` on a route that asks only for the token | Every route of an `AuthenticatedRouter` [checks the account](#endpoints) now. | Nothing, if the account should not get in. Else a plain `APIRouter` with `current_token`. |
+| 401 with `Impersonation no longer allowed` | The impersonator does not hold `impersonification`. | [Grant it](#endpoints) to those who may impersonate. |
+| Users have to log in again after 15 minutes | With an auth session store the access token is short, and the client does not refresh it. | Call `/login/refresh`, or [set the lifetime](#application-settings). |
+| 503 with `The server is busy, try again later`, and `No database connection for ...` in the log | All connections of the pool were taken until `POSTGRES_POOL_TIMEOUT`; it was a 500. | See [what the size limits](database.md#pool-size), and look for requests that [wait with a connection](#blocking). |
+| `(hidden, see POSTGRES_HIDE_PARAMETERS)` or `[SQL parameters hidden due to hide_parameters=True]` in an error | The errors of the database leave out the values of the row. | [`POSTGRES_HIDE_PARAMETERS=False`](#application-settings) for local work. |
+| `AttributeError: 'super' object has no attribute 'validate_interdependent_fields'`, or `'derive_hotreload'` | Your settings class calls a validator of kwik that is gone. | [Remove the call](#application-settings). |
 | `there is no unique or exclusion constraint matching the ON CONFLICT specification` when the application starts, or `The tables of kwik lack the unique indexes or constraints ...` in its log | The database still has the tables of 1.18. | [Migrate them](#tables). |
 | `DuplicatedEntityError` from a factory, a scenario or `crud_roles.create` in a test | The name or the email exists already, as the role `admin` does from `admin_user` on. | [Give another one](#tests-client). |
 | `ResponseValidationError` with `get_attribute_error` and the name of a field | The response model reads a relationship that is not loaded. | Name it in `select_options`, or in the options of the query. |
 | 400 with "Invalid request", and `ValidationError in GET ...` as a warning in the log | `model_validate` in your endpoint reads a relationship that is not loaded. Its error is a `ValueError`, which kwik answers with a 400. | Name it in `select_options`, or in the options of the query. |
+| `ValueError in POST ...: answered with 400. kwik 3 will answer with 500` in the log | Your code, or a library, raised a `ValueError`. | [`BadRequestError`](#endpoints) for a mistake of the client; else correct the code. |
 | `NotImplementedError: asynchronous events are not implemented at this time` | `event.listen` on an async session. | [`after_commit`](#after-commit), and not `sync_session`. |
 | `ArgumentError: AsyncEngine expected, got ...` | An async session is made with `get_bind()`. | [`self.db.bind`](#auth-stores) |
 | `TypeError: the application cannot start: these functions get an async database session, a kwik context or the auth session store and are not async def` | An endpoint or a dependency is still `def`. In tests, each one with `client` fails. | [Make it `async def`](#endpoints), also when it only passes on what it gets. |
 | `TypeError: seed_db must be a coroutine function (async def)` | `seed_db` is a `def`. | `async def seed_db(session, settings)`, with `await` on what it calls. |
 | `TypeError: auth_session_store must be a store whose methods are coroutine functions (async def)` | A method of the store is a `def`, or it lacks one, such as `revoke_user`, or the class is passed and not an object. | [Auth session stores](#auth-stores) |
-| `TypeError: ... missing 1 required keyword-only argument: 'context'` | A method that takes `context=` now. | [CRUD](#crud) has the list. |
+| `TypeError: ... missing 1 required keyword-only argument: 'context'` | A function that takes `context=` now. | [CRUD](#crud) has the list of the methods; for `refresh_session` see [Auth session stores](#auth-stores). |
+| `TypeError: _bearer_payload() missing 1 required positional argument: 'request'` | A WebSocket route on an `AuthenticatedRouter`, which is for HTTP routes. | A plain `APIRouter`, and [authenticate by hand](#websockets). |
 | `TypeError: ... got an unexpected keyword argument 'context'` | Your replacement of a method of `crud_users` does not take it. | [The contract](#override-contract) |
 | `TypeError: Context needs an AsyncSession, not Session` | A task or script gives a sync session to a CRUD class. | [`AsyncRunner`](#tasks) |
 | `InvalidRequestError: This session is provisioning a new connection; concurrent operations are not permitted` | Two tasks use one session, as in `asyncio.gather`. | One after the other, or a session for each. |

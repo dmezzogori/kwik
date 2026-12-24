@@ -68,9 +68,9 @@ database at the same time. The others wait in line.
   give at most 150 requests per second.
 - A request keeps its connection while it awaits something else, such as an external service
   or `run_blocking`. On every route of an `AuthenticatedRouter`, and on any other that needs
-  the user, it has one before the endpoint begins, because Kwik loads the user first. Do slow work [after the commit](#after-commit), or call
-  `await context.session.commit()` before it: that saves what was written so far and gives the
-  connection back, and the objects stay loaded.
+  the user, it has one before the endpoint begins, because Kwik loads the user first. Do slow
+  work [after the commit](#after-commit), or call `await context.session.commit()` before it:
+  that saves what was written so far and gives the connection back, and the objects stay loaded.
 - The login holds no connection while it checks the password, which takes about 0.2 seconds of
   a processor. The checks have worker threads of their own, one for each processor. Kwik does
   not limit how often a client may try, so do that in front of the application.
