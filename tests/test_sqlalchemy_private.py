@@ -278,3 +278,12 @@ def test_an_attribute_without_a_strategy_key_is_refused() -> None:
     """Without the key nothing tells what the attribute is."""
     with pytest.raises(RuntimeError, match=has_changed("ColumnProperty.strategy_key")):
         private.is_query_expression(SimpleNamespace())
+
+
+def test_a_query_expression_like_every_other_attribute_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    """When its strategy key is that of a plain column, the key tells nothing, and no column counts as one."""
+    monkeypatch.setattr(private, "query_expression", lambda: column_property(literal(ANSWER)))
+    private._query_expression_key.cache_clear()
+
+    with pytest.raises(RuntimeError, match=has_changed("ColumnProperty.strategy_key")):
+        private.is_query_expression(sqlalchemy.inspect(Item).column_attrs["answer"])

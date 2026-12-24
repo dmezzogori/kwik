@@ -13,8 +13,8 @@ from functools import cache, wraps
 from typing import TYPE_CHECKING, NoReturn
 
 import sqlalchemy
-from sqlalchemy import Transaction, event
-from sqlalchemy.orm import SessionTransaction, query_expression
+from sqlalchemy import Transaction, event, null
+from sqlalchemy.orm import SessionTransaction, column_property, query_expression
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -179,5 +179,8 @@ def _strategy_key(attribute: ColumnProperty[object]) -> tuple[object, ...]:
 
 @cache
 def _query_expression_key() -> tuple[object, ...]:
-    """Return the strategy key that `query_expression()` gives."""
-    return _strategy_key(query_expression())
+    """Return the strategy key that `query_expression()` gives, and `column_property()` does not."""
+    key = _strategy_key(query_expression())
+    if key == _strategy_key(column_property(null())):
+        _fail_changed("ColumnProperty.strategy_key")
+    return key
