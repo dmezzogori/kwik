@@ -1,5 +1,7 @@
 """Uvicorn worker configuration for Kwik framework."""
 
+import signal
+from types import FrameType
 from typing import Any, ClassVar
 
 from uvicorn_worker import UvicornWorker
@@ -31,3 +33,17 @@ class KwikUvicornWorker(UvicornWorker):
         """
         super().__init__(*args, **kwargs)
         self.config.timeout_graceful_shutdown = max(int(self.cfg.graceful_timeout) - GRACEFUL_SHUTDOWN_MARGIN, 1)
+
+    def handle_exit(self, sig: int, frame: FrameType | None) -> None:
+        """
+        Stop on SIGQUIT as on SIGTERM.
+
+        Gunicorn's master sends its workers SIGQUIT when it gets SIGINT or SIGQUIT itself. ``UvicornWorker`` calls
+        this method then, which only marks the worker as stopped: uvicorn does not look at that mark, and gunicorn
+        would kill the worker after ``graceful_timeout``, before the shutdown of the lifespan. Uvicorn handles SIGTERM
+        itself while it serves. It is not SIGINT that is raised, since a second one makes uvicorn drop the requests
+        that run, and in a terminal Ctrl-C has sent the worker one already.
+        """
+        super().handle_exit(sig, frame)
+        if sig == signal.SIGQUIT:
+            signal.raise_signal(signal.SIGTERM)

@@ -28,6 +28,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **A database password with an `@` works.** kwik put `POSTGRES_USER`, `POSTGRES_PASSWORD` and `POSTGRES_DB` into the URI as they are, so what follows the `@` was read as the name of the host. Now a password with an `@`, a user with a `:` or `/` and a database with a `?` in its name are taken as they are written, and percent-encoded in `SQLALCHEMY_DATABASE_URI`. Every other value goes into the URI as before: one that you have percent-encoded yourself, as `p%40ss`, is still decoded, and options after the name of the database, as in `shop?sslmode=require`, stay options. If you pass the URI to Alembic's `config.set_main_option`, double each `%` in it.
 - **The log at the start hides the password of the database also after a user with an `@`, `?` or `#` in the name.** The dump of the settings, which kwik logs at the level `DEBUG`, showed it there.
+- **In production the server stops without a delay when only gunicorn's master gets a SIGINT or SIGQUIT**, as from `kill -INT` or in a container whose stop signal is SIGINT. The workers did not react to what the master sends them then, and were killed after `BACKEND_GRACEFUL_TIMEOUT`, 30 seconds by default, without the shutdown of their lifespan. Now they stop as on SIGTERM: requests that run are finished within the same limit, and the lifespan ends.
 
 ## [2.0.0] - 2026-12-24
 
