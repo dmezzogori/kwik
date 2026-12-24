@@ -5,7 +5,6 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import pytest
-from sqlalchemy.exc import IntegrityError
 
 from kwik.core.enum import Permissions
 from kwik.crud import NoUserCtx, crud_users
@@ -85,7 +84,7 @@ class TestUserCRUD:
         await crud_users.create(obj_in=user_data, context=no_user_context)
 
         # Try to create second user with same email
-        with pytest.raises(IntegrityError):
+        with pytest.raises(DuplicatedEntityError):
             await crud_users.create(obj_in=user_data, context=no_user_context)
 
     async def test_get_user_by_id(self, no_user_context: NoUserCtx, user_factory: UserFactory) -> None:

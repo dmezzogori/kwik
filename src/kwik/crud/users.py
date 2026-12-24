@@ -4,6 +4,9 @@ CRUD operations for users database entities.
 Every operation that touches the database is a coroutine; password hashing and checking run in a worker thread, so
 the event loop stays free. The permission and role checks take a context and query through its session, so they work
 whatever the user object has loaded, and on a user detached from any session.
+
+An email belongs to one user. `create` and `update` raise ``DuplicatedEntityError`` for one that another user has, also
+when another transaction writes it at the same time, and the transaction of the context can go on.
 """
 
 from __future__ import annotations
@@ -18,6 +21,7 @@ from kwik.exceptions import AuthenticationFailedError, InactiveUserError, UserNo
 from kwik.models import Permission, Role, RolePermission, User, UserRole
 from kwik.schemas import UserPasswordChange, UserProfileUpdate, UserRegistration
 
+from ._duplicates import refuse_duplicate
 from ._loading import roles_with_user_count
 from .autocrud import AutoCRUD
 from .context import MaybeUserCtx
@@ -61,6 +65,10 @@ class _CRUDUsers(AutoCRUD[MaybeUserCtx, User, UserRegistration, UserProfileUpdat
         is securely hashed before being stored in the database. The base class
         does not handle password hashing, so this override is necessary for
         proper security.
+
+        Raises:
+            DuplicatedEntityError: If a user with the email exists
+
         """
         db_obj = User(
             name=obj_in.name,
@@ -69,10 +77,23 @@ class _CRUDUsers(AutoCRUD[MaybeUserCtx, User, UserRegistration, UserProfileUpdat
             is_active=obj_in.is_active,
             hashed_password=await hash_password(obj_in.password),
         )
-        context.session.add(db_obj)
-        await context.session.flush()
+        async with refuse_duplicate(context.session, User):
+            context.session.add(db_obj)
+            await context.session.flush()
 
         return await self._reload(db_obj, context)
+
+    async def update(self, *, entity_id: int, obj_in: UserProfileUpdate, context: MaybeUserCtx) -> User:
+        """
+        Update a user as `AutoCRUD.update` does.
+
+        Raises:
+            EntityNotFoundError: If the user does not exist
+            DuplicatedEntityError: If another user has the new email
+
+        """
+        async with refuse_duplicate(context.session, User):
+            return await super().update(entity_id=entity_id, obj_in=obj_in, context=context)
 
     async def authenticate(self, *, email: str, password: str, context: MaybeUserCtx) -> User:
         """

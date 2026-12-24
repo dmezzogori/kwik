@@ -1701,7 +1701,7 @@ added_params = []
 replacement = ""
 context_manager = false
 blocking = false
-note = ""
+note = "Raises DuplicatedEntityError when a user with the email exists"
 
 [[symbol]]
 name = "kwik.crud.users._CRUDUsers.create_if_not_exist"
@@ -1806,6 +1806,19 @@ replacement = ""
 context_manager = false
 blocking = false
 note = ""
+
+[[symbol]]
+name = "kwik.crud.users._CRUDUsers.update"
+kind = "method"
+fate = "coroutine"
+aliases = ["kwik.crud.crud_users.update", "kwik.crud.users.crud_users.update"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Raises DuplicatedEntityError when another user has the new email"
 
 [[symbol]]
 name = "kwik.crud.users.crud_users"

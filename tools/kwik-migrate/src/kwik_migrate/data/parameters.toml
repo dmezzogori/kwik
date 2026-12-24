@@ -100,6 +100,7 @@
 "kwik.crud.users._CRUDUsers.has_permissions" = "*, user, permissions"
 "kwik.crud.users._CRUDUsers.has_roles" = "*, user, roles"
 "kwik.crud.users._CRUDUsers.reset_password" = "*, email, password, context"
+"kwik.crud.users._CRUDUsers.update" = "*, entity_id, obj_in, context"
 "kwik.dependencies.api_key._verify_api_key" = "*, request, x_api_key=..., session"
 "kwik.dependencies.context._get_no_user_context" = "session"
 "kwik.dependencies.context._get_user_context" = "session, user"

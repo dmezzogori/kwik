@@ -7,7 +7,6 @@ from typing import TYPE_CHECKING
 from kwik.auth import revoke_user_sessions
 from kwik.core.enum import Permissions
 from kwik.crud import crud_users
-from kwik.crud._duplicates import refuse_duplicate
 from kwik.dependencies import (
     AuthSessions,
     ListQuery,
@@ -19,7 +18,6 @@ from kwik.dependencies import (
     has_permission,
 )
 from kwik.exceptions import AccessDeniedError, DuplicatedEntityError
-from kwik.models import User
 from kwik.routers import AuthenticatedRouter
 from kwik.schemas import (
     AdminPasswordReset,
@@ -35,7 +33,7 @@ from kwik.schemas import (
 from kwik.security import check_password
 
 if TYPE_CHECKING:
-    from kwik.models import Permission, Role
+    from kwik.models import Permission, Role, User
 
 users_router = AuthenticatedRouter(prefix="/users")
 
@@ -68,9 +66,7 @@ async def create_user(user_in: UserRegistration, context: UserContext) -> User:
     if user:
         raise DuplicatedEntityError
 
-    # Another request may create the user since.
-    async with refuse_duplicate(context.session, User):
-        return await crud_users.create(obj_in=user_in, context=context)
+    return await crud_users.create(obj_in=user_in, context=context)
 
 
 @users_router.get("/me", response_model=UserProfile)
@@ -98,8 +94,7 @@ async def update_myself(user: current_user, user_in: UserSelfUpdate, context: Us
     ):
         raise AccessDeniedError(detail="Changing the email requires the current password")
     changes = UserProfileUpdate(**user_in.model_dump(exclude_unset=True, exclude={"current_password"}))
-    async with refuse_duplicate(context.session, User):
-        return await crud_users.update(entity_id=user.id, obj_in=changes, context=context)
+    return await crud_users.update(entity_id=user.id, obj_in=changes, context=context)
 
 
 @users_router.get("/me/permissions", response_model=list[PermissionProfile])
@@ -160,8 +155,7 @@ async def update_user(user_id: int, user_in: UserProfileUpdate, context: UserCon
     """
     target = await crud_users.get_if_exist(entity_id=user_id, context=context)
     await forbid_privilege_escalation(actor=context.user, target=target, settings=settings, context=context)
-    async with refuse_duplicate(context.session, User):
-        return await crud_users.update(entity_id=user_id, obj_in=user_in, context=context)
+    return await crud_users.update(entity_id=user_id, obj_in=user_in, context=context)
 
 
 @users_router.get(

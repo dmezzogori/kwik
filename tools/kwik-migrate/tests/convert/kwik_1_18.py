@@ -3,8 +3,8 @@ The parameters in kwik 1.18.0 of what becomes a coroutine in 2.0, frozen here be
 
 They are written as in a ``def``, without ``self`` and annotations, and with ``...`` for every default. None stands for
 a method that is optional, and that only the docstring of its protocol describes. `create` and `update` of the CRUD
-classes for roles and permissions are inherited in 1.18, and have the parameters of `AutoCRUD`. This prints the other
-rows of the table, when it is run in ``tools/kwik-migrate`` with ``uv run python``::
+classes for roles and permissions, and `update` of that for users, are inherited in 1.18, and have the parameters of
+`AutoCRUD`. This prints the other rows of the table, when it is run in ``tools/kwik-migrate`` with ``uv run python``::
 
     import ast, io, subprocess, tarfile
     from kwik_migrate.convert.manifest import Manifest
@@ -144,6 +144,7 @@ PARAMETERS: dict[str, str | None] = {
     "kwik.crud.users._CRUDUsers.has_permissions": "*, user, permissions",
     "kwik.crud.users._CRUDUsers.has_roles": "*, user, roles",
     "kwik.crud.users._CRUDUsers.reset_password": "*, email, password, context",
+    "kwik.crud.users._CRUDUsers.update": "*, entity_id, obj_in, context",
     "kwik.dependencies.api_key._verify_api_key": "*, request, x_api_key=..., session",
     "kwik.dependencies.context._get_no_user_context": "session",
     "kwik.dependencies.context._get_user_context": "session, user",

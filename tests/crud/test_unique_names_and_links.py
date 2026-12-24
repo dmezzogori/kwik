@@ -1,9 +1,9 @@
 """
-Names of roles and permissions are unique, and so are assignments, also when two transactions write at the same time.
+Names of roles and permissions are unique, as are emails and assignments, also when two transactions write at once.
 
 The first transaction writes and stays open; the second finds nothing, writes the same, and waits for the first in the
 database. When the first has committed, the second gets the answer that it would have had after it: an entity of that
-name exists, or the assignment is there already. Its transaction can go on.
+name or email exists, or the assignment is there already. Its transaction can go on.
 
 The tests use `concurrent_client`, so all that they write is on a database that is dropped after each of them.
 """
@@ -21,8 +21,15 @@ from sqlalchemy.exc import IntegrityError
 from kwik.crud import Context, crud_permissions, crud_roles, crud_users
 from kwik.crud._duplicates import refuse_duplicate
 from kwik.exceptions import DuplicatedEntityError
-from kwik.models import Permission, Role, RolePermission, UserRole
-from kwik.schemas import PermissionDefinition, PermissionUpdate, RoleDefinition, RoleUpdate
+from kwik.models import Permission, Role, RolePermission, User, UserRole
+from kwik.schemas import (
+    PermissionDefinition,
+    PermissionUpdate,
+    RoleDefinition,
+    RoleUpdate,
+    UserProfileUpdate,
+    UserRegistration,
+)
 from kwik.testing import IdentityAwareTestClient
 from tests.support import until_one_waits
 
@@ -32,7 +39,7 @@ if TYPE_CHECKING:
     from kwik.crud import UserCtx
     from kwik.crud.permissions import CRUDPermission
     from kwik.crud.roles import CRUDRole
-    from kwik.models import Base, User
+    from kwik.models import Base
     from kwik.testing.client import KwikClient
 
     type Write[T] = Callable[[UserCtx], Awaitable[T]]
@@ -42,6 +49,7 @@ ROLES_PATH = "/api/v1/roles/"
 PERMISSIONS_PATH = "/api/v1/permissions/"
 TAKEN = "taken"
 OTHER = "other"
+TAKEN_EMAIL = "taken@example.com"
 # The schemas write it as `TAKEN`.
 IN_CODE = " Taken "
 ONE_ROW = 1
@@ -80,6 +88,23 @@ async def create_missing_permission(context: UserCtx, *, raise_on_error: bool = 
     )
 
 
+def user_named(name: str) -> UserRegistration:
+    """Return the registration of a user with this name, and with an email made of it."""
+    return UserRegistration(name=name, surname="user", email=f"{name}@example.com", password="password1234")
+
+
+async def create_user(context: UserCtx) -> User:
+    """Create the user `TAKEN`, with the email `TAKEN_EMAIL`."""
+    return await crud_users.create(obj_in=user_named(TAKEN), context=context)
+
+
+async def create_missing_user(context: UserCtx, *, raise_on_error: bool = False) -> User:
+    """Create the user with the email `TAKEN_EMAIL` unless there is one."""
+    return await crud_users.create_if_not_exist(
+        obj_in=user_named(TAKEN), context=context, filters={"email": TAKEN_EMAIL}, raise_on_error=raise_on_error
+    )
+
+
 class Writers:
     """Two transactions of the application's own sessions, whose writes meet in the database."""
 
@@ -96,7 +121,7 @@ class Writers:
     async def count(self, model: type[Base]) -> int:
         """Count the rows of an association table, or the rows of an entity named `TAKEN`."""
         statement = select(func.count()).select_from(model)
-        if model in {Role, Permission}:
+        if model in {Role, Permission, User}:
             statement = statement.where(model.name == TAKEN)
         async with self.sessions() as session:
             return await session.scalar(statement)
@@ -121,8 +146,12 @@ creations = pytest.mark.parametrize(
 )
 idempotent_creations = pytest.mark.parametrize(
     ("create", "create_missing", "model"),
-    [(create_role, create_missing_role, Role), (create_permission, create_missing_permission, Permission)],
-    ids=["role", "permission"],
+    [
+        (create_role, create_missing_role, Role),
+        (create_permission, create_missing_permission, Permission),
+        (create_user, create_missing_user, User),
+    ],
+    ids=["role", "permission", "user"],
 )
 
 
@@ -163,6 +192,28 @@ async def test_an_update_to_a_taken_name_is_refused(
 
     assert await writers.count(model) == ONE_ROW
     assert await writers.commit(lambda context: crud.get_by_name(name=OTHER, context=context)) is not None
+
+
+async def take_the_email(user: User, context: UserCtx) -> User:
+    """Give `user` the email `TAKEN_EMAIL`."""
+    return await crud_users.update(entity_id=user.id, obj_in=UserProfileUpdate(email=TAKEN_EMAIL), context=context)
+
+
+@pytest.mark.parametrize("write", [lambda _, context: create_user(context), take_the_email], ids=["create", "update"])
+async def test_an_email_is_given_once(writers: Writers, write: Callable[[User, UserCtx], Awaitable[User]]) -> None:
+    """A creation or an update with an email that another transaction writes is refused, and its transaction goes on."""
+
+    async def write_and_go_on(context: UserCtx) -> None:
+        other = await crud_users.create(obj_in=user_named(OTHER), context=context)
+        with pytest.raises(DuplicatedEntityError):
+            await write(other, context)
+        assert other.name == OTHER
+        assert other.email != TAKEN_EMAIL
+
+    await writers.meet(create_user, writers.commit(write_and_go_on))
+
+    assert await writers.count(User) == ONE_ROW
+    assert await writers.commit(lambda context: crud_users.get_by_email(email=user_named(OTHER).email, context=context))
 
 
 @idempotent_creations

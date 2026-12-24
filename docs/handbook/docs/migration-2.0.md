@@ -647,9 +647,9 @@ def upgrade() -> None:
 If the time zone of your database is not UTC, write its name there, as in `'Europe/Rome'`: 1.18 stored the times in it.
 
 Keep the names: by them kwik knows a duplicate from other errors, and at start it logs a warning that names those that
-are missing. `create` and `update` of `crud_roles` and
-`crud_permissions` raise `DuplicatedEntityError` for a name that is taken, and the routes answer 409, also when two
-requests come at the same time. An assignment that exists already is no error, as before.
+are missing. `create` and `update` of `crud_roles` and `crud_permissions` raise `DuplicatedEntityError` for a name that
+is taken, and those of `crud_users` for an email, where they raised an `IntegrityError`. The routes answer 409, also when
+two requests come at the same time. An assignment that exists already is no error, as before.
 
 `ApiKey.created_at` has a time zone now, as the other times of a key had, also in your responses. The default of
 `ApiKey.prefix` is `kwik_`; it was `tbk_`. A key that exists keeps what is stored and goes on working. If your keys begin
@@ -977,9 +977,10 @@ async def test_read_shelf(client: KwikClient, shelf: Shelf, admin_user: User) ->
 - A mock of a function that is a coroutine now has to be an `AsyncMock`.
 - Names are [unique](#tables) in tests too. `role_factory`, `permission_factory` and `Scenario().with_role(...)` raise
   `DuplicatedEntityError` for a name that exists, also for `admin`, the role of `admin_user`, which the admins of
-  `user_factory(admin=True)` and of a scenario share now. A note of the error names the model and the constraint. The
-  `permissions` of a role may exist, and are used again. Without a name the factories go on working: the first role is
-  `test_role` as before, later ones are `test_role_2` and so on, and the same holds for `test_permission`.
+  `user_factory(admin=True)` and of a scenario share now. `user_factory` raises the same error, and no `IntegrityError`,
+  for an email that exists. A note of the error names the model and the constraint. The `permissions` of a role may
+  exist, and are used again. Without a name the factories go on working: the first role is `test_role` as before, later
+  ones are `test_role_2` and so on, and the same holds for `test_permission`.
 
 If you override a fixture of kwik, look up its row under [Fixtures](#fixtures). The report names each override (`CV081`,
 `CV082`). `engine` is an `AsyncEngine` now and no longer creates the tables: `kwik_schema` does. So an override of
@@ -1198,7 +1199,7 @@ are worth a test each, one that expects the refusal.
 | 400 with `Invalid filter field` or `Invalid sort field` | The CRUD class does not allow the field. Without `list_allowed_fields` it allows none. | [Name the fields](#crud), or use `ALL_FIELDS`. |
 | `could not create unique index "ix_roles_name"` or another one, when the migration runs | The table has duplicates. | [Remove them](#prepare). |
 | `there is no unique or exclusion constraint matching the ON CONFLICT specification` when the application starts, or `The tables of kwik lack the unique indexes or constraints ...` in its log | The database still has the tables of 1.18. | [Migrate them](#tables). |
-| `DuplicatedEntityError` from a factory, a scenario or `crud_roles.create` in a test | The name exists already, as `admin` does from `admin_user` on. | [Give another name](#tests-client). |
+| `DuplicatedEntityError` from a factory, a scenario or `crud_roles.create` in a test | The name or the email exists already, as the role `admin` does from `admin_user` on. | [Give another one](#tests-client). |
 | `ResponseValidationError` with `get_attribute_error` and the name of a field | The response model reads a relationship that is not loaded. | Name it in `select_options`, or in the options of the query. |
 | 400 with "Invalid request", and `ValidationError in GET ...` as a warning in the log | `model_validate` in your endpoint reads a relationship that is not loaded. Its error is a `ValueError`, which kwik answers with a 400. | Name it in `select_options`, or in the options of the query. |
 | `NotImplementedError: asynchronous events are not implemented at this time` | `event.listen` on an async session. | [`after_commit`](#after-commit), and not `sync_session`. |
@@ -1399,7 +1400,7 @@ after a request of this client, so the test calls `await session.refresh(x)` bef
 | `kwik.crud.users._CRUDUsers.admin_reset_password` | method | coroutine | Also importable as `kwik.crud.crud_users.admin_reset_password`, `kwik.crud.users.crud_users.admin_reset_password`. |
 | `kwik.crud.users._CRUDUsers.authenticate` | method | coroutine | Also importable as `kwik.crud.crud_users.authenticate`, `kwik.crud.users.crud_users.authenticate`. |
 | `kwik.crud.users._CRUDUsers.change_password` | method | coroutine | Also importable as `kwik.crud.crud_users.change_password`, `kwik.crud.users.crud_users.change_password`. |
-| `kwik.crud.users._CRUDUsers.create` | method | coroutine | Also importable as `kwik.crud.crud_users.create`, `kwik.crud.users.crud_users.create`. |
+| `kwik.crud.users._CRUDUsers.create` | method | coroutine | Raises DuplicatedEntityError when a user with the email exists. Also importable as `kwik.crud.crud_users.create`, `kwik.crud.users.crud_users.create`. |
 | `kwik.crud.users._CRUDUsers.create_if_not_exist` | method | coroutine | Also importable as `kwik.crud.crud_users.create_if_not_exist`, `kwik.crud.users.crud_users.create_if_not_exist`. |
 | `kwik.crud.users._CRUDUsers.get_by_email` | method | coroutine | Also importable as `kwik.crud.crud_users.get_by_email`, `kwik.crud.users.crud_users.get_by_email`. |
 | `kwik.crud.users._CRUDUsers.get_permissions` | method | coroutine | Takes context. New parameters, passed by keyword: `context`. Also importable as `kwik.crud.crud_users.get_permissions`, `kwik.crud.users.crud_users.get_permissions`. |
@@ -1408,6 +1409,7 @@ after a request of this client, so the test calls `await session.refresh(x)` bef
 | `kwik.crud.users._CRUDUsers.has_roles` | method | coroutine | Takes context. New parameters, passed by keyword: `context`. Also importable as `kwik.crud.crud_users.has_roles`, `kwik.crud.users.crud_users.has_roles`. |
 | `kwik.crud.users._CRUDUsers.is_active` | method | unchanged | Pure check; stays sync. Also importable as `kwik.crud.crud_users.is_active`, `kwik.crud.users.crud_users.is_active`. |
 | `kwik.crud.users._CRUDUsers.reset_password` | method | coroutine | Also importable as `kwik.crud.crud_users.reset_password`, `kwik.crud.users.crud_users.reset_password`. |
+| `kwik.crud.users._CRUDUsers.update` | method | coroutine | Raises DuplicatedEntityError when another user has the new email. Also importable as `kwik.crud.crud_users.update`, `kwik.crud.users.crud_users.update`. |
 | `kwik.crud.users.crud_users` | instance | unchanged | Instance of `kwik.crud.users._CRUDUsers`. Also importable as `kwik.crud.crud_users`. |
 | `kwik.database.KwikAsyncSession` | class | new | AsyncSession whose commit runs the after-commit callbacks. Bases: `sqlalchemy.ext.asyncio.session.AsyncSession`. |
 | `kwik.database.after_commit` | function | new | Runs a callback once the session's outermost transaction commits. |
