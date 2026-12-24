@@ -2640,6 +2640,19 @@ blocking = false
 note = "Answers 503 with Retry-After when a request gets no database connection in time"
 
 [[symbol]]
+name = "kwik.exceptions.handler.stale_data_error_handler"
+kind = "function"
+fate = "new"
+aliases = ["kwik.exceptions.stale_data_error_handler"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Since 2.1. Answers 409 when another transaction has deleted the row that a request changes"
+
+[[symbol]]
 name = "kwik.exceptions.handler.value_error_handler"
 kind = "function"
 fate = "unchanged"

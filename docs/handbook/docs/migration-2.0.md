@@ -1562,6 +1562,7 @@ after a request of this client, so the test calls `await session.refresh(x)` bef
 | `kwik.exceptions.handler.kwik_exception_handler` | function | unchanged | Also importable as `kwik.exceptions.kwik_exception_handler`. |
 | `kwik.exceptions.handler.operational_error_handler` | function | new | Since 2.1. Answers 503 with Retry-After when PostgreSQL refuses the connection or cannot be reached. Also importable as `kwik.exceptions.operational_error_handler`. |
 | `kwik.exceptions.handler.pool_timeout_handler` | function | new | Answers 503 with Retry-After when a request gets no database connection in time. Also importable as `kwik.exceptions.pool_timeout_handler`. |
+| `kwik.exceptions.handler.stale_data_error_handler` | function | new | Since 2.1. Answers 409 when another transaction has deleted the row that a request changes. Also importable as `kwik.exceptions.stale_data_error_handler`. |
 | `kwik.exceptions.handler.value_error_handler` | function | unchanged | Logs a warning for each ValueError it answers; kwik 3 will answer them with 500. Also importable as `kwik.exceptions.value_error_handler`. |
 | `kwik.exceptions.users.AuthenticationFailedError` | class | unchanged | Bases: `kwik.exceptions.base.KwikError`. Also importable as `kwik.exceptions.AuthenticationFailedError`. |
 | `kwik.exceptions.users.InactiveUserError` | class | unchanged | Bases: `kwik.exceptions.base.KwikError`. Also importable as `kwik.exceptions.InactiveUserError`. |

@@ -12,6 +12,7 @@ from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.routing import iter_route_contexts
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
+from sqlalchemy.orm.exc import StaleDataError
 from starlette.middleware.cors import CORSMiddleware
 from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
@@ -36,6 +37,7 @@ from kwik.exceptions import (
     kwik_exception_handler,
     operational_error_handler,
     pool_timeout_handler,
+    stale_data_error_handler,
     value_error_handler,
 )
 from kwik.logging import logger
@@ -376,6 +378,7 @@ class Kwik:
         app.exception_handler(PoolTimeoutError)(pool_timeout_handler)
         app.exception_handler(OperationalError)(operational_error_handler)
         app.exception_handler(IntegrityError)(integrity_error_handler)
+        app.exception_handler(StaleDataError)(stale_data_error_handler)
 
         return app
 

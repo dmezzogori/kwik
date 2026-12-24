@@ -29,6 +29,7 @@ from sqlalchemy import delete, event, select, text
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
+from sqlalchemy.orm.exc import StaleDataError
 from sqlalchemy.pool import AsyncAdaptedQueuePool
 from starlette.middleware.cors import CORSMiddleware
 from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
@@ -65,6 +66,7 @@ from kwik.exceptions import (
     kwik_exception_handler,
     operational_error_handler,
     pool_timeout_handler,
+    stale_data_error_handler,
     value_error_handler,
 )
 from kwik.logging import logger
@@ -243,6 +245,7 @@ class TestKwikApplicationCreation:
         assert app.exception_handlers[PoolTimeoutError] is pool_timeout_handler
         assert app.exception_handlers[OperationalError] is operational_error_handler
         assert app.exception_handlers[IntegrityError] is integrity_error_handler
+        assert app.exception_handlers[StaleDataError] is stale_data_error_handler
 
 
 async def async_store_factory(*_: object) -> AuthSessionStore:

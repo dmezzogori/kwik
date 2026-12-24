@@ -2,20 +2,23 @@
 
 from __future__ import annotations
 
+import asyncio
 from http import HTTPStatus
 from typing import TYPE_CHECKING
 
 import pytest
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
-from sqlalchemy import text
+from sqlalchemy import delete, text
 from sqlalchemy.exc import DBAPIError, IntegrityError, SQLAlchemyError
+from sqlalchemy.orm.exc import StaleDataError
 
 from kwik.applications import Kwik
 from kwik.dependencies import Session  # noqa: TC001 - FastAPI resolves endpoint annotations at runtime
-from kwik.models import UserRole
+from kwik.models import Role, UserRole
 from kwik.testing.client import KwikClient
-from tests.support import admin_headers_for, running
+from tests.crud.models_for_tests import Parent
+from tests.support import admin_headers_for, running, until_one_waits
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -28,6 +31,10 @@ if TYPE_CHECKING:
 
 ROLES_PATH = "/api/v1/roles/"
 CONFLICTS = {"detail": "The request conflicts with other data"}
+CHANGED = {"detail": "The data has changed meanwhile, read it again"}
+NAME = "a-name"
+OTHER_NAME = "another-name"
+STALE_PATH = "/stale"
 TABLES = [
     text("CREATE TEMPORARY TABLE shelves (id int PRIMARY KEY) ON COMMIT DROP"),
     text(
@@ -49,6 +56,16 @@ FOREIGN_KEY_PATHS = ["/immediate", "/deferred", "/restrict"]
 OTHER_PATHS = ["/unique", "/not-null"]
 
 router = APIRouter()
+
+
+@router.post(STALE_PATH)
+async def change_a_row_that_is_gone(session: Session) -> None:
+    """Change an object whose row is deleted without the knowledge of the session, and leave the rest to the commit."""
+    parent = Parent(name=NAME)
+    session.add(parent)
+    await session.flush()
+    await session.execute(delete(Parent), execution_options={"synchronize_session": False})
+    parent.name = OTHER_NAME
 
 
 @router.post("/{kind}")
@@ -115,6 +132,41 @@ async def test_a_violated_foreign_key_answers_409(
     assert_one_line(loguru_messages, f"POST {path}", "books_shelf")
 
 
+async def test_a_role_that_is_deleted_during_its_update(
+    concurrent_client: KwikClient, admin_user: User, loguru_messages: list[str]
+) -> None:
+    """The request has read the role when another transaction deletes it."""
+    sessions = concurrent_client.app.state.SessionLocal
+    async with sessions.begin() as session:
+        role = Role(name=NAME, is_active=True, creator_user_id=admin_user.id)
+        session.add(role)
+    path = f"{ROLES_PATH}{role.id}"
+    headers = await admin_headers_for(concurrent_client, admin_user)
+
+    async with sessions.begin() as session:
+        await session.execute(delete(Role).where(Role.id == role.id))
+        update = asyncio.ensure_future(concurrent_client.put(path, json={"name": OTHER_NAME}, headers=headers))
+        await until_one_waits(sessions)
+    response = await update
+
+    assert response.status_code == HTTPStatus.CONFLICT
+    assert response.json() == CHANGED
+    assert_one_line(loguru_messages, f"PUT {path}", "UPDATE statement on table 'roles' expected to update 1 row(s)")
+
+
+@pytest.mark.usefixtures("kwik_schema")
+async def test_a_stale_row_at_the_commit(settings: BaseKwikSettings, loguru_messages: list[str]) -> None:
+    """The endpoint has returned, and the response is not sent yet."""
+    app = application(settings)
+
+    async with running(app), KwikClient(app) as client:
+        response = await client.post(STALE_PATH)
+
+    assert response.status_code == HTTPStatus.CONFLICT
+    assert response.json() == CHANGED
+    assert_one_line(loguru_messages, f"POST {STALE_PATH}")
+
+
 @pytest.mark.parametrize("path", OTHER_PATHS)
 async def test_another_constraint_stays_an_error(
     settings: BaseKwikSettings, path: str, loguru_messages: list[str]
@@ -148,3 +200,19 @@ async def test_a_handler_of_the_application_answers_instead(
 
     assert response.status_code == HTTPStatus.IM_A_TEAPOT
     assert response.json() == IntegrityError.__name__
+
+
+@pytest.mark.usefixtures("kwik_schema")
+@pytest.mark.parametrize(("error_class", "handler"), [(StaleDataError, answer), (SQLAlchemyError, answer_async)])
+async def test_a_handler_of_the_application_answers_a_stale_row(
+    settings: BaseKwikSettings, error_class: type[SQLAlchemyError], handler: Callable[..., object]
+) -> None:
+    """As above."""
+    app = application(settings)
+    app.add_exception_handler(error_class, handler)
+
+    async with running(app), KwikClient(app) as client:
+        response = await client.post(STALE_PATH)
+
+    assert response.status_code == HTTPStatus.IM_A_TEAPOT
+    assert response.json() == StaleDataError.__name__

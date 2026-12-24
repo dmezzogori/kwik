@@ -26,6 +26,7 @@ from .handler import (
     kwik_exception_handler,
     operational_error_handler,
     pool_timeout_handler,
+    stale_data_error_handler,
     value_error_handler,
 )
 from .users import AuthenticationFailedError, InactiveUserError, UserNotFoundError
@@ -48,5 +49,6 @@ __all__ = [
     "kwik_exception_handler",
     "operational_error_handler",
     "pool_timeout_handler",
+    "stale_data_error_handler",
     "value_error_handler",
 ]

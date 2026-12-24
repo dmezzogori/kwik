@@ -21,6 +21,7 @@ if TYPE_CHECKING:
     from fastapi import Request
     from sqlalchemy.exc import IntegrityError, OperationalError
     from sqlalchemy.exc import TimeoutError as PoolTimeoutError
+    from sqlalchemy.orm.exc import StaleDataError
     from starlette.responses import Response
 
     type AsyncHandler = Callable[[Request, SQLAlchemyError], Awaitable[Response]]
@@ -142,3 +143,19 @@ async def integrity_error_handler(request: Request, exc: IntegrityError) -> Resp
     constraint = getattr(getattr(exc.orig, "diag", None), "constraint_name", None)
     logger.warning("{} violates the foreign key {}. Answered with 409", _describe_request(request), constraint)
     return JSONResponse(status_code=409, content={"detail": "The request conflicts with other data"})
+
+
+async def stale_data_error_handler(request: Request, exc: StaleDataError) -> Response:
+    """
+    Answer 409 when the row that a request changes is gone and nobody caught the error, and log a warning.
+
+    Another transaction has deleted it since the request read it. For a model with a version (``version_id_col``) it may
+    also have changed it. The warning has what SQLAlchemy says, with the name of the table.
+
+    A handler that the application has registered for a wider class, such as `SQLAlchemyError`, answers in the place of
+    this one.
+    """
+    if handler := _handler_of_the_application(request, exc, stale_data_error_handler):
+        return await handler(request, exc)
+    logger.warning("Stale data in {}: {} Answered with 409", _describe_request(request), exc)
+    return JSONResponse(status_code=409, content={"detail": "The data has changed meanwhile, read it again"})

@@ -350,10 +350,11 @@ Some errors of the database are no mistake in your code. When nobody catches the
 | The pool has no free connection in time (`sqlalchemy.exc.TimeoutError`) | 503 Service Unavailable with `Retry-After` |
 | PostgreSQL [refuses the connection](database.md#no-connection) or cannot be reached (`OperationalError`) | 503 Service Unavailable with `Retry-After` |
 | A foreign key is violated, as by the deletion of a row that others refer to (`IntegrityError`) | 409 Conflict |
+| Another request has deleted the row between the read and the update of this one (`sqlalchemy.orm.exc.StaleDataError`) | 409 Conflict |
 
 Every other error of these classes stays a 500 with its traceback. What your code catches does not get this far. An exception handler that you register for one of these classes, or for a wider one such as `SQLAlchemyError`, answers in the place of Kwik’s. Only the timeout of the pool needs one for `sqlalchemy.exc.TimeoutError` itself. A handler for `Exception` gets only what no other handler answers.
 
-The client reads `The request conflicts with other data`, without the names of tables. The log has the name of the constraint. To say more, catch the error where you know what it means. `delete()` sends its statement at once, so an `except` around it gets the error:
+For the foreign key the client reads `The request conflicts with other data`, and for the deleted row `The data has changed meanwhile, read it again`. The names of the constraint and of the table are only in the log. To say more to the client, catch the error where you know what it means. `delete()` sends its statement at once, so an `except` around it gets the error:
 
 ```python
 from fastapi import status
