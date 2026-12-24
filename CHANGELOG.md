@@ -36,6 +36,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **What happens to an account while its new password is hashed counts.** A user who is deleted meanwhile is not found (404; it was an error 500), one who is deactivated gets no new password, and of two changes with the same old password at the same time the second is refused, like any change with a wrong old password. Until now it replaced the password of the first. `PUT /users/me` checks the same before it changes the email. A reset by an administrator still replaces whatever password there is.
 - **A token for a password reset works once, also when two requests come at the same time**, and no longer after a change of the password that comes between its check and the reset. `crud_users.reset_password` and `admin_reset_password` raise `TokenValidationError` then, if `verify_password_reset_token` has checked the token in the same session; the route answers 400, as for every token that is no longer valid.
+- **`insert(User)` and `update(User)` take a list of rows**, as in `await session.execute(insert(User), [{...}, {...}])`. They raised `NotImplementedError`, because `User.permissions` was a hybrid property that could not be read of the class. It is an ordinary property now, and works on a user as before.
 
 ## [2.0.0] - 2026-12-24
 

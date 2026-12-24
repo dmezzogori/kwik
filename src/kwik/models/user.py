@@ -19,7 +19,6 @@ the pair of each association, by ``uq_users_roles_user_id_role_id`` and ``uq_rol
 from __future__ import annotations
 
 from sqlalchemy import Boolean, ForeignKey, String, UniqueConstraint, func, select
-from sqlalchemy.ext.hybrid import hybrid_property
 from sqlalchemy.orm import Mapped, column_property, mapped_column, relationship
 
 from .base import Base
@@ -47,7 +46,9 @@ class User(Base):
         lazy="raise",
     )
 
-    @hybrid_property
+    # No `hybrid_property`: SQLAlchemy reads those of the class for a statement with a list of rows, and this one can be
+    # read of a user only.
+    @property
     def permissions(self) -> list[Permission]:
         """
         Get all permissions for this user through their *active* roles.
