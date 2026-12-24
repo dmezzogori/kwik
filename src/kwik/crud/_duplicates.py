@@ -7,11 +7,11 @@ indexes of the table do. `refuse_duplicate` gives their refusal the error that t
 
 from __future__ import annotations
 
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from typing import TYPE_CHECKING
 
 from sqlalchemy import UniqueConstraint, inspect
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, InvalidRequestError
 
 from kwik.exceptions import DuplicatedEntityError
 
@@ -39,8 +39,9 @@ async def refuse_duplicate(session: AsyncSession, model: type[Base]) -> AsyncGen
 
     When a unique constraint or unique index of `model` refuses a write, only the savepoint is rolled back: the
     transaction can go on, and the objects that the block had changed are read again; those that were expired before
-    the block stay expired. Any other error of the database is raised as it is, also when the primary key refuses the
-    row, or a constraint that the model does not declare.
+    the block stay expired, and so does one whose row another transaction has deleted meanwhile. Any other error of the
+    database is raised as it is, also when the primary key refuses the row, or a constraint that the model does not
+    declare.
 
     Raises:
         DuplicatedEntityError: If a row with the same unique values exists. A note, which the traceback shows, names the
@@ -61,7 +62,8 @@ async def refuse_duplicate(session: AsyncSession, model: type[Base]) -> AsyncGen
         expired = [held for held in session.identity_map.values() if inspect(held).expired]
         for held in expired:
             if inspect(held) not in expired_before:
-                await session.refresh(held)
+                with suppress(InvalidRequestError):  # "Could not refresh instance": its row is gone
+                    await session.refresh(held)
         refusal = DuplicatedEntityError()
         refusal.add_note(f"{model.__name__}: {violated} refuses a second row with the same values")
         raise refusal from error

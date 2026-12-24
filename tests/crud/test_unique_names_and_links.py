@@ -20,6 +20,7 @@ from sqlalchemy.exc import IntegrityError
 
 from kwik.crud import Context, crud_permissions, crud_roles, crud_users
 from kwik.crud._duplicates import refuse_duplicate
+from kwik.database import KwikAsyncSession
 from kwik.exceptions import DuplicatedEntityError
 from kwik.models import Permission, Role, RolePermission, User, UserRole
 from kwik.schemas import (
@@ -521,6 +522,32 @@ async def test_an_object_that_was_expired_before_is_left_alone(admin_context: Us
 
     assert inspect(gone).expired
     assert other.name == OTHER
+
+
+async def test_an_object_whose_row_is_gone_meanwhile_stays_expired(
+    writers: Writers, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Another transaction deletes the row right before it is read again: the refusal is that of the duplicate."""
+    await writers.commit(create_role)
+    other = await writers.commit(
+        lambda context: crud_roles.create(obj_in=RoleDefinition(name=OTHER, is_active=True), context=context)
+    )
+    refresh = KwikAsyncSession.refresh
+
+    async def refresh_too_late(session: KwikAsyncSession, held: Role, *args: object) -> None:
+        async with writers.sessions.begin() as deleting:
+            await deleting.execute(delete(Role).where(Role.id == other.id))
+        await refresh(session, held, *args)
+
+    async def rename(context: UserCtx) -> None:
+        held = await crud_roles.get_if_exist(entity_id=other.id, context=context)
+        monkeypatch.setattr(KwikAsyncSession, "refresh", refresh_too_late)
+        with pytest.raises(DuplicatedEntityError):
+            await crud_roles.update(entity_id=other.id, obj_in=RoleUpdate(name=TAKEN), context=context)
+        assert inspect(held).expired
+        assert await crud_roles.get_by_name(name=TAKEN, context=context) is not None
+
+    await writers.commit(rename)
 
 
 async def test_other_violations_are_not_duplicates(admin_context: UserCtx) -> None:
