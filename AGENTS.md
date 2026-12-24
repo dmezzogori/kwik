@@ -234,7 +234,7 @@ Kwik releases through GitHub Actions and PyPI trusted publishing: pushing a `vX.
    git push origin vX.Y.Z
    ```
 
-4. **Publishing** is automatic: `.github/workflows/publish.yml` runs on the tag push, re-runs tests, lint and format checks, builds the package and publishes it to PyPI with trusted publishing. Watch it with `gh run list --workflow publish.yml`.
+4. **Publishing** is automatic: `.github/workflows/publish.yml` runs on the tag push, re-runs tests, lint and format checks, builds the package and publishes it to PyPI with trusted publishing. The workflow stops if the tag and the version in `pyproject.toml` differ. Watch it with `gh run list --workflow publish.yml`.
 
 ### Post-Release
 - Confirm the version on PyPI: https://pypi.org/project/kwik/
