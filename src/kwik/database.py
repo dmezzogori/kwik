@@ -202,7 +202,7 @@ def _mark_as_not_connected(context: ExceptionContext) -> None:
 
 
 def _is_not_connected(error: BaseException) -> bool:
-    """Return whether `error` says that an engine of kwik could not open a connection, so that nothing was sent."""
+    """Return whether `error` says that an engine of kwik could not open a connection."""
     return getattr(error, _NOT_CONNECTED, False)
 
 

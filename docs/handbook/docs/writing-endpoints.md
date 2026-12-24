@@ -352,7 +352,9 @@ Some errors of the database are no mistake in your code. When nobody catches the
 | A foreign key is violated, as by the deletion of a row that others refer to (`IntegrityError`) | 409 Conflict |
 | Another request has deleted the row between the read and the update of this one (`sqlalchemy.orm.exc.StaleDataError`) | 409 Conflict |
 
-Every other error of these classes stays a 500 with its traceback. What your code catches does not get this far. An exception handler that you register for one of these classes, or for a wider one such as `SQLAlchemyError`, answers in the place of Kwik’s. Only the timeout of the pool needs one for `sqlalchemy.exc.TimeoutError` itself. A handler for `Exception` gets only what no other handler answers.
+Every other error of these classes stays a 500 with its traceback. An error of these classes that comes after the response has begun, in a background task or a streamed body, leaves the application as Starlette’s `RuntimeError: Caught handled exception, but response already started.`, with the original error as its cause. On a WebSocket only the timeout of the pool has an answer, before `accept()`; the others go on to the server, with their traceback in the log.
+
+What your code catches does not get this far. An exception handler that you register for one of these classes, or for a wider one such as `SQLAlchemyError`, answers in the place of Kwik’s. Only the timeout of the pool needs one for `sqlalchemy.exc.TimeoutError` itself. A handler for `Exception` or for the status 500 gets only what no other handler answers. Yours can leave a part to Kwik with `return await integrity_error_handler(request, exc)`, from `kwik.exceptions`, or with `operational_error_handler` or `stale_data_error_handler`: these answer as in the table, or raise the error again.
 
 For the foreign key the client reads `The request conflicts with other data`, and for the deleted row `The data has changed meanwhile, read it again`. The names of the constraint and of the table are only in the log. To say more to the client, catch the error where you know what it means. `delete()` sends its statement at once, so an `except` around it gets the error:
 
@@ -370,6 +372,8 @@ async def delete_project(project_id: int, context: UserContext) -> Project:
     except IntegrityError:
         raise KwikError(status.HTTP_409_CONFLICT, "The project still has tasks") from None
 ```
+
+If the model has a `relationship()` to the rows that refer to it, SQLAlchemy first sets their foreign key to NULL. Where that column is `NOT NULL`, the error is another one, and a 500. With `passive_deletes="all"` in the relationship SQLAlchemy leaves these rows alone, and PostgreSQL refuses the deletion, which is the 409.
 
 
 ## Complete Walkthrough: Projects {#example-projects}
