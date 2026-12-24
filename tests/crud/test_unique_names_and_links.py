@@ -30,15 +30,20 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
     from kwik.crud import UserCtx
+    from kwik.crud.permissions import CRUDPermission
+    from kwik.crud.roles import CRUDRole
     from kwik.models import Base, User
     from kwik.testing.client import KwikClient
 
     type Write[T] = Callable[[UserCtx], Awaitable[T]]
+    type Named = tuple[CRUDRole | CRUDPermission, Callable[[str], RoleDefinition | PermissionDefinition], type[Base]]
 
 ROLES_PATH = "/api/v1/roles/"
 PERMISSIONS_PATH = "/api/v1/permissions/"
 TAKEN = "taken"
 OTHER = "other"
+# The schemas write it as `TAKEN`.
+IN_CODE = " Taken "
 ONE_ROW = 1
 NO_ROW = 0
 ONE_USER = 1
@@ -186,6 +191,73 @@ async def test_create_if_not_exist_raises_on_what_the_other_created(
         await writers.meet(create, writers.commit(lambda context: create_missing(context, raise_on_error=True)))
 
     assert await writers.count(model) == ONE_ROW
+
+
+both = pytest.mark.parametrize(
+    "named",
+    [
+        (crud_roles, lambda name: RoleDefinition(name=name, is_active=True), Role),
+        (crud_permissions, lambda name: PermissionDefinition(name=name), Permission),
+    ],
+    ids=["role", "permission"],
+)
+
+
+async def create_missing(named: Named, name: str, context: UserCtx, **options: bool) -> Role | Permission:
+    """Create the role or permission unless there is one, with `name` in the filters as in the definition."""
+    crud, define, _ = named
+    return await crud.create_if_not_exist(obj_in=define(name), context=context, filters={"name": name}, **options)
+
+
+@both
+async def test_create_if_not_exist_finds_the_name_that_the_schema_wrote(admin_context: UserCtx, named: Named) -> None:
+    """A second call with capitals and spaces around the name returns the row of the first, as a seed relies on."""
+    first = await create_missing(named, IN_CODE, admin_context)
+
+    assert first.name == TAKEN
+    assert await create_missing(named, IN_CODE, admin_context) is first
+    with pytest.raises(DuplicatedEntityError):
+        await create_missing(named, IN_CODE, admin_context, raise_on_error=True)
+
+
+@both
+async def test_create_if_not_exist_finds_what_another_transaction_wrote_from_the_same_name(
+    writers: Writers, named: Named
+) -> None:
+    """The lookup after a refusal knows the name as the schema writes it too."""
+    crud, define, _ = named
+
+    found = await writers.meet(
+        lambda context: crud.create(obj_in=define(IN_CODE), context=context),
+        writers.commit(lambda context: create_missing(named, IN_CODE, context)),
+    )
+
+    assert found.name == TAKEN
+
+
+@both
+async def test_a_name_that_came_past_the_schemas_is_found_as_it_is(admin_context: UserCtx, named: Named) -> None:
+    """It gets no double in lower case, and comes before one that exists."""
+    crud, define, model = named
+    options = {"is_active": True} if model is Role else {}
+    row = model(name=IN_CODE, creator_user_id=admin_context.user.id, **options)
+    admin_context.session.add(row)
+
+    assert await create_missing(named, IN_CODE, admin_context) is row
+
+    await crud.create(obj_in=define(TAKEN), context=admin_context)
+    assert await create_missing(named, IN_CODE, admin_context) is row
+    assert await crud.get_by_name(name=IN_CODE, context=admin_context) is row
+
+
+@both
+async def test_get_by_name_finds_the_name_that_the_schema_wrote(admin_context: UserCtx, named: Named) -> None:
+    """What was created from a name is found by it, so code that looks before it creates does so once."""
+    crud, define, _ = named
+    created = await crud.create(obj_in=define(IN_CODE), context=admin_context)
+
+    assert await crud.get_by_name(name=IN_CODE, context=admin_context) is created
+    assert await crud.get_by_name(name=TAKEN, context=admin_context) is created
 
 
 async def test_create_if_not_exist_refuses_a_name_that_its_filters_do_not_find(admin_context: UserCtx) -> None:

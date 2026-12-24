@@ -9,6 +9,9 @@ roles it leaves, so none of them is left stale.
 
 Names are unique. `create` and `update` raise ``DuplicatedEntityError`` for a name that another permission has, also
 when another transaction creates it at the same time; the transaction of the context can go on.
+
+The schemas write a name in lower case and without spaces around it. `create_if_not_exist` and `get_by_name` look for a
+name as it was given, and then as the schemas write it.
 """
 
 from __future__ import annotations
@@ -22,6 +25,7 @@ from kwik.schemas import PermissionDefinition, PermissionUpdate
 
 from ._duplicates import refuse_duplicate
 from ._loading import reload_loaded, roles_with_user_count
+from ._names import by_each_spelling
 from .autocrud import AutoCRUD
 from .context import UserCtx
 
@@ -32,10 +36,13 @@ class CRUDPermission(AutoCRUD[UserCtx, Permission, PermissionDefinition, Permiss
     # Expose only safe/public fields for list filtering/sorting
     list_allowed_fields: ClassVar[set[str]] = {"id", "name"}
 
+    def _filters_to_try(self, filters: dict[str, str]) -> list[dict[str, str]]:
+        """Look for a name as it was given, and then as the schemas write it."""
+        return by_each_spelling(filters)
+
     async def get_by_name(self, *, name: str, context: UserCtx) -> Permission | None:
-        """Get a permission by name, if any."""
-        stmt = select(Permission).where(Permission.name == name)
-        return (await context.session.scalars(stmt)).one_or_none()
+        """Get a permission by name, written as in the database or as for `create`, if any."""
+        return await self._find_by_filters({"name": name}, context)
 
     async def create(self, *, obj_in: PermissionDefinition, context: UserCtx) -> Permission:
         """

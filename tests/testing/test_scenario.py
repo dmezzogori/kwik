@@ -488,6 +488,18 @@ async def test_what_exists_is_used(session: KwikAsyncSession, admin_user: User) 
     assert holders.all() == [admin_user.id, result.users["alice"].id]
 
 
+async def test_a_permission_written_with_capitals_is_used_again(session: KwikAsyncSession, admin_user: User) -> None:
+    """The permission is stored in lower case, and the result has it under the name that the test writes."""
+    built = [
+        await Scenario().with_role(name, permissions=["Docs:Read"]).build(session=session, admin_user=admin_user)
+        for name in ("first", "second")
+    ]
+
+    first, second = (scenario.permissions["Docs:Read"] for scenario in built)
+    assert first is second
+    assert [permission.name for permission in built[1].roles["second"].permissions] == ["docs:read"]
+
+
 async def test_a_role_of_a_name_that_exists_is_refused(session: KwikAsyncSession, admin_user: User) -> None:
     """The role `admin` exists from the seed on."""
     with pytest.raises(DuplicatedEntityError):

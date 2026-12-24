@@ -100,9 +100,16 @@ Correct what the lists name, run the tests after each step, and commit. The two 
 queries and not in the model.
 
 **Duplicates.** In 2.0 the names of roles and of permissions are unique, and a user has a role only once, as a role has
-a permission. The [migration of the tables](#tables) fails where there are duplicates. 1.18 could write them: `create`
-and `update` of `crud_roles` and `crud_permissions`, and so `PUT /roles/{id}` and `PUT /permissions/{id}`, took a name
-that existed, and two requests at the same time could each write the same name or assignment. This lists them:
+a permission. The [migration of the tables](#tables) fails where there are duplicates. 1.18 could write them in three
+ways:
+
+- `create` and `update` of `crud_roles` and `crud_permissions`, and so `PUT /roles/{id}` and `PUT /permissions/{id}`,
+  took a name that existed.
+- `create_if_not_exist` wrote a new row at each call when the name in `filters` had capitals or spaces around it, as in a
+  seed with `filters={"name": "Editor"}`: the row has the name `editor`, and the filter did not find it. In 2.0 it does.
+- Two requests at the same time could each write the same name or assignment.
+
+This lists the duplicates:
 
 ```sql
 SELECT 'permission' AS what, name, array_agg(id ORDER BY id) AS ids FROM permissions GROUP BY name HAVING count(*) > 1

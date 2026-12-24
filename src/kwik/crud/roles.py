@@ -12,6 +12,9 @@ stays unloaded.
 Names are unique, and so are assignments. `create` and `update` raise ``DuplicatedEntityError`` for a name that another
 role has, and an assignment that exists already is left as it is, also when another transaction makes it at the same
 time. In both cases the transaction of the context can go on.
+
+The schemas write a name in lower case and without spaces around it. `create_if_not_exist` and `get_by_name` look for a
+name as it was given, and then as the schemas write it.
 """
 
 from __future__ import annotations
@@ -27,6 +30,7 @@ from kwik.schemas import RoleDefinition, RoleUpdate
 
 from ._duplicates import refuse_duplicate
 from ._loading import one_or_none, reload_loaded, roles_with_user_count
+from ._names import by_each_spelling
 from .autocrud import AutoCRUD
 from .context import UserCtx
 
@@ -60,6 +64,10 @@ class CRUDRole(AutoCRUD[UserCtx, Role, RoleDefinition, RoleUpdate, int]):
         """
         statement = select(Role).where(Role.id == literal(entity_id, Role.id.type)).options(*self.select_options)
         return one_or_none(await self._all(statement, context))
+
+    def _filters_to_try(self, filters: dict[str, str]) -> list[dict[str, str]]:
+        """Look for a name as it was given, and then as the schemas write it."""
+        return by_each_spelling(filters)
 
     async def _reload_role(self, role: Role, context: UserCtx) -> Role:
         """
@@ -99,9 +107,8 @@ class CRUDRole(AutoCRUD[UserCtx, Role, RoleDefinition, RoleUpdate, int]):
             return await super().update(entity_id=entity_id, obj_in=obj_in, context=context)
 
     async def get_by_name(self, *, name: str, context: UserCtx) -> Role | None:
-        """Get role by name, with its current ``user_count`` loaded."""
-        stmt = select(Role).where(Role.name == name).options(*self.select_options)
-        return one_or_none(await self._all(stmt, context))
+        """Get role by name, written as in the database or as for `create`, with its current ``user_count`` loaded."""
+        return await self._find_by_filters({"name": name}, context)
 
     async def get_users_with(self, *, role: Role, context: UserCtx) -> list[User]:
         """Get all users associated with a specific role, in assignment order, in one query."""

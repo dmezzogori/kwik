@@ -241,6 +241,14 @@ class TestRoleFactory:
         }
         assert {permission.name for permission in first.permissions} == set(names)
 
+    async def test_role_factory_uses_a_permission_written_with_capitals_again(self, role_factory: RoleFactory) -> None:
+        """The permission is stored in lower case, and is found by the name that the test writes."""
+        first = await role_factory(name="first", permissions=["Docs:Read"])
+        second = await role_factory(name="second", permissions=["Docs:Read"])
+
+        assert [permission.name for permission in first.permissions] == ["docs:read"]
+        assert [permission.id for permission in second.permissions] == [first.permissions[0].id]
+
     async def test_role_factory_refuses_a_name_that_exists(self, role_factory: RoleFactory) -> None:
         """A second role of the name is not made."""
         await role_factory(name="editor")

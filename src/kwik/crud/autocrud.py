@@ -262,6 +262,22 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
 
         return await self._reload(db_obj, context)
 
+    def _filters_to_try(self, filters: dict[str, str]) -> list[dict[str, str]]:
+        """Return the filters to look for a row with, one after the other until one finds it: here `filters` alone."""
+        return [filters]
+
+    async def _find_by_filters(self, filters: dict[str, str], context: Ctx) -> ModelType | None:
+        """Return the row that `filters` find, as `create_if_not_exist` describes, or None when there is none."""
+        for wanted in self._filters_to_try(filters):
+            stmt = select(self.model).options(*self.select_options)
+            for key, value in wanted.items():
+                attribute = getattr(self.model, key)
+                stmt = stmt.where(attribute == _coerce_filter_value(attribute, value))
+            found = one_or_none(await self._all(stmt, context))
+            if found is not None:
+                return found
+        return None
+
     async def create_if_not_exist(
         self,
         *,
@@ -285,17 +301,12 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
                 record that the filters do not find
 
         """
-        stmt = select(self.model).options(*self.select_options)
-        for key, value in filters.items():
-            attribute = getattr(self.model, key)
-            stmt = stmt.where(attribute == _coerce_filter_value(attribute, value))
-
-        obj_db: ModelType | None = one_or_none(await self._all(stmt, context))
+        obj_db = await self._find_by_filters(filters, context)
         if obj_db is None:
             try:
                 return await self.create(obj_in=obj_in, context=context)
             except DuplicatedEntityError:
-                obj_db = one_or_none(await self._all(stmt, context))
+                obj_db = await self._find_by_filters(filters, context)
                 if obj_db is None:
                     raise
         if raise_on_error:

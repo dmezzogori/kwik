@@ -103,7 +103,7 @@ All of them are coroutines and take keyword arguments only.
 - `get_if_exist(entity_id, context)` → Model: Fetch by id or raise `EntityNotFoundError`.
 - `get_multi(context, skip=0, limit=100, sort=None, **filters)` → `(count, list[Model])`: List with pagination/sorting/filters.
 - `create(obj_in, context)` → Model: Insert a new row; applies `creator_user_id` if available.
-- `create_if_not_exist(obj_in, context, filters: dict[str, str], raise_on_error=False)` → Model: Insert or return existing; raises `DuplicatedEntityError` if `raise_on_error=True` and a match exists.
+- `create_if_not_exist(obj_in, context, filters: dict[str, str], raise_on_error=False)` → Model: Insert or return existing; raises `DuplicatedEntityError` if `raise_on_error=True` and a match exists. The names of roles and permissions are stored in lower case and without spaces around them; `crud_roles` and `crud_permissions` find them also by the name as you wrote it, here and in `get_by_name`.
 - `update(entity_id, obj_in, context)` → Model: Update a row; applies `last_modifier_user_id` if available.
 - `delete(entity_id, context)` → Model: Delete and return the deleted object.
 
