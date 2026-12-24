@@ -9,7 +9,7 @@ import socket
 import subprocess
 import sys
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import TYPE_CHECKING
 from unittest.mock import MagicMock, patch
@@ -22,7 +22,7 @@ from kwik.applications.run import run
 from kwik.applications.uvicorn import GRACEFUL_SHUTDOWN_MARGIN, KwikUvicornWorker
 
 if TYPE_CHECKING:
-    from collections.abc import Generator
+    from collections.abc import Callable, Generator
 
 GUNICORN_GRACEFUL = 30
 SHORT_GRACEFUL = 3
@@ -32,6 +32,9 @@ HOST = "127.0.0.1"
 # Nothing listens there: the server starts without a database.
 NO_PORT = "1"
 WORKERS = 2
+REQUEST_SECONDS = 2
+# Long enough for the master to pass the first signal on, and much shorter than the request.
+BETWEEN_SIGNALS = 0.1
 # Only ends a test that would otherwise hang.
 SERVER_TIMEOUT = 60
 POLL_SECONDS = 0.05
@@ -55,7 +58,7 @@ router = APIRouter()
 @router.get("/slow")
 async def slow() -> str:
     print({BEGUN!r}, flush=True)
-    await asyncio.sleep(1)
+    await asyncio.sleep({REQUEST_SECONDS})
     return {ANSWER!r}
 
 
@@ -117,11 +120,19 @@ class ProductionServer:
             assert time.monotonic() < deadline, self.log.read_text()
             time.sleep(POLL_SECONDS)
 
-    def connect(self) -> socket.socket:
-        """Return a connection to the server."""
+    def workers(self) -> list[int]:
+        """Return the process ids of the workers."""
+        return [int(pid) for pid in re.findall(r"Booting worker with pid: (\d+)", self.log.read_text())]
+
+    @contextmanager
+    def running_request(self) -> Generator[Callable[[], bytes], None, None]:
+        """Send a request, wait until the application has begun with it, and give what waits for the whole answer."""
         found = re.search(rf"Listening at: http://{HOST}:(\d+)", self.log.read_text())
         assert found is not None
-        return socket.create_connection((HOST, int(found[1])), timeout=SERVER_TIMEOUT)
+        with socket.create_connection((HOST, int(found[1])), timeout=SERVER_TIMEOUT) as connection:
+            connection.sendall(REQUEST)
+            self.wait_for(BEGUN)
+            yield lambda: b"".join(iter(lambda: connection.recv(1024), b""))
 
 
 @contextmanager
@@ -162,16 +173,59 @@ def production_server(directory: Path) -> Generator[ProductionServer, None, None
 @pytest.mark.parametrize("stop_signal", [signal.SIGINT, signal.SIGQUIT, signal.SIGTERM], ids=lambda sent: sent.name)
 def test_the_workers_stop_in_order_when_the_master_gets_a_signal(tmp_path: Path, stop_signal: signal.Signals) -> None:
     """The request that runs is answered, the lifespan of each worker ends, and nothing waits for a time limit."""
-    with production_server(tmp_path) as server, server.connect() as connection:
-        connection.sendall(REQUEST)
-        server.wait_for(BEGUN)
-
+    with production_server(tmp_path) as server, server.running_request() as answer:
         sent = time.monotonic()
         server.process.send_signal(stop_signal)
-        answer = b"".join(iter(lambda: connection.recv(1024), b""))
-        status = server.process.wait(SERVER_TIMEOUT)
 
+        assert ANSWER.encode() in answer()
+        assert server.process.wait(SERVER_TIMEOUT) == 0
         assert time.monotonic() - sent < QUICK_SECONDS
-        assert status == 0
-        assert ANSWER.encode() in answer
         assert server.log.read_text().count(ENDED) == WORKERS
+
+
+def test_the_workers_stop_in_order_when_each_process_gets_a_sigint_in_turn(tmp_path: Path) -> None:
+    """The SIGINT of a worker comes after what the master has sent it, and is not taken for a second one."""
+    with production_server(tmp_path) as server, server.running_request() as answer:
+        server.process.send_signal(signal.SIGINT)
+        time.sleep(BETWEEN_SIGNALS)
+        for worker in server.workers():
+            # One without a request may have stopped already.
+            with suppress(ProcessLookupError):
+                os.kill(worker, signal.SIGINT)
+
+        assert ANSWER.encode() in answer()
+        assert server.process.wait(SERVER_TIMEOUT) == 0
+        assert server.log.read_text().count(ENDED) == WORKERS
+
+
+@pytest.mark.parametrize("first_to", [os.killpg, os.kill], ids=["group", "master"])
+def test_one_more_sigint_forces_the_exit(tmp_path: Path, first_to: Callable[[int, signal.Signals], None]) -> None:
+    """With Ctrl-C twice the worker that has a request skips the lifespan, also when the master had a SIGINT before."""
+    with production_server(tmp_path) as server, server.running_request():
+        first_to(server.process.pid, signal.SIGINT)
+        for _ in range(1 if first_to is os.killpg else 2):
+            time.sleep(BETWEEN_SIGNALS)
+            os.killpg(server.process.pid, signal.SIGINT)
+
+        assert server.process.wait(SERVER_TIMEOUT) == 0
+        assert server.log.read_text().count(ENDED) < WORKERS
+
+
+@pytest.mark.parametrize("handler", [signal.SIG_DFL, lambda *_: None], ids=["default", "function"])
+def test_sigquit_does_nothing_where_uvicorn_does_not_handle_sigint(
+    handler: signal.Handlers | Callable[..., None],
+) -> None:
+    """Nothing is known of the server then, and a signal could end its requests: gunicorn waits for the worker."""
+    raised: list[int] = []
+    before = {
+        signal.SIGINT: signal.signal(signal.SIGINT, handler),
+        signal.SIGTERM: signal.signal(signal.SIGTERM, lambda number, _: raised.append(number)),
+    }
+    try:
+        _worker(GUNICORN_GRACEFUL).handle_exit(signal.SIGQUIT, None)
+
+        assert signal.getsignal(signal.SIGINT) == handler
+    finally:
+        for number, previous in before.items():
+            signal.signal(number, previous)
+    assert raised == []
