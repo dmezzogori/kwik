@@ -205,7 +205,8 @@ hand.
    Testcontainers [no longer come with kwik alone](#settings-of-the-tests). Remove the recorder with
    `uv remove --dev kwik-migrate`, run your import sorter and formatter, and set the two
    [asyncio settings](#settings-of-the-tests) of pytest.
-3. **Go through the list** in `convert.txt`, first what is an `edit`. Begin with the functions that others call.
+3. **Go through the list** in `convert.txt`, first what is an `edit`. Begin with a `CV026` for a
+   [replaced method of `crud_users`](#override-contract), and go on with the functions that others call.
 4. **Convert again**, into other files (`second.txt`, `second.diff`): the second report does not repeat everything that
    the first one asks you to look at. The second run finds the calls of the functions that you made `async def` by hand.
    Repeat this until each entry that is left is right as it is.
@@ -413,6 +414,11 @@ crud_users.__class__ = LibraryUsers
 
 In 1.x `has_permissions` found the session through the user object, and the other three read `user.roles`. In 2.0 all
 four query through the context, so they work whatever the user has loaded, and also for one that belongs to no session.
+
+The report has a `CV026` for a replacement without `context`. Correct these entries first. Until then, each route with
+`has_permission(...)`, each request with an impersonation token and each action that the escalation guard checks answer
+500, since kwik passes `context` to your `has_permissions`, and in the guard to your `get_permissions` too. The report
+has no such entry for a class that derives from `type(crud_users)`, as the one above does: look at its methods yourself.
 
 ### Sessions and `kwik.database` {#sessions}
 
@@ -777,6 +783,9 @@ its argument `auth_session_store=` can go.
 `refresh_session` takes `context=` now. In a route of your own that calls it, pass a `NoUserContext`: kwik checks with
 it, at the refresh of an impersonation, that it may go on.
 
+Only a route of your own that ends an impersonation needs the new `continues=` of `open_session`: with the
+impersonator's own session there, the new session is as old as that one and expires no later.
+
 `get` has to read the row again when the session holds it already:
 `await self.db.get(AuthSessionRow, session_id, populate_existing=True)`. The store in the handbook of 1.18 does not.
 When two refreshes of one session come at the same time and something else in the slower request holds the row, such a
@@ -910,6 +919,10 @@ def trace_engine(engine: Engine | AsyncEngine) -> None:
 
 on_engine_created(trace_engine)
 ```
+
+Code that replaces a private name of kwik for this, such as `kwik.database._create_engine`, raises no error in 2.0 and
+has no effect. The same can happen with any name of kwik that begins with an underscore, and with a function that a
+module of kwik only imports, such as `kwik.applications.kwik.create_engine`. Look for such replacements in your code.
 
 Do this once per process, before the application starts. `EngineTracer` is not documented as public by its package, so
 pin the version of `opentelemetry-instrumentation-sqlalchemy`.
@@ -1212,6 +1225,9 @@ app/api.py:7: error: "has_roles" returns "Coroutine[Any, Any, bool]" which does 
 app/api.py:12: error: Value of type "Coroutine[Any, Any, User]" must be used  [unused-coroutine]
 ```
 
+pyright and ty find the same: pyright a coroutine in an `if` only with `reportUnnecessaryComparison = "error"` in
+`[tool.pyright]`, ty without a setting, as the warnings `unused-coroutine` and `redundant-condition`.
+
 Run mypy in the environment of the application, where kwik is installed, as with `uv run mypy`. Elsewhere, as with
 `uvx mypy` or in a pre-commit hook with an environment of its own, it does not find kwik. `ignore_missing_imports` hides
 that, and mypy reports no missing `await` on a call of kwik.
@@ -1225,10 +1241,11 @@ by a later test than the one that caused it. Look for the function that the mess
 **The log of the server.** In production Python writes the same warning to stderr, once for each line of code and
 process. Look for `was never awaited` after the first deployment.
 
-mypy does not find the following. A test finds them, if it runs the line:
+The type checkers do not find the following. A test finds them, if it runs the line:
 
-- `user = crud_users.get(...)` followed by `if user is None:`. The comparison is allowed, and never true.
-- A call on an object without a type, as in `def purge(crud, context)`. mypy does not know that it is a coroutine.
+- `user = crud_users.get(...)` followed by `if user is None:`. The comparison is allowed, and never true. Only pyright
+  reports it, with the setting above.
+- A call on an object without a type, as in `def purge(crud, context)`. Nothing says that it is a coroutine.
 - A coroutine that is handed on, such as one in a list. It is used, only not awaited.
 
 So nothing finds a missing `await` in a line of this kind that no test runs, until it runs in production. The guards
