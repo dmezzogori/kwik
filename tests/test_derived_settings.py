@@ -2,10 +2,20 @@
 
 from __future__ import annotations
 
+import json
 from typing import TYPE_CHECKING, Literal
 
 import pytest
-from pydantic import AliasChoices, Field, RedisDsn, SecretStr, ValidationError, field_validator
+from pydantic import (
+    AliasChoices,
+    AliasPath,
+    Field,
+    RedisDsn,
+    SecretStr,
+    ValidationError,
+    ValidationInfo,
+    field_validator,
+)
 
 from kwik.settings import REDACTED, SECRET_KEY_MIN_BYTES, BaseKwikSettings, ServerSettings, redacted_settings_dump
 
@@ -24,6 +34,7 @@ SHOP_URI = "postgresql+psycopg://clerk:s3cret@db.internal:6432/shop"
 WEEK_MINUTES = 10_080
 HOUR_MINUTES = 60
 SESSION_MINUTES = 15
+SHORT_MINUTES = 5
 WORKERS_WARNING = "each of the 4 workers generates its own"
 
 
@@ -96,6 +107,44 @@ class TestDatabaseUri:
         assert UriSettings(SQLALCHEMY_DATABASE_URI=GIVEN_URI).SQLALCHEMY_DATABASE_URI == GIVEN_URI
         monkeypatch.setenv("KWIK_SQLALCHEMY_DATABASE_URI", GIVEN_URI)
         assert UriSettings().SQLALCHEMY_DATABASE_URI == GIVEN_URI
+
+    @pytest.mark.parametrize(
+        "parts", [{"host": "db.test"}, {"host": "db.test", "url": ""}, {"host": "db.test", "a": 1}]
+    )
+    def test_what_wins_in_one_variable(self, monkeypatch: pytest.MonkeyPatch, parts: dict[str, object]) -> None:
+        """A class may read the URI and the parts from the keys of one variable in JSON: each key counts for itself."""
+
+        class PathSettings(ShopSettings):
+            POSTGRES_SERVER: str = Field("db.internal", validation_alias=AliasPath("DATABASE", "host"))
+            SQLALCHEMY_DATABASE_URI: str = Field(OTHER_URI, validation_alias=AliasPath("DATABASE", "url"))
+
+        assert PathSettings().SQLALCHEMY_DATABASE_URI == OTHER_URI
+        monkeypatch.setenv("DATABASE", json.dumps({"timeout": 1}))
+        assert PathSettings().SQLALCHEMY_DATABASE_URI == OTHER_URI
+        monkeypatch.setenv("DATABASE", json.dumps(parts))
+        assert SHOP_URI.replace("db.internal", "db.test") == PathSettings().SQLALCHEMY_DATABASE_URI
+        monkeypatch.setenv("DATABASE", json.dumps({**parts, "url": GIVEN_URI}))
+        assert PathSettings().SQLALCHEMY_DATABASE_URI == GIVEN_URI
+
+    def test_a_place_in_a_list_is_left_alone(self) -> None:
+        """An empty URI cannot be put there: the URI of the class counts, and the other values stay."""
+
+        class ListSettings(ShopSettings):
+            POSTGRES_SERVER: str = Field("db.internal", validation_alias=AliasPath("DATABASE", 0))
+            SQLALCHEMY_DATABASE_URI: str = Field(OTHER_URI, validation_alias=AliasPath("DATABASE", 1))
+
+        class ChoiceSettings(ListSettings):
+            SQLALCHEMY_DATABASE_URI: str = Field(
+                OTHER_URI, validation_alias=AliasChoices(AliasPath("DATABASE", 1), "DATABASE_URL")
+            )
+
+        settings = ListSettings(DATABASE=["db.test"])
+
+        assert settings.POSTGRES_SERVER == "db.test"
+        assert settings.SQLALCHEMY_DATABASE_URI == OTHER_URI
+        # It has another name, which can say so.
+        built = ChoiceSettings(DATABASE=["db.test"]).SQLALCHEMY_DATABASE_URI
+        assert built == SHOP_URI.replace("db.internal", "db.test")
 
     def test_what_wins_under_other_names(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """A class may read the fields from variables with names of their own, or have a secret URI."""
@@ -205,6 +254,60 @@ class TestConfigOfTheClass:
 
         assert ConfiguredSettings(**given).model_dump() == BaseKwikSettings(**given).model_dump()
         assert ConfiguredProduction(**given).model_dump() == ProductionSettings(**given).model_dump()
+
+
+class TestCodeOfTheClass:
+    """The validators and the factories of a class see a value in each field that 1.x has, and may change it."""
+
+    def test_they_read_the_values(self) -> None:
+        """For example for the lifetime of a cookie."""
+
+        class CookieSettings(BaseKwikSettings):
+            COOKIE_MINUTES: int = Field(default_factory=lambda data: data["ACCESS_TOKEN_EXPIRE_MINUTES"])
+            WATCHES: bool = False
+            COOKIE_NAME: str = "cookie"
+
+            @field_validator("COOKIE_NAME")
+            @classmethod
+            def name_the_lifetime(cls, v: str, info: ValidationInfo) -> str:
+                return f"{v}-{info.data['ACCESS_TOKEN_EXPIRE_MINUTES']}"
+
+            @field_validator("WATCHES")
+            @classmethod
+            def follow_hotreload(cls, _v: object, info: ValidationInfo) -> object:
+                return info.data["HOTRELOAD"]
+
+        settings = CookieSettings()
+
+        assert settings.COOKIE_MINUTES == WEEK_MINUTES
+        assert f"cookie-{WEEK_MINUTES}" == settings.COOKIE_NAME
+        assert settings.WATCHES is True
+
+    @pytest.mark.parametrize("limit", [HOUR_MINUTES, SHORT_MINUTES])
+    def test_what_they_change_counts(self, limit: int) -> None:
+        """A limit for the tokens holds for both kinds."""
+
+        class LimitedSettings(BaseKwikSettings):
+            @field_validator("ACCESS_TOKEN_EXPIRE_MINUTES")
+            @classmethod
+            def limit_the_lifetime(cls, v: int) -> int:
+                return min(v, limit)
+
+            @field_validator("HOTRELOAD")
+            @classmethod
+            def never_reload(cls, _v: object) -> bool:
+                return False
+
+        settings = LimitedSettings()
+
+        assert limit == settings.ACCESS_TOKEN_EXPIRE_MINUTES
+        assert limit == settings.SESSION_ACCESS_TOKEN_EXPIRE_MINUTES
+        assert settings.HOTRELOAD is False
+
+    def test_a_class_shows_its_defaults(self) -> None:
+        """Without settings being made."""
+        assert BaseKwikSettings.model_fields["ACCESS_TOKEN_EXPIRE_MINUTES"].default == WEEK_MINUTES
+        assert BaseKwikSettings.model_construct().HOTRELOAD is True
 
 
 class TestTokenLifetimes:

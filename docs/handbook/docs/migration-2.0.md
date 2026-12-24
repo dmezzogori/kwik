@@ -667,6 +667,8 @@ with something else, say so where you make them: `ApiKey(..., prefix="tbk_")`.
   environment names the database there stays on the one that it had in 1.x.
 - The validators `BaseKwikSettings.validate_interdependent_fields` and `ServerSettings.derive_hotreload` are gone. A class
   that calls one of them with `super()` gets an `AttributeError`: remove the call. What your own method does still counts.
+  kwik switches `HOTRELOAD` and `DEBUG` off after the fields are validated, so a field validator of yours can still see
+  them on in production.
 - `ACCESS_TOKEN_EXPIRE_MINUTES` has to be positive and `BACKEND_WORKERS` a number, or the settings raise a
   `ValidationError`. A test that needs an expired token passes `expires_at=` to `create_token`.
 - With an auth session store, an access token lives for `SESSION_ACCESS_TOKEN_EXPIRE_MINUTES`, which is new: 15 minutes

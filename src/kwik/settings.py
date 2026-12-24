@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 import re
 import secrets
-from typing import Annotated, Any, Final, Literal, Self
+from typing import Annotated, Any, Final, Literal, Self, cast
 
 from pydantic import (
     AliasChoices,
@@ -25,6 +25,7 @@ from pydantic import (
     field_validator,
     model_validator,
 )
+from pydantic_core import PydanticUndefined
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 from kwik.core import BCRYPT_MAX_PASSWORD_BYTES, DEFAULT_PASSWORD_MIN_LENGTH
@@ -38,10 +39,6 @@ SECRET_KEY_MIN_BYTES: Final[int] = 32
 """Shortest SECRET_KEY accepted in production: HS256 needs a key of at least 256 bits (RFC 7518)."""
 
 
-# The default of a field whose value kwik derives when nobody gives one, neither an input nor a class of settings. A
-# validator puts a value in its place, so no reader of the settings finds it.
-_NOT_GIVEN: Final[Any] = None
-
 _ACCESS_TOKEN_MINUTES: Final[int] = 10_080  # 7 days
 _SESSION_ACCESS_TOKEN_MINUTES: Final[int] = 15
 
@@ -50,16 +47,40 @@ _DATABASE_PARTS: Final[tuple[str, ...]] = tuple(
 )
 
 
+class _KwikDefault:
+    """
+    Marks a field that has the default of kwik, for a value that is derived from it only when somebody else gives it.
+
+    A class that declares the field again, to give another default or the same one, loses the mark.
+    """
+
+
 def _derive(settings: BaseSettings, name: str, value: object) -> None:
     """Set a field to the value that kwik derives for it, also when the class of the settings is frozen."""
     object.__setattr__(settings, name, value)
 
 
-def _input_keys(cls: type[BaseSettings], name: str) -> list[str | int]:
-    """Return the keys under which the input of a class of settings can have the value of a field, an alias first."""
+def _input_paths(cls: type[BaseSettings], name: str) -> list[AliasPath]:
+    """Return where the input of a class of settings can have the value of a field: under its aliases, then its name."""
     alias = cls.model_fields[name].validation_alias
     choices = alias.choices if isinstance(alias, AliasChoices) else [alias or name]
-    return [*(choice.path[0] if isinstance(choice, AliasPath) else choice for choice in choices), name]
+    return [choice if isinstance(choice, AliasPath) else AliasPath(choice) for choice in (*choices, name)]
+
+
+def _find_input(cls: type[BaseSettings], name: str, data: dict[str, object]) -> object:
+    """Return the value that the input has for a field, or `PydanticUndefined`."""
+    values = (path.search_dict_for_path(data) for path in _input_paths(cls, name))
+    return next((value for value in values if value is not PydanticUndefined), PydanticUndefined)
+
+
+def _with_input(data: dict[str, object], path: list[str | int], value: object) -> dict[str, object] | None:
+    """Return a copy of the input that has a value at a path, or None where that is a place in a list."""
+    key, *rest = path
+    if not rest:
+        return None if isinstance(key, int) else {**data, key: value}
+    inner = data.get(key, {})
+    changed = _with_input(inner, rest, value) if isinstance(inner, dict) else None
+    return None if changed is None else {**data, key: changed}
 
 
 def _plain(value: object) -> object:
@@ -94,8 +115,8 @@ class ServerSettings(BaseSettings):
     # Seconds gunicorn waits for a worker to stop before killing it; uvicorn's own
     # graceful shutdown is derived from it (KwikUvicornWorker).
     BACKEND_GRACEFUL_TIMEOUT: PositiveInt = 30
-    # On in development unless given; always off in production and with several workers.
-    HOTRELOAD: bool = Field(default=_NOT_GIVEN, validate_default=False)
+    # Always off in production and with several workers.
+    HOTRELOAD: bool = True
     LOG_LEVEL: LOG_LEVELS = "INFO"
 
     @field_validator("BACKEND_WORKERS")
@@ -106,11 +127,9 @@ class ServerSettings(BaseSettings):
 
     @model_validator(mode="after")
     def resolve_hotreload(self) -> Self:
-        """Turn HOTRELOAD off with several workers or outside development, and on otherwise unless it is given."""
+        """Turn HOTRELOAD off with several workers or outside development."""
         if self.BACKEND_WORKERS > 1 or self.APP_ENV != "development":
             _derive(self, "HOTRELOAD", value=False)
-        elif self.HOTRELOAD is _NOT_GIVEN:
-            _derive(self, "HOTRELOAD", value=True)
         return self
 
     model_config = _KWIK_SETTINGS_CONFIG
@@ -144,11 +163,13 @@ class BaseKwikSettings(ServerSettings, UploadSettings):
     # Security settings
     # Required in production, at least SECRET_KEY_MIN_BYTES bytes; generated per process otherwise.
     SECRET_KEY: str = _GENERATED_SECRET_KEY
-    # How long an access token without an auth session lives; 7 days unless given.
-    ACCESS_TOKEN_EXPIRE_MINUTES: PositiveInt = Field(default=_NOT_GIVEN, validate_default=False)
+    # How long an access token without an auth session lives.
+    ACCESS_TOKEN_EXPIRE_MINUTES: Annotated[PositiveInt, _KwikDefault()] = _ACCESS_TOKEN_MINUTES
     # The same for a token of an auth session, which a refresh renews. Unless given it is the value given for
-    # ACCESS_TOKEN_EXPIRE_MINUTES, and 15 if that is not given either.
-    SESSION_ACCESS_TOKEN_EXPIRE_MINUTES: PositiveInt = Field(default=_NOT_GIVEN, validate_default=False)
+    # ACCESS_TOKEN_EXPIRE_MINUTES, and 15 if that is not given either. `resolve_token_lifetimes` puts it in the place of
+    # the default, None. The None is seen by the validators and the default factories of a class of settings, which run
+    # before that, and in `model_construct()`, `model_fields` and the JSON schema.
+    SESSION_ACCESS_TOKEN_EXPIRE_MINUTES: PositiveInt = Field(default=cast("Any", None), validate_default=False)
     REFRESH_TOKEN_EXPIRE_MINUTES: PositiveInt = 43_200  # 30 days
     # Seconds during which a just-rotated refresh token is still accepted (lost-response retries).
     REFRESH_REUSE_GRACE_SECONDS: NonNegativeInt = 30
@@ -217,14 +238,19 @@ class BaseKwikSettings(ServerSettings, UploadSettings):
         defaults of the fields. So the environment always wins over a class. An empty URI asks for the built one.
         """
         name = "SQLALCHEMY_DATABASE_URI"
-        keys = _input_keys(cls, name)
-        if not isinstance(data, dict) or any(data.get(key) for key in keys):
+        if not isinstance(data, dict):
+            return data
+        given = _find_input(cls, name, data)
+        if given is not PydanticUndefined and given:
             return data
         field = cls.model_fields[name]
         has_default = not field.is_required() and (field.default_factory is not None or bool(field.default))
-        has_part = any(key in data for part in _DATABASE_PARTS for key in _input_keys(cls, part))
-        # Asked for in the input, since a class can leave its defaults without validation.
-        return {**data, keys[0]: ""} if has_part or not has_default else data
+        has_part = any(_find_input(cls, part, data) is not PydanticUndefined for part in _DATABASE_PARTS)
+        if has_default and not has_part:
+            return data
+        # Asked for in the input, since a class can leave its defaults without validation; under an alias if it has one.
+        inputs = (_with_input(data, path.path, "") for path in _input_paths(cls, name)[:-1])
+        return next((changed for changed in inputs if changed is not None), data)
 
     @field_validator("SQLALCHEMY_DATABASE_URI", mode="before")
     @classmethod
@@ -253,14 +279,18 @@ class BaseKwikSettings(ServerSettings, UploadSettings):
 
     @model_validator(mode="after")
     def resolve_token_lifetimes(self) -> Self:
-        """Give the two lifetimes of access tokens their values; that of a session takes the other one if given."""
-        lifetime = self.ACCESS_TOKEN_EXPIRE_MINUTES
-        is_given = lifetime is not _NOT_GIVEN
-        if self.SESSION_ACCESS_TOKEN_EXPIRE_MINUTES is _NOT_GIVEN:
+        """
+        Give the lifetime of the tokens of a session its value: the other one if somebody has set that, or else 15.
+
+        That can be an input, a class that declares the field again, or a validator of a class that changes its value.
+        """
+        if self.SESSION_ACCESS_TOKEN_EXPIRE_MINUTES is None:
+            name = "ACCESS_TOKEN_EXPIRE_MINUTES"
+            lifetime = self.ACCESS_TOKEN_EXPIRE_MINUTES
+            has_kwik_default = any(isinstance(item, _KwikDefault) for item in type(self).model_fields[name].metadata)
+            is_given = name in self.model_fields_set or not has_kwik_default or lifetime != _ACCESS_TOKEN_MINUTES
             minutes = lifetime if is_given else _SESSION_ACCESS_TOKEN_MINUTES
             _derive(self, "SESSION_ACCESS_TOKEN_EXPIRE_MINUTES", minutes)
-        if not is_given:
-            _derive(self, "ACCESS_TOKEN_EXPIRE_MINUTES", _ACCESS_TOKEN_MINUTES)
         return self
 
     @model_validator(mode="after")
