@@ -108,6 +108,8 @@ class Surroundings:
     """The tasks that are not split because of what an analysis with them split has shown."""
     without_loop: Collection[str]
     """The functions that start an event loop, and of which an analysis has shown that ``await`` takes its place."""
+    followed: Collection[libcst.CSTNode] = frozenset()
+    """The calls of the function that a ``Depends`` has, which do not name it."""
 
 
 def classify_tasks(tasks: dict[str, FunctionInfo], around: Surroundings) -> dict[str, Task]:
@@ -130,7 +132,7 @@ def classify_tasks(tasks: dict[str, FunctionInfo], around: Surroundings) -> dict
         if name not in reaching:
             found[name] = Task(name, "untouched", starts_loop=name in runners)
             continue
-        shape = read_task(info, symbols)
+        shape = read_task(info, symbols, around.followed)
         problem = shape if isinstance(shape, Problem) else around.left.get(name)
         problem = problem or _obstacle(info, around, edges, starting)
         if isinstance(shape, Plain) and problem is None:

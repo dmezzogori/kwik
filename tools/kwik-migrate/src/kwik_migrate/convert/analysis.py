@@ -1539,8 +1539,8 @@ class _Outcome:
     # -- what is not awaited -----------------------------------------------------------------------------------
 
     def _record(self, blocked: Blocked, key: Key) -> None:
-        facts, holder = self.facts, blocked.holder
-        if holder in facts.in_task or holder in facts.excluded:  # a task that is left has one finding, for all of it
+        holder = blocked.holder
+        if self._is_told_as_whole(holder, blocked.site):  # a task that is left has one finding, for all of it
             blocked, key = replace(blocked, code=None), ("", holder)
         elif holder in self.split and key[0] in OF_VALUES:  # each version of it has functions of one kind
             reason = findings.PINNED.format(self.split[holder][1])
@@ -1564,6 +1564,7 @@ class _Outcome:
         within = None if use is None else use.within
         is_today = is_today or (use is not None and use.is_today)
         found, reason, key = self._finding(code.owner, code.caller, use, module=code.module, is_today=is_today)
+        key = self._key_at(site, code.node, found, key)
         if reason == findings.ON_KEPT_SIDE:
             detail, sources = "", ()
         if is_today and found == "CV030" and code.caller in self.facts.on_kept_side:
@@ -1588,6 +1589,37 @@ class _Outcome:
             fix = findings.AFTER_YIELD
         blocked = Blocked(site, target, code.caller, found, detail or reason, within=within, fix=fix, sources=sources)
         self._record(blocked, key)
+
+    def _is_told_as_whole(self, holder: str, site: CallSite) -> bool:
+        """
+        Tell whether a function stays as it is and something else speaks for it, as for all of a task of Celery.
+
+        A task that reaches no coroutine has no finding. What it does with the function of a ``Depends`` has one then.
+        """
+        facts = self.facts
+        is_told = facts.is_in_reported_task(holder) or site not in self._given_away_at
+        return holder in facts.excluded or (holder in facts.in_task and is_told)
+
+    @cached_property
+    def _given_away_at(self) -> set[CallSite]:
+        """The places where the application hands on the function that a ``Depends`` has."""
+        given = self.facts.fixtures.passed_on
+        return {_place_of(one) for one in given if one.module not in self.facts.test_modules}
+
+    def _key_at(self, site: CallSite, node: libcst.CSTNode, code: str | None, key: Key) -> Key:
+        """
+        Return the key of a finding, one of its own where the application calls or hands on what a ``Depends`` has.
+
+        So has a call of what a factory has given, out of a table or an attribute. Another ``CV022`` is one for all
+        that a function does, but any of these places may be the only one where a guard no longer runs.
+        """
+        is_own = code == "CV022" and site.module not in self.facts.test_modules and node in self._taken_out
+        return ("guard", site) if is_own else key
+
+    @cached_property
+    def _taken_out(self) -> set[libcst.CSTNode]:
+        fixtures = self.facts.fixtures
+        return {*fixtures.calls, *fixtures.unproven, *(reference.node for reference in fixtures.passed_on)}
 
     def _fix_on_sync_side(self, function: str) -> str:
         """Return what runs a coroutine in code that stays sync, which depends on what runs the code."""
@@ -3385,6 +3417,10 @@ class _Outcome:
         is_bound = call is not None and facts.symbols.resolve(call.func, scope) == names.PARTIAL
         return reference.use == "value" or is_bound
 
+    def _place_in(self, reference: ValueReference, node: libcst.CSTNode) -> CallSite:
+        """Return the place of some code beside a reference."""
+        return CallSite(reference.module, *astuple(self.facts.symbols.span_of(reference.module, node)))
+
     def _place_unproven_of_kwik(self) -> None:
         """Record the calls that may run a coroutine of kwik; what they do with one of the project has its edge."""
         facts = self.facts
@@ -3411,11 +3447,16 @@ class _Outcome:
                 self._record(Blocked(place, target, code.caller, "CV011", reason, fix=fix), ("asked", place))
         passed: dict[CallSite, list[ValueReference]] = {}
         reported = {site for site, _ in self.blocked}
+        registered = {CallSite(one.module, *astuple(one.span)) for one in self.facts.roots.unfollowed}
+        """What registers something that is not followed has its entry there: it asks what that is."""
         for reference in self.facts.fixtures.passed_on:
             calls = [sites[node] for node in self.facts.fixtures.called_there.get(reference.node, ())]
             is_right = bool(calls) and all(self._is_awaited(one) or _at(self.facts, one) in reported for one in calls)
             given = self.facts.references.given_to(reference)
             is_right = is_right or (given is not None and given.handling == "awaited")
+            is_right = is_right or (
+                reference.call is not None and self._place_in(reference, reference.call) in registered
+            )
             is_new = self._becomes_coroutine(reference.function)
             if (is_new or reference.function in self.coroutines) and not is_right:
                 is_placed = self._place_passed(reference)
@@ -3452,7 +3493,7 @@ class _Outcome:
         facts, function, holder = self.facts, reference.function, reference.holder
         scope = facts.symbols.scope_named(holder, reference.module, reference.span)
         site, is_already = _place_of(reference), not self._is_new(reference)
-        if holder in facts.in_task or holder in facts.excluded:
+        if self._is_told_as_whole(holder, site):
             self._record(Blocked(site, function, holder, None, findings.TASK), ("", holder))
         elif is_already and reference.call is not None and runs_given(reference.call, scope, facts.symbols):
             return True  # ``report_calls`` asks what becomes of what it gives, as of any call
@@ -3461,7 +3502,8 @@ class _Outcome:
         elif (reason := consumer_of(reference, facts.symbols)) is not None:
             self._place_callback(site, function, holder, reason)
         elif self._is_managed(reference, scope):
-            self._record(Blocked(site, function, holder, "CV022", findings.MANAGED), ("holder", holder))
+            key = self._key_at(site, reference.node, "CV022", ("holder", holder))
+            self._record(Blocked(site, function, holder, "CV022", findings.MANAGED), key)
         else:
             return False
         return True

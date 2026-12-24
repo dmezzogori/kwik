@@ -468,7 +468,7 @@ Of `convert`; each entry says what it found and, where it can, what to do about 
 | `CV011` | review | conversion | per registration | route, dependency, callback, test or fixture the tool could not follow to its registration |
 | `CV020` | edit | conversion | per function | reached from an async root and a keep-sync root; split by hand |
 | `CV021` | review | conversion | per function | kept sync and uses `Session`; an edit when kwik gives it the one of the request, or the auth session store, since the application does not start then, and when code gives it an async one, or may do so, or needs one of it |
-| `CV022` | edit | conversion | per calling function | sync caller of a coroutine (`__main__` block, dispatch table, unrooted caller) |
+| `CV022` | edit | conversion | per calling function; per call for a guard | sync caller of a coroutine (`__main__` block, dispatch table, unrooted caller) |
 | `CV023` | edit | conversion | per call | call misses a parameter added in 2.0 |
 | `CV024` | edit | conversion | per block | `with Session(...)`/`sessionmaker()()` in converted code |
 | `CV025` | edit | conversion | per call | `AsyncSession` method not in the manifest |
@@ -560,7 +560,9 @@ Of the `prepare` commands:
   guard refuses nothing. The same holds for what kwik gives: `has_permission("read").dependency(user)`, and the function
   in one of its annotated names, as in `current_user.__metadata__[0].dependency(...)`. Five of these take other
   arguments in 2.0, and a call without them has a `CV023` besides the `await`: those of `has_permission(...)`,
-  `AuthSessions`, `current_token`, `current_user` and `resolved_user`.
+  `AuthSessions`, `current_token`, `current_user` and `resolved_user`. There is neither an `await` nor an entry where
+  `dependency` is no attribute in the code, as in `vars(limit("user"))["dependency"](...)` and
+  `attrgetter("dependency")(limit("user"))(...)`: look for these yourself.
 - The static list does not see relationships declared with `backref=` (the reverse side), relationships declared
   under `@declared_attr` on mixins, assignments to several targets (`a = b = relationship(...)`), or a relationship that
   a statement after the class gives it (`Shelf.books = relationship(...)`). The recorder finds them only when the tests

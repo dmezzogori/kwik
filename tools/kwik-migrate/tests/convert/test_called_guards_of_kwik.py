@@ -137,6 +137,14 @@ def test_what_an_annotated_name_of_kwik_has(  # noqa: PLR0913, PLR0917
         assert entry.fix is not None
 
 
+def test_arguments_that_are_unpacked(tmp_path: Path) -> None:
+    """What fills a mapping was written before the parameter was there; one that is named beside it is given."""
+    lines = "has_permission('a').dependency(**given)\nhas_permission('a').dependency(session=session, **given)"
+    text, [entry] = with_lines(tmp_path, lines)
+    assert text.count("    await has_permission('a').dependency(") == len(lines.splitlines())
+    assert (entry.code, "`session`" in entry.message) == ("CV023", True)
+
+
 def test_the_key_of_a_request(tmp_path: Path) -> None:
     """The function of kwik is also one that an application gives to ``Depends`` itself."""
     text, entries = with_lines(tmp_path, f"Depends(verify_api_key).dependency{KEY}")
@@ -174,6 +182,13 @@ def test_a_call_that_may_run_a_guard_of_kwik(tmp_path: Path, lines: str) -> None
     assert (entry.code, entry.severity, f"`{CHECK}`" in entry.message) == ("CV022", "edit", True)
     assert (entry.fix or "").startswith("await the call")
     assert (entry.fix or "").endswith("that of kwik takes other arguments in 2.0: pass the session after the user")
+
+
+def test_each_call_that_may_run_a_guard_of_kwik(tmp_path: Path) -> None:
+    """Two in one function have an entry each."""
+    _, entries = with_lines(tmp_path, "GUARDS['a'].dependency(user)\nGUARDS['b'].dependency(user)", GUARDS)
+    first, second = [one for one in entries if one.code != "CV001"]
+    assert (first.code, second.code, second.line - first.line) == ("CV022", "CV022", 1)
 
 
 @pytest.mark.parametrize(

@@ -456,9 +456,10 @@ def report(analysis: Analysis, config: Config) -> list[Entry]:  # noqa: ARG001
 def _lacking(call: libcst.Call, function: str) -> str:
     """Return the new parameters of a dependency of kwik that a call does not give, nothing for one that is right."""
     now, before = signatures.read(names.OTHER_PARAMETERS[function][0]), signatures.of_kwik(function) or ()
+    written = call.with_changes(args=[arg for arg in call.args if arg.star != "**"])
     given = {*(one.name for one in before), *(keyword_of(arg) for arg in call.args)}
     new = [f"`{one.name}`" for one in now if one.name not in given]
-    return "" if signatures.fits(call, now) else " and ".join(new)
+    return "" if signatures.fits(written, now) else " and ".join(new)
 
 
 def _given_to_override(

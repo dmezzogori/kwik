@@ -348,7 +348,7 @@ class Facts:
         self.reaching = self._reaching()
         shared_by = SharedEngines(symbols).used_by
         known = (self.references, self.reaching, self.kept, setting, self.runner, shared_by)
-        around = Surroundings(symbols, graph, *known, self.left_tasks, self.without_loop)
+        around = Surroundings(symbols, graph, *known, self.left_tasks, self.without_loop, self.fixtures.calls.keys())
         self.tasks = classify_tasks(tasks, around)
         self.split_tasks = frozenset(name for name, task in self.tasks.items() if task.state == "split")
 
@@ -360,6 +360,11 @@ class Facts:
         """The tests that are left, and the functions in them, each with the test."""
         self.kept |= {name: outer for name, outer in left.items() if name not in self.forced | self.asynchronous}
         return frozenset(filter(self.is_test_code, external)) | left.keys()
+
+    def is_in_reported_task(self, name: str) -> bool:
+        """Tell whether a function is a task of Celery that has a finding, or in one: it speaks for all of the task."""
+        task = self.tasks.get(self.in_task.get(name, ""))
+        return task is not None and task.state != "untouched"
 
     def left_with(self, name: str) -> str:
         """Return the test that a function is left with, or the function itself."""

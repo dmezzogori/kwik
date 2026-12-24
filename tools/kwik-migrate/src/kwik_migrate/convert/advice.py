@@ -20,6 +20,7 @@ from kwik_migrate.convert import contexts, findings, names
 from kwik_migrate.convert.calls import ValueReference
 from kwik_migrate.convert.fixpoint import own_stay
 from kwik_migrate.convert.inference import KWIK
+from kwik_migrate.convert.markers import DEPENDENCY
 from kwik_migrate.convert.scopes import Assigned, Received
 from kwik_migrate.convert.scripts import is_in_main, start_in_main
 from kwik_migrate.convert.symbols import FunctionInfo
@@ -257,6 +258,7 @@ class Advice:
         is_awaited = (is_converted or how == AWAIT) and called.is_written
         # Code that stays sync is left as it is, also when it is ``async def``.
         shows = (is_awaited or self._is_replaced(called)) and called.site.caller not in self._facts.outside
+        shows = shows and called.method != DEPENDENCY  # no annotation says what a ``Depends`` has
         if is_converted:
             is_untyped = is_awaited and any(name.startswith("AsyncSession.") for name in found.targets)
             how += (WITH_TYPE if is_untyped else "") + self._of_thread_around(called.site)

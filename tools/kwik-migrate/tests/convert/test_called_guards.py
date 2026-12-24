@@ -28,6 +28,10 @@ def bare(scope):
 def plain(scope, request: Request, session: Session) -> None:
     session.scalar(scope)
 def filled(scope): return Depends(functools.partial(plain, scope))
+def yielded(scope):
+    def check_yielded(request: Request, session: Session):
+        yield session.scalar(scope)
+    return Depends(check_yielded)
 def free(scope):
     def check_free(request: Request, session: Session) -> None:
         return None
@@ -50,13 +54,14 @@ FREE = Annotated[None, plain_one(1)]
 """
 ROUTES = """import functools
 import threading
+from contextlib import contextmanager
 from typing import Annotated, get_args
 from fastapi import APIRouter, Depends, Request
 from fastapi.concurrency import run_in_threadpool
 from sqlalchemy.orm import Session
 from app import guards
 from app.guards import BARE, CHECK, CHECKS, GUARDS, USER
-from app.guards import Maker, bare, either, filled, free, limit, plain, through, typed
+from app.guards import Maker, bare, either, filled, free, limit, plain, through, typed, yielded
 from vendor import wrap
 router = APIRouter()
 Guarded = Annotated[None, limit("user")]
@@ -203,6 +208,33 @@ def test_a_call_that_may_run_a_guard(tmp_path: Path, lines: str, function: str) 
 
 
 @pytest.mark.parametrize(
+    ("first", "second"),
+    [
+        (f"GUARDS['a'].dependency{CALL}", f"GUARDS['b'].dependency{CALL}"),
+        (f"first, second = limit(1), typed(1)\nfirst.dependency{CALL}", f"second.dependency{CALL}"),
+        (f"CHECKS['a']{CALL}", f"CHECKS['b']{CALL}"),
+        (f"next(yielded(1).dependency{CALL})", f"next(yielded(2).dependency{CALL})"),
+        ("wrapped = contextmanager(yielded(1).dependency)", "wrapped = contextmanager(yielded(2).dependency)"),
+    ],
+)
+def test_each_call_that_may_run_a_guard(tmp_path: Path, first: str, second: str) -> None:
+    """Two in one function have an entry each, with their lines: who corrects one has not seen the other."""
+    text, entries = with_lines(tmp_path, f"{first}\n{second}")
+    assert "await" not in text
+    assert [entry.code for entry in entries] == ["CV022", "CV022"]
+    assert entries[1].line - entries[0].line == 1
+
+
+def test_each_guard_that_a_module_calls(tmp_path: Path) -> None:
+    """Nothing can await there, and each call has its entry."""
+    source = "limit(1).dependency(None, None)\nlimit(2).dependency(None, None)\n"
+    text, entries = converted(tmp_path, source)
+    assert text == source
+    assert [entry.code for entry in entries] == ["CV022", "CV022"]
+    assert entries[1].line - entries[0].line == 1
+
+
+@pytest.mark.parametrize(
     ("body", "read", "after"),
     [
         ("guard = limit(1)", "guard.dependency", "class Other(Service):\n    guard = free(1)\n"),
@@ -313,6 +345,69 @@ def test_a_guard_that_was_converted_before(tmp_path: Path) -> None:
     assert (text, entry.code, entry.severity) == (source, "CV010", "edit")
     says = f"`limit('user').dependency` in `app.m.elsewhere` is `{CHECK_OF.format('limit')}`, a coroutine already"
     assert says in entry.message
+
+
+def test_a_partial_of_a_guard_that_was_converted_before(tmp_path: Path) -> None:
+    """The call of the ``partial`` is the one that drops the coroutine."""
+    guards = GUARDS.replace("    def check(", "    async def check(").replace("if session", "if await session")
+    guards = guards.replace("sqlalchemy.orm import Session", "sqlalchemy.ext.asyncio import AsyncSession as Session")
+    source = "async def elsewhere(request, session):\n    functools.partial(limit(1).dependency, request)(session)\n"
+    text, [entry] = converted(tmp_path, source, guards=guards)
+    assert (text, entry.code, entry.severity) == (source, "CV010", "edit")
+    assert f"is `{CHECK_OF.format('limit')}`, a coroutine already" in entry.message
+
+
+@pytest.mark.parametrize(
+    ("line", "code"),
+    [
+        ("pool.submit(limit(name).dependency, None, None).result()", "CV030"),
+        ("threading.Thread(target=limit(name).dependency).start()", "CV030"),
+        ("wrap(limit(name).dependency)", "CV011"),
+        ("wrap.check = limit(name).dependency", "CV011"),
+    ],
+)
+def test_a_guard_that_a_task_gives_away(tmp_path: Path, line: str, code: str) -> None:
+    """A task that nothing else changes has the entries of any other function: it has none of its own."""
+    task = f"from celery import shared_task\n@shared_task\ndef nightly(name):\n    {line}\n"
+    other = f"def by_hand(name):\n    {line}\n"
+    source = f"from concurrent.futures import ThreadPoolExecutor\npool = ThreadPoolExecutor()\n{task}{other}"
+    text, entries = converted(tmp_path, source)
+    assert (text, [entry.code for entry in entries]) == (source, [code, code])
+    assert ["app.m.nightly" in entries[0].message, "app.m.by_hand" in entries[1].message] == [True, True]
+
+
+def test_a_task_that_calls_a_guard_with_its_session(tmp_path: Path) -> None:
+    """It is split, as one that calls a function by its name: the call is known."""
+    source = (
+        "from celery import shared_task\nfrom kwik.database import create_engine, create_session, session_scope\n"
+        "from app.settings import Settings\n@shared_task\ndef nightly():\n    engine = create_engine(Settings())\n"
+        "    with session_scope(session=create_session(engine), commit=True) as session:\n"
+        "        limit('user').dependency(None, session)\n    engine.dispose()\n"
+    )
+    runner = "from kwik.runner import AsyncRunner\nfrom app.settings import Settings\nrunner = AsyncRunner(Settings)\n"
+    settings = "from kwik.settings import BaseKwikSettings\nclass Settings(BaseKwikSettings): ...\n"
+    toml = '[tool.kwik-migrate]\nasync_roots = ["app.m"]\nrunner = "app.runner:runner"\n'
+    files = {"src/app/runner.py": runner, "src/app/settings.py": settings, "pyproject.toml": toml}
+    text, entries = converted(tmp_path, source, **files)
+    assert "        await limit('user').dependency(None, session)\n" in text
+    assert not [entry for entry in entries if entry.code == "CV042"]
+
+
+def test_a_background_task_with_a_guard(tmp_path: Path) -> None:
+    """Starlette awaits it: there is only the question of the registration."""
+    line = "BackgroundTasks().add_task(limit(1).dependency, request, session)"
+    source = f"from fastapi import BackgroundTasks\n{ELSEWHERE}{line}\n"
+    text, [entry] = converted(tmp_path, source)
+    assert (text, entry.code) == (source, "CV011")
+
+
+def test_what_to_do_about_a_guard_that_is_a_coroutine_already(tmp_path: Path) -> None:
+    """No annotation says what a ``Depends`` has: the entry asks for none."""
+    check = "    async def check(request, session: Session): await session.scalar(1)\n"
+    made = f"def made():\n{check}    return Depends(check)\n"
+    source = f"{made}async def elsewhere{CALL}:\n    made().dependency{CALL}\n"
+    _, [entry] = converted(tmp_path, source)
+    assert (entry.code, entry.fix) == ("CV010", "await the call")
 
 
 def test_a_guard_in_code_that_stays_sync(tmp_path: Path) -> None:

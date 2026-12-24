@@ -157,10 +157,16 @@ class Problem:
     fix: str = BY_HAND
 
 
-def read_task(info: FunctionInfo, symbols: SymbolIndex) -> Plain | Problem:
-    """Return the shape of a task that is plain, or what is different in another one."""
+def read_task(
+    info: FunctionInfo, symbols: SymbolIndex, followed: Collection[libcst.CSTNode] = frozenset()
+) -> Plain | Problem:
+    """
+    Return the shape of a task that is plain, or what is different in another one.
+
+    ``followed`` has calls of which it is known what they run, although their own code does not name it.
+    """
     try:
-        return _Reader(info, symbols).read()
+        return _Reader(info, symbols, followed).read()
     except _NotPlainError as error:
         return error.problem
 
@@ -190,8 +196,8 @@ class _Made:
 class _Reader:
     """Reads one task."""
 
-    def __init__(self, info: FunctionInfo, symbols: SymbolIndex) -> None:
-        self._info, self._symbols = info, symbols
+    def __init__(self, info: FunctionInfo, symbols: SymbolIndex, followed: Collection[libcst.CSTNode]) -> None:
+        self._info, self._symbols, self._followed = info, symbols, followed
         self._code = CallGraph.build(symbols).code
         self._calls = [site for site in self._code.calls if self._is_own(site)]
         self._called = {
@@ -450,6 +456,8 @@ class _Reader:
     def _is_known(self, call: libcst.Call, scope: Scope) -> bool:
         """Tell whether a call runs a function, method or constructor of the project, kwik or SQLAlchemy."""
         name, symbols = self._called[call], self._symbols
+        if call in self._followed:
+            return True
         if name in symbols.classes and has_foreign_base(name, symbols):
             return symbols.find_method(name, "__init__") in symbols.functions
         is_found = name in symbols.classes or name.startswith(("kwik.", "sqlalchemy."))

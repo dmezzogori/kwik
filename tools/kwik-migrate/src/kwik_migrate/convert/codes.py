@@ -55,7 +55,7 @@ CODES: dict[str, CodeSpec] = {
     "CV022": CodeSpec(
         "edit",
         "conversion",
-        "per calling function",
+        "per calling function; per call for a guard",
         "sync caller of a coroutine (`__main__` block, dispatch table, unrooted caller)",
     ),
     "CV023": CodeSpec("edit", "conversion", "per call", "call misses a parameter added in 2.0"),

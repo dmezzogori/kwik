@@ -30,7 +30,6 @@ import libcst
 
 from kwik_migrate.convert import names
 from kwik_migrate.convert.callables import (
-    GIVEN_BACK,
     MAX_FRAMES,
     UNKNOWN,
     CallableReader,
@@ -484,7 +483,7 @@ class _Finder:
         given: libcst.BaseExpression = site.node
         while call is not None:
             name = self._symbols.resolve(call.func, site.scope) or ""
-            if name in GIVEN_BACK and argument(call, 0) is given:
+            if name == names.PARTIAL and argument(call, 0) is given:
                 given, call = call, self._graph.code.receivers.get(call)
                 if call is None:
                     return True  # what calls the ``partial`` is read

@@ -8,13 +8,14 @@ from __future__ import annotations
 
 from dataclasses import astuple, dataclass, replace
 from functools import cached_property
+from itertools import chain
 from typing import TYPE_CHECKING
 
 import libcst
 import libcst.matchers as m
 
 from kwik_migrate.convert import names, signatures
-from kwik_migrate.convert.called import find_called
+from kwik_migrate.convert.called import Called, find_called
 from kwik_migrate.convert.callers import find_callers, given_away
 from kwik_migrate.convert.contexts import VARIANT
 from kwik_migrate.convert.coroutines import Coroutines
@@ -34,7 +35,6 @@ if TYPE_CHECKING:
 
     from kwik_migrate.convert.analysis import Analysis
     from kwik_migrate.convert.callables import Thing
-    from kwik_migrate.convert.called import Called
     from kwik_migrate.convert.calls import ValueReference
     from kwik_migrate.convert.inference import Parameter
     from kwik_migrate.convert.scopes import Scope
@@ -170,7 +170,9 @@ class UnresolvedCalls:
         settled |= self._code.awaited
         # ``@x.get("/")`` gives a decorator, and no coroutine.
         settled |= {site.node for site, _ in self._code.decorators}
-        for called in find_called(self._code.calls, self._symbols):
+        # What gives the function of a marker to ``partial`` is no call that drops its coroutine: this one is.
+        partials = (Called(site, site.node, site) for site in self._code.calls if self._runs_partial(site))
+        for called in chain(find_called(self._code.calls, self._symbols), partials):
             if called.runs is None and called.outer.node in settled:
                 continue
             targets, is_known = self._targets(called)
@@ -189,6 +191,12 @@ class UnresolvedCalls:
             is_of_session = is_of_session and called.outer.node not in self._given_by_fixtures
             if not self._may_be_right(called, is_already=is_already or is_of_session):
                 yield Found(called, tuple(targets), is_known=is_known, is_already=is_already)
+
+    def _runs_partial(self, site: Site[libcst.Call]) -> bool:
+        """Tell whether a call is ``partial(...)(...)`` of a function that a ``Depends`` has."""
+        func = site.node.func
+        is_partial = isinstance(func, libcst.Call) and self._symbols.resolve(func.func, site.scope) == names.PARTIAL
+        return is_partial and site.node in self._facts.fixtures.calls
 
     def _targets(self, called: Called) -> tuple[list[str], bool]:
         """Return the coroutines that a call may give, and whether it is known that it gives one of them."""
