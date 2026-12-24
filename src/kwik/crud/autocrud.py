@@ -24,6 +24,8 @@ from kwik.crud._query import (  # noqa: F401
     NoDatabaseConnectionError,
     _coerce_filter_value,
     _is_sensitive_column,
+    cap_rows,
+    is_out_of_range,
     sort_query,
 )
 from kwik.exceptions import BadRequestError, DuplicatedEntityError, EntityNotFoundError
@@ -170,6 +172,8 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
         """
         Get single record by primary key entity ID.
 
+        An ID that the column of the primary key cannot hold has no record: the answer is None, without a query.
+
         Without ``select_options`` an object the session already holds is returned without a query. With them, the
         row is selected with the options and ``populate_existing``: the options load what a held object has not
         loaded, and ``populate_existing`` refreshes what it has, so the object matches the row. A loaded relationship
@@ -178,6 +182,12 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
         A subclass that reads the row another way overrides `_get`, and may differ from this: `CRUDRole` reads a held
         role without ``populate_existing`` and refreshes only its ``user_count``.
         """
+        # A composite key is a tuple of its values, as for `AsyncSession.get`.
+        values = entity_id if isinstance(entity_id, tuple) else (entity_id,)
+        columns = inspect(self.model).primary_key
+        # The session refuses a key with too many or too few values.
+        if any(is_out_of_range(value, column.type) for value, column in zip(values, columns, strict=False)):
+            return None
         return await self._get(entity_id, context)
 
     async def _get(self, entity_id: PkType, context: Ctx) -> ModelType | None:
@@ -202,7 +212,7 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
 
         Raises:
             BadRequestError: If a filter or the sort names a field that `list_allowed_fields` does not allow, or if
-                the value of a filter cannot be read as the type of its column
+                the value of a filter cannot be read as the type of its column, or is out of the range of it
 
         """
         # Build base select statement
@@ -233,7 +243,7 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
                 stmt = stmt.order_by(*[c.asc() for c in pk_cols])
 
         # Apply pagination and execute
-        stmt = stmt.offset(skip).limit(limit)
+        stmt = stmt.offset(cap_rows(skip)).limit(cap_rows(limit))
         return count, await self._all(stmt, context)
 
     async def get_if_exist(self, *, entity_id: PkType, context: Ctx) -> ModelType:

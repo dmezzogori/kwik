@@ -31,6 +31,7 @@ from kwik.schemas import RoleDefinition, RoleUpdate
 from ._duplicates import refuse_duplicate
 from ._loading import one_or_none, reload_loaded, roles_with_user_count
 from ._names import by_each_spelling
+from ._query import is_out_of_range
 from .autocrud import AutoCRUD
 from .context import UserCtx
 
@@ -121,9 +122,15 @@ class CRUDRole(AutoCRUD[UserCtx, Role, RoleDefinition, RoleUpdate, int]):
         return list((await context.session.scalars(stmt)).all())
 
     async def get_users_without(self, *, role_id: int, context: UserCtx) -> list[User]:
-        """Get all users not involved in the given role, each once, including users with no role."""
-        involved = select(UserRole.user_id).where(UserRole.role_id == role_id)
-        stmt = select(User).where(User.id.not_in(involved))
+        """
+        Get all users not involved in the given role, each once, including users with no role.
+
+        Nobody is involved in a role that does not exist, so then they are all users.
+        """
+        stmt = select(User)
+        if not is_out_of_range(role_id, UserRole.role_id.type):
+            involved = select(UserRole.user_id).where(UserRole.role_id == role_id)
+            stmt = stmt.where(User.id.not_in(involved))
         return list((await context.session.scalars(stmt)).all())
 
     async def get_permissions_assigned_to(self, *, role: Role, context: UserCtx) -> list[Permission]:

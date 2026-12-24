@@ -12,19 +12,21 @@ from typing import TYPE_CHECKING, ClassVar
 
 import pytest
 from pydantic import BaseModel
-from sqlalchemy import inspect, select, update
+from sqlalchemy import BigInteger, Integer, Numeric, SmallInteger, inspect, select, update
 from sqlalchemy.orm import joinedload, selectinload, undefer
 
 from kwik.crud import ALL_FIELDS, AutoCRUD, Context, NoUserCtx
+from kwik.crud._query import is_out_of_range
 from kwik.exceptions import BadRequestError, DuplicatedEntityError, EntityNotFoundError
 from kwik.models import Base, User
 from kwik.schemas import UserProfileUpdate, UserRegistration
-from tests.crud.models_for_tests import DEFAULT_NOTES, Book, Child, Parent, Shelf
+from tests.crud.models_for_tests import DEFAULT_NOTES, Book, Child, Parent, Seat, Shelf
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
     from sqlalchemy.sql.base import ExecutableOption
+    from sqlalchemy.types import TypeEngine
 
     from kwik.database import KwikAsyncSession
 
@@ -41,6 +43,9 @@ PAGE_STATEMENTS = 2
 # `update` with options: the load through `get_if_exist` and its selectin, the UPDATE, the reload and its selectin.
 UPDATE_WITH_OPTIONS_STATEMENTS = 5
 EMPTY_LIMIT = 0
+LARGEST_SMALLINT = 2**15 - 1
+LARGEST_INTEGER = 2**31 - 1
+LARGEST_BIGINT = 2**63 - 1
 
 
 class ParentCreate(BaseModel):
@@ -124,6 +129,10 @@ class ShelfUpdate(BaseModel):
 
 class ShelfCRUD(AutoCRUD[NoUserCtx, Shelf, ShelfCreate, ShelfUpdate, int]):
     """CRUD for shelves, without loader options: the mapping joins their books."""
+
+
+class SeatCRUD(AutoCRUD[NoUserCtx, Seat, ShelfCreate, ShelfUpdate, tuple[int, int]]):
+    """CRUD for seats, whose key has two columns."""
 
 
 @pytest.fixture
@@ -481,3 +490,84 @@ async def test_get_multi_refuses_a_value_of_another_type(context: NoUserCtx) -> 
 
     with pytest.raises(ValueError, match=r"^Invalid filter value 'x': expected int$"):
         await crud.get_multi(context=context, id="x")
+
+
+@pytest.mark.parametrize("crud", [ParentCRUD(), LoadedParentCRUD()], ids=["without options", "with options"])
+@pytest.mark.parametrize("entity_id", [LARGEST_INTEGER + 1, -LARGEST_INTEGER - 2])
+async def test_an_id_that_the_column_cannot_hold_has_no_row(
+    context: NoUserCtx, crud: AutoCRUD, entity_id: int, count_statements: Callable[[], int]
+) -> None:
+    """PostgreSQL would refuse the statement, and with it the transaction, so there is none."""
+    assert await crud.get(entity_id=entity_id, context=context) is None
+    with pytest.raises(EntityNotFoundError):
+        await crud.get_if_exist(entity_id=entity_id, context=context)
+    with pytest.raises(EntityNotFoundError):
+        await crud.update(entity_id=entity_id, obj_in=ParentUpdate(name=NEW_NAME), context=context)
+    with pytest.raises(EntityNotFoundError):
+        await crud.delete(entity_id=entity_id, context=context)
+
+    assert count_statements() == NO_STATEMENTS
+
+
+@pytest.mark.parametrize("entity_id", [LARGEST_INTEGER, -LARGEST_INTEGER - 1])
+async def test_the_ends_of_the_range_are_looked_up(
+    context: NoUserCtx, entity_id: int, count_statements: Callable[[], int]
+) -> None:
+    """The column can hold them."""
+    assert await ParentCRUD().get(entity_id=entity_id, context=context) is None
+
+    assert count_statements() > NO_STATEMENTS
+
+
+async def test_one_part_of_a_composite_key_out_of_range(session: KwikAsyncSession, context: NoUserCtx) -> None:
+    """Each part has the range of its own column."""
+    crud = SeatCRUD()
+    session.add(Seat(row=LARGEST_SMALLINT + 1, number=LARGEST_SMALLINT))
+    await session.flush()
+
+    assert await crud.get(entity_id=(LARGEST_SMALLINT + 1, LARGEST_SMALLINT), context=context) is not None
+    assert await crud.get(entity_id=(LARGEST_SMALLINT + 1, LARGEST_SMALLINT + 1), context=context) is None
+    assert await crud.get(entity_id=(LARGEST_INTEGER + 1, LARGEST_SMALLINT), context=context) is None
+
+
+@pytest.mark.parametrize("value", [LARGEST_INTEGER + 1, str(LARGEST_INTEGER + 1), str(-LARGEST_INTEGER - 2)])
+async def test_get_multi_refuses_a_value_out_of_range(context: NoUserCtx, value: int | str) -> None:
+    """The client gets a 400, whether the value comes as the text of a query or as a number."""
+    with pytest.raises(BadRequestError) as refused:
+        await ParentCRUD().get_multi(context=context, id=value)
+
+    assert refused.value.detail == f"Invalid filter value {value!r}: out of range"
+
+
+async def test_get_multi_with_a_page_beyond_all_rows(context: NoUserCtx, session: KwikAsyncSession) -> None:
+    """No table has as many rows as the largest number that PostgreSQL takes for a page."""
+    crud = ParentCRUD()
+    parent = await _flushed_parent(session)
+
+    assert await crud.get_multi(skip=LARGEST_BIGINT + 1, context=context) == (1, [])
+    assert await crud.get_multi(limit=LARGEST_BIGINT + 1, context=context) == (1, [parent])
+    assert await crud.get_multi(skip=None, limit=None, context=context) == (1, [parent])
+
+
+@pytest.mark.parametrize(
+    ("column_type", "largest"),
+    [
+        (SmallInteger(), LARGEST_SMALLINT),
+        (Integer(), LARGEST_INTEGER),
+        (BigInteger(), LARGEST_BIGINT),
+        (BigInteger().with_variant(Integer(), "sqlite"), LARGEST_BIGINT),
+        (Integer().with_variant(BigInteger(), "postgresql"), LARGEST_BIGINT),
+    ],
+)
+def test_the_range_of_a_type(column_type: TypeEngine[int], largest: int) -> None:
+    """The type that the column has on PostgreSQL counts."""
+    assert not is_out_of_range(largest, column_type)
+    assert not is_out_of_range(-largest - 1, column_type)
+    assert is_out_of_range(largest + 1, column_type)
+    assert is_out_of_range(-largest - 2, column_type)
+
+
+@pytest.mark.parametrize(("value", "column_type"), [(LARGEST_BIGINT + 1, Numeric()), (str(LARGEST_BIGINT), Integer())])
+def test_only_integers_in_integer_columns_have_a_range(value: object, column_type: TypeEngine) -> None:
+    """Whatever else is left to PostgreSQL."""
+    assert not is_out_of_range(value, column_type)

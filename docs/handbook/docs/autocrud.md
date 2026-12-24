@@ -67,7 +67,7 @@ count, rows = await crud.get_multi(
 Notes:
 
 - Sorting uses a list of `(field, direction)` pairs. If not set, results default to primary key(s) ascending for stable pagination.
-- Filters are passed as keyword arguments. AutoCRUD validates both sort and filter fields; invalid ones raise `BadRequestError`, a 400 for the client.
+- Filters are passed as keyword arguments. AutoCRUD validates both sort and filter fields; invalid ones raise `BadRequestError`, a 400 for the client. So does a value that the column cannot hold: a text for a number, or a number out of its range.
 - In routes, prefer the `ListQuery` dependency to build these parameters consistently:
 
 ```python
@@ -99,7 +99,7 @@ if sort:
 
 All of them are coroutines and take keyword arguments only.
 
-- `get(entity_id, context)` → Model | None: Fetch by id.
+- `get(entity_id, context)` → Model | None: Fetch by id. No row has an id that is too large for its column, so that is `None` too, and not an error of PostgreSQL.
 - `get_if_exist(entity_id, context)` → Model: Fetch by id or raise `EntityNotFoundError`.
 - `get_multi(context, skip=0, limit=100, sort=None, **filters)` → `(count, list[Model])`: List with pagination/sorting/filters.
 - `create(obj_in, context)` → Model: Insert a new row; applies `creator_user_id` if available.

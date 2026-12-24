@@ -1,5 +1,5 @@
 """
-Query helpers of the CRUD classes: filter coercion, secret-column detection and sorting.
+Query helpers of the CRUD classes: filter coercion, ranges of integers, secret-column detection and sorting.
 
 ``kwik.crud.autocrud`` re-exports them.
 """
@@ -10,13 +10,15 @@ from enum import Enum
 from typing import TYPE_CHECKING, Final
 
 from pydantic import TypeAdapter, ValidationError
-from sqlalchemy import inspect
+from sqlalchemy import BigInteger, Integer, SmallInteger, inspect
+from sqlalchemy.dialects import postgresql
 
 from kwik.exceptions import BadRequestError
 from kwik.models import Base
 
 if TYPE_CHECKING:
     from sqlalchemy import Select
+    from sqlalchemy.types import TypeEngine
 
     from kwik.dependencies.sorting_query import ParsedSortingQuery
 
@@ -41,11 +43,42 @@ ALL_FIELDS: Final = AllFields.ALL_FIELDS
 # sorted on: an equality filter or an ordering on a secret lets a client that can list the model work its value out.
 _SENSITIVE_COLUMN_NAME_PARTS: tuple[str, ...] = ("password", "secret", "token", "hash")
 
+_POSTGRESQL: Final = postgresql.dialect()
+_LARGEST_BIGINT: Final[int] = 2**63 - 1
+# The integer types with the largest number that each can hold. `Integer` is a base class of the other two.
+_LARGEST_INTEGERS: Final[tuple[tuple[type[Integer], int], ...]] = (
+    (SmallInteger, 2**15 - 1),
+    (BigInteger, _LARGEST_BIGINT),
+    (Integer, 2**31 - 1),
+)
+
 
 def _is_sensitive_column(name: str) -> bool:
     """Return whether a column name suggests the column holds a secret."""
     lowered = name.lower()
     return any(part in lowered for part in _SENSITIVE_COLUMN_NAME_PARTS)
+
+
+def is_out_of_range(value: object, column_type: TypeEngine) -> bool:
+    """
+    Return whether `value` is an integer that a column of `column_type` cannot hold, and that no row can have.
+
+    PostgreSQL has an error for a statement that compares the column with it, where any other value finds no rows. The
+    type that the column has on PostgreSQL counts, if it has variants. One that converts its values itself, a
+    `TypeDecorator`, has no known range.
+    """
+    if not isinstance(value, int):
+        return False
+    on_postgresql = column_type.dialect_impl(_POSTGRESQL)
+    for integer_type, largest in _LARGEST_INTEGERS:
+        if isinstance(on_postgresql, integer_type):
+            return not -largest - 1 <= value <= largest
+    return False
+
+
+def cap_rows(count: int | None) -> int | None:
+    """Return a ``skip`` or a ``limit``, but at most the largest that PostgreSQL takes: no table has more rows."""
+    return min(count, _LARGEST_BIGINT) if isinstance(count, int) else count
 
 
 def _coerce_filter_value(attribute: object, value: object) -> object:
@@ -58,13 +91,24 @@ def _coerce_filter_value(attribute: object, value: object) -> object:
     type has no known Python type, are returned unchanged.
 
     Raises:
-        BadRequestError: If the string cannot be read as the column's type.
+        BadRequestError: If the string cannot be read as the column's type, or if the value is an
+            integer that the column cannot hold.
 
     """
-    if not isinstance(value, str):
+    column_type = getattr(attribute, "type", None)
+    if column_type is None:
         return value
+    read = _read_as(column_type, value) if isinstance(value, str) else value
+    if is_out_of_range(read, column_type):
+        msg = f"Invalid filter value {value!r}: out of range"
+        raise BadRequestError(msg)
+    return read
+
+
+def _read_as(column_type: TypeEngine, value: str) -> object:
+    """Read `value` as the Python type of `column_type`, if that is known."""
     try:
-        python_type = attribute.type.python_type  # type: ignore[attr-defined]
+        python_type = column_type.python_type
     except (AttributeError, NotImplementedError):
         return value
     if python_type is str:

@@ -2,12 +2,12 @@
 Models the CRUD tests run against, on kwik's declarative base so that `kwik_schema` creates their tables.
 
 `Parent` has a deferred column with a server default, its timestamps and its children; `Child` belongs to a parent.
-`Shelf` maps its `books` with `lazy="joined"`, so every select of shelves joins their books.
+`Shelf` maps its `books` with `lazy="joined"`, so every select of shelves joins their books. `Seat` has a composite key.
 """
 
 from __future__ import annotations
 
-from sqlalchemy import ForeignKey, String, Text
+from sqlalchemy import ForeignKey, SmallInteger, String, Text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from kwik.models import Base, TimeStampsMixin
@@ -57,3 +57,12 @@ class Book(Base):
     title: Mapped[str] = mapped_column(String(100))
     shelf_id: Mapped[int] = mapped_column(ForeignKey(Shelf.id))
     shelf: Mapped[Shelf] = relationship(back_populates="books")
+
+
+class Seat(Base):
+    """A seat of a theatre, by its row and its number in the row."""
+
+    __tablename__ = "kwik_test_seat"
+
+    row: Mapped[int] = mapped_column(primary_key=True)
+    number: Mapped[int] = mapped_column(SmallInteger, primary_key=True)
