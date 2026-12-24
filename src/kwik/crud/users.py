@@ -18,10 +18,10 @@ then as the schemas write it. `get_by_email`, and with it the login, compares ex
 
 from __future__ import annotations
 
+from contextlib import suppress
 from typing import TYPE_CHECKING, ClassVar, NamedTuple
 
 from sqlalchemy import distinct, event, func, inspect, select
-from sqlalchemy.orm import make_transient, make_transient_to_detached
 from sqlalchemy.orm.attributes import flag_dirty
 
 from kwik._security_core import burn_password_check_async, check_password, hash_password
@@ -56,6 +56,10 @@ class _Account(NamedTuple):
     hashed_password: str
 
 
+class _RowLocked(Exception):  # noqa: N818 - it is no error
+    """Ends the flush in which a row was locked, before that writes anything."""
+
+
 async def _hold_account(user: User, session: AsyncSession) -> _Account:
     """
     Lock the row of `user` until the transaction ends, and return what it has now, whatever the object has loaded.
@@ -64,8 +68,10 @@ async def _hold_account(user: User, session: AsyncSession) -> _Account:
     at the account first and changes the object only then: whatever fails before that, no later flush can write it.
 
     The lock needs the connection to which the write will go. A session may send all but its flushes to a replica, which
-    can lock nothing, and `get_bind` tells the two apart only inside of a flush. So this makes a flush of its own, which
-    writes nothing, and locks the row in a listener of it.
+    can lock nothing, and `get_bind` tells the two apart only inside of a flush. So this begins a flush of its own,
+    locks the row in a listener, and ends the flush there. What other listeners have set or added by then waits for the
+    next flush. That one also takes the user, with changes or without: SQLAlchemy calls a `before_update` listener for
+    both, so after a refusal that the caller commits, one that does not ask `session.is_modified` writes what it sets.
 
     Raises:
         UserNotFoundError: If the row is gone
@@ -74,7 +80,7 @@ async def _hold_account(user: User, session: AsyncSession) -> _Account:
     session = _session_itself(session)
     # What the caller has changed counts, also in a session without autoflush.
     await session.flush()
-    held = await session.get(User, user.id)
+    held = user if user in session else await session.get(User, user.id)
     if held is None:
         raise UserNotFoundError
     table = User.__table__
@@ -84,33 +90,22 @@ async def _hold_account(user: User, session: AsyncSession) -> _Account:
     rows: list[Row] = []
 
     def lock(flushing: Session, _flush_context: UOWTransaction, _instances: object) -> None:
-        if not flushing.is_modified(held):
-            _unflag(held, flushing)
         connection = flushing.connection(bind_arguments={"mapper": inspect(User)})
         rows.extend(connection.execute(statement))
+        raise _RowLocked
 
+    # It comes after the listeners of the application, whose errors end the flush too.
     event.listen(session.sync_session, "before_flush", lock)
     try:
         # A flush calls its listeners only when there is something to do.
         flag_dirty(held)
-        await session.flush()
+        with suppress(_RowLocked):
+            await session.flush()
     finally:
         event.remove(session.sync_session, "before_flush", lock)
     if not rows:
         raise UserNotFoundError
     return _Account(was_deactivated=user.is_active and not rows[0].is_active, hashed_password=rows[0].hashed_password)
-
-
-def _unflag(user: User, session: Session) -> None:
-    """
-    Take back `flag_dirty` from a user without changes, who keeps all that is loaded.
-
-    The flush would go on with the user otherwise, and call the listeners of an update that is none. What they set, such
-    as the time of a change, would be written.
-    """
-    make_transient(user)
-    make_transient_to_detached(user)
-    session.add(user)
 
 
 def _expect_reset(user: User, session: AsyncSession) -> None:
@@ -232,7 +227,9 @@ class _CRUDUsers(AutoCRUD[MaybeUserCtx, User, UserRegistration, UserProfileUpdat
         checked = user_db.hashed_password
 
         hashed_password = await hash_password(obj_in.new_password)
-        context.session.add(user_db)
+        # `add` also takes in what the relationships of the user have, so not for one that is there already.
+        if user_db not in context.session:
+            context.session.add(user_db)
         now = await _hold_account(user_db, context.session)
         if now.was_deactivated or now.hashed_password != checked:
             raise AuthenticationFailedError

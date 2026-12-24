@@ -13,9 +13,9 @@ from http import HTTPStatus
 from typing import TYPE_CHECKING
 
 import pytest
-from sqlalchemy import Update, delete, event, select, text, update
+from sqlalchemy import Update, delete, event, insert, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_scoped_session
-from sqlalchemy.orm import object_session, selectinload
+from sqlalchemy.orm import lazyload, object_session, selectinload
 
 import kwik.api.endpoints.users as users_endpoints
 import kwik.crud.users as users_module
@@ -33,10 +33,13 @@ from kwik.security import (
     verify_password_reset_token,
 )
 from kwik.testing import IdentityAwareTestClient
+from kwik.testing.query_counting import captured_statements
+from tests.crud.models_for_tests import Bookmark, Reader
 from tests.shared import marker_name
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
+    from contextlib import AbstractContextManager
     from types import ModuleType
 
     from sqlalchemy import Engine
@@ -60,6 +63,7 @@ OTHER_PASSWORD = "the-password-of-meanwhile"
 LAST_PASSWORD = "the-password-of-the-end"
 NEW_EMAIL = "moved@example.com"
 NEW_SURNAME = "Renamed"
+FAILURE = "failed on purpose"
 TWO_REQUESTS = 2
 # Only ends a test whose requests wait for each other.
 MEETING_TIMEOUT = 30.0
@@ -130,6 +134,17 @@ async def stored(sessions: Sessions, user: User) -> User | None:
     """Return the user as the database has it."""
     async with sessions() as session:
         return await session.get(User, user.id)
+
+
+def deactivate_meanwhile(monkeypatch: pytest.MonkeyPatch, sessions: Sessions, user: User) -> None:
+    """Deactivate the user while the next password is hashed, so that each method refuses."""
+    statement = update(User).where(User.id == user.id).values(is_active=False)
+    meanwhile(monkeypatch, lambda: write(sessions, statement))
+
+
+def refusal_if(*, refused: bool) -> AbstractContextManager[object]:
+    """Return a block that has to end with the refusal of a method, or without an error."""
+    return pytest.raises((AuthenticationFailedError, InactiveUserError)) if refused else nullcontext()
 
 
 @pytest.mark.parametrize("begun", [False, True])
@@ -421,10 +436,7 @@ async def test_what_the_caller_has_written_before_a_refusal_is_kept(
     sessions: Sessions, regular_user: User, monkeypatch: pytest.MonkeyPatch, name: str
 ) -> None:
     """Also what a listener adds for it, while nothing is announced for the password that was refused."""
-    meanwhile(
-        monkeypatch,
-        lambda: write(sessions, update(User).where(User.id == regular_user.id).values(is_active=False)),
-    )
+    deactivate_meanwhile(monkeypatch, sessions, regular_user)
     names = [marker_name(), marker_name()]
     announced: list[str] = []
 
@@ -449,30 +461,150 @@ async def test_what_the_caller_has_written_before_a_refusal_is_kept(
 
 @pytest.mark.parametrize("name", CHANGES)
 @pytest.mark.parametrize("refused", [False, True])
-async def test_listeners_of_the_update_hear_only_of_a_password(
+async def test_a_listener_of_the_update_hears_once_of_a_password(
     sessions: Sessions, regular_user: User, monkeypatch: pytest.MonkeyPatch, name: str, *, refused: bool
 ) -> None:
-    """SQLAlchemy calls them for every object that a flush takes, changed or not, and what they set is written."""
+    """SQLAlchemy calls it for objects without changes too: after a refusal it has to ask, or it writes what it sets."""
     if refused:
-        statement = update(User).where(User.id == regular_user.id).values(is_active=False)
-        meanwhile(monkeypatch, lambda: write(sessions, statement))
+        deactivate_meanwhile(monkeypatch, sessions, regular_user)
     changed: list[bool] = []
 
     def stamp(_mapper: object, _connection: object, user: User) -> None:
         changed.append(object_session(user).is_modified(user))
-        user.surname = NEW_SURNAME
+        if changed[-1]:
+            user.surname = NEW_SURNAME
 
     event.listen(User, "before_update", stamp)
     try:
         async with sessions() as session:
-            with pytest.raises((AuthenticationFailedError, InactiveUserError)) if refused else nullcontext():
+            with refusal_if(refused=refused):
                 await CHANGES[name](regular_user, NEW_PASSWORD, Context(session=session, user=None))
             await session.commit()
     finally:
         event.remove(User, "before_update", stamp)
 
-    assert changed == ([] if refused else [True])
+    assert changed == [not refused]
     assert (await stored(sessions, regular_user)).surname == (regular_user.surname if refused else NEW_SURNAME)
+
+
+@pytest.mark.parametrize("name", CHANGES)
+@pytest.mark.parametrize("refused", [False, True])
+@pytest.mark.parametrize("of_the_class", [False, True])
+async def test_what_a_listener_sets_on_the_user_is_written_once(  # noqa: PLR0913
+    sessions: Sessions,
+    regular_user: User,
+    monkeypatch: pytest.MonkeyPatch,
+    name: str,
+    *,
+    refused: bool,
+    of_the_class: bool,
+) -> None:
+    """One that sets something on each object of a flush: with the password, or with what comes after a refusal."""
+    if refused:
+        deactivate_meanwhile(monkeypatch, sessions, regular_user)
+
+    def stamp(session: Session, _flush_context: object, _instances: object) -> None:
+        for one in session.dirty:
+            one.surname = NEW_SURNAME
+
+    async with sessions() as session:
+        target = KwikAsyncSession.sync_session_class if of_the_class else session.sync_session
+        event.listen(target, "before_flush", stamp)
+        try:
+            await session.connection()
+            with captured_statements(session.get_bind()) as statements:
+                with refusal_if(refused=refused):
+                    await CHANGES[name](regular_user, NEW_PASSWORD, Context(session=session, user=None))
+                await session.commit()
+        finally:
+            event.remove(target, "before_flush", stamp)
+
+    stamped = [one for one in statements if one.startswith("UPDATE users SET surname")]
+    assert len(stamped) == 1
+    assert ("hashed_password" in stamped[0]) is not refused
+    after = await stored(sessions, regular_user)
+    assert after.surname == NEW_SURNAME
+    assert verify_password(OLD_PASSWORD if refused else NEW_PASSWORD, after.hashed_password)
+
+
+@pytest.mark.parametrize("name", CHANGES)
+async def test_the_error_of_a_listener_ends_the_change(sessions: Sessions, regular_user: User, name: str) -> None:
+    """The caller gets it, and may commit and try again."""
+
+    def fail(_session: Session, _flush_context: object, _instances: object) -> None:
+        raise LookupError(FAILURE)
+
+    async with sessions() as session:
+        context = Context(session=session, user=None)
+        event.listen(session.sync_session, "before_flush", fail)
+        with pytest.raises(LookupError, match=FAILURE):
+            await CHANGES[name](regular_user, NEW_PASSWORD, context)
+        event.remove(session.sync_session, "before_flush", fail)
+        await session.commit()
+        assert verify_password(OLD_PASSWORD, (await stored(sessions, regular_user)).hashed_password)
+
+        await CHANGES[name](regular_user, NEW_PASSWORD, context)
+        await session.commit()
+
+    assert verify_password(NEW_PASSWORD, (await stored(sessions, regular_user)).hashed_password)
+
+
+@pytest.mark.parametrize("name", CHANGES)
+async def test_the_loader_options_of_the_user_go_on(sessions: Sessions, regular_user: User, name: str) -> None:
+    """A user that was selected with `lazyload` loads its roles on request after the change too."""
+    async with sessions() as session:
+        statement = select(User).where(User.id == regular_user.id).options(lazyload(User.roles))
+        user = (await session.scalars(statement)).one()
+
+        await CHANGES[name](regular_user, NEW_PASSWORD, Context(session=session, user=None))
+
+        assert await user.awaitable_attrs.roles == []
+
+
+@pytest.mark.filterwarnings("ignore:Object of type <Bookmark> not in session")
+@pytest.mark.parametrize("refused", [False, True])
+async def test_a_change_saves_nothing_that_was_not_added(
+    sessions: Sessions, regular_user: User, monkeypatch: pytest.MonkeyPatch, *, refused: bool
+) -> None:
+    """An object that only a relationship of the user has stays outside of the session."""
+    # As in an application whose class for `crud_users` reads its own model.
+    monkeypatch.setattr(crud_users, "model", Reader)
+    await write(sessions, insert(Reader.__table__).values(id=regular_user.id))
+    if refused:
+        deactivate_meanwhile(monkeypatch, sessions, regular_user)
+
+    async with sessions() as session:
+        reader = (await session.scalars(select(Reader).options(selectinload(Reader.bookmarks)))).one()
+        draft = Bookmark(page=1, reader=reader)
+        with refusal_if(refused=refused):
+            changed = await CHANGES["change_password"](regular_user, NEW_PASSWORD, Context(session=session, user=None))
+            assert changed is reader
+        await session.commit()
+
+        assert draft not in session
+        assert (await session.scalars(select(Bookmark))).all() == []
+
+
+@pytest.mark.parametrize("name", ["change_password", "admin_reset_password"])
+async def test_a_user_of_a_class_of_its_own(
+    sessions: Sessions, regular_user: User, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    """The session reads no second object for the same row."""
+    monkeypatch.setattr(crud_users, "model", Reader)
+    await write(sessions, insert(Reader.__table__).values(id=regular_user.id))
+    flushed: list[set[object]] = []
+
+    def note(session: Session, _flush_context: object, _instances: object) -> None:
+        flushed.append(set(session.dirty))
+
+    async with sessions() as session:
+        event.listen(session.sync_session, "before_flush", note)
+        changed = await CHANGES[name](regular_user, NEW_PASSWORD, Context(session=session, user=None))
+        await session.commit()
+
+    assert isinstance(changed, Reader)
+    assert set().union(*flushed) == {changed}
+    assert verify_password(NEW_PASSWORD, (await stored(sessions, regular_user)).hashed_password)
 
 
 @pytest.mark.parametrize("written", [(), (Update,)], ids=["flushes", "flushes and updates"])
@@ -582,7 +714,7 @@ async def test_a_refusal_leaves_nothing_behind(  # noqa: PLR0913
 
         assert (user.hashed_password, user.email) == (regular_user.hashed_password, regular_user.email)
         assert [role.name for role in user.roles] == [held]
-        assert user not in session.dirty
+        assert not session.is_modified(user)
         if not begun:
             session.add(Role(name=kept, is_active=True, creator_user_id=user.id))
         await session.commit()
