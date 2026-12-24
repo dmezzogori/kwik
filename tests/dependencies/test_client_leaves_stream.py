@@ -18,7 +18,7 @@ from kwik.dependencies import Session  # noqa: TC001 - FastAPI resolves endpoint
 from kwik.models import Role
 from kwik.testing.client import KwikClient
 from tests.shared import marker_name
-from tests.support import running
+from tests.support import end_statement, running
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
@@ -32,12 +32,6 @@ if TYPE_CHECKING:
 
 STREAM_PATH = "/stream"
 SLOW_STATEMENT = "SELECT pg_sleep(30)"
-# The connection of a client that left is closed, but the server may go on with the statement, and a later test that
-# clones the database would be refused. This ends it, and waits for that for up to 10 seconds.
-END_SLOW_STATEMENT = text(
-    "SELECT pg_terminate_backend(pid, 10000) FROM pg_stat_activity "
-    "WHERE datname = current_database() AND query = :statement"
-).bindparams(statement=SLOW_STATEMENT)
 LEFT_LINE = "what was not committed before may be lost"
 
 
@@ -123,7 +117,7 @@ async def test_client_that_leaves_during_a_statement_is_no_error(
         assert names == [kept]
     finally:
         async with create_async_session(engine) as cleanup:
-            await cleanup.execute(END_SLOW_STATEMENT)
+            await end_statement(cleanup, SLOW_STATEMENT)
             await cleanup.execute(delete(Role).where(Role.name.in_([kept, lost])))
             await cleanup.commit()
 

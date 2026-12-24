@@ -39,6 +39,7 @@ from kwik.database import KwikAsyncSession, after_commit, on_engine_created
 from kwik.models import Role
 from kwik.runner import AsyncRunner
 from tests.shared import marker_name
+from tests.support import end_statement
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator
@@ -83,6 +84,7 @@ SIGNAL_POINTS = frozenset({"RESUME", "JUMP_BACKWARD", "CALL", "CALL_KW", "CALL_F
 MONITORING_TOOL = 4
 # Limit on waits that end much sooner unless something is broken.
 WAIT_LIMIT = 30.0
+SLOW_STATEMENT = f"SELECT pg_sleep({WAIT_LIMIT})"
 
 request_id: contextvars.ContextVar[str] = contextvars.ContextVar("request_id", default=UNSET)
 
@@ -494,18 +496,26 @@ def test_an_interruption_cancels_and_rolls_back(
             interrupt()
             steps.append(INTERRUPTED)
             try:
-                await session.execute(text(f"SELECT pg_sleep({WAIT_LIMIT})"))
+                await session.execute(text(SLOW_STATEMENT))
             except asyncio.CancelledError:
                 steps.append(CANCELLED)
                 raise
             steps.append(RESUMED)
 
-    with pytest.raises(TimeLimitError):
-        runner.run(body)
+    async def clean_up() -> None:
+        async with runner.transaction() as session:
+            await end_statement(session, SLOW_STATEMENT)
 
-    assert steps == [INTERRUPTED, CANCELLED]
-    assert runner.run(count_roles, runner, role_name) == 0
-    assert steps == [INTERRUPTED, CANCELLED]
+    try:
+        with pytest.raises(TimeLimitError):
+            runner.run(body)
+
+        assert steps == [INTERRUPTED, CANCELLED]
+        # The server may still run the statement: the count sees what is committed, and waits for no lock.
+        assert runner.run(count_roles, runner, role_name) == 0
+        assert steps == [INTERRUPTED, CANCELLED]
+    finally:
+        runner.run(clean_up)
 
 
 @pytest.mark.usefixtures("set_signal_handler")

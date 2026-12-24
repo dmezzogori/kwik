@@ -8,7 +8,8 @@ leaving out the refresh statements (see `kwik.testing.is_refresh`) and SAVEPOINT
 
 `running` runs an application's lifespan around a block. `admin_headers_for` returns the headers of requests as a user.
 
-`until_one_waits` returns when a transaction waits for another one in the database.
+`until_one_waits` returns when a transaction waits for another one in the database. `end_statement` ends a statement
+that the server may still run after the test has interrupted it.
 """
 
 from __future__ import annotations
@@ -44,6 +45,11 @@ INACTIVE_PASSWORD = "inactivepassword123"
 WAIT_LIMIT = 30.0
 POLL_SECONDS = 0.02
 WAITING = text("SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'")
+# Waits up to 10 seconds for each connection to end.
+END_STATEMENT = text(
+    "SELECT pg_terminate_backend(pid, 10000) FROM pg_stat_activity "
+    "WHERE datname = current_database() AND query = :statement"
+)
 
 
 @asynccontextmanager
@@ -75,6 +81,17 @@ async def until_one_waits(sessions: async_sessionmaker[AsyncSession]) -> None:
                 if await session.scalar(WAITING):
                     return
             await asyncio.sleep(POLL_SECONDS)
+
+
+async def end_statement(session: AsyncSession, statement: str) -> None:
+    """
+    End the connections to the database of `session` whose last statement is `statement`, and wait until they are gone.
+
+    PostgreSQL drops a request to cancel that arrives before it has read the statement. The client then closes its
+    connection, but the server goes on with the statement and keeps the locks of its transaction: a later test could
+    not clone the database, and the test session could not drop the tables.
+    """
+    await session.execute(END_STATEMENT, {"statement": statement})
 
 
 @pytest.fixture
