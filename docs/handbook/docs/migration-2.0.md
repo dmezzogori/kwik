@@ -211,8 +211,8 @@ hand.
    Repeat this until each entry that is left is right as it is.
 5. **[Migrate the tables](#tables)** of kwik in each database, before 2.0 starts on it. Tests that run your migrations
    need it too.
-6. **Run the tests.** Look up what fails under [When something fails](#errors), and in the `review` entries of the
-   first report.
+6. **Run the tests and a type checker**, which [finds calls without `await`](#missed-await). Look up what fails under
+   [When something fails](#errors), and in the `review` entries of the first report.
 7. **Start the application.** It does not start while a [`def` endpoint or dependency](#endpoints) still gets the
    session, a context or the auth session store from kwik, and the error names each of them. It logs a warning when
    the tables are not migrated. Run each task and each script once.
@@ -1226,7 +1226,7 @@ are worth a test each, one that expects the refusal.
 | 400 with `Invalid filter field` or `Invalid sort field` | The CRUD class does not allow the field. Without `list_allowed_fields` it allows none. | [Name the fields](#crud), or use `ALL_FIELDS`. |
 | `could not create unique index "ix_roles_name"` or another one, when the migration runs | The table has duplicates. | [Remove them](#prepare). |
 | `UniqueViolation: ... "ix_roles_name"` or `"ix_permissions_name"` when 1.18 starts on the migrated tables, or `MultipleResultsFound` when it starts on the old ones | A seed looks for a name with capitals or spaces around it, or for one that has duplicates. | [Correct the filter](#tables), and remove the duplicates in the revision that adds the constraints. |
-| 403 with `... permissions that you lack` or `A new name for a permission needs ...`, and `The privilege escalation guard refused user ...` in the log | The guard [covers more](#endpoints): new names, inactive roles, and taking away what others hold. | The line in the log names the missing permissions; [the rules](authentication.md#escalation-guard) say who may act. |
+| 403 with `... permissions that you lack`, `Roles have the permission, and you lack it`, `The action reaches beyond your own permissions` or `A new name for a permission needs ...`, and `The privilege escalation guard refused user ...` in the log | The guard [covers more](#endpoints): new names, inactive roles, and taking away what others hold. | The line in the log names the missing permissions; [the rules](authentication.md#escalation-guard) say who may act. |
 | 401 with `Inactive user` on a route that asks only for the token | Every route of an `AuthenticatedRouter` [checks the account](#endpoints) now. | Nothing, if the account should not get in. Else a plain `APIRouter` with `current_token`. |
 | 401 with `Impersonation no longer allowed` | The impersonator does not hold `impersonification`. | [Grant it](#endpoints) to those who may impersonate. |
 | Users have to log in again after 15 minutes | With an auth session store the access token is short, and the client does not refresh it. | Call `/login/refresh`, or [set the lifetime](#application-settings). |

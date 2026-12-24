@@ -293,8 +293,8 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
         holds gets the attributes the options load that it had not loaded, and keeps the attributes it had loaded as
         they were.
 
-        When `create` raises ``DuplicatedEntityError``, as those of roles and permissions do for a name that another
-        transaction has created since the lookup, the lookup runs again.
+        The lookup runs again when `create` raises ``DuplicatedEntityError`` for what another transaction has created
+        since: a name in `crud_roles` and `crud_permissions`, an email in `crud_users`.
 
         Raises:
             DuplicatedEntityError: If the record exists and ``raise_on_error`` is set, or if `create` raises it for a
