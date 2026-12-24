@@ -89,6 +89,8 @@ def settings(postgres: PostgresContainer) -> BaseKwikSettings:
         POSTGRES_DB="kwik_test",
         POSTGRES_USER="postgres",
         POSTGRES_PASSWORD="root",  # noqa: S106
+        # Empty, so that the URI is built from the values above and not read from the environment.
+        SQLALCHEMY_DATABASE_URI="",
     )
 
 

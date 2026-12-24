@@ -54,6 +54,48 @@ def test_test_without_db_fixtures_starts_no_container(pytester: Pytester) -> Non
     result.assert_outcomes(passed=1)
 
 
+# Loads the plugin with a container that only has an address.
+ADDRESS_ONLY_CONFTEST = '''
+import pytest
+
+pytest_plugins = ("kwik.testing.fixtures",)
+
+
+class Address:
+    """The part of the container that ``settings`` reads."""
+
+    def get_container_host_ip(self) -> str:
+        return "container.invalid"
+
+    def get_exposed_port(self, port: int) -> int:
+        return 15432
+
+
+@pytest.fixture(scope="session")
+def postgres() -> Address:
+    return Address()
+'''
+
+
+def test_settings_name_the_container_with_a_uri_in_the_environment(
+    pytester: Pytester, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The plugin's ``settings`` point at its container also when ``KWIK_SQLALCHEMY_DATABASE_URI`` is set."""
+    monkeypatch.setenv("KWIK_SQLALCHEMY_DATABASE_URI", "postgresql+psycopg://user:password@other.invalid:5432/other")
+    pytester.makeconftest(ADDRESS_ONLY_CONFTEST)
+    pytester.makepyfile(
+        """
+        def test_uri(settings):
+            uri = "postgresql+psycopg://postgres:root@container.invalid:15432/kwik_test"
+            assert settings.SQLALCHEMY_DATABASE_URI == uri
+        """,
+    )
+
+    result = pytester.runpytest_subprocess("-p", "no:cacheprovider")
+
+    result.assert_outcomes(passed=1)
+
+
 def test_session_sees_both_seeded_users(session: Session, settings: BaseKwikSettings) -> None:
     """Requesting only ``session`` is enough to find the admin and the regular user."""
     context = Context(session=session, user=None)
@@ -129,6 +171,7 @@ def settings() -> BaseKwikSettings:
         POSTGRES_USER={settings.POSTGRES_USER!r},
         POSTGRES_PASSWORD={settings.POSTGRES_PASSWORD!r},
         POSTGRES_DB={database!r},
+        SQLALCHEMY_DATABASE_URI="",
     )
 """
 

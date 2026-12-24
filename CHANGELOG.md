@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **The testing plugin's `settings` always point at its own container.** With `KWIK_SQLALCHEMY_DATABASE_URI` in the environment, the fixtures used the database that it names, and dropped its tables at the end of the run.
+
+### Migration
+
+- A `settings` fixture of your own that passes `POSTGRES_*` values needs the same line: add `SQLALCHEMY_DATABASE_URI=""` to its arguments, or make sure that the variable is not set where the tests run. The line works with 1.18.0 too.
+
 ## [1.18.0] - 2026-12-18
 
 The testing fixtures become a single plugin that a project can use as it is, and the test suite runs faster. Read Migration if your project has its own copies of these fixtures. It also fixes a 1.17.0 regression that stopped `python -m kwik <module>` from starting in production when the secret key comes from a secrets directory.

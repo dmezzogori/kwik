@@ -41,8 +41,9 @@ Provided values:
 - `POSTGRES_DB = "kwik_test"`
 - `POSTGRES_USER = "postgres"`
 - `POSTGRES_PASSWORD = "root"`
+- `SQLALCHEMY_DATABASE_URI = ""`, so that the URI is built from the values above. Without it, a `KWIK_SQLALCHEMY_DATABASE_URI` in the environment takes precedence over them.
 
-Override: Provide your own `settings` fixture returning `BaseKwikSettings` (or your subclass) to point to an external DB or adjust credentials.
+Override: Provide your own `settings` fixture returning `BaseKwikSettings` (or your subclass) to point to an external DB or adjust credentials. Pass `SQLALCHEMY_DATABASE_URI=""` there too.
 
 ### engine (session)
 
@@ -239,8 +240,11 @@ def settings() -> BaseKwikSettings:
         POSTGRES_DB="kwik_test",
         POSTGRES_USER="postgres",
         POSTGRES_PASSWORD="root",
+        SQLALCHEMY_DATABASE_URI="",  # not the one of the environment
     )
 ```
+
+The database must be only for tests: the fixtures create the tables in it and drop them at the end.
 
 ### Run migrations instead of create_all
 
