@@ -17,6 +17,7 @@ from sqlalchemy import and_, func, literal, select, true
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import selectinload, undefer
 
+from kwik._access import ACCESS_ADMINISTRATION
 from kwik.core.enum import Permissions
 from kwik.crud import Context, crud_roles, crud_users
 from kwik.logging import logger
@@ -37,8 +38,6 @@ ADMIN_ROLE = "admin"
 # The key of the advisory lock that one seed at a time holds, in PostgreSQL per database.
 _SEED_LOCK = int.from_bytes(b"kwikseed")
 _DEFAULT_PASSWORD = BaseKwikSettings.model_fields["FIRST_SUPERUSER_PASSWORD"].default
-# Who holds both can give every permission to a role: the right to administer access control.
-_RIGHT_TO_ADMINISTER = (Permissions.role_update, Permissions.permission_update)
 
 
 async def load_user(session: AsyncSession, user_id: int) -> User:
@@ -79,7 +78,7 @@ def _may_administer(role_condition: ColumnElement[bool]) -> ColumnElement[bool]:
     return and_(
         *(
             User.roles.any(and_(Role.permissions.any(Permission.name == permission.value), role_condition))
-            for permission in _RIGHT_TO_ADMINISTER
+            for permission in ACCESS_ADMINISTRATION
         )
     )
 
@@ -95,7 +94,7 @@ async def _find_admin(session: AsyncSession, settings: BaseKwikSettings) -> tupl
     if user is not None:
         return user, "has the email FIRST_SUPERUSER"
     for condition, reason in (
-        (_may_administer(true()), f"holds {' and '.join(_RIGHT_TO_ADMINISTER)}"),
+        (_may_administer(true()), f"holds {' and '.join(ACCESS_ADMINISTRATION)}"),
         (User.roles.any(Role.name == ADMIN_ROLE), f"has the role `{ADMIN_ROLE}`"),
     ):
         user = await session.scalar(select(User).where(condition).order_by(User.id).limit(1))
@@ -115,7 +114,7 @@ async def _log_found_admin(session: AsyncSession, admin: User, reason: str) -> N
         "administer access control. Give a user a role with both permissions.",
         admin.id,
         reason,
-        " and ".join(_RIGHT_TO_ADMINISTER),
+        " and ".join(ACCESS_ADMINISTRATION),
     )
 
 
