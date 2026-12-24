@@ -14,7 +14,7 @@ import anyio.lowlevel
 import pytest
 from sqlalchemy import event, func, select
 from sqlalchemy.exc import IntegrityError, StatementError
-from sqlalchemy.ext.asyncio import async_session
+from sqlalchemy.ext.asyncio import async_scoped_session, async_session
 from sqlalchemy.orm import Session
 
 from kwik import bridge
@@ -180,7 +180,9 @@ async def test_session_is_the_sync_view_of_the_session(session: KwikAsyncSession
     """`session` gives the sync session while the function runs, and raises before and after."""
     with pytest.raises(RuntimeError, match=OUTSIDE):
         bridge.session()
-    assert await bridge.call_sync(session, bridge.session) is session.sync_session
+    scoped = async_scoped_session(lambda: session, scopefunc=asyncio.current_task)
+    for given in (session, scoped):
+        assert await bridge.call_sync(given, bridge.session) is session.sync_session
     with pytest.raises(RuntimeError, match=OUTSIDE):
         bridge.session()
 

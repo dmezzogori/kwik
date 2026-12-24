@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+from contextlib import aclosing
 from http import HTTPStatus
 from typing import TYPE_CHECKING
 from uuid import uuid4
@@ -16,10 +17,10 @@ from uuid import uuid4
 import pytest
 from fastapi import Request  # noqa: TC002 - FastAPI resolves endpoint annotations at runtime
 from sqlalchemy import Update, func, inspect, select, text
-from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_scoped_session, async_sessionmaker
 
 from kwik.applications import Kwik
-from kwik.database import KwikAsyncSession, create_async_engine
+from kwik.database import KwikAsyncSession, create_async_engine, create_async_session_factory
 from kwik.dependencies.api_key import ApiKeyContext  # noqa: TC001 - FastAPI resolves annotations at runtime
 from kwik.dependencies.session import _get_session
 from kwik.exceptions import EntityNotFoundError
@@ -141,6 +142,11 @@ def writes_elsewhere(base: type[Session], reader: AsyncEngine, writer: AsyncEngi
     return RoutingSession
 
 
+def scoped(factory: async_sessionmaker[AsyncSession]) -> async_scoped_session[AsyncSession]:
+    """Return what gives each request a session of `factory`, and is no `AsyncSession` itself."""
+    return async_scoped_session(factory, scopefunc=asyncio.current_task)
+
+
 def routing(session: type[AsyncSession], reader: AsyncEngine, writer: AsyncEngine) -> AsyncSession:
     """Return a session of a class that `writes_elsewhere` makes."""
     return session(sync_session_class=writes_elsewhere(session.sync_session_class, reader, writer))
@@ -154,6 +160,8 @@ SESSIONS = {
     "plain-binds": lambda main, tenant: AsyncSession(main, binds={User: tenant, ApiKey: tenant}),
     "kwik-routing": lambda _main, tenant: routing(KwikAsyncSession, tenant.execution_options(name="replica"), tenant),
     "plain-routing": lambda _main, tenant: routing(AsyncSession, tenant.execution_options(name="replica"), tenant),
+    "kwik-scoped": lambda _main, tenant: scoped(create_async_session_factory(tenant)),
+    "plain-scoped": lambda _main, tenant: scoped(async_sessionmaker(tenant)),
 }
 
 
@@ -164,7 +172,7 @@ def client(
     """Return a client of the application with another session for each request."""
 
     async def get_session() -> AsyncGenerator[AsyncSession, None]:
-        async with SESSIONS[request.param](main, tenant) as session:
+        async with aclosing(SESSIONS[request.param](main, tenant)) as session:
             yield session
 
     with pytest.MonkeyPatch.context() as patch:

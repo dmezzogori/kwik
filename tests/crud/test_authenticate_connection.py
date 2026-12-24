@@ -6,15 +6,16 @@ It gives back only the connection that it took itself: a transaction that the ca
 
 from __future__ import annotations
 
+import asyncio
 from typing import TYPE_CHECKING
 
 import pytest
 from sqlalchemy import inspect, select
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_scoped_session
 
 import kwik.crud.users as users_module
 from kwik.crud import Context, crud_users
-from kwik.database import after_commit, create_async_session
+from kwik.database import after_commit, create_async_session, create_async_session_factory
 from kwik.exceptions import AuthenticationFailedError
 from kwik.models import Role
 from tests.shared import marker_name
@@ -129,3 +130,18 @@ async def test_a_session_that_expires_its_objects(
         assert user.email == regular_user.email
         await session.commit()
         assert "email" in inspect(user).expired_attributes
+
+
+async def test_a_scoped_session(engine: AsyncEngine, regular_user: User, monkeypatch: pytest.MonkeyPatch) -> None:
+    """One that stands for the session of its scope works as that session does."""
+    scoped = async_scoped_session(create_async_session_factory(engine), scopefunc=asyncio.current_task)
+    in_transaction = watch(monkeypatch, scoped())
+    try:
+        user = await crud_users.authenticate(
+            email=regular_user.email, password=REGULAR_USER_PASSWORD, context=Context(session=scoped, user=None)
+        )
+    finally:
+        await scoped.remove()
+
+    assert in_transaction == [False]
+    assert user.email == regular_user.email

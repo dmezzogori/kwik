@@ -17,7 +17,7 @@ import anyio.lowlevel
 import pytest
 from sqlalchemy import delete, event, func, select, text
 from sqlalchemy.exc import IllegalStateChangeError, IntegrityError, InvalidRequestError
-from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, AsyncSessionTransaction
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, AsyncSessionTransaction, async_scoped_session
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import AsyncAdaptedQueuePool, NullPool
 
@@ -706,6 +706,21 @@ async def test_session_scopes_refuse_each_others_sessions(settings: BaseKwikSett
         await async_session.close()
         sync_engine.dispose()
         await async_engine.dispose()
+
+
+async def test_after_commit_takes_a_scoped_session(engine: AsyncEngine) -> None:
+    """The callback waits in the session of the scope, and so does the drain look there."""
+    scoped = async_scoped_session(create_async_session_factory(engine), scopefunc=asyncio.current_task)
+    calls: list[str] = []
+    try:
+        after_commit(scoped, calls.append, FIRST)
+        await scoped.execute(select(1))
+        await scoped().get_transaction().commit()
+        assert calls == []
+        await drain_after_commit(scoped)
+        assert calls == [FIRST]
+    finally:
+        await scoped.remove()
 
 
 async def test_after_commit_refuses_what_cannot_be_called(settings: BaseKwikSettings) -> None:

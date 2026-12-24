@@ -23,7 +23,7 @@ from fastapi import Depends, Header, HTTPException, Request, status
 from sqlalchemy import or_, select, update
 
 from kwik.crud import Context, UserCtx
-from kwik.database import _commit_own_transaction
+from kwik.database import _commit_own_transaction, _session_itself
 from kwik.models.api_key import ApiKey
 
 from .session import Session  # noqa: TC001
@@ -99,7 +99,7 @@ async def _verify_api_key(
 
     key_hash = hashlib.sha256(x_api_key.encode()).hexdigest()
 
-    has_begun = session.in_transaction()
+    has_begun = _session_itself(session).in_transaction()
     api_key = (await session.execute(select(ApiKey).where(ApiKey.key_hash == key_hash))).scalar_one_or_none()
 
     if api_key is None:

@@ -44,6 +44,8 @@ from typing import TYPE_CHECKING, NoReturn
 from greenlet import getcurrent
 from sqlalchemy.util import await_
 
+from kwik.database import _session_itself
+
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
@@ -100,7 +102,7 @@ async def call_sync[**P, T](session: AsyncSession, fn: Callable[P, T], /, *args:
         finally:
             _innermost.reset(token)
 
-    return await session.run_sync(run)
+    return await _session_itself(session).run_sync(run)
 
 
 def session() -> Session:

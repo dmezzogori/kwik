@@ -29,7 +29,13 @@ from sqlalchemy import create_engine as _create_engine
 from sqlalchemy import event
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import IllegalStateChangeError
-from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, AsyncSessionTransaction, async_sessionmaker
+from sqlalchemy.ext.asyncio import (
+    AsyncEngine,
+    AsyncSession,
+    AsyncSessionTransaction,
+    async_scoped_session,
+    async_sessionmaker,
+)
 from sqlalchemy.ext.asyncio import async_session as _async_session_for
 from sqlalchemy.ext.asyncio import create_async_engine as _create_async_engine
 from sqlalchemy.orm import Session, SessionTransaction, sessionmaker
@@ -538,6 +544,16 @@ def _after_commit_queue_kept(session: Session) -> Generator[None, None, None]:
         session.info.update(queue)
 
 
+def _session_itself[S: AsyncSession | Session](session: S) -> S:
+    """
+    Return the session of the present scope for an ``async_scoped_session``, and any other session as it is.
+
+    An application may give a scoped session wherever kwik takes an ``AsyncSession``. It is none, and lacks some of the
+    methods: ``in_transaction``, ``run_sync`` and ``sync_session`` among them.
+    """
+    return session() if isinstance(session, async_scoped_session) else session
+
+
 async def _commit_own_transaction(session: AsyncSession) -> None:
     """
     Commit the transaction that kwik itself has begun on the session of a caller, which gives the connection back.
@@ -549,6 +565,7 @@ async def _commit_own_transaction(session: AsyncSession) -> None:
     A session with ``expire_on_commit=True`` does not expire its objects at this commit. Those that have values got them
     in this transaction, since the end of the one before has expired them.
     """
+    session = _session_itself(session)
     sync_session = session.sync_session
     expires = sync_session.expire_on_commit
     sync_session.expire_on_commit = False
@@ -608,6 +625,7 @@ def after_commit[**P](
         run the callbacks. Also when ``fn`` is not callable, as the coroutine that ``fn(...)`` returns.
 
     """
+    session = _session_itself(session)
     if isinstance(session, AsyncSession):
         proxy: AsyncSession | None = session
         sync_session = session.sync_session
@@ -634,7 +652,7 @@ async def drain_after_commit(session: AsyncSession) -> None:
     groups) because the commit has happened; a native asyncio ``task.cancel()`` or ``asyncio.timeout``
     can still interrupt the drain.
     """
-    ready = session.sync_session.info.pop(_READY_KEY, None)
+    ready = _session_itself(session).sync_session.info.pop(_READY_KEY, None)
     if not ready:
         return
     with anyio.CancelScope(shield=True):

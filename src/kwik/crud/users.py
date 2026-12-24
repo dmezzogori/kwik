@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, ClassVar
 from sqlalchemy import distinct, func, select
 
 from kwik._security_core import burn_password_check_async, check_password, hash_password
-from kwik.database import _commit_own_transaction
+from kwik.database import _commit_own_transaction, _session_itself
 from kwik.exceptions import AuthenticationFailedError, InactiveUserError, UserNotFoundError
 from kwik.models import Permission, Role, RolePermission, User, UserRole
 from kwik.schemas import UserPasswordChange, UserProfileUpdate, UserRegistration
@@ -99,7 +99,7 @@ class _CRUDUsers(AutoCRUD[MaybeUserCtx, User, UserRegistration, UserProfileUpdat
         transaction at the call, as in the login route. A transaction that the caller has begun may hold work that is
         not committed, so it stays open, and keeps its connection.
         """
-        has_begun = context.session.in_transaction()
+        has_begun = _session_itself(context.session).in_transaction()
         user = await self.get_by_email(email=email, context=context)
         if not has_begun:
             await _commit_own_transaction(context.session)
