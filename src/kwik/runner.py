@@ -18,7 +18,8 @@ from contextlib import asynccontextmanager, contextmanager
 from typing import TYPE_CHECKING, Any, NoReturn
 
 import anyio.from_thread
-import psycopg
+from psycopg.errors import DatabaseError, InvalidParameterValue
+from psycopg.pq import TransactionStatus
 from sqlalchemy import event
 from sqlalchemy.pool import NullPool
 
@@ -137,8 +138,13 @@ class _ClientCheck:
         It takes one round trip, and is committed by itself: a rollback does not undo it, and no transaction stays
         open. PostgreSQL before version 14 does not know the parameter, and the statement then does nothing. On a system
         that cannot do the check, such as Windows, the server refuses the value and logs that, so it is not asked again.
+        After any other error this connection has no check.
+
+        A connection that is in a transaction gets none either. A listener on the class `Engine` or `Pool`, which comes
+        before kwik's, can have begun one, and an error of the statement would abort it.
         """
-        if self._is_refused:
+        driver_connection = connection.driver_connection
+        if self._is_refused or driver_connection.info.transaction_status != TransactionStatus.IDLE:
             return
         autocommit = connection.autocommit
         connection.autocommit = True
@@ -148,10 +154,14 @@ class _ClientCheck:
                 f"SELECT set_config('{_CLIENT_CHECK}', '{round(CLIENT_CHECK_INTERVAL * 1000)}', false) "
                 f"WHERE current_setting('{_CLIENT_CHECK}', true) = '0'"
             )
-        except psycopg.DatabaseError:
-            if connection.driver_connection.closed:
-                raise
+        except InvalidParameterValue as error:
             self._is_refused = True
+            logger.debug(
+                "The server refuses {}, so it does not look for clients that are gone: {}", _CLIENT_CHECK, error
+            )
+        except DatabaseError:
+            if driver_connection.closed:
+                raise
         finally:
             cursor.close()
         connection.autocommit = autocommit
@@ -373,7 +383,7 @@ class _Run:
                 connections.add(dbapi_connection.driver_connection)
                 client_check.ask(dbapi_connection)
 
-            # Before the listeners of the application, whose own interval then counts.
+            # Before the listeners that the application puts on the engine, whose own interval then counts.
             event.listen(engine.sync_engine, "connect", prepare, insert=True)
             self._engine = engine
         return self._engine

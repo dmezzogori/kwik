@@ -215,7 +215,7 @@ if __name__ == "__main__":
 
 **Statements of a task that is gone.** The database can miss that a task was interrupted, or that its process was killed, while it works on a statement. PostgreSQL would then go on and hold the locks of the transaction until the statement ends. The connections of an `AsyncRunner` therefore set `client_connection_check_interval` to ten seconds: the server looks that often whether the client is still there, and ends the statement if not. This costs one round trip for each `transaction()` block.
 
-- A value that is set for the role, the database or the server stays, and so does one that a listener of your application sets on its connections.
+- A value other than 0 that is set for the role, the database or the server stays. So does every value that your application sets in a `connect` listener on the engine (see [Watching the engines](#on-engine-created)): one that sets 0, and commits, turns this off.
 - PostgreSQL before version 14, or on Windows, cannot do this. Tasks work there as before, and such a statement goes on.
 - Behind PgBouncer in the mode `transaction` the setting stays on one of the connections that PgBouncer has to the server. Other clients use that connection later, and a task may get another one, without the setting. Set it for the role there: `ALTER ROLE my_role SET client_connection_check_interval TO '10s'`.
 

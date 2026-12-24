@@ -33,7 +33,8 @@ import psycopg
 import pytest
 from psycopg.pq import TransactionStatus
 from sqlalchemy import delete, event, func, select, text
-from sqlalchemy.pool import NullPool
+from sqlalchemy.engine import Engine
+from sqlalchemy.pool import NullPool, Pool
 
 import kwik.runner
 from kwik.concurrency import run_blocking
@@ -47,7 +48,6 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Generator
     from types import CodeType, FrameType
 
-    from sqlalchemy.engine import Engine
     from sqlalchemy.engine.interfaces import DBAPIConnection
     from sqlalchemy.ext.asyncio import AsyncEngine
 
@@ -98,6 +98,10 @@ OWN_INTERVAL = "7s"
 REFUSED_INTERVAL = -1.0
 NO_CHECK = "0"
 UNKNOWN_PARAMETER = "client_connection_check_of_a_newer_server"
+# In the place of the parameter it makes the statement a syntax error.
+NO_SQL = "'"
+# Part of the message about a server that cannot do the check.
+REFUSED = "refuses client_connection_check_interval"
 
 request_id: contextvars.ContextVar[str] = contextvars.ContextVar("request_id", default=UNSET)
 
@@ -627,20 +631,36 @@ def test_an_interval_of_the_database_stays(runner: AsyncRunner) -> None:
         runner.run(execute, "ALTER ROLE CURRENT_USER RESET client_connection_check_interval")
 
 
-def test_an_interval_of_the_application_stays(runner: AsyncRunner) -> None:
-    """The listener with which an application sets a value on its connections comes after kwik's."""
+def test_a_listener_of_the_application_can_turn_the_check_off(runner: AsyncRunner) -> None:
+    """The listener that an application puts on the engine comes after kwik's, so also a 0 that it sets stays."""
 
-    def set_own(connection: DBAPIConnection, _record: object) -> None:
+    def turn_off(connection: DBAPIConnection, _record: object) -> None:
         cursor = connection.cursor()
-        cursor.execute(f"SET client_connection_check_interval = '{OWN_INTERVAL}'")
+        cursor.execute("SET client_connection_check_interval = 0")
         cursor.close()
         connection.commit()
 
-    unregister = listen_to_connections(set_own)
+    unregister = listen_to_connections(turn_off)
     try:
-        assert runner.run(check_interval, runner) == OWN_INTERVAL
+        assert runner.run(check_interval, runner) == NO_CHECK
     finally:
         unregister()
+
+
+@pytest.mark.parametrize("target", [Engine, Pool])
+def test_a_connection_in_a_transaction_gets_no_check(runner: AsyncRunner, target: type) -> None:
+    """A listener on a class of SQLAlchemy comes before kwik's, and may leave a transaction open; the run works."""
+
+    def begin(connection: DBAPIConnection, _record: object) -> None:
+        cursor = connection.cursor()
+        cursor.execute("SELECT 1")
+        cursor.close()
+
+    event.listen(target, "connect", begin)
+    try:
+        assert runner.run(check_interval, runner) == NO_CHECK
+    finally:
+        event.remove(target, "connect", begin)
 
 
 def test_a_server_that_does_not_know_the_check(runner: AsyncRunner, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -660,7 +680,29 @@ def test_a_server_that_refuses_the_check_is_asked_once(
 
     monkeypatch.setattr(kwik.runner, "CLIENT_CHECK_INTERVAL", SHORT_CHECK)
     assert runner.run(check_interval, runner) == NO_CHECK
-    assert loguru_messages == []
+    [message] = loguru_messages
+    assert REFUSED in message
+
+
+def test_another_error_of_the_check_counts_for_one_connection(
+    runner: AsyncRunner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The run goes on with the connection as it was, and the next connection asks again."""
+    states: list[tuple[TransactionStatus, bool]] = []
+
+    def note(connection: DBAPIConnection, _record: object) -> None:
+        states.append((connection.driver_connection.info.transaction_status, connection.autocommit))
+
+    unregister = listen_to_connections(note)
+    try:
+        with monkeypatch.context() as patched:
+            patched.setattr(kwik.runner, "_CLIENT_CHECK", NO_SQL)
+            assert runner.run(check_interval, runner) == NO_CHECK
+        assert runner.run(check_interval, runner) == KWIK_INTERVAL
+    finally:
+        unregister()
+
+    assert states == [(TransactionStatus.IDLE, False)] * len([FIRST, SECOND])
 
 
 @pytest.mark.usefixtures("set_signal_handler")

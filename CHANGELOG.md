@@ -21,7 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **A statement does not outlive its task for long.** When a task of `AsyncRunner` was interrupted, or its process killed, while the database worked on a statement, PostgreSQL could go on with it and hold the locks of its transaction until it ended. The connections of `AsyncRunner` now set `client_connection_check_interval` to ten seconds, with which PostgreSQL 14 and newer end such a statement. A value of your own stays. It costs one round trip for each `transaction()` block. ([Tasks and scripts](https://davide.mezzogori.com/kwik/database/#tasks-and-scripts))
+- **A statement does not outlive its task for long.** When a task of `AsyncRunner` was interrupted, or its process killed, while the database worked on a statement, PostgreSQL could go on with it and hold the locks of its transaction until it ended. The connections of `AsyncRunner` now set `client_connection_check_interval` to ten seconds, with which PostgreSQL 14 and newer end such a statement. A value of your own stays, unless it is 0 for the role, the database or the server. It costs one round trip for each `transaction()` block. ([Tasks and scripts](https://davide.mezzogori.com/kwik/database/#tasks-and-scripts))
 
 ## [2.0.0] - 2026-12-24
 
