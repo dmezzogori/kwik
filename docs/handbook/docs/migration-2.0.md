@@ -664,9 +664,10 @@ If the time zone of your database is not UTC, write its name there, as in `'Euro
 
 Keep the names: by them kwik knows a duplicate from other errors, and at start it logs a warning that names those that
 are missing. That goes for `ix_users_email` too, the unique index that 1.18 has on the emails. If yours has another
-name, as from a migration written by hand, rename it: `ALTER INDEX ... RENAME TO ix_users_email`. `create` and `update` of `crud_roles` and `crud_permissions` raise `DuplicatedEntityError` for a name that
-is taken, and those of `crud_users` for an email, where they raised an `IntegrityError`. The routes answer 409, also when
-two requests come at the same time. An assignment that exists already is no error, as before.
+name, as from a migration written by hand, rename it: `ALTER INDEX ... RENAME TO ix_users_email`. `create` and `update`
+of `crud_roles` and `crud_permissions` raise `DuplicatedEntityError` for a name that is taken, and those of `crud_users`
+for an email, where they raised an `IntegrityError`. The routes answer 409, also when two requests come at the same
+time. An assignment that exists already is no error, as before.
 
 `ApiKey.created_at` has a time zone now, as the other times of a key had, also in your responses. The default of
 `ApiKey.prefix` is `kwik_`; it was `tbk_`. A key that exists keeps what is stored and goes on working. If your keys begin

@@ -174,7 +174,8 @@ def _create_tables(connection: Connection) -> str | None:
         "- Give the fixture `settings` an empty database that is only for tests.\n"
         "- If an interrupted run has left them there, drop them.\n"
         "- With several workers of pytest-xdist, give each a database of its own.\n"
-        "- If your own code creates the tables, as with migrations, do that in an override of `kwik_schema`."
+        "- If your own code creates the tables, as with migrations, do that in an override of `kwik_schema`, in the "
+        "`conftest.py` at the top, so that all tests with the database have it."
     )
 
 

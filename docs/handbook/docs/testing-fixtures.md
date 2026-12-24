@@ -146,6 +146,8 @@ These fixtures run requests against a Kwik application on the connection of the 
 
 The application `client` sends requests to: `Kwik(settings=settings, api_router=api_router, auth_session_store=auth_store)`, kwik's API with auth sessions enabled. Override it to test your own application. An application with an auth session store of its own, or a factory, passes that and does not need `auth_store`.
 
+Make it with the fixture `settings`. The object of production has the settings of the environment, and its lifespan, with `seed_db` in it, would run on that database and commit there.
+
 Directories may override `kwik_app` differently: `client` sends each test's requests to the `kwik_app` that test resolves, and `client.app is kwik_app.app`.
 
 The application's lifespan runs once per application and pytest worker, not once per test. It starts with the first test that uses a client with that application, after the schema and the seeded users exist, and stops at the end of the test session. It must leave no thread and no asyncio task running then.
@@ -345,7 +347,7 @@ Use an empty database that is only for tests. The run creates the tables and dro
 
 - After a run that was killed, drop the tables, or the database.
 - With several workers of pytest-xdist, name another database for each, for example with the fixture `worker_id` of pytest-xdist.
-- If your own code creates the tables, let an [override of `kwik_schema`](#run-migrations-instead-of-create_all) do it. Nothing drops them then.
+- If your own code creates the tables, let an [override of `kwik_schema`](#run-migrations-instead-of-create_all) do it, in the `conftest.py` at the top: the tests of a directory without the override would find the tables and stop the run. Nothing drops them then.
 
 ### Run migrations instead of create_all
 

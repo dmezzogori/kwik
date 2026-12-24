@@ -99,9 +99,9 @@ An import of one of these names raises an `ImportError` that links to [Removed n
 
 ### Migration
 
-1. On 1.18, load the relationships that your code reads and replace `session.query(...)`, with the help of `kwik-migrate prepare lazy-loads` and `kwik-migrate prepare query`. Your tests prove it before anything else changes. Look for duplicate roles, permissions and assignments in the database, and write the names in the `filters` of your seeds in lower case.
+1. On 1.18, load the relationships that your code reads and replace `session.query(...)`, with the help of `kwik-migrate prepare lazy-loads` and `kwik-migrate prepare query`. Your tests prove it before anything else changes. Look for duplicate roles, permissions and assignments in the database.
 2. Run `kwik-migrate convert`, raise the dependency to 2.0, add `kwik[testing]` to the development dependencies, set the two asyncio settings of pytest, and go through the list that the tool writes.
-3. [Migrate the tables of kwik](https://davide.mezzogori.com/kwik/migration-2.0/#tables) before 2.0 starts on a database, and remove the duplicates in the same revision; the guide has the SQL and the operations for Alembic.
+3. [Migrate the tables of kwik](https://davide.mezzogori.com/kwik/migration-2.0/#tables) before 2.0 starts on a database, and remove the duplicates in the same revision; the guide has the SQL and the operations for Alembic. Release it together with a change of your seeds: the names in the `filters` of `create_if_not_exist` in lower case and without spaces around them.
 4. Run the tests and a type checker, then start the application: it names the endpoints and dependencies that still have to become `async def`, and does not start with them. The guide has a [table of errors](https://davide.mezzogori.com/kwik/migration-2.0/#errors) with cause and remedy.
 
 ## [1.18.0] - 2026-12-18
