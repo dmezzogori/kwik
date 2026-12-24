@@ -22,7 +22,7 @@ Not measured: the network (all parts run on one machine), a proxy in front of th
 
 Both run the same application (`apps/minimal.py` and `apps/real.py`) with the same data. Where they differ, each is what a user of that version writes: a route is `def` in 1.18 and `async def` in 2.0, and the slow endpoint is a plain `def` in 1.18 and uses `run_blocking` in 2.0.
 
-In **`list`**, and so in `list_store`, `mixed` and `mixed_rate`, 1.18 sends eight statements for a request and 2.0 four, besides those of the store. 1.18 loads the roles and the permissions of every user that it reads; in 2.0 a relationship is loaded only where the code asks for it. These rows therefore show more than the change to async. `minimal`, which tells 1.18 not to load the roles, and `bulk_update` send the same statements in both versions.
+In **`list`**, and so in `list_store`, `mixed` and `mixed_rate`, 1.18 sends eight statements for a request and 2.0 four, besides those of the store. 1.18 loads the roles and the permissions of every user that it reads; in 2.0 a relationship is loaded only where the code asks for it. These rows therefore show more than the change to async. `minimal`, which tells 1.18 not to load the roles, and `bulk_update` send the same statements in both versions. `login` sends three statements in 1.18 and one in 2.0, which bcrypt hides.
 
 In **`list_store`** the store comes from a dependency override in 1.18, as its handbook said, and from `auth_session_store_factory` in 2.0. With any entry in `dependency_overrides`, FastAPI works out the dependencies of the route again for each request. That is nearly all that 1.18 loses against `list`: in a trial an override without any store cost it as much. 1.18 also reads the row of the session twice for each request, and 2.0 once. So the ratio of the two versions in this row says little about async.
 
@@ -69,6 +69,8 @@ On Linux the server gets three cores, PostgreSQL two and Locust three, each with
 - A line below the table says when Locust used more than 90% of a CPU. The numbers of that configuration may then be those of Locust and not those of the server. Locust looks every 10 seconds, and the first time tells it nothing, so runs shorter than 20 seconds never get this line.
 - `bench/results/raw/<time>/` has the CSV files and the logs of every run. git ignores it.
 
+The results for the release of 2.0.0 are in [results/2.0.0.md](results/2.0.0.md).
+
 Results of different machines do not compare, and neither do results of different days on a machine that was not quiet. Compare only the two versions within one call.
 
 ## Why kwik 1.18 gets 65 connections
@@ -77,4 +79,4 @@ Version 2.0 runs with its default pool: 10 connections and an overflow of 20 for
 
 The 65 connections stay open, without an overflow. SQLAlchemy closes a connection of the overflow when it is not needed at that moment and opens a new one soon after, and 1.18 would pay for a choice of this benchmark. `--default-pool` gives 1.18 its default pool, for those who want to see it, and `--old-pool` another number of connections.
 
-2.0 cannot block itself in this way, but its requests wait for its 30 connections too: with 100 users on one worker up to 70 of them do, and that time is part of the percentiles. Where a request holds its connection for long, the wait can reach the 10 seconds after which the pool gives up. In a trial of `bulk_update` with 100 users on a busy machine 1 to 3% of the requests of 2.0 failed for that reason, and none of 1.18 with its 65 connections. `bulk_update` therefore has 20 users, fewer than either version has connections.
+2.0 cannot block itself in this way, but its requests wait for its 30 connections too: with 100 users on one worker up to 70 of them do, and that time is part of the percentiles. Where a request holds its connection for long, the wait can reach the 10 seconds after which the pool gives up. In a trial of `bulk_update` with 100 users on a busy machine 1 to 3% of the requests of 2.0 failed for that reason, and none of 1.18 with its 65 connections. `bulk_update` therefore has 20 users, fewer than either version has connections. In `mixed` with one worker the slowest requests of 2.0 come near the 10 seconds too.

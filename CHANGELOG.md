@@ -89,6 +89,17 @@ kwik is asynchronous throughout. Every function and method that uses the databas
 - **`crud_users.create_if_not_exist` did not find an email with capitals in the domain**, which is stored in lower case: the second call failed. It looks for the email as it is given and then as it is stored. `get_by_email` and the login still compare exactly.
 - `Scenario` keeps copies of the lists of roles and permissions that it is given. It added the admin role to the caller's own list.
 
+### Performance
+
+kwik 2.0.0 against 1.18.0 on one machine, with 100 users at once and one worker (with two workers in brackets); [all numbers](https://github.com/dmezzogori/kwik/blob/v2.0.0/bench/results/2.0.0.md) and how they were measured:
+
+- A page of users without authentication: 634 requests per second in place of 316 (1,205 in place of 908).
+- `GET /users/?limit=20`: 293 in place of 97 (548 in place of 283). A part of this is that 2.0 sends half as many statements.
+- The same with an auth session store: 267 in place of 61 (497 in place of 147). Most of this is what the dependency override for the store cost in 1.18.
+- 500 rows changed in one request, 20 users: 49 in place of 24.5 (99 in place of 50).
+- The login is as fast as before, since bcrypt sets its pace.
+- Beside slow work in Python, such as a long computation, one worker answers fewer light requests when both come without a pause: 25 per second in place of 29, with a p95 of 8.6 s in place of 3.9 s, while it does a quarter more of the slow work. With that work at a fixed rate it is 205 in place of 69. See [Blocking calls](https://davide.mezzogori.com/kwik/migration-2.0/#blocking) for where such work belongs.
+
 ### Removed
 
 - `kwik.crud.autocrud._sort_query`: use `kwik.crud.sort_query`.
