@@ -605,11 +605,23 @@ def test_a_refresh_route_of_the_application_lacks_the_context(tmp_path: Path) ->
         '    token = request.cookies["refresh_token"]\n'
         "    return refresh_session(refresh_token=token, settings=settings, store=store)\n"
     )
-    done = convert_files(tmp_path, {"src/app/m.py": source})
+    test = (
+        "from kwik.auth import refresh_session\ndef test_a(settings, store):\n"
+        "    refresh_session(refresh_token='', settings=settings, store=store)\n"
+    )
+    done = convert_files(tmp_path, {"src/app/m.py": source, "tests/test_a.py": test})
     found = [entry for entry in done.entries if entry.code == "CV023"]
-    assert [(entry.line, entry.severity) for entry in found] == [(8, "edit")]
+    assert [(entry.path.name, entry.line, entry.severity) for entry in found] == [
+        ("m.py", 8, "edit"),
+        ("test_a.py", 3, "edit"),
+    ]
     assert "`kwik.auth.service.refresh_session` takes `context`" in found[0].message
     assert "return await refresh_session(refresh_token=token" in done.files["src/app/m.py"]
+    fix = (
+        "pass `context`: in a route, that of a parameter `context: NoUserContext`, of `kwik.dependencies`, since "
+        "nobody is signed in there"
+    )
+    assert [entry.fix for entry in found] == [fix, f"{fix}, or request the fixture `no_user_context` for it"]
 
 
 def test_what_to_give_for_a_new_parameter(tmp_path: Path) -> None:
