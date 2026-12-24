@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 import re
 import secrets
-from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, Self, cast
+from typing import TYPE_CHECKING, Annotated, Final, Literal, Self
 
 from pydantic import (
     AliasChoices,
@@ -39,21 +39,10 @@ SECRET_KEY_MIN_BYTES: Final[int] = 32
 """Shortest SECRET_KEY accepted in production: HS256 needs a key of at least 256 bits (RFC 7518)."""
 
 
-_ACCESS_TOKEN_MINUTES: Final[int] = 10_080  # 7 days
-_SESSION_ACCESS_TOKEN_MINUTES: Final[int] = 15
-
 _DATABASE_URI: Final = "SQLALCHEMY_DATABASE_URI"
 _DATABASE_PARTS: Final[tuple[str, ...]] = tuple(
     f"POSTGRES_{part}" for part in ("USER", "PASSWORD", "SERVER", "PORT", "DB")
 )
-
-
-class _KwikDefault:
-    """
-    Marks a field that has the default of kwik, for a value that is derived from it only when somebody else gives it.
-
-    A class that declares the field again, to give another default or the same one, loses the mark.
-    """
 
 
 def _derive(settings: BaseSettings, name: str, value: object) -> None:
@@ -176,14 +165,9 @@ class BaseKwikSettings(ServerSettings, UploadSettings):
     # Security settings
     # Required in production, at least SECRET_KEY_MIN_BYTES bytes; generated per process otherwise.
     SECRET_KEY: str = _GENERATED_SECRET_KEY
-    # How long an access token without an auth session lives.
-    ACCESS_TOKEN_EXPIRE_MINUTES: Annotated[PositiveInt, _KwikDefault()] = _ACCESS_TOKEN_MINUTES
-    # The same for a token of an auth session, which a refresh renews. Unless given it is the value given for
-    # ACCESS_TOKEN_EXPIRE_MINUTES, and 15 if that is not given either. `resolve_token_lifetimes` puts it in the place of
-    # the default, None. The None is seen by the validators and the default factories of a class of settings, which run
-    # before that, and in `model_construct()`, `model_fields` and the JSON schema. A field validator of a class runs
-    # only for a value that is given, so a limit belongs in a validator after the model.
-    SESSION_ACCESS_TOKEN_EXPIRE_MINUTES: PositiveInt = Field(default=cast("Any", None), validate_default=False)
+    # How long an access token lives: one without an auth session, and one of a session, which a refresh renews.
+    ACCESS_TOKEN_EXPIRE_MINUTES: PositiveInt = 10_080  # 7 days
+    SESSION_ACCESS_TOKEN_EXPIRE_MINUTES: PositiveInt = 15
     REFRESH_TOKEN_EXPIRE_MINUTES: PositiveInt = 43_200  # 30 days
     # Seconds during which a just-rotated refresh token is still accepted (lost-response retries).
     REFRESH_REUSE_GRACE_SECONDS: NonNegativeInt = 30
@@ -307,22 +291,6 @@ class BaseKwikSettings(ServerSettings, UploadSettings):
         """Unless set (by input or by a subclass default), only development serves the API documentation."""
         if self.EXPOSE_DOCS is None:
             _derive(self, "EXPOSE_DOCS", value=self.APP_ENV == "development")
-        return self
-
-    @model_validator(mode="after")
-    def resolve_token_lifetimes(self) -> Self:
-        """
-        Give the lifetime of the tokens of a session its value: the other one if somebody has set that, or else 15.
-
-        That can be an input, a class that declares the field again, or a validator of a class that changes its value.
-        """
-        if self.SESSION_ACCESS_TOKEN_EXPIRE_MINUTES is None:
-            name = "ACCESS_TOKEN_EXPIRE_MINUTES"
-            lifetime = self.ACCESS_TOKEN_EXPIRE_MINUTES
-            has_kwik_default = any(isinstance(item, _KwikDefault) for item in type(self).model_fields[name].metadata)
-            is_given = name in self.model_fields_set or not has_kwik_default or lifetime != _ACCESS_TOKEN_MINUTES
-            minutes = lifetime if is_given else _SESSION_ACCESS_TOKEN_MINUTES
-            _derive(self, "SESSION_ACCESS_TOKEN_EXPIRE_MINUTES", minutes)
         return self
 
     @model_validator(mode="after")

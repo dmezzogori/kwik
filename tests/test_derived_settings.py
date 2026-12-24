@@ -362,15 +362,14 @@ class TestCodeOfTheClass:
         assert f"cookie-{WEEK_MINUTES}" == settings.COOKIE_NAME
         assert settings.WATCHES is True
 
-    @pytest.mark.parametrize("limit", [HOUR_MINUTES, SHORT_MINUTES])
-    def test_what_they_change_counts(self, limit: int) -> None:
-        """A limit for the tokens holds for both kinds."""
+    def test_what_they_change_counts(self) -> None:
+        """A limit on the lifetimes of the tokens holds for the defaults of kwik too."""
 
         class LimitedSettings(BaseKwikSettings):
-            @field_validator("ACCESS_TOKEN_EXPIRE_MINUTES")
+            @field_validator("ACCESS_TOKEN_EXPIRE_MINUTES", "SESSION_ACCESS_TOKEN_EXPIRE_MINUTES")
             @classmethod
             def limit_the_lifetime(cls, v: int) -> int:
-                return min(v, limit)
+                return min(v, SHORT_MINUTES)
 
             @field_validator("HOTRELOAD")
             @classmethod
@@ -379,13 +378,14 @@ class TestCodeOfTheClass:
 
         settings = LimitedSettings()
 
-        assert limit == settings.ACCESS_TOKEN_EXPIRE_MINUTES
-        assert limit == settings.SESSION_ACCESS_TOKEN_EXPIRE_MINUTES
+        assert settings.ACCESS_TOKEN_EXPIRE_MINUTES == SHORT_MINUTES
+        assert settings.SESSION_ACCESS_TOKEN_EXPIRE_MINUTES == SHORT_MINUTES
         assert settings.HOTRELOAD is False
 
     def test_a_class_shows_its_defaults(self) -> None:
         """Without settings being made."""
         assert BaseKwikSettings.model_fields["ACCESS_TOKEN_EXPIRE_MINUTES"].default == WEEK_MINUTES
+        assert BaseKwikSettings.model_construct().SESSION_ACCESS_TOKEN_EXPIRE_MINUTES == SESSION_MINUTES
         assert BaseKwikSettings.model_construct().HOTRELOAD is True
 
 
@@ -401,28 +401,17 @@ class TestTokenLifetimes:
         """A refresh renews such a token."""
         assert self.lifetimes(BaseKwikSettings()) == (WEEK_MINUTES, SESSION_MINUTES)
 
-    @pytest.mark.parametrize("minutes", [HOUR_MINUTES, WEEK_MINUTES])
-    def test_one_that_is_given_counts_for_both(self, monkeypatch: pytest.MonkeyPatch, minutes: int) -> None:
-        """Applications with sessions have set it; so also when it equals the default, or is one of a class."""
+    @pytest.mark.parametrize("name", ["ACCESS_TOKEN_EXPIRE_MINUTES", "SESSION_ACCESS_TOKEN_EXPIRE_MINUTES"])
+    def test_one_that_is_given_leaves_the_other(self, monkeypatch: pytest.MonkeyPatch, name: str) -> None:
+        """In the environment, as an argument, or as the default of a class."""
+        given = {"ACCESS_TOKEN_EXPIRE_MINUTES": WEEK_MINUTES, "SESSION_ACCESS_TOKEN_EXPIRE_MINUTES": SESSION_MINUTES}
+        expected = tuple((given | {name: HOUR_MINUTES}).values())
+        of_a_class = type("LifetimeSettings", (BaseKwikSettings,), {"__annotations__": {name: int}, name: HOUR_MINUTES})
 
-        class LifetimeSettings(BaseKwikSettings):
-            ACCESS_TOKEN_EXPIRE_MINUTES: int = minutes
-
-        assert self.lifetimes(LifetimeSettings()) == (minutes, minutes)
-        assert self.lifetimes(BaseKwikSettings(ACCESS_TOKEN_EXPIRE_MINUTES=minutes)) == (minutes, minutes)
-        monkeypatch.setenv("KWIK_ACCESS_TOKEN_EXPIRE_MINUTES", str(minutes))
-        assert self.lifetimes(BaseKwikSettings()) == (minutes, minutes)
-
-    def test_that_of_a_session_wins_when_it_is_given(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Whatever the other one is."""
-
-        class SessionSettings(BaseKwikSettings):
-            SESSION_ACCESS_TOKEN_EXPIRE_MINUTES: int = HOUR_MINUTES
-
-        assert self.lifetimes(SessionSettings()) == (WEEK_MINUTES, HOUR_MINUTES)
-        assert self.lifetimes(SessionSettings(ACCESS_TOKEN_EXPIRE_MINUTES=ONE_WORKER)) == (ONE_WORKER, HOUR_MINUTES)
-        monkeypatch.setenv("KWIK_SESSION_ACCESS_TOKEN_EXPIRE_MINUTES", str(HOUR_MINUTES))
-        assert self.lifetimes(BaseKwikSettings()) == (WEEK_MINUTES, HOUR_MINUTES)
+        assert self.lifetimes(of_a_class()) == expected
+        assert self.lifetimes(BaseKwikSettings(**{name: HOUR_MINUTES})) == expected
+        monkeypatch.setenv(f"KWIK_{name}", str(HOUR_MINUTES))
+        assert self.lifetimes(BaseKwikSettings()) == expected
 
     def test_they_are_plain_numbers(self) -> None:
         """A dump has them, also the one that is logged, and settings made from it are the same."""
@@ -431,9 +420,6 @@ class TestTokenLifetimes:
         assert BaseKwikSettings(**settings.model_dump()) == settings
         assert BaseKwikSettings.model_validate_json(settings.model_dump_json()) == settings
         assert redacted_settings_dump(settings)["SESSION_ACCESS_TOKEN_EXPIRE_MINUTES"] == SESSION_MINUTES
-        # Decided once: what changes the other one afterwards does not reach it.
-        changed = settings.model_copy(update={"ACCESS_TOKEN_EXPIRE_MINUTES": HOUR_MINUTES})
-        assert self.lifetimes(changed) == (HOUR_MINUTES, SESSION_MINUTES)
 
 
 class TestRefusedValues:

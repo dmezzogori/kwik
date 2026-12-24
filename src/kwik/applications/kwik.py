@@ -76,6 +76,19 @@ def _warn_if_overrides_in_production(app: FastAPI, settings: BaseKwikSettings) -
     )
 
 
+def _warn_if_session_tokens_live_longer(app: FastAPI, settings: BaseKwikSettings) -> None:
+    """Warn when the tokens of auth sessions live longer than the lifetime that kwik 1 took for them too."""
+    has_store = app.state.auth_session_store is not None or app.state.auth_session_store_factory is not None
+    if not has_store or settings.ACCESS_TOKEN_EXPIRE_MINUTES >= settings.SESSION_ACCESS_TOKEN_EXPIRE_MINUTES:
+        return
+    logger.warning(
+        "The access tokens of auth sessions live {} minutes, longer than the {} of ACCESS_TOKEN_EXPIRE_MINUTES. Since "
+        "kwik 2.0 that one counts only for tokens without a session: set SESSION_ACCESS_TOKEN_EXPIRE_MINUTES.",
+        settings.SESSION_ACCESS_TOKEN_EXPIRE_MINUTES,
+        settings.ACCESS_TOKEN_EXPIRE_MINUTES,
+    )
+
+
 def _with_dependencies(dependant: Dependant) -> Iterator[Dependant]:
     """Return `dependant` and, at any depth, the dependencies it needs."""
     yield dependant
@@ -194,6 +207,7 @@ def _make_lifespan(
                     await seed_db(session, settings)
 
             _warn_if_overrides_in_production(app, settings)
+            _warn_if_session_tokens_live_longer(app, settings)
             logger.debug("Kwik application lifespan started.")
             logger.opt(lazy=True).debug(
                 "Initializing Kwik application with settings: {}",

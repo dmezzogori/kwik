@@ -211,9 +211,11 @@ hand.
    Repeat this until each entry that is left is right as it is.
 5. **[Migrate the tables](#tables)** of kwik in each database, before 2.0 starts on it. Tests that run your migrations
    need it too.
-6. **Run the tests and a type checker**, which [finds calls without `await`](#missed-await). Look up what fails under
+6. **Set `SESSION_ACCESS_TOKEN_EXPIRE_MINUTES`** if the application has an auth session store and sets
+   `ACCESS_TOKEN_EXPIRE_MINUTES`, which [no longer counts](#application-settings) for the tokens of a session.
+7. **Run the tests and a type checker**, which [finds calls without `await`](#missed-await). Look up what fails under
    [When something fails](#errors), and in the `review` entries of the first report.
-7. **Start the application.** It does not start while a [`def` endpoint or dependency](#endpoints) still gets the
+8. **Start the application.** It does not start while a [`def` endpoint or dependency](#endpoints) still gets the
    session, a context or the auth session store from kwik, and the error names each of them. It logs a warning when
    the tables are not migrated. Run each task and each script once.
 
@@ -702,12 +704,10 @@ with something else, say so where you make them: `ApiKey(..., prefix="tbk_")`.
 - `ACCESS_TOKEN_EXPIRE_MINUTES` has to be positive and `BACKEND_WORKERS` a number, or the settings raise a
   `ValidationError`. A test that needs an expired token passes `expires_at=` to `create_token`.
 - With an auth session store, an access token lives for `SESSION_ACCESS_TOKEN_EXPIRE_MINUTES`, which is new: 15 minutes
-  and not seven days, or the value of `ACCESS_TOKEN_EXPIRE_MINUTES` if you give that one, in the environment, as an
-  argument, or as a default of your settings class. A client that never calls `/login/refresh` is logged out after 15
-  minutes, so let it refresh, or give a value. Without a store it stays seven days. The value is decided when the settings
-  are made: `model_copy(update=...)` or an assignment to `ACCESS_TOKEN_EXPIRE_MINUTES` does not reach it afterwards. A
-  field validator of yours for `SESSION_ACCESS_TOKEN_EXPIRE_MINUTES` runs only when that one is given itself: limit the
-  lifetimes in a `model_validator(mode="after")`.
+  and not seven days. A client that never calls `/login/refresh` is logged out then, so let it refresh, or set a higher
+  value. `ACCESS_TOKEN_EXPIRE_MINUTES` counts only for tokens without a session now: if your application has a store and
+  sets it, set the new one in its place. If you forget that and your value is the lower one, the start logs a warning,
+  since the tokens live longer than you asked for. Without a store nothing changes.
 - The errors of the database no longer show the values of a row, which went to the log with them. Code that searches the
   text of an `IntegrityError` for a value has to read `error.orig.diag` instead. `POSTGRES_HIDE_PARAMETERS=False` brings
   them back: see [What a database error says](database.md#error-values).
@@ -1246,6 +1246,7 @@ are worth a test each, one that expects the refusal.
 | 401 with `Inactive user` on a route that asks only for the token | Every route of an `AuthenticatedRouter` [checks the account](#endpoints) now. | Nothing, if the account should not get in. Else a plain `APIRouter` with `current_token`. |
 | 401 with `Impersonation no longer allowed` | The impersonator does not hold `impersonification`, or lacks a permission that the user holds; then the log also has `The privilege escalation guard refused user ...`. | [Grant them](#endpoints) to those who may impersonate. `POST /login/stop_impersonating` works all the same. |
 | Users have to log in again after 15 minutes | With an auth session store the access token is short, and the client does not refresh it. | Call `/login/refresh`, or [set the lifetime](#application-settings). |
+| `The access tokens of auth sessions live 15 minutes, longer than ...` in the log at the start | `ACCESS_TOKEN_EXPIRE_MINUTES` is lower, and no longer counts for them. | [Set `SESSION_ACCESS_TOKEN_EXPIRE_MINUTES`](#application-settings). |
 | 503 with `The server is busy, try again later`, and `No database connection for ...` in the log | All connections of the pool were taken until `POSTGRES_POOL_TIMEOUT`; it was a 500. | See [what the size limits](database.md#pool-size), and look for requests that [wait with a connection](#blocking). |
 | `(hidden, see POSTGRES_HIDE_PARAMETERS)` or `[SQL parameters hidden due to hide_parameters=True]` in an error | The errors of the database leave out the values of the row. | [`POSTGRES_HIDE_PARAMETERS=False`](#application-settings) for local work. |
 | `AttributeError: 'super' object has no attribute 'validate_interdependent_fields'`, or `'derive_hotreload'` | Your settings class calls a validator of kwik that is gone. | [Remove the call](#application-settings). |

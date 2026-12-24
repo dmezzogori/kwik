@@ -1218,6 +1218,8 @@ class TestLifespanEngine:
 
 
 OVERRIDES_WARNING = "rebuilds every request's dependency graph"
+LIFETIME_WARNING = "The access tokens of auth sessions live"
+SHORT_MINUTES = 5
 PRODUCTION_SECRET_KEY = "a-production-secret-key-of-at-least-32-bytes"
 
 
@@ -1414,3 +1416,36 @@ class TestProductionOverridesWarning:
             pass
 
         assert OVERRIDES_WARNING not in "\n".join(loguru_messages)
+
+
+class TestLifetimeWarning:
+    """In 1.x `ACCESS_TOKEN_EXPIRE_MINUTES` counted for the tokens of auth sessions too."""
+
+    @pytest.mark.parametrize(
+        ("changes", "warnings"),
+        [
+            ({"ACCESS_TOKEN_EXPIRE_MINUTES": SHORT_MINUTES}, 1),
+            ({"ACCESS_TOKEN_EXPIRE_MINUTES": SHORT_MINUTES, "SESSION_ACCESS_TOKEN_EXPIRE_MINUTES": SHORT_MINUTES}, 0),
+            ({}, 0),
+        ],
+        ids=["lower", "both", "defaults"],
+    )
+    @pytest.mark.parametrize("argument", ["auth_session_store", "auth_session_store_factory", None])
+    async def test_tokens_that_live_longer_than_asked_for(
+        self,
+        settings: BaseKwikSettings,
+        loguru_messages: list[str],
+        changes: dict[str, int],
+        warnings: int,
+        argument: str | None,
+    ) -> None:
+        """With a store the start-up warns when that one is lower than the lifetime of a session's tokens."""
+        store = InMemoryAuthSessionStore()
+        given = {"auth_session_store": store, "auth_session_store_factory": lambda *_args: store}
+        stores = {argument: given[argument]} if argument else {}
+
+        async with running(Kwik(settings=settings.model_copy(update=changes), api_router=api_router, **stores).app):
+            found = [message for message in loguru_messages if LIFETIME_WARNING in message]
+
+        assert len(found) == (warnings if argument else 0)
+        assert all("WARNING" in message for message in found)

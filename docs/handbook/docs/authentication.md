@@ -88,8 +88,8 @@ With sessions the access token is short, and the refresh token carries the long 
 
 | Setting | Default | Meaning |
 |---------|---------|---------|
-| `KWIK_SESSION_ACCESS_TOKEN_EXPIRE_MINUTES` | 15 | Lifetime of an access token that belongs to a session. If you give only `KWIK_ACCESS_TOKEN_EXPIRE_MINUTES`, that value counts here too. |
-| `KWIK_ACCESS_TOKEN_EXPIRE_MINUTES` | 10080 | Lifetime of an access token without a session. |
+| `KWIK_SESSION_ACCESS_TOKEN_EXPIRE_MINUTES` | 15 | Lifetime of an access token that belongs to a session. |
+| `KWIK_ACCESS_TOKEN_EXPIRE_MINUTES` | 10080 | Lifetime of an access token without a session, which an application with a store does not issue. |
 | `KWIK_REFRESH_TOKEN_EXPIRE_MINUTES` | 43200 | Refresh expiry, 30 days. It moves forward on every rotation. |
 | `KWIK_REFRESH_REUSE_GRACE_SECONDS` | 30 | How long the previous refresh token still works after a rotation. |
 
