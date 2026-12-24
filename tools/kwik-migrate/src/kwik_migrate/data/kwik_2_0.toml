@@ -2601,6 +2601,19 @@ blocking = false
 note = ""
 
 [[symbol]]
+name = "kwik.exceptions.handler.operational_error_handler"
+kind = "function"
+fate = "new"
+aliases = ["kwik.exceptions.operational_error_handler"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Since 2.1. Answers 503 with Retry-After when PostgreSQL refuses the connection or cannot be reached"
+
+[[symbol]]
 name = "kwik.exceptions.handler.pool_timeout_handler"
 kind = "function"
 fate = "new"

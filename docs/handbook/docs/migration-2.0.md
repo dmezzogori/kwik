@@ -1279,7 +1279,7 @@ are worth a test each, one that expects the refusal.
 | 401 with `Impersonation no longer allowed` | The impersonator does not hold `impersonification`, or lacks a permission that the user holds; then the log also has `The privilege escalation guard refused user ...`. | [Grant them](#endpoints) to those who may impersonate. `POST /login/stop_impersonating` works all the same. |
 | Users have to log in again after 15 minutes | With an auth session store the access token is short, and the client does not refresh it. | Call `/login/refresh`, or [set the lifetime](#application-settings). |
 | `The access tokens of auth sessions live 15 minutes, longer than ...` in the log at the start | `ACCESS_TOKEN_EXPIRE_MINUTES` is lower, and no longer counts for them. | [Set `SESSION_ACCESS_TOKEN_EXPIRE_MINUTES`](#application-settings), and take the other one out. |
-| 503 with `The server is busy, try again later`, and `No database connection for ...` in the log | All connections of the pool were taken until `POSTGRES_POOL_TIMEOUT`; it was a 500. | See [what the size limits](database.md#pool-size), and look for requests that [wait with a connection](#blocking). |
+| 503 with `The server is busy, try again later`, and `No database connection for ...` in the log | All connections of the pool were taken until `POSTGRES_POOL_TIMEOUT`, or PostgreSQL gave none, as the line says; it was a 500. | See [what the size limits](database.md#pool-size), and look for requests that [wait with a connection](#blocking). |
 | `(hidden, see POSTGRES_HIDE_PARAMETERS)` or `[SQL parameters hidden due to hide_parameters=True]` in an error | The errors of the database leave out the values of the row. | [`POSTGRES_HIDE_PARAMETERS=False`](#application-settings) for local work. |
 | `AttributeError: 'super' object has no attribute 'validate_interdependent_fields'`, or `'derive_hotreload'` | Your settings class calls a validator of kwik that is gone. | [Remove the call](#application-settings). |
 | `KeyError: 'SQLALCHEMY_DATABASE_URI'` when the settings are made | A validator of yours reads the value before kwik has built it. | [A validator after the model](#application-settings) |
@@ -1324,7 +1324,7 @@ the fate of a name:
 | renamed | Same function under a new name, given as the replacement. |
 | retyped | Same name, but the type it takes or returns changed. |
 | removed | Gone in 2.0. |
-| new | Added in 2.0. |
+| new | Added in 2.0, or in the later version that the notes name. |
 
 A name is the dotted path in the module that defined it in kwik 1.x, or, for a name new in 2.0, in the public module
 that exports it, with methods as `Class.method`. A name listed under *Also importable as* works at those paths too,
@@ -1559,6 +1559,7 @@ after a request of this client, so the test calls `await session.refresh(x)` bef
 | `kwik.exceptions.base.KwikError` | class | unchanged | Bases: `builtins.Exception`. Also importable as `kwik.exceptions.KwikError`. |
 | `kwik.exceptions.base.TokenValidationError` | class | unchanged | Bases: `kwik.exceptions.base.KwikError`. |
 | `kwik.exceptions.handler.kwik_exception_handler` | function | unchanged | Also importable as `kwik.exceptions.kwik_exception_handler`. |
+| `kwik.exceptions.handler.operational_error_handler` | function | new | Since 2.1. Answers 503 with Retry-After when PostgreSQL refuses the connection or cannot be reached. Also importable as `kwik.exceptions.operational_error_handler`. |
 | `kwik.exceptions.handler.pool_timeout_handler` | function | new | Answers 503 with Retry-After when a request gets no database connection in time. Also importable as `kwik.exceptions.pool_timeout_handler`. |
 | `kwik.exceptions.handler.value_error_handler` | function | unchanged | Logs a warning for each ValueError it answers; kwik 3 will answer them with 500. Also importable as `kwik.exceptions.value_error_handler`. |
 | `kwik.exceptions.users.AuthenticationFailedError` | class | unchanged | Bases: `kwik.exceptions.base.KwikError`. Also importable as `kwik.exceptions.AuthenticationFailedError`. |

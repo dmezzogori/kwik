@@ -341,6 +341,17 @@ async def create_project(project_in: ProjectDefinition, context: UserContext) ->
 
 `BadRequestError("Name a year after 1900")` is for a request that is wrong in a way that its schema cannot tell. The client gets the text. Do not raise a `ValueError` for that. Kwik still answers one with 400, but `int()` and many libraries raise `ValueError` too, for mistakes of the server. So each one logs a warning with its class, the method and the path, and kwik 3 will answer it with 500. `BadRequestError` is a `ValueError` as well, so an `except ValueError` catches it.
 
+### Errors of the database {#database-errors}
+
+Some errors of the database are no mistake in your code. When nobody catches them, Kwik answers them, and the log gets one line without a traceback:
+
+| Error | Answer |
+|---|---|
+| The pool has no free connection in time (`sqlalchemy.exc.TimeoutError`) | 503 Service Unavailable with `Retry-After` |
+| PostgreSQL [refuses the connection](database.md#no-connection) or cannot be reached (`OperationalError`) | 503 Service Unavailable with `Retry-After` |
+
+Every other error of these classes stays a 500 with its traceback. What your code catches does not get this far. An exception handler that you register for `OperationalError`, or for a wider class such as `SQLAlchemyError`, answers in the place of Kwik’s; for the timeout of the pool, register one for `sqlalchemy.exc.TimeoutError`. A handler for `Exception` gets only what no other handler answers.
+
 
 ## Complete Walkthrough: Projects {#example-projects}
 

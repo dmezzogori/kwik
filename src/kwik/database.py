@@ -78,6 +78,8 @@ _SAVEPOINTS_KEY = "kwik_after_commit_savepoints"
 _COMMITTED = "committed"
 _ROLLED_BACK = "rolled back"
 _QUEUE_KEYS = (_PENDING_KEY, _READY_KEY, _END_KEY, _SAVEPOINTS_KEY)
+# The attribute that marks the error of a connection that could not be opened.
+_NOT_CONNECTED = "_kwik_not_connected"
 # How long `async_session_scope` waits for another task that is still getting the session its connection, and how often
 # it tries to close the session meanwhile. The pool gives up on a connection after POSTGRES_POOL_TIMEOUT, 10 by default.
 _CLOSE_LIMIT_SECONDS = 60.0
@@ -188,10 +190,31 @@ def _hide_row_values(context: ExceptionContext) -> None:
             )
 
 
+def _mark_as_not_connected(context: ExceptionContext) -> None:
+    """
+    Mark the error of a connection that could not be opened, for `_is_not_connected`.
+
+    Only here is that certain: SQLAlchemy gives a connection with every other error. The error itself has no statement,
+    but that of a commit has none either, and nobody knows whether such a commit took effect.
+    """
+    if context.connection is None and context.sqlalchemy_exception is not None:
+        setattr(context.sqlalchemy_exception, _NOT_CONNECTED, True)
+
+
+def _is_not_connected(error: BaseException) -> bool:
+    """Return whether `error` says that an engine of kwik could not open a connection, so that nothing was sent."""
+    return getattr(error, _NOT_CONNECTED, False)
+
+
 def _prepare_engine(engine: Engine | AsyncEngine, settings: BaseKwikSettings) -> None:
-    """Hide the values of rows in the errors of a new engine, unless the settings show them, and announce the engine."""
+    """
+    Prepare what a new engine does with its errors, and announce the engine.
+
+    They leave out the values of rows, unless the settings show them, and tell when there was no connection.
+    """
+    sync_engine = engine.sync_engine if isinstance(engine, AsyncEngine) else engine
+    event.listen(sync_engine, "handle_error", _mark_as_not_connected)
     if settings.POSTGRES_HIDE_PARAMETERS:
-        sync_engine = engine.sync_engine if isinstance(engine, AsyncEngine) else engine
         event.listen(sync_engine, "handle_error", _hide_row_values)
     _notify_engine_created(engine)
 

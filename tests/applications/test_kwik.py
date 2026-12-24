@@ -59,7 +59,13 @@ from kwik.dependencies import (
 from kwik.dependencies.session import _get_session
 from kwik.dependencies.settings import _get_settings
 from kwik.dependencies.token import _get_auth_session_store, bearer_scheme
-from kwik.exceptions import KwikError, kwik_exception_handler, pool_timeout_handler, value_error_handler
+from kwik.exceptions import (
+    KwikError,
+    kwik_exception_handler,
+    operational_error_handler,
+    pool_timeout_handler,
+    value_error_handler,
+)
 from kwik.logging import logger
 from kwik.models import Role
 from kwik.schemas import RoleDefinition, UserRegistration
@@ -234,6 +240,7 @@ class TestKwikApplicationCreation:
         assert app.exception_handlers[KwikError] is kwik_exception_handler
         assert app.exception_handlers[ValueError] is value_error_handler
         assert app.exception_handlers[PoolTimeoutError] is pool_timeout_handler
+        assert app.exception_handlers[OperationalError] is operational_error_handler
 
 
 async def async_store_factory(*_: object) -> AuthSessionStore:
@@ -889,7 +896,7 @@ class TestDatabaseTimeZoneCheck:
             with_database = await client.get(f"{settings.API_V1_STR}{DATABASE_PATH}")
 
         assert without_database.status_code == HTTPStatus.OK
-        assert with_database.status_code == HTTPStatus.INTERNAL_SERVER_ERROR
+        assert with_database.status_code == HTTPStatus.SERVICE_UNAVAILABLE
 
     async def test_lifespan_continues_on_a_programming_error(
         self, settings: BaseKwikSettings, loguru_messages: list[str], app_engines: EngineLog

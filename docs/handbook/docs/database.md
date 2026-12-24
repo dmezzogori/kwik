@@ -117,6 +117,14 @@ Example: with 4 workers and the defaults, the workers can open 4 × 30 = 120 con
 That is more than PostgreSQL's default `max_connections` of 100, so lower the overflow
 (for example `POSTGRES_MAX_OVERFLOW=10`, giving 80) or raise the server's limit.
 
+## When PostgreSQL gives no connection {#no-connection}
+
+The pool opens a connection when a request needs one and none is free. PostgreSQL may refuse it, because it has as many as it takes (`sorry, too many clients already`) or because it starts or stops, or it cannot be reached at all. Nothing of the request was sent on that connection, so the client gets a 503 with a `Retry-After` header here too, and one line in the log has the method, the path and what PostgreSQL said.
+
+A wrong password or the name of a database that does not exist gives the same answer: the error of a connection has no code, only that text. Read the line before you raise a limit.
+
+A connection that is lost later, during a statement or the commit, is a 500 with its traceback in the log. Nobody knows then whether the server has carried out the write.
+
 ## What a database error says {#error-values}
 
 The errors of kwik’s engines name the statement, the constraint and the column, but not the values. An error that nobody catches goes to the log, and with it would go e-mail addresses and password hashes. Hidden are:

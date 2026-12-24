@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **A request answers 503 when PostgreSQL refuses the connection or cannot be reached**, with a `Retry-After` header, and one line in the log has the method, the path and what PostgreSQL said. It was a 500 with a traceback. A wrong password or an unknown database in the settings gives the same answer, since the error of a connection does not tell them apart. A connection that is lost during a statement or a commit is still a 500, since the write may have taken effect. A handler of your own for `OperationalError`, `DBAPIError` or `SQLAlchemyError` gets the error as before; one for `Exception`, or a middleware that catches it, no longer does. ([When PostgreSQL gives no connection](https://davide.mezzogori.com/kwik/database/#no-connection))
+
 ## [2.0.0] - 2026-12-24
 
 kwik is asynchronous throughout. Every function and method that uses the database or the auth session store is a coroutine under the name that it had, and the sessions are SQLAlchemy `AsyncSession` objects. Applications have to change; [Migrating to kwik 2.0](https://davide.mezzogori.com/kwik/migration-2.0/) explains how, with examples, and lists what happens to every public name. The HTTP routes of kwik are those of 1.18. Its tables need one migration.
