@@ -550,6 +550,36 @@ async def test_the_error_of_a_listener_ends_the_change(sessions: Sessions, regul
 
 
 @pytest.mark.parametrize("name", CHANGES)
+async def test_a_session_that_rolls_back_after_an_error_of_a_flush(
+    sessions: Sessions, regular_user: User, name: str
+) -> None:
+    """The end of the flush that locks the row is none: the work of the caller stays, and so does the lock."""
+    rolled_back: list[Exception] = []
+
+    class CarefulSession(KwikAsyncSession.sync_session_class):
+        def flush(self, objects: object = None) -> None:
+            try:
+                super().flush(objects)
+            except Exception as error:
+                rolled_back.append(error)
+                self.rollback()
+                raise
+
+    async with sessions() as plain:
+        bind = plain.bind
+    role = marker_name()
+    async with KwikAsyncSession(bind, sync_session_class=CarefulSession, expire_on_commit=False) as session:
+        session.add(Role(name=role, is_active=True, creator_user_id=regular_user.id))
+        await CHANGES[name](regular_user, NEW_PASSWORD, Context(session=session, user=None))
+        await session.commit()
+
+    assert rolled_back == []
+    async with sessions() as session:
+        assert await session.scalar(select(Role.id).where(Role.name == role)) is not None
+    assert verify_password(NEW_PASSWORD, (await stored(sessions, regular_user)).hashed_password)
+
+
+@pytest.mark.parametrize("name", CHANGES)
 async def test_the_loader_options_of_the_user_go_on(sessions: Sessions, regular_user: User, name: str) -> None:
     """A user that was selected with `lazyload` loads its roles on request after the change too."""
     async with sessions() as session:

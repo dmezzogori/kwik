@@ -56,8 +56,12 @@ class _Account(NamedTuple):
     hashed_password: str
 
 
-class _RowLocked(Exception):  # noqa: N818 - it is no error
-    """Ends the flush in which a row was locked, before that writes anything."""
+class _RowLocked(BaseException):
+    """
+    Ends the flush in which a row was locked, before that writes anything.
+
+    No `Exception`, because the session class of an application may handle those in a `flush` of its own.
+    """
 
 
 async def _hold_account(user: User, session: AsyncSession) -> _Account:
