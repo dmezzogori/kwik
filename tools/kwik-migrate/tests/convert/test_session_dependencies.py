@@ -553,6 +553,23 @@ def test_a_call_that_is_certain_beside_one_of_several_functions(tmp_path: Path) 
     assert "is one only if `app.deps.pick` gives it there, which may also give `vendor.made`)" in fix
 
 
+def test_several_functions_of_one_name(tmp_path: Path) -> None:
+    """Which of them a call runs is not known, so each has to be a coroutine function; then each call is awaited."""
+    checks = "def check(request, context: UserContext): ...", "def check(request, context=None): ..."
+    source = (
+        "def guard(kind):\n    if kind == 'user':\n        {}\n    else:\n        {}\n    return check\n"
+        "limited = guard('address')\ndef wrong(request):\n    limited(request)\n" + ROUTE.format("a=Depends(limited)")
+    )
+    result = convert_(tmp_path / "first", source.format(*checks))
+    [entry] = [one for one in result.entries if one.code == "CV021"]
+    first = result.files["src/app/deps.py"].splitlines().index(f"        {checks[0]}") + 1
+    says = f"in each of its definitions (lines {first} and {first + 2}), and await each call of it, as that in"
+    assert says in (entry.fix or "")
+    corrected = convert_(tmp_path / "second", source.format(*(f"async {check}" for check in checks)))
+    [entry] = corrected.entries
+    assert (entry.code, "`limited` in `app.deps.wrong`" in entry.message) == ("CV010", True)
+
+
 def test_a_variable_with_one_of_several_functions(tmp_path: Path) -> None:
     """No factory decides then, but the value of the variable."""
     made = "def by_name(context: UserContext): ...\nused = by_name if other else made\n"

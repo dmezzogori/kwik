@@ -102,6 +102,8 @@ STOPS_START = (
     f"{NOT_STARTED}"
 )
 MAKE_ASYNC = "make it `async def`, also when it only hands on what it gets"
+EACH_DEFINITION = ", in each of its definitions (lines {})"
+"""Added for a name with several: which of them a call runs is not known, so each call has to give a coroutine."""
 STOPS_START_WITH_SYNC = (
     "`{}` gets the session of the request or the auth session store, and stays `def`, since it also works on a sync "
     f"engine or session, as in {{}}, which would block the event loop: {NOT_STARTED}"
@@ -927,6 +929,8 @@ class _Rules:
                 more = self._about_first(others)
             elif (reason := analysis.sync_only.get(name)) in FIXES:
                 more = f"; {FIXES[reason]}"
+            if same := self._symbols.redefinitions.get(name):
+                more = EACH_DEFINITION.format(findings.listed([str(one.span.line) for one in same])) + more
             if (work := facts.session_dependencies.with_sync.get(name)) is None:
                 fix += more
             else:
