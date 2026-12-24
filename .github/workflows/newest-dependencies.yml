@@ -47,8 +47,11 @@ jobs:
       run: uv run --no-sync python scripts/check_coroutines.py src tests
 
     - name: Check what is not public in SQLAlchemy
-      # Before the other tests, of which hundreds would fail with the same error.
+      id: private_names
+      # Before the other tests, of which hundreds can fail with the same error.
       run: uv run --no-sync pytest --no-cov -n 0 tests/test_sqlalchemy_private.py
 
     - name: Run tests
+      # Also when the step before has failed, which still fails the job.
+      if: ${{ !cancelled() && steps.private_names.outcome != 'skipped' }}
       run: uv run --no-sync pytest --no-cov
