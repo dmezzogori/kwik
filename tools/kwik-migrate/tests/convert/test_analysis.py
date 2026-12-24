@@ -879,13 +879,14 @@ def test_a_class_that_is_no_store(tmp_path: Path) -> None:
     assert (a.stores, a.forced, a.to_async) == (frozenset(), frozenset(), frozenset())
 
 
+@pytest.mark.parametrize("base", ["_CRUDUsers", "type(crud_users)"])
 @pytest.mark.parametrize(
     ("parameters", "is_reported"),
     [("*, user, roles", True), ("*, user, roles, context", False), ("*, user, **more", False)],
 )
-def test_a_parameter_added_by_an_override(tmp_path: Path, parameters: str, *, is_reported: bool) -> None:
+def test_a_parameter_added_by_an_override(tmp_path: Path, base: str, parameters: str, *, is_reported: bool) -> None:
     """2.0 passes it by name."""
-    source = "from kwik.crud.users import _CRUDUsers\nclass Users(_CRUDUsers):\n"
+    source = f"from kwik.crud.users import _CRUDUsers\nclass Users({base}):\n"
     a = source_analysis(tmp_path, f"{source}    def has_roles(self, {parameters}): ...\n")
     assert a.forced == {"app.m.Users.has_roles"}
     assert codes(a) == ["CV026"] * is_reported

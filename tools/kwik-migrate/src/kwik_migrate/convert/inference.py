@@ -2624,9 +2624,25 @@ class Inference:
         """Return the bases of a class; one that cannot be named is unlike any other class."""
         found = []
         for position, arg in enumerate(raw.node.bases):
-            name = None if arg.star else self._annotated(arg.value, raw.outer)
+            name = None
+            if not arg.star:
+                name = self._class_of_object(arg.value, raw.outer) or self._annotated(arg.value, raw.outer)
             found.append(name or f"{UNKNOWN}{raw.name}:{position}")
         return tuple(found)
+
+    def _class_of_object(self, node: libcst.BaseExpression, scope: Scope) -> str | None:
+        """Return the class that ``type(crud_users)`` gives, or a variable with that value: only for those of kwik."""
+        match self.variable_bindings(self._path(node, scope)):
+            case [Assigned(value=libcst.Call() as value, scope=evaluated)]:
+                node, scope = value, evaluated
+        match node:
+            case libcst.Call(func=func, args=[libcst.Arg(value=instance)]) if (
+                self._path(func, scope) == "builtins.type"
+            ):
+                name = self._path(instance, scope) or ""
+                cls = None if self._is_defined(name) else self.manifest.class_of_instance(name)
+                return None if cls is None else self.canonical(cls)
+        return None
 
     def _bases(self, cls: str) -> tuple[str, ...]:
         raw = self._raw_classes.get(cls)

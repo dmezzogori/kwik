@@ -13,7 +13,7 @@ if TYPE_CHECKING:
 
 CRUD = """
 from typing import ClassVar
-from kwik.crud import AutoCRUD, crud_users
+from kwik.crud import AutoCRUD, crud_roles, crud_users
 from kwik.crud.roles import CRUDRole
 from vendor import FIELDS, Mixin
 """
@@ -72,6 +72,7 @@ def found(tmp_path: Path, code: str, source: str) -> list[str]:
         ),
         # The class of kwik has a list
         ("class Users(type(crud_users)): ...", []),
+        ("class Roles(type(crud_roles)):\n    list_allowed_fields = None", ["Roles"]),
         ("class Books(Mixin): ...", []),
     ],
 )

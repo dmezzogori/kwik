@@ -418,7 +418,8 @@ four query through the context, so they work whatever the user has loaded, and a
 The report has a `CV026` for a replacement without `context`. Correct these entries first. Until then, each route with
 `has_permission(...)`, each request with an impersonation token and each action that the escalation guard checks answer
 500, since kwik passes `context` to your `has_permissions`, and in the guard to your `get_permissions` too. The report
-has no such entry for a class that derives from `type(crud_users)`, as the one above does: look at its methods yourself.
+has no such entry for a function that is assigned to `crud_users` or to its class, as in
+`crud_users.has_permissions = my_function`: look for these yourself.
 
 ### Sessions and `kwik.database` {#sessions}
 

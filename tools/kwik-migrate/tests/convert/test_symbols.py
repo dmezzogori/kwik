@@ -578,6 +578,36 @@ def test_bases_that_cannot_be_resolved(tmp_path: Path) -> None:
     assert s.results_of["app.m.Base"] == "sqlalchemy.orm.declarative_base"
 
 
+def test_the_class_of_an_object_of_kwik_as_a_base(tmp_path: Path) -> None:
+    """``type(crud_users)`` names the class of kwik, also in a variable; of an object of the project it is not known."""
+    s = project(
+        tmp_path,
+        {
+            "src/app/own.py": "from kwik.crud import crud_users\ndef type(x): ...\nclass Own(type(crud_users)): ...\n",
+            "src/app/m.py": (
+                "import kwik.crud\nfrom kwik.crud import crud_roles as roles, crud_users\nfrom vendor import other\n"
+                "class Users(type(crud_users)): ...\nclass Roles(type(roles)): ...\n"
+                "Base = type(kwik.crud.crud_permissions)\nclass Permissions(Base): ...\nclass More(Users): ...\n"
+                "mine = Users()\nclass Mine(type(mine)): ...\nclass Other(type(other)): ...\n"
+                "class Made(type('Made', (), {})): ...\n"
+                "again = crud_users\nagain = mine\nclass Again(type(again)): ...\n"
+            ),
+        },
+    )
+    users = "kwik.crud.users._CRUDUsers"
+    bases = {name.removeprefix("app."): info.bases for name, info in s.classes.items()}
+    assert bases == {
+        "own.Own": [UNKNOWN],
+        "m.Users": [users],
+        "m.Roles": ["kwik.crud.roles.CRUDRole"],
+        "m.Permissions": ["kwik.crud.permissions.CRUDPermission"],
+        "m.More": ["app.m.Users"],
+        **{name: [UNKNOWN] for name in ("m.Mine", "m.Other", "m.Made", "m.Again")},
+    }
+    assert s.mro("app.m.More") == ["app.m.More", "app.m.Users", users, AUTOCRUD]
+    assert s.find_method("app.m.More", "has_roles") == f"{users}.has_roles"
+
+
 def test_a_class_defined_twice_has_no_known_members(tmp_path: Path) -> None:
     """Which of two definitions a name means is not known, so nothing is concluded from either."""
     s = project(
