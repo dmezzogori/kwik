@@ -358,6 +358,25 @@ async def test_the_route_answers_conflict(  # noqa: PLR0913, PLR0917 - fixtures 
     assert await writers.count(model) == ONE_ROW
 
 
+@both
+async def test_the_route_answers_conflict_to_a_new_name(
+    writers: Writers, concurrent_client: KwikClient, admin_user: User, named: Named
+) -> None:
+    """An update to a name that another transaction writes at the same time gets the same answer."""
+    crud, define, model = named
+    other = await writers.commit(lambda context: crud.create(obj_in=define(OTHER), context=context))
+    path = f"{ROLES_PATH if model is Role else PERMISSIONS_PATH}{other.id}"
+
+    response = await writers.meet(
+        lambda context: crud.create(obj_in=define(TAKEN), context=context),
+        IdentityAwareTestClient(concurrent_client).put_as(admin_user, path, json={"name": TAKEN}),
+    )
+
+    assert response.status_code == HTTPStatus.CONFLICT
+    assert response.json() == {"detail": "Entity already exists"}
+    assert await writers.count(model) == ONE_ROW
+
+
 async def test_a_user_is_assigned_once(
     writers: Writers, concurrent_client: KwikClient, admin_user: User, regular_user: User
 ) -> None:

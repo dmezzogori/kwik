@@ -7,12 +7,13 @@ from typing import TYPE_CHECKING
 from kwik._access import ACCESS_ADMINISTRATION, administers_access, refuse_beyond
 from kwik.core.enum import Permissions
 from kwik.crud import crud_permissions
+from kwik.crud._names import schema_spelling
 from kwik.dependencies import ListQuery, Settings, UserContext, has_permission
 from kwik.exceptions import DuplicatedEntityError
 from kwik.routers import AuthenticatedRouter
 from kwik.schemas import Paginated, PermissionDefinition, PermissionProfile, PermissionUpdate, RoleProfile
 
-from ._names import shown_name, without_name
+from ._names import without_name
 
 if TYPE_CHECKING:
     from kwik.models import Permission, Role
@@ -107,7 +108,7 @@ async def update_permission(
 
     """
     permission = await crud_permissions.get_if_exist(entity_id=permission_id, context=context)
-    if permission_in.name == shown_name(permission.name):
+    if permission_in.name == schema_spelling(permission.name):
         permission_in = without_name(permission_in)
     else:
         await refuse_beyond(
@@ -118,8 +119,6 @@ async def update_permission(
             subject=f"the name of permission {permission.id}",
             detail="A new name for a permission needs role_update as well as permission_update",
         )
-        if await crud_permissions.get_by_name(name=permission_in.name, context=context) is not None:
-            raise DuplicatedEntityError
     return await crud_permissions.update(entity_id=permission_id, obj_in=permission_in, context=context)
 
 
