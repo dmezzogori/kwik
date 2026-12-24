@@ -27,6 +27,7 @@ from kwik.crud._query import (  # noqa: F401
     sort_query,
 )
 from kwik.exceptions import BadRequestError, DuplicatedEntityError, EntityNotFoundError
+from kwik.logging import logger
 from kwik.models import Base
 
 from ._loading import one_or_none
@@ -124,24 +125,22 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
         """
         Refuse a field that clients may not `use`, for a ``filter`` or a ``sort``.
 
+        A class that has no `list_allowed_fields` allows none, which its developer may not know: that logs a warning.
+
         Raises:
-            BadRequestError: If the field is not allowed. A client reads the text too, so it does not say whether the
+            BadRequestError: If the field is not allowed. The text is for the client, so it does not say whether the
                 model has a column of the name.
 
         """
         if field in self._list_allowed_fields:
             return
-        name = type(self).__name__
-        if self.list_allowed_fields is ALL_FIELDS:
-            remedy = "ALL_FIELDS has no column of the name, or takes it for a secret"
-        elif self.list_allowed_fields is None:
-            remedy = (
-                f"{name} allows none, set its list_allowed_fields to the names of those that clients may use, "
-                "or to kwik.crud.ALL_FIELDS"
+        if self.list_allowed_fields is None:
+            logger.warning(
+                "{} has no list_allowed_fields, so clients can filter and sort by no field: set it to the names of "
+                "those that they may use, or to kwik.crud.ALL_FIELDS",
+                type(self).__name__,
             )
-        else:
-            remedy = f"list_allowed_fields of {name} does not name it"
-        msg = f"Invalid {use} field '{field}' for model {self.model.__name__}: {remedy}"
+        msg = f"Invalid {use} field '{field}'"
         raise BadRequestError(msg)
 
     def _missing_entity_error(self, entity_id: PkType) -> EntityNotFoundError:

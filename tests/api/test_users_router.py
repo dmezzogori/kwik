@@ -36,7 +36,6 @@ NONEXISTENT_USER_ID = 99999
 SEEDED_USERS = 2
 MORE_USERS = ("anna", "bruno", "carla")
 AUTHENTICATION_STATEMENTS = 2  # the user of the token, and the permission check
-FIELD_NOT_NAMED = "list_allowed_fields of _CRUDUsers does not name it"
 PAGE_STATEMENTS = 2  # the count and the page
 ADMIN_ROLE_USERS = 1
 CONCURRENT_CREATIONS = 3
@@ -178,9 +177,9 @@ class TestUsersRouter:
         ("query", "detail"),
         [
             ("filter_key=limit&value=1", "Invalid filter field 'limit'"),
-            ("filter_key=shoe_size&value=1", f"Invalid filter field 'shoe_size' for model User: {FIELD_NOT_NAMED}"),
+            ("filter_key=shoe_size&value=1", "Invalid filter field 'shoe_size'"),
             ("filter_key=id&value=abc", "Invalid filter value 'abc': expected int"),
-            ("sorting=shoe_size", f"Invalid sort field 'shoe_size' for model User: {FIELD_NOT_NAMED}"),
+            ("sorting=shoe_size", "Invalid sort field 'shoe_size'"),
         ],
     )
     async def test_mistakes_in_a_list_query_are_those_of_the_client(

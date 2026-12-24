@@ -550,10 +550,11 @@ async def rename_shelf(shelf_id: int, context: UserCtx) -> str:
 **Order.** `get_roles` and `get_permissions` of `crud_users` return their lists in the order of assignment.
 
 **Fields for filtering and sorting.** A CRUD class without `list_allowed_fields` lets clients filter and sort by no
-field; in 1.x it was every column whose name does not look like a secret. The list endpoint answers 400 then, and the
-report has a `CV029` for the class. The filters that your own code gives to `get_multi` count too. Name the fields that
-are needed, but none that the response leaves out: a client can work out the value of a column that it can filter by. For
-a filter of your own on such a column, write a query. One line in a base class for all of yours keeps what 1.x did:
+field; in 1.x it was every column whose name does not look like a secret. The list endpoint answers 400 then, a warning
+in the log names the class, and the report has a `CV029` for it. The filters that your own code gives to `get_multi`
+count too. Name the fields that are needed, but none that the response leaves out: a client can work out the value of a
+column that it can filter by. For a filter of your own on such a column, write a query. One line in a base class for all
+of yours keeps what 1.x did:
 
 ```python
 from kwik.crud import ALL_FIELDS, AllFields, AutoCRUD, Context
@@ -1237,7 +1238,7 @@ are worth a test each, one that expects the refusal.
 | `TypeError: ... object does not support the asynchronous context manager protocol` | `async with` on what is sync. In every test at once: your fixture `engine` gives a sync engine. | `with`. For the fixture, [override `kwik_schema`](#tests-client) instead. |
 | `MissingGreenlet: greenlet_spawn has not been called; can't call await_() here`, alone or inside a `StatementError` | An attribute is read that is not loaded: a relationship, a deferred column, or any column after a rollback. | [Load it](#relationships) with the query or with `await session.refresh(...)`. After a rollback, [refresh the object](#sessions). |
 | `InvalidRequestError: 'User.roles' is not available due to lazy='raise'` | A relationship with `lazy="raise"` is read and not loaded. | [Load it](#relationships) with the query or with `await session.refresh(user, ["roles"])`. |
-| 400 with `Invalid filter field` or `Invalid sort field` | The CRUD class does not allow the field. Without `list_allowed_fields` it allows none. | [Name the fields](#crud), or use `ALL_FIELDS`. |
+| 400 with `Invalid filter field 'x'` or `Invalid sort field 'x'` | The CRUD class does not allow the field. If the log has `... has no list_allowed_fields, so clients can filter and sort by no field`, it allows none. | [Name the fields](#crud), or use `ALL_FIELDS`. |
 | `could not create unique index "ix_roles_name"` or another one, when the migration runs | The table has duplicates. | [Remove them](#prepare). |
 | `UniqueViolation: ... "ix_roles_name"` or `"ix_permissions_name"` when 1.18 starts on the migrated tables, or `MultipleResultsFound` when it starts on the old ones | A seed looks for a name with capitals or spaces around it, or for one that has duplicates. | [Correct the filter](#tables), and remove the duplicates in the revision that adds the constraints. |
 | 403 with `... permissions that you lack`, `Roles have the permission, and you lack it` or `The action reaches beyond your own permissions`, and `The privilege escalation guard refused user ...` in the log | The guard [covers more](#endpoints): names of roles, inactive roles, and taking away what others hold. | The line in the log names the missing permissions; [the rules](authentication.md#escalation-guard) say who may act. |

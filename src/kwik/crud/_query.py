@@ -102,7 +102,7 @@ def sort_query[ModelType: Base](
     order_by = []
     for attr, order in sort:
         if attr not in mapper_columns:
-            msg = f"Invalid sort field '{attr}' for model {model.__name__}"
+            msg = f"Invalid sort field '{attr}'"
             raise BadRequestError(msg)
         model_attr = getattr(model, attr)
         if order == "asc":

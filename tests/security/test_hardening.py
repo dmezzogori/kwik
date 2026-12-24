@@ -192,7 +192,7 @@ class TestBadRequestError:
 
     def test_sorting_by_what_is_no_column(self) -> None:
         """`sort_query`, which an application calls with the fields of the client, raises it too."""
-        with pytest.raises(BadRequestError, match=r"^Invalid sort field 'shoe_size' for model User$"):
+        with pytest.raises(BadRequestError, match=r"^Invalid sort field 'shoe_size'$"):
             sort_query(model=User, stmt=select(User), sort=[("shoe_size", "asc")])
 
 

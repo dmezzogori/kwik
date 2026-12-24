@@ -165,7 +165,7 @@ class TestAutoCRUDValidation:
         mock_sort = [("invalid_field", "asc")]
         stmt = select(ModelWithoutAuditFields)
 
-        with pytest.raises(ValueError, match="Invalid sort field 'invalid_field' for model ModelWithoutAuditFields"):
+        with pytest.raises(ValueError, match=r"^Invalid sort field 'invalid_field'$"):
             sort_query(model=ModelWithoutAuditFields, stmt=stmt, sort=mock_sort)
 
     def test_sort_query_orders_by_each_pair(self) -> None:
@@ -190,7 +190,7 @@ class TestAutoCRUDValidation:
 
         crud = TestCRUD()
 
-        with pytest.raises(ValueError, match="Invalid filter field 'invalid_field' for model ModelWithoutAuditFields"):
+        with pytest.raises(ValueError, match=r"^Invalid filter field 'invalid_field'$"):
             await crud.get_multi(context=no_user_context, invalid_field="test")
 
     async def test_get_multi_invalid_sort_field(self, no_user_context: NoUserCtx) -> None:
@@ -202,7 +202,7 @@ class TestAutoCRUDValidation:
         crud = TestCRUD()
         mock_sort = [("invalid_field", "asc")]
 
-        with pytest.raises(ValueError, match="Invalid sort field 'invalid_field' for model ModelWithoutAuditFields"):
+        with pytest.raises(ValueError, match=r"^Invalid sort field 'invalid_field'$"):
             await crud.get_multi(context=no_user_context, sort=mock_sort)
 
     def test_autocrud_empty_generic_args(self) -> None:

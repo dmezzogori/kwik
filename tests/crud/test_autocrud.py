@@ -8,7 +8,6 @@ so database-generated and undeferred columns are loaded.
 
 from __future__ import annotations
 
-import re
 from typing import TYPE_CHECKING, ClassVar
 
 import pytest
@@ -17,7 +16,7 @@ from sqlalchemy import inspect, select, update
 from sqlalchemy.orm import joinedload, selectinload, undefer
 
 from kwik.crud import ALL_FIELDS, AutoCRUD, Context, NoUserCtx
-from kwik.exceptions import DuplicatedEntityError, EntityNotFoundError
+from kwik.exceptions import BadRequestError, DuplicatedEntityError, EntityNotFoundError
 from kwik.models import Base, User
 from kwik.schemas import UserProfileUpdate, UserRegistration
 from tests.crud.models_for_tests import DEFAULT_NOTES, Book, Child, Parent, Shelf
@@ -35,9 +34,7 @@ PENDING_NAME = "pending"
 NEW_NOTES = "new notes"
 CHILD_NAMES = ["first", "second"]
 PARENT_COUNT = 3
-SET_FIELDS = (
-    "allows none, set its list_allowed_fields to the names of those that clients may use, or to kwik.crud.ALL_FIELDS"
-)
+NO_LIST = "UnlistedParentCRUD has no list_allowed_fields"
 NO_STATEMENTS = 0
 # `get_multi` counts the matching rows, then reads the page.
 PAGE_STATEMENTS = 2
@@ -449,28 +446,23 @@ async def test_get_multi_filters_and_sorts(context: NoUserCtx) -> None:
 
 
 @pytest.mark.parametrize(
-    ("crud", "column", "remedy"),
-    [
-        (ParentCRUD(), "notes", "list_allowed_fields of ParentCRUD does not name it"),
-        (
-            UnlistedParentCRUD(),
-            "id",
-            f"UnlistedParentCRUD {SET_FIELDS}",
-        ),
-        (AccountCRUD(), "hashed_password", "ALL_FIELDS has no column of the name, or takes it for a secret"),
-    ],
+    ("crud", "column", "warnings"),
+    [(ParentCRUD(), "notes", 0), (UnlistedParentCRUD(), "id", 1), (AccountCRUD(), "hashed_password", 0)],
     ids=["listed", "unlisted", "all"],
 )
 async def test_get_multi_refuses_a_field_that_is_not_allowed(
-    context: NoUserCtx, crud: AutoCRUD, column: str, remedy: str
+    context: NoUserCtx, crud: AutoCRUD, column: str, warnings: int, loguru_messages: list[str]
 ) -> None:
-    """The error says what the developer can do, and is the same for a column as for a name that is none."""
+    """The client reads the same for a column as for a name that is none; the log says when a class allows no field."""
     for name in (column, "unknown"):
-        refused = f"field '{name}' for model {crud.model.__name__}: {remedy}"
-        with pytest.raises(ValueError, match=f"^{re.escape(f'Invalid filter {refused}')}$"):
-            await crud.get_multi(context=context, **{name: "value"})
-        with pytest.raises(ValueError, match=f"^{re.escape(f'Invalid sort {refused}')}$"):
-            await crud.get_multi(sort=[(name, "asc")], context=context)
+        for use, query in (("filter", {name: "value"}), ("sort", {"sort": [(name, "asc")]})):
+            loguru_messages.clear()
+            with pytest.raises(BadRequestError) as refused:
+                await crud.get_multi(context=context, **query)
+
+            assert str(refused.value) == refused.value.detail == f"Invalid {use} field '{name}'"
+            assert len(loguru_messages) == warnings
+            assert all("WARNING" in line and NO_LIST in line for line in loguru_messages)
 
 
 async def test_all_fields_allows_every_column_that_does_not_look_secret(context: NoUserCtx, regular_user: User) -> None:

@@ -139,7 +139,7 @@ class ProductCRUD(AutoCRUD[UserCtx, Product, ProductCreate, ProductUpdate, int])
     list_allowed_fields = {"id", "name", "status"}
 ```
 
-A client that can filter by a column can work out its value, also when the response leaves the column out. So name only what the response shows. The names hold for the filters that your own code gives to `get_multi()` too; for one that clients must not have, write a query of your own. Another field raises `BadRequestError` → HTTP 400; its text says what to set, and does not tell whether the model has a column of the name.
+A client that can filter by a column can work out its value, also when the response leaves the column out. So name only what the response shows. The names hold for the filters that your own code gives to `get_multi()` too; for one that clients must not have, write a query of your own. Another field raises `BadRequestError` → HTTP 400 with `Invalid filter field 'x'` or `Invalid sort field 'x'`, which does not tell whether the model has a column of the name. If the class has no `list_allowed_fields` at all, a warning in the log says what to set.
 
 `ALL_FIELDS`, of `kwik.crud`, allows every mapped column, except those whose name contains `password`, `secret`, `token` or `hash`. The name rule is a safety net, not a guarantee: a column `iban` or `pin` passes it.
 
