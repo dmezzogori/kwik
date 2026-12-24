@@ -51,15 +51,18 @@ def _derive(settings: BaseSettings, name: str, value: object) -> None:
 
 
 def _input_paths(cls: type[BaseSettings], name: str) -> list[AliasPath]:
-    """Return where the input of a class of settings can have the value of a field: under its aliases, then its name."""
-    alias = cls.model_fields[name].validation_alias
+    """Return where the input of a class of settings can have the value of a field: its aliases, or its name."""
+    alias = None if cls.model_config.get("validate_by_alias") is False else cls.model_fields[name].validation_alias
     choices = alias.choices if isinstance(alias, AliasChoices) else [alias or name]
-    return [choice if isinstance(choice, AliasPath) else AliasPath(choice) for choice in (*choices, name)]
+    return [choice if isinstance(choice, AliasPath) else AliasPath(choice) for choice in choices]
 
 
 def _find_input(cls: type[BaseSettings], name: str, data: dict[str, object]) -> object:
     """Return the value that the input has for a field, or `PydanticUndefined`."""
-    values = (path.search_dict_for_path(data) for path in _input_paths(cls, name))
+    paths = _input_paths(cls, name)
+    if cls.model_config.get("validate_by_name") or cls.model_config.get("populate_by_name"):
+        paths.append(AliasPath(name))
+    values = (path.search_dict_for_path(data) for path in paths)
     return next((value for value in values if value is not PydanticUndefined), PydanticUndefined)
 
 
@@ -74,14 +77,14 @@ def _with_input(data: dict[str, object], path: list[str | int], value: object) -
 
 
 def _has_database_part(cls: type[BaseSettings], data: dict[str, object]) -> bool:
-    """Tell whether the input has one of the fields that name the database."""
-    return any(_find_input(cls, part, data) is not PydanticUndefined for part in _DATABASE_PARTS)
+    """Tell whether the input has one of the fields that name the database. A constant of the class is no field."""
+    parts = cls.model_fields.keys() & set(_DATABASE_PARTS)
+    return any(_find_input(cls, part, data) is not PydanticUndefined for part in parts)
 
 
 def _with_empty_uri(cls: type[BaseSettings], data: dict[str, object]) -> dict[str, object]:
     """Return a copy of the input that asks for the built URI, or the input where no name of the field can say so."""
-    # Under an alias if the field has one.
-    inputs = (_with_input(data, path.path, "") for path in _input_paths(cls, _DATABASE_URI)[:-1])
+    inputs = (_with_input(data, path.path, "") for path in _input_paths(cls, _DATABASE_URI))
     return next((changed for changed in inputs if changed is not None), data)
 
 
@@ -272,10 +275,12 @@ class BaseKwikSettings(ServerSettings, UploadSettings):
     @classmethod
     def build_database_uri(cls, v: object, info: ValidationInfo) -> object:
         """Build the URI from the POSTGRES_* fields, whatever gave them their values, where it is empty."""
-        if v or not info.data.keys() >= set(_DATABASE_PARTS):
+        # A class may declare a part as a `ClassVar`, which is no field.
+        parts = {part: getattr(cls, part) for part in _DATABASE_PARTS if part not in cls.model_fields} | info.data
+        if v or not parts.keys() >= set(_DATABASE_PARTS):
             # A part is missing when its own validation has failed, which is reported then.
             return v
-        user, password, server, port, database = (_plain(info.data[part]) for part in _DATABASE_PARTS)
+        user, password, server, port, database = (_plain(parts[part]) for part in _DATABASE_PARTS)
         address = f"{server}:{port}" if port else server
         return f"postgresql+psycopg://{user}:{password}@{address}/{database}"
 

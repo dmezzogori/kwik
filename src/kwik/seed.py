@@ -228,7 +228,8 @@ async def seed_admin_user(session: AsyncSession, settings: BaseKwikSettings) -> 
         ADMIN_ROLE,
         "" if was_active else ", which was inactive and is active now",
         " It has the default password of kwik, which anybody can look up: change it if others can reach the "
-        "application. APP_ENV=production refuses that password."
+        "application. APP_ENV=production refuses to create an administrator with that password, but leaves this one as "
+        "it is."
         if has_default_password
         else "",
     )

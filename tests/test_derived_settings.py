@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, ClassVar, Literal
 
 import pytest
 from pydantic import (
@@ -156,6 +156,46 @@ class TestDatabaseUri:
         assert AliasSettings(PGHOST="db.test", PGURL=OTHER_URI).SQLALCHEMY_DATABASE_URI == OTHER_URI
         assert PathSettings().SQLALCHEMY_DATABASE_URI == GIVEN_URI
         assert built == PathSettings(DATABASE={"host": "db.test"}).SQLALCHEMY_DATABASE_URI
+
+    @pytest.mark.parametrize(
+        ("config", "read", "ignored"),
+        [
+            ({}, ["DATABASE_NAME"], ["POSTGRES_DB"]),
+            ({"validate_by_name": True}, ["DATABASE_NAME", "POSTGRES_DB"], []),
+            ({"populate_by_name": True}, ["DATABASE_NAME", "POSTGRES_DB"], []),
+            ({"validate_by_name": True, "validate_by_alias": False}, ["POSTGRES_DB"], ["DATABASE_NAME"]),
+        ],
+    )
+    def test_an_argument_counts_under_the_names_that_the_class_reads(
+        self, monkeypatch: pytest.MonkeyPatch, config: SettingsConfigDict, read: list[str], ignored: list[str]
+    ) -> None:
+        """Under another name it does not reach the field, so it does not name the database either."""
+
+        class AliasSettings(ShopSettings):
+            POSTGRES_DB: str = Field("shop", validation_alias="DATABASE_NAME")
+
+            model_config = config
+
+        monkeypatch.setenv("KWIK_SQLALCHEMY_DATABASE_URI", GIVEN_URI)
+        built = SHOP_URI.replace("/shop", "/test")
+
+        assert [AliasSettings(**{name: "test"}).SQLALCHEMY_DATABASE_URI for name in read] == [built] * len(read)
+        for name in ignored:
+            assert AliasSettings(**{name: "test"}).SQLALCHEMY_DATABASE_URI == GIVEN_URI
+
+    def test_a_part_that_is_a_constant_of_the_class(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """It is no field, so nothing from outside changes it, and it goes into the URI that kwik builds."""
+
+        class ConstantSettings(ShopSettings):
+            POSTGRES_DB: ClassVar[str] = "constant"
+
+        built = SHOP_URI.replace("/shop", "/constant")
+
+        assert built == ConstantSettings().SQLALCHEMY_DATABASE_URI
+        monkeypatch.setenv("KWIK_SQLALCHEMY_DATABASE_URI", GIVEN_URI)
+        assert ConstantSettings().SQLALCHEMY_DATABASE_URI == GIVEN_URI
+        assert ConstantSettings(POSTGRES_DB="test").SQLALCHEMY_DATABASE_URI == GIVEN_URI
+        assert built.replace("clerk", "other") == ConstantSettings(POSTGRES_USER="other").SQLALCHEMY_DATABASE_URI
 
     def test_the_sources_of_a_class_keep_their_order(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """A class that puts the environment before the arguments does so here too; one with a source more has it."""

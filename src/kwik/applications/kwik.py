@@ -78,12 +78,17 @@ def _warn_if_overrides_in_production(app: FastAPI, settings: BaseKwikSettings) -
 
 def _warn_if_session_tokens_live_longer(app: FastAPI, settings: BaseKwikSettings) -> None:
     """Warn when the tokens of auth sessions live longer than the lifetime that kwik 1 took for them too."""
-    has_store = app.state.auth_session_store is not None or app.state.auth_session_store_factory is not None
+    has_store = (
+        app.state.auth_session_store is not None
+        or app.state.auth_session_store_factory is not None
+        or _get_auth_session_store in app.dependency_overrides
+    )
     if not has_store or settings.ACCESS_TOKEN_EXPIRE_MINUTES >= settings.SESSION_ACCESS_TOKEN_EXPIRE_MINUTES:
         return
     logger.warning(
         "The access tokens of auth sessions live {} minutes, longer than the {} of ACCESS_TOKEN_EXPIRE_MINUTES. Since "
-        "kwik 2.0 that one counts only for tokens without a session: set SESSION_ACCESS_TOKEN_EXPIRE_MINUTES.",
+        "kwik 2.0 that one counts only for tokens without a session: set SESSION_ACCESS_TOKEN_EXPIRE_MINUTES, and take "
+        "ACCESS_TOKEN_EXPIRE_MINUTES out.",
         settings.SESSION_ACCESS_TOKEN_EXPIRE_MINUTES,
         settings.ACCESS_TOKEN_EXPIRE_MINUTES,
     )

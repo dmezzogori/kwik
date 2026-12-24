@@ -58,7 +58,7 @@ from kwik.dependencies import (
 )
 from kwik.dependencies.session import _get_session
 from kwik.dependencies.settings import _get_settings
-from kwik.dependencies.token import bearer_scheme
+from kwik.dependencies.token import _get_auth_session_store, bearer_scheme
 from kwik.exceptions import KwikError, kwik_exception_handler, pool_timeout_handler, value_error_handler
 from kwik.logging import logger
 from kwik.models import Role
@@ -1430,22 +1430,26 @@ class TestLifetimeWarning:
         ],
         ids=["lower", "both", "defaults"],
     )
-    @pytest.mark.parametrize("argument", ["auth_session_store", "auth_session_store_factory", None])
+    @pytest.mark.parametrize("place", ["auth_session_store", "auth_session_store_factory", "override", None])
     async def test_tokens_that_live_longer_than_asked_for(
         self,
         settings: BaseKwikSettings,
         loguru_messages: list[str],
         changes: dict[str, int],
         warnings: int,
-        argument: str | None,
+        place: str | None,
     ) -> None:
         """With a store the start-up warns when that one is lower than the lifetime of a session's tokens."""
         store = InMemoryAuthSessionStore()
         given = {"auth_session_store": store, "auth_session_store_factory": lambda *_args: store}
-        stores = {argument: given[argument]} if argument else {}
+        stores = {place: given[place]} if place in given else {}
+        app = Kwik(settings=settings.model_copy(update=changes), api_router=api_router, **stores).app
+        if place == "override":
+            # As applications of 1.x give a store that needs the session of the request.
+            app.dependency_overrides[_get_auth_session_store] = lambda: store
 
-        async with running(Kwik(settings=settings.model_copy(update=changes), api_router=api_router, **stores).app):
+        async with running(app):
             found = [message for message in loguru_messages if LIFETIME_WARNING in message]
 
-        assert len(found) == (warnings if argument else 0)
+        assert len(found) == (warnings if place else 0)
         assert all("WARNING" in message for message in found)
