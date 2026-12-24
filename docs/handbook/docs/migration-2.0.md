@@ -396,7 +396,9 @@ Register yours for `sqlalchemy.exc.TimeoutError` and `BadRequestError` to answer
 
 kwik's own dependencies and routes call the methods of the instance `crud_users`. An application that replaces some of
 them keeps this contract: the names and the keyword arguments stay, each method that queries is `async def`, and
-`has_permissions`, `has_roles`, `get_permissions` and `get_roles` take `context=`, whose session they use.
+`has_permissions`, `has_roles`, `get_permissions` and `get_roles` take `context=`, whose session they use. For the
+[escalation guard](authentication.md#escalation-guard), a `get_permissions` of yours can add to what protects an
+account: what it leaves out of a role protects the account all the same.
 
 ```python
 class LibraryUsers(type(crud_users)):

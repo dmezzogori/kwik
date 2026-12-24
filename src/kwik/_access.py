@@ -1,15 +1,15 @@
 """
 Who holds more than whom: the questions behind kwik's rules on access, asked through a CRUD context.
 
-The dependencies and the auth service both ask them, so they live in a module of their own. Permissions are read
-through the ``crud_users`` instance, so a class that replaces its methods is honoured.
+The dependencies and the auth service both ask them, so they live in a module of their own. What a caller holds is asked
+of the ``crud_users`` instance, so a class that replaces its methods is honoured.
 """
 
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, Final
 
-from sqlalchemy import String, cast, literal_column, select
+from sqlalchemy import select
 
 from kwik.core.enum import Permissions
 from kwik.crud import crud_users
@@ -39,9 +39,6 @@ BEYOND_CALLER: Final = "The action reaches beyond your own permissions"
 BEYOND_USER: Final = "The user holds permissions that you lack"
 INACTIVE_ROLE: Final = "An inactive role of the user grants permissions that you lack"
 
-# The transaction that wrote the row last: PostgreSQL gives the row another one with each update.
-_ROLE_VERSION = cast(literal_column(f"{Role.__tablename__}.xmin"), String).label("version")
-
 
 async def administers_access(user: User, context: MaybeUserCtx) -> bool:
     """Return whether `user` holds the right to administer access control."""
@@ -50,31 +47,26 @@ async def administers_access(user: User, context: MaybeUserCtx) -> bool:
 
 async def _protecting_permissions(user: User, context: MaybeUserCtx) -> tuple[set[str], set[str]]:
     """
-    Return the names of the permissions that protect the account of `user`: those held, and those of inactive roles.
+    Return the names of the permissions that protect the account of `user`: those held, and others of inactive roles.
 
-    A user holds what ``crud_users.get_permissions`` says. What only an inactive role of theirs grants counts as well,
-    because they hold it again as soon as somebody activates the role.
+    What an active role of the user grants counts as held, and so does what ``crud_users.get_permissions`` gives: a
+    class that replaces that method can add to what protects an account, and not take from it. What only an inactive
+    role grants counts as well, because the user holds it again as soon as somebody activates the role.
 
-    No lock keeps a role from being switched while this runs: it would let guards that come one after another hold up
-    a change of the role, and two transactions that each check and then write could end in a deadlock. Instead, when a
-    role that was active at first grants what the user does not hold, all is read again. What has changed since counts
-    as well: the grants of a role that was switched, and those of an assignment that was taken away or made, to the
-    user or to the role.
+    One statement reads all roles, active or not, and no lock is taken. If another transaction switches a role or
+    changes an assignment before `get_permissions` reads, what the user had before counts, and what they have after it.
     """
     assigned = (
-        select(Role.id, _ROLE_VERSION, Role.is_active, UserRole.id, RolePermission.id, Permission.name)
+        select(Permission.name, Role.is_active)
+        .join(RolePermission, RolePermission.permission_id == Permission.id)
+        .join(Role, Role.id == RolePermission.role_id)
         .join(UserRole, UserRole.role_id == Role.id)
-        .join(RolePermission, RolePermission.role_id == Role.id)
-        .join(Permission, Permission.id == RolePermission.permission_id)
         .where(UserRole.user_id == user.id)
     )
-    grants = set((await context.session.execute(assigned)).all())
+    grants = (await context.session.execute(assigned)).all()
     held = {permission.name for permission in await crud_users.get_permissions(user=user, context=context)}
-    dormant = {grant.name for grant in grants if not grant.is_active} - held
-    if any(grant.name not in held | dormant for grant in grants):
-        now = set((await context.session.execute(assigned)).all())
-        dormant |= {grant.name for grant in grants | now if not grant.is_active or grant not in grants & now} - held
-    return held, dormant
+    held |= {name for name, is_active in grants if is_active}
+    return held, {name for name, _ in grants} - held
 
 
 async def _refusal(  # noqa: PLR0913

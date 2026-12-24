@@ -43,7 +43,7 @@ if TYPE_CHECKING:
     from kwik.database import KwikAsyncSession
     from kwik.models import Permission, User
     from kwik.settings import BaseKwikSettings
-    from kwik.testing.fixtures.factories import UserFactory
+    from kwik.testing.fixtures.factories import PermissionFactory, UserFactory
 
 TOKEN_PATH = "/token"
 ME_PATH = "/me"
@@ -406,9 +406,9 @@ async def test_replaced_crud_users_class_is_honoured_by_the_escalation_guard(
     with pytest.raises(AccessDeniedError):
         await forbid_privilege_escalation(actor=regular_user, settings=settings, context=context, target=admin_user)
 
-    # The target's permissions decide, and the caller's are read for the line in the log.
+    # The target's permissions decide, those of the active roles too, and the caller's are read for the line in the log.
     assert replaced_crud_users.listed == [admin_user.id, regular_user.id]
-    assert replaced_crud_users.asked == [()]
+    assert replaced_crud_users.asked == [tuple(sorted(Permissions))]
 
 
 async def test_escalation_guard_refuses_a_less_privileged_actor(
@@ -453,22 +453,30 @@ async def test_escalation_guard_logs_each_refusal(
     assert f"an action on permissions: missing permissions ['{REQUIRED}']" in on_permissions
 
 
-async def test_replaced_crud_users_class_decides_about_active_roles(
+async def test_replaced_crud_users_class_can_only_add_to_what_protects_an_account(  # noqa: PLR0913, PLR0917
     session: KwikAsyncSession,
     settings: BaseKwikSettings,
     admin_user: User,
     regular_user: User,
+    permission_factory: PermissionFactory,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """What the replaced `get_permissions` leaves out of an active role does not protect the account."""
+    """What `get_permissions` adds to the roles protects the account; what it leaves out of an active role does too."""
+    listed: dict[int, list[Permission]] = {
+        admin_user.id: [],
+        regular_user.id: [await permission_factory(name="kwik-test-added")],
+    }
 
-    async def none(*, user: User, context: object) -> list[Permission]:  # noqa: ARG001
-        return []
+    async def replaced(*, user: User, context: object) -> list[Permission]:  # noqa: ARG001
+        return listed[user.id]
 
-    monkeypatch.setattr(crud_users, "get_permissions", none)
+    monkeypatch.setattr(crud_users, "get_permissions", replaced)
     context = Context(session=session, user=regular_user)
 
-    await forbid_privilege_escalation(actor=regular_user, settings=settings, context=context, target=admin_user)
+    with pytest.raises(AccessDeniedError):
+        await forbid_privilege_escalation(actor=regular_user, settings=settings, context=context, target=admin_user)
+    with pytest.raises(AccessDeniedError):
+        await forbid_privilege_escalation(actor=admin_user, settings=settings, context=context, target=regular_user)
 
 
 async def test_escalation_guard_can_be_switched_off(

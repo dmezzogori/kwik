@@ -65,7 +65,9 @@ async def forbid_privilege_escalation(
     always allowed, and whoever holds the right to administer access control needs nothing of what
     only inactive roles grant. A refusal writes a line in the log with the ids of the two accounts
     and the missing permissions. ``PRIVILEGE_ESCALATION_GUARD=False`` switches the check off.
-    The permissions are read through ``context``'s session and the ``crud_users`` instance.
+    The permissions are read through ``context``'s session. What the roles of the target grant
+    protects it, and what ``crud_users.get_permissions`` gives: a class that replaces that method can
+    add to it, and not take from it. What the actor holds is asked of ``crud_users.has_permissions``.
 
     Raises:
         AccessDeniedError: If the actor lacks one of the permissions involved.

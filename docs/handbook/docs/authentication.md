@@ -348,7 +348,7 @@ Acting on oneself is always allowed. `role_update` with `permission_update` is t
 
 `PUT /permissions/{id}` with a new name needs the pair too, because permissions are checked by name. That is a permission of the route and no comparison of two accounts: it holds with the guard on or off.
 
-The guard compares permissions. A role that grants none is not protected, so let your code check a permission, and not the name of a role, for what matters.
+The guard compares permissions. A role that grants none is not protected, so let your code check a permission, and not the name of a role, for what matters. If your class [replaces `crud_users.get_permissions`](autocrud.md#overriding), what the method gives protects the account besides what its roles grant: it can add to that, and not take from it.
 
 The `detail` of the answer says which of these rules refused the request, and that an inactive role of the user is the reason when it is, since `GET /users/{id}/roles` does not list those. A warning in the log names the ids of the caller and of the user, role or permission, and the permissions that the caller lacks.
 
