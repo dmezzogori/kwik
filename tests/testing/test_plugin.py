@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import tomllib
 from importlib import import_module
 from typing import TYPE_CHECKING
@@ -9,6 +10,7 @@ from uuid import uuid4
 
 import pytest
 from sqlalchemy import select, text
+from sqlalchemy.ext.asyncio import create_async_engine
 
 from kwik.core.enum import Permissions
 from kwik.crud import Context, crud_permissions, crud_users
@@ -140,6 +142,7 @@ def settings() -> BaseKwikSettings:
         POSTGRES_USER={settings.POSTGRES_USER!r},
         POSTGRES_PASSWORD={settings.POSTGRES_PASSWORD!r},
         POSTGRES_DB={database!r},
+        SQLALCHEMY_DATABASE_URI="",
     )
 """
 
@@ -245,6 +248,86 @@ def test_a_connection_left_open_does_not_hang_the_end_of_the_run(
         ["*cannot drop the tables*", "  pid *idle in transaction, last statement: SELECT count(?) AS held FROM users"]
     )
     assert sum(line.startswith("  pid ") for line in result.outlines) == 1
+
+
+async def tables_of(engine: AsyncEngine) -> set[str]:
+    """Return the names of the tables in the engine's database."""
+    async with engine.connect() as connection:
+        names = await connection.scalars(text("SELECT tablename FROM pg_tables WHERE schemaname = 'public'"))
+        return set(names)
+
+
+@pytest.fixture
+async def pytester_engine(engine: AsyncEngine, pytester_database: str) -> AsyncGenerator[AsyncEngine, None]:
+    """Return an engine on the empty database."""
+    created = create_async_engine(engine.url.set(database=pytester_database))
+    yield created
+    await created.dispose()
+
+
+async def test_a_database_with_tables_is_left_alone(
+    pytester: Pytester, settings: BaseKwikSettings, pytester_database: str, pytester_engine: AsyncEngine
+) -> None:
+    """The tables are dropped at the end of a run, so one that finds some stops first, and says where and which."""
+    async with pytester_engine.begin() as connection:
+        await connection.execute(text("CREATE TABLE users (email text)"))
+        await connection.execute(text("CREATE TABLE roles (name text)"))
+        await connection.execute(text("INSERT INTO users VALUES (:email)"), {"email": REGULAR_USER_EMAIL})
+    pytester.makeini(INI)
+    pytester.makeconftest(_database_conftest(settings, pytester_database))
+    pytester.makepyfile("def test_first(session): pass\ndef test_second(): pass")
+
+    result = await asyncio.to_thread(pytester.runpytest_subprocess, "-p", "no:cacheprovider", timeout=LIMIT_SECONDS)
+
+    assert result.ret == pytest.ExitCode.TESTS_FAILED
+    result.assert_outcomes(errors=1)
+    address = f"{settings.POSTGRES_SERVER}:{settings.POSTGRES_PORT}"
+    result.stdout.fnmatch_lines([f"the database `{pytester_database}` on {address} has tables already: roles, users."])
+    assert f":{settings.POSTGRES_PASSWORD}@" not in result.stdout.str()
+    assert await tables_of(pytester_engine) == {"roles", "users"}
+    async with pytester_engine.connect() as connection:
+        assert await connection.scalar(text("SELECT email FROM users")) == REGULAR_USER_EMAIL
+
+
+# The one worker holds the tables until the other one has been refused.
+SHARED_DATABASE_HOOK = """
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_makereport(item):
+    report = yield
+    if report.failed:
+        item.config.rootpath.joinpath("refused").touch()
+    return report
+"""
+SHARED_DATABASE_TESTS = """
+import asyncio
+
+import pytest
+
+
+@pytest.mark.parametrize("worker", [1, 2])
+async def test_worker(session, pytestconfig, worker):
+    async with asyncio.timeout(60):
+        while not pytestconfig.rootpath.joinpath("refused").exists():
+            await asyncio.sleep(0.05)
+"""
+
+
+async def test_two_workers_cannot_share_a_database(
+    pytester: Pytester, settings: BaseKwikSettings, pytester_database: str, pytester_engine: AsyncEngine
+) -> None:
+    """The worker that comes second is refused, and leaves the tables to the first one, which drops them at its end."""
+    pytester.makeini(INI)
+    pytester.makeconftest(_database_conftest(settings, pytester_database) + SHARED_DATABASE_HOOK)
+    pytester.makepyfile(SHARED_DATABASE_TESTS)
+
+    result = await asyncio.to_thread(
+        pytester.runpytest_subprocess, "-p", "no:cacheprovider", "-n", "2", timeout=LIMIT_SECONDS
+    )
+
+    result.assert_outcomes(passed=1, errors=1)
+    result.stdout.fnmatch_lines([f"*{pytester_database}*", "*pytest-xdist*"])
+    assert await tables_of(pytester_engine) == set()
 
 
 # A directory's ``kwik_app``: a route answers with a dependency the test can override.

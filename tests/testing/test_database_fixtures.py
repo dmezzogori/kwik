@@ -8,8 +8,9 @@ query did not load raises when it is read.
 
 from __future__ import annotations
 
+from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import pytest
 from fastapi import FastAPI
@@ -38,6 +39,10 @@ APP_ROLE = "kwik-test-app-session"
 ADMIN_EMAIL = "admin@example.com"
 ENVIRONMENT_SUPERUSER = "someone-else@example.com"
 DATABASE_PORT = 5432
+CONTAINER_DATABASE = f"postgresql+psycopg://postgres:root@localhost:{DATABASE_PORT}/kwik_test"
+ENVIRONMENT_DATABASE = "postgresql+psycopg://someone:secret@db.example.com:5432/environment"
+FIXTURES_PAGE = Path(__file__).parents[2] / "docs" / "handbook" / "docs" / "testing-fixtures.md"
+EXAMPLE_HEADING = "### Use an existing database"
 
 
 async def count_roles(session: AsyncSession, name: str) -> int:
@@ -167,6 +172,28 @@ def test_settings_fixture_ignores_the_environment_superuser(monkeypatch: pytest.
     configured = core_fixtures.settings.__wrapped__(container)
 
     assert configured.FIRST_SUPERUSER == ADMIN_EMAIL
+
+
+def test_settings_fixture_ignores_a_database_of_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The tests, which drop the tables at the end, stay on the container when a URI is set for the application."""
+    monkeypatch.setenv("KWIK_SQLALCHEMY_DATABASE_URI", ENVIRONMENT_DATABASE)
+    container = SimpleNamespace(get_exposed_port=lambda _port: DATABASE_PORT, get_container_host_ip=lambda: "localhost")
+
+    configured = core_fixtures.settings.__wrapped__(container)
+
+    assert configured.SQLALCHEMY_DATABASE_URI == CONTAINER_DATABASE
+
+
+def test_the_example_of_the_handbook_ignores_a_database_of_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    """So does the `settings` that the handbook shows for a database that exists."""
+    monkeypatch.setenv("KWIK_SQLALCHEMY_DATABASE_URI", ENVIRONMENT_DATABASE)
+    section = FIXTURES_PAGE.read_text(encoding="utf-8").partition(EXAMPLE_HEADING)[2]
+    names: dict[str, Any] = {}
+    exec(section.partition("```python\n")[2].partition("```")[0], names)  # noqa: S102 - the example of the handbook
+
+    configured = names["settings"].__wrapped__()
+
+    assert configured.SQLALCHEMY_DATABASE_URI == "postgresql+psycopg://postgres:root@127.0.0.1:5432/kwik_test"
 
 
 async def test_bind_app_sessions_rejects_a_session_not_made_by_rolled_back_session(engine: AsyncEngine) -> None:

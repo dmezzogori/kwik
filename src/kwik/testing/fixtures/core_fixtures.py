@@ -4,7 +4,8 @@ Database fixtures of the kwik testing plugin.
 - `postgres`: a PostgreSQL container, started with Testcontainers.
 - `settings`: `BaseKwikSettings` for that container.
 - `engine`: a pooled `AsyncEngine` over `settings`, disposed at the end of the test session.
-- `kwik_schema`: creates the tables on `engine` and drops them at the end; override it to skip or change that.
+- `kwik_schema`: creates the tables on `engine` and drops them at the end; override it to skip or change that. In a
+  database that has one of them already it creates and drops nothing, and stops the run.
 - `admin_user`/`regular_user`: users seeded once, returned detached with their roles and the roles' permissions
   loaded.
 - `session`: a `KwikAsyncSession` per test whose work, commits included, is rolled back.
@@ -24,7 +25,7 @@ from typing import TYPE_CHECKING
 import anyio
 import pytest
 from psycopg.errors import LockNotAvailable
-from sqlalchemy import text
+from sqlalchemy import func, inspect, select, text
 from sqlalchemy.exc import OperationalError
 from testcontainers.community.postgres import PostgresContainer
 
@@ -39,8 +40,9 @@ from kwik.testing.seed import seed_admin_user, seed_regular_user
 from kwik.testing.shared_users import put_back
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Generator
+    from collections.abc import AsyncGenerator, Generator, Sequence
 
+    from sqlalchemy import Connection, Table
     from sqlalchemy.engine import Engine
     from sqlalchemy.ext.asyncio import AsyncEngine
 
@@ -56,6 +58,9 @@ _PASSWORD = "root"  # noqa: S105 - the throwaway test container's password
 _REGULAR_EMAIL = "regular@example.com"
 # The fixtures whose users all tests of a worker share.
 _SHARED_USERS = ("admin_user", "regular_user")
+# The key of the advisory lock that a worker holds while it looks for the tables and creates them.
+_SCHEMA_LOCK = int.from_bytes(b"kwiktest")
+_TABLES_IN_MESSAGE = 5
 # The seeded admin's email, passed to the settings explicitly so the environment cannot change it.
 _ADMIN_EMAIL = BaseKwikSettings.model_fields["FIRST_SUPERUSER"].default
 
@@ -71,13 +76,19 @@ def postgres() -> Generator[PostgresContainer, None, None]:
 
 @pytest.fixture(scope="session")
 def settings(postgres: PostgresContainer) -> BaseKwikSettings:
-    """Return settings for the test container; the errors of its database show the parameters of the statement."""
+    """
+    Return settings for the test container; the errors of its database show the parameters of the statement.
+
+    The empty URI asks for the one built from these fields. One that the environment has for the application would win
+    over them, and the tests would use its database.
+    """
     return BaseKwikSettings(
         POSTGRES_SERVER=postgres.get_container_host_ip(),
         POSTGRES_PORT=str(postgres.get_exposed_port(_POSTGRES_PORT)),
         POSTGRES_DB=_DATABASE,
         POSTGRES_USER=_USER,
         POSTGRES_PASSWORD=_PASSWORD,
+        SQLALCHEMY_DATABASE_URI="",
         POSTGRES_HIDE_PARAMETERS=False,
         FIRST_SUPERUSER=_ADMIN_EMAIL,
     )
@@ -107,12 +118,45 @@ async def engine(
         await engine.dispose()
 
 
-async def _drop_tables(engine: AsyncEngine) -> None:
+def _create_tables(connection: Connection) -> str | None:
+    """
+    Create the tables of the models, unless the database has one of them; then create none, and return what to do.
+
+    Of several workers on one database, the first one creates the tables, and the others wait and then find them.
+    """
+    connection.execute(select(func.pg_advisory_xact_lock(_SCHEMA_LOCK)))
+    inspector = inspect(connection)
+    # Looked for as `create_all` does, which leaves out a table that exists.
+    existing = sorted(
+        table.fullname
+        for table in Base.metadata.tables.values()
+        if inspector.has_table(table.name, schema=connection.schema_for_object(table))
+    )
+    if not existing:
+        Base.metadata.create_all(connection)
+        return None
+    # Where the connection really leads, since a URI can leave out what libpq reads from the environment.
+    server = connection.connection.driver_connection.info
+    names = ", ".join(existing[:_TABLES_IN_MESSAGE])
+    if len(existing) > _TABLES_IN_MESSAGE:
+        names += f" and {len(existing) - _TABLES_IN_MESSAGE} more"
+    return (
+        f"the database `{server.dbname}` on {server.host}:{server.port} has tables already: {names}.\n"
+        "The run stops here, and nothing was changed: `kwik_schema` drops the tables at the end of a run, and never "
+        "those that it has not created.\n"
+        "- Give the fixture `settings` an empty database that is only for tests.\n"
+        "- If an interrupted run has left the tables there, drop them.\n"
+        "- With several workers of pytest-xdist, give each a database of its own.\n"
+        "- If your own code creates the tables, as with migrations, do that in an override of `kwik_schema`."
+    )
+
+
+async def _drop_tables(engine: AsyncEngine, tables: Sequence[Table]) -> None:
     """Drop the tables, or fail within a few seconds, naming the connections with a transaction that may use one."""
     try:
         async with engine.begin() as connection:
             await connection.execute(LOCK_TIMEOUT)
-            await connection.run_sync(Base.metadata.drop_all)
+            await connection.run_sync(Base.metadata.drop_all, tables=tables)
     except OperationalError as error:
         if not isinstance(error.orig, LockNotAvailable):
             raise
@@ -129,14 +173,23 @@ async def _drop_tables(engine: AsyncEngine) -> None:
 
 
 @pytest.fixture(scope="session")
-async def kwik_schema(engine: AsyncEngine) -> AsyncGenerator[None, None]:
-    """Create kwik's tables on `engine` and drop them at the end of the test session."""
+async def kwik_schema(request: pytest.FixtureRequest, engine: AsyncEngine) -> AsyncGenerator[None, None]:
+    """
+    Create kwik's tables on `engine` and drop them at the end of the test session.
+
+    When the database has one of them already, the run stops, and the database is left as it is.
+    """
     async with engine.begin() as connection:
-        await connection.run_sync(Base.metadata.create_all)
+        refusal = await connection.run_sync(_create_tables)
+    if refusal:
+        # Not `pytest.exit`: pytest-xdist does not show its text.
+        request.session.shouldfail = "the database of the tests has tables already"
+        pytest.fail(refusal, pytrace=False)
+    created = list(Base.metadata.tables.values())
     try:
         yield
     finally:
-        await _drop_tables(engine)
+        await _drop_tables(engine, created)
 
 
 @pytest.fixture(scope="session")

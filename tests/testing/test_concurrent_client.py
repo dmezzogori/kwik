@@ -762,6 +762,7 @@ async def inner_database(
     """Create an empty database for a pytest run in a process of its own, and point kwik's settings there at it."""
     url = make_url(settings.SQLALCHEMY_DATABASE_URI)
     name = f"kwik_test_inner_{uuid4().hex}"
+    monkeypatch.delenv("KWIK_SQLALCHEMY_DATABASE_URI", raising=False)
     monkeypatch.setenv(INNER_DATABASE_VARIABLE, name)
     monkeypatch.setenv("KWIK_POSTGRES_SERVER", str(url.host))
     monkeypatch.setenv("KWIK_POSTGRES_PORT", str(url.port))

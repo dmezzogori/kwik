@@ -47,6 +47,7 @@ Provided values:
 - `POSTGRES_DB = "kwik_test"`
 - `POSTGRES_USER = "postgres"`
 - `POSTGRES_PASSWORD = "root"`
+- `SQLALCHEMY_DATABASE_URI = ""`, which asks for the URI built from these fields, also when the environment has one
 - `FIRST_SUPERUSER`, set to its default so that the environment cannot change it
 
 Override: Provide your own `settings` fixture returning `BaseKwikSettings` (or your subclass) to point to an external DB or adjust credentials. With pytest-xdist it has to name another database for each worker.
@@ -61,6 +62,8 @@ Creates a pooled SQLAlchemy `AsyncEngine` from `settings` with `kwik.database.cr
 ### kwik_schema (session)
 
 Creates the tables on `engine` with `Base.metadata.create_all(...)` the first time a test requests the database, and drops them at the end of the session. Every fixture that uses the database requests it.
+
+It drops only what it has created. If the database has one of the tables already, the run stops at the first test that needs the database, with a message that names the database, its host and the tables.
 
 Import the modules of your models before that, for example with the application in `conftest.py`, or their tables are missing.
 
@@ -334,10 +337,17 @@ def settings() -> BaseKwikSettings:
         POSTGRES_DB="kwik_test",
         POSTGRES_USER="postgres",
         POSTGRES_PASSWORD="root",
+        SQLALCHEMY_DATABASE_URI="",  # not the one that the environment may have for the application
     )
 ```
 
-The tables are dropped at the end of the run, so use a database that is only for tests.
+The empty `SQLALCHEMY_DATABASE_URI` belongs to it: a URI in the environment, as `KWIK_SQLALCHEMY_DATABASE_URI` for the application, wins over the `POSTGRES_*` fields otherwise, and the tests would run on that database.
+
+Use an empty database that is only for tests. The run creates the tables and drops them at its end. If one of them is there at the beginning, the run stops and leaves the database as it is:
+
+- After a run that was killed, drop the tables, or the database.
+- With several workers of pytest-xdist, name another database for each, for example with the fixture `worker_id` of pytest-xdist.
+- If your own code creates the tables, let an [override of `kwik_schema`](#run-migrations-instead-of-create_all) do it. Nothing drops them then.
 
 ### Run migrations instead of create_all
 
@@ -392,5 +402,6 @@ The IdentityAwareTestClient mints a token for the user you pass, so these fixtur
 - “Permission not found” during `Scenario.build`: make sure you passed `admin_user` and that roles/permissions exist or are created by the scenario.
 - “the test's session has changes that are not flushed”: add `await session.flush()` before the request.
 - `MissingGreenlet`, or “is not available due to lazy='raise'”, when a test reads a relationship: it is not loaded, or a request has unloaded it; `await session.refresh(project, ["creator"])` loads it.
+- “has tables already”: the run would drop the tables of that database at its end, so it stops; see [Use an existing database](#use-an-existing-database-no-container).
 - “cannot drop the tables, which connections still use”: a test or fixture left a session of its own open.
-- Excess containers with xdist: reduce workers or override fixtures to use a shared DB.
+- Excess containers with xdist: reduce workers, or override `settings` to use one server, with a database for each worker.

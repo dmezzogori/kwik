@@ -97,7 +97,7 @@ A run without the two settings is refused with a usage error. So is one with `-p
 
 The core fixtures start a disposable PostgreSQL 15 container using Testcontainers and wire `BaseKwikSettings` to point to it. The schema is created by the first test that needs the database and dropped at the end of the test session. Tests run against a real database, not mocks.
 
-If you prefer an existing DB, override `settings` in your `conftest.py` to point at your instance.
+If you prefer an existing DB, override `settings` in your `conftest.py` to point at an empty database that is only for tests, as [Use an existing database](testing-fixtures.md#use-an-existing-database-no-container) shows.
 
 ## Scenario: fluent test data
 
