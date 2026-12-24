@@ -9,7 +9,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import inspect, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 import kwik.crud.users as users_module
@@ -115,11 +115,17 @@ async def test_a_waiting_callback_waits_for_the_commit_of_the_caller(
     assert calls == ["committed"]
 
 
-async def test_a_session_that_expires_its_objects_keeps_them(engine: AsyncEngine, regular_user: User) -> None:
-    """A commit would take the values of the user from a session that an application has made in the default way."""
+async def test_a_session_that_expires_its_objects(
+    engine: AsyncEngine, regular_user: User, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The user keeps its values there too, until the caller commits."""
     async with AsyncSession(engine) as session:
+        in_transaction = watch(monkeypatch, session)
         user = await crud_users.authenticate(
             email=regular_user.email, password=REGULAR_USER_PASSWORD, context=Context(session=session, user=None)
         )
 
+        assert in_transaction == [False]
         assert user.email == regular_user.email
+        await session.commit()
+        assert "email" in inspect(user).expired_attributes

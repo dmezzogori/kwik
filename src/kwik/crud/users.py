@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, ClassVar
 from sqlalchemy import distinct, func, select
 
 from kwik._security_core import burn_password_check_async, check_password, hash_password
-from kwik.database import _after_commit_queue_kept
+from kwik.database import _commit_own_transaction
 from kwik.exceptions import AuthenticationFailedError, InactiveUserError, UserNotFoundError
 from kwik.models import Permission, Role, RolePermission, User, UserRole
 from kwik.schemas import UserPasswordChange, UserProfileUpdate, UserRegistration
@@ -28,22 +28,6 @@ from .context import MaybeUserCtx
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
-
-    from sqlalchemy.ext.asyncio import AsyncSession
-
-
-async def _end_reading(session: AsyncSession) -> None:
-    """
-    End a transaction that has only read, which gives the connection back to the pool.
-
-    With a commit, since a rollback takes the values away from all objects of the session. The callbacks that wait for
-    a commit of the caller go on waiting. A session that expires its objects at a commit is left as it is; those that
-    kwik makes do not.
-    """
-    if session.sync_session.expire_on_commit:
-        return
-    with _after_commit_queue_kept(session.sync_session):
-        await session.commit()
 
 
 class _CRUDUsers(AutoCRUD[MaybeUserCtx, User, UserRegistration, UserProfileUpdate, int]):
@@ -105,13 +89,12 @@ class _CRUDUsers(AutoCRUD[MaybeUserCtx, User, UserRegistration, UserProfileUpdat
 
         The password check takes long, and no database connection is held meanwhile when the session is in no
         transaction at the call, as in the login route. A transaction that the caller has begun may hold work that is
-        not committed, so it stays open, and keeps its connection. So does that of a session with
-        ``expire_on_commit=True``, since a commit would take the values of the user away.
+        not committed, so it stays open, and keeps its connection.
         """
         has_begun = context.session.in_transaction()
         user = await self.get_by_email(email=email, context=context)
         if not has_begun:
-            await _end_reading(context.session)
+            await _commit_own_transaction(context.session)
 
         if user is None:
             await burn_password_check_async(password)

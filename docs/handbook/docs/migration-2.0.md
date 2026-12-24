@@ -368,8 +368,9 @@ These rules of authentication and access are new:
   lacks. See [Privilege escalation guard](authentication.md#escalation-guard).
 
 `ApiKey.last_used_at` is no longer exact: it may be a minute old, because a request writes it only when the stored time
-is older than that. It does so after its commit, in a transaction of its own, where a `SET LOCAL` that your session sends
-at its beginning does not hold.
+is older than that. It does so when the key is accepted, before the endpoint runs, so a request that fails then counts
+too. If your override of `_get_session` gives a session whose `get_bind` sends only flushes to the primary database, let
+it send each `Update` there too, or this write fails and the request answers 500.
 
 Raise `kwik.exceptions.BadRequestError` where you raised a `ValueError` to answer 400 with a text for the client. It is
 a `ValueError` too, and the one that kwik raises for a wrong filter or sort field and a wrong path of an upload. Any

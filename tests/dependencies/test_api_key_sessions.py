@@ -9,18 +9,17 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-from contextlib import contextmanager
 from http import HTTPStatus
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
 import pytest
 from fastapi import Request  # noqa: TC002 - FastAPI resolves endpoint annotations at runtime
-from sqlalchemy import Engine, Update, event, inspect, select, text
+from sqlalchemy import Update, func, inspect, select, text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from kwik.applications import Kwik
-from kwik.database import KwikAsyncSession, after_commit, create_async_engine
+from kwik.database import KwikAsyncSession, create_async_engine
 from kwik.dependencies.api_key import ApiKeyContext  # noqa: TC001 - FastAPI resolves annotations at runtime
 from kwik.dependencies.session import _get_session
 from kwik.exceptions import EntityNotFoundError
@@ -28,8 +27,9 @@ from kwik.models import ApiKey, Base, User
 from kwik.routers import ApiKeyRouter
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Callable, Generator
+    from collections.abc import AsyncGenerator, Generator
 
+    from sqlalchemy import Engine
     from sqlalchemy.orm import Mapper, Session
 
     from kwik.settings import BaseKwikSettings
@@ -41,11 +41,12 @@ HEADERS = {"X-API-Key": KEY}
 KEY_HASH = hashlib.sha256(KEY.encode()).hexdigest()
 SOMEBODY_ELSES_HASH = hashlib.sha256(b"another-key").hexdigest()
 KEY_ID = 7
-NEW_NAME = "Renamed"
+# Holds until the end of the transaction, as `SET LOCAL` does.
+SET_TENANT = select(func.set_config("kwik.tenant", "acme", True))  # noqa: FBT003 - an argument of PostgreSQL
+TENANT = select(func.current_setting("kwik.tenant"))
 # Only ends a test that waits for the pool, whose own timeout is longer.
 WAIT_LIMIT = 5.0
 TWO_CONNECTIONS = {"POSTGRES_POOL_SIZE": 2, "POSTGRES_MAX_OVERFLOW": 0, "POSTGRES_POOL_TIMEOUT": WAIT_LIMIT * 2}
-LOCK_TABLE = text("LOCK TABLE api_keys IN SHARE MODE")
 
 router = ApiKeyRouter(prefix="/keys")
 
@@ -69,53 +70,16 @@ async def meet(request: Request, _context: ApiKeyContext) -> None:
     await request.app.state.arrivals.wait()
 
 
-async def call(called: asyncio.Event) -> None:
-    """Do what a callback of a commit does: wait, and then have an effect."""
-    await asyncio.sleep(0)
-    called.set()
-
-
-@router.get("/timeout")
-async def commit_in_time(context: ApiKeyContext) -> dict[str, object]:
-    """Commit within a time that is over while the use is written, and go on with the session."""
-    session, called, timed_out = context.session, asyncio.Event(), False
-    user_id, context.user.name = context.user.id, NEW_NAME
-    if isinstance(session, KwikAsyncSession):
-        after_commit(session, call, called)
-    else:
-        # It has no callbacks.
-        called.set()
-    timeout = asyncio.timeout(None)
-
-    def end_the_time(_connection: object, _cursor: object, statement: str, *_others: object) -> None:
-        if statement.startswith("UPDATE api_keys"):
-            timeout.reschedule(asyncio.get_running_loop().time())
-
-    event.listen(Engine, "before_cursor_execute", end_the_time)
-    try:
-        async with timeout:
-            await session.commit()
-    except TimeoutError:
-        timed_out = True
-    finally:
-        event.remove(Engine, "before_cursor_execute", end_the_time)
-    name = await session.scalar(select(User.name).where(User.id == user_id))
-    return {"timed_out": timed_out, "called": called.is_set(), "name": name}
-
-
 @router.get("/fail")
 async def fail(_context: ApiKeyContext) -> None:
     """Fail after the key was accepted."""
     raise EntityNotFoundError
 
 
-@router.get("/twice")
-async def commit_twice(context: ApiKeyContext) -> None:
-    """Release a savepoint and commit, and go on in another transaction."""
-    async with context.session.begin_nested():
-        await context.session.execute(text("SELECT 1"))
-    await context.session.commit()
-    await context.session.execute(text("SELECT 1"))
+@router.get("/tenant")
+async def name_of_the_tenant(context: ApiKeyContext) -> str:
+    """Return what the session was told at the beginning of its transaction."""
+    return await context.session.scalar(TENANT)
 
 
 @pytest.fixture(scope="session")
@@ -193,26 +157,19 @@ SESSIONS = {
 }
 
 
-@contextmanager
-def sessions_of(client: KwikClient, make: Callable[[], AsyncSession]) -> Generator[KwikClient, None, None]:
-    """Give each request of the client a session that `make` returns."""
-
-    async def get_session() -> AsyncGenerator[AsyncSession, None]:
-        async with make() as session:
-            yield session
-
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setitem(client.app.dependency_overrides, _get_session, get_session)
-        yield client
-
-
 @pytest.fixture(params=SESSIONS)
 def client(
     request: pytest.FixtureRequest, concurrent_client: KwikClient, main: AsyncEngine, tenant: AsyncEngine
 ) -> Generator[KwikClient, None, None]:
     """Return a client of the application with another session for each request."""
-    with sessions_of(concurrent_client, lambda: SESSIONS[request.param](main, tenant)) as client:
-        yield client
+
+    async def get_session() -> AsyncGenerator[AsyncSession, None]:
+        async with SESSIONS[request.param](main, tenant) as session:
+            yield session
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setitem(concurrent_client.app.dependency_overrides, _get_session, get_session)
+        yield concurrent_client
 
 
 async def test_the_key_of_the_request_gets_the_time(client: KwikClient, main: AsyncEngine, tenant: AsyncEngine) -> None:
@@ -233,67 +190,42 @@ async def test_nobody_waits_for_the_key(client: KwikClient, tenant: AsyncEngine)
             assert (await client.get(f"{API}/", headers=HEADERS)).status_code == HTTPStatus.OK
 
 
-async def test_when_it_counts(client: KwikClient, tenant: AsyncEngine) -> None:
-    """A request that fails is no use; one that commits itself is, once."""
+async def test_a_request_that_fails_counts(client: KwikClient, tenant: AsyncEngine) -> None:
+    """The time is committed before the endpoint begins."""
     assert (await client.get(f"{API}/fail", headers=HEADERS)).status_code == HTTPStatus.NOT_FOUND
-    assert not await was_used(tenant)
 
-    assert (await client.get(f"{API}/twice", headers=HEADERS)).status_code == HTTPStatus.OK
     assert await was_used(tenant)
 
 
-async def test_no_request_holds_one_connection_and_waits_for_another(
-    client: KwikClient, tenant: AsyncEngine, loguru_messages: list[str]
-) -> None:
-    """As many requests as connections: each of them writes after it has given its own back."""
+async def test_no_request_holds_one_connection_and_waits_for_another(client: KwikClient, tenant: AsyncEngine) -> None:
+    """As many requests as connections: each gives back the one with which it has read the key before it writes."""
     client.app.state.arrivals = asyncio.Barrier(tenant.pool.size())
 
     async with asyncio.timeout(WAIT_LIMIT):
-        await asyncio.gather(*(client.get(f"{API}/meet", headers=HEADERS) for _ in range(tenant.pool.size())))
+        responses = await asyncio.gather(
+            *(client.get(f"{API}/meet", headers=HEADERS) for _ in range(tenant.pool.size()))
+        )
 
+    assert {response.status_code for response in responses} == {HTTPStatus.OK}
     assert await was_used(tenant)
-    assert not [message for message in loguru_messages if "last use" in message]
 
 
 @pytest.mark.parametrize("kind", [KwikAsyncSession, AsyncSession])
-async def test_a_request_does_not_wait_long_for_the_pool(
-    concurrent_client: KwikClient,
-    tenant: AsyncEngine,
-    settings: BaseKwikSettings,
-    kind: type[AsyncSession],
-    loguru_messages: list[str],
+async def test_a_transaction_that_has_begun_goes_on(
+    concurrent_client: KwikClient, tenant: AsyncEngine, kind: type[AsyncSession]
 ) -> None:
-    """When the database for the writes has no connection to give: it says so in one line and answers."""
-    replica = create_async_engine(settings, database=tenant.url.database)
-    holders = [AsyncSession(tenant) for _ in range(tenant.pool.size())]
-    try:
-        with sessions_of(concurrent_client, lambda: routing(kind, replica, tenant)) as client:
-            for holder in holders:
-                await holder.execute(text("SELECT 1"))
-            async with asyncio.timeout(WAIT_LIMIT):
-                response = await client.get(f"{API}/", headers=HEADERS)
-    finally:
-        for holder in holders:
-            await holder.close()
-        await replica.dispose()
+    """What the application did in it before the key was read is not committed, and the time is written in it."""
 
-    assert response.status_code == HTTPStatus.OK
-    (message,) = [message for message in loguru_messages if "last use" in message]
-    assert "no database connection" in message
-    assert len(message.splitlines()) == 1
+    async def get_session() -> AsyncGenerator[AsyncSession, None]:
+        async with kind(tenant) as session:
+            await session.execute(SET_TENANT)
+            yield session
 
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setitem(concurrent_client.app.dependency_overrides, _get_session, get_session)
+        await concurrent_client.get(f"{API}/fail", headers=HEADERS)
+        assert not await was_used(tenant)
+        response = await concurrent_client.get(f"{API}/tenant", headers=HEADERS)
 
-async def test_a_timeout_during_the_write(client: KwikClient, tenant: AsyncEngine, settings: BaseKwikSettings) -> None:
-    """The commit is done, its callbacks have run, and the session can be used, as if nothing had been written."""
-    # A connection of its own, since a request may need both of the tenant.
-    other = create_async_engine(settings, database=tenant.url.database)
-    async with AsyncSession(other) as holder:
-        await holder.execute(LOCK_TABLE)
-        response = await client.get(f"{API}/timeout", headers=HEADERS)
-    await other.dispose()
-
-    assert response.status_code == HTTPStatus.OK
-    answer = response.json()
-    assert answer["timed_out"] is True
-    assert answer["name"] == NEW_NAME
-    assert answer["called"] is True
+    assert response.json() == "acme"
+    assert await was_used(tenant)

@@ -527,8 +527,8 @@ def _after_commit_queue_kept(session: Session) -> Generator[None, None, None]:
     """
     Leave the queue of ``session`` as it is, whatever commits or rolls back in the block; what is queued there is lost.
 
-    For transactions that are not those of the caller: the login ends the one in which it reads the user, and the test
-    client reads the objects of a test again.
+    For transactions that are not those of the caller: `_commit_own_transaction` ends one, and the test client reads the
+    objects of a test again.
     """
     queue = {key: session.info.pop(key) for key in _QUEUE_KEYS if key in session.info}
     try:
@@ -536,6 +536,27 @@ def _after_commit_queue_kept(session: Session) -> Generator[None, None, None]:
     finally:
         _drop_after_commit_queue(session)
         session.info.update(queue)
+
+
+async def _commit_own_transaction(session: AsyncSession) -> None:
+    """
+    Commit the transaction that kwik itself has begun on the session of a caller, which gives the connection back.
+
+    For the login and the check of an API key. It is a commit also after a transaction that has only read, since a
+    rollback takes the values away from all objects of the session. The callbacks that wait for a commit of the caller
+    go on waiting.
+
+    A session with ``expire_on_commit=True`` does not expire its objects at this commit. Those that have values got them
+    in this transaction, since the end of the one before has expired them.
+    """
+    sync_session = session.sync_session
+    expires = sync_session.expire_on_commit
+    sync_session.expire_on_commit = False
+    try:
+        with _after_commit_queue_kept(sync_session):
+            await session.commit()
+    finally:
+        sync_session.expire_on_commit = expires
 
 
 def after_commit[**P](

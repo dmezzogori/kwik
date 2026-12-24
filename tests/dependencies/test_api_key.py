@@ -8,12 +8,12 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
 import pytest
-from fastapi import FastAPI, status
-from sqlalchemy import event, func, select
+from fastapi import FastAPI, Request, status
+from sqlalchemy import event, inspect
 from sqlalchemy.orm import with_loader_criteria
 
 from kwik.database import KwikAsyncSession
-from kwik.dependencies.api_key import ApiKeyContext  # noqa: TC001 - FastAPI resolves annotations at runtime
+from kwik.dependencies.api_key import ApiKeyContext, verify_api_key
 from kwik.dependencies.permissions import has_permission
 from kwik.exceptions import KwikError, kwik_exception_handler
 from kwik.models.api_key import ApiKey
@@ -36,7 +36,6 @@ SUFFIX_LENGTH = 4
 ONE_SECOND = timedelta(seconds=1)
 READ_ONLY = 1
 READ_AND_WRITE = 2
-LOCK_TIMEOUT = select(func.current_setting("lock_timeout"))
 
 
 def _make_key() -> tuple[str, str]:
@@ -153,16 +152,21 @@ class TestVerifyApiKeyValid:
 
         assert statements == [READ_AND_WRITE, READ_ONLY]
 
-    async def test_the_connection_keeps_its_lock_timeout(self, client: KwikClient, session: KwikAsyncSession) -> None:
-        """The write sets one of its own only in a transaction of its own, and here it is in that of the test."""
+    async def test_a_key_that_is_loaded_already(self, session: KwikAsyncSession) -> None:
+        """The write leaves it in the session with all its values, and with nothing to be written."""
         user = await _create_user(session)
         plaintext, key_hash = _make_key()
-        await _create_api_key(session, user, plaintext, key_hash)
-        before = await session.scalar(LOCK_TIMEOUT)
+        api_key = await _create_api_key(session, user, plaintext, key_hash)
+        await session.commit()
 
-        await client.get("/test/protected", headers={"X-API-Key": plaintext})
+        await verify_api_key(request=Request({"type": "http"}), x_api_key=plaintext, session=session)
 
-        assert await session.scalar(LOCK_TIMEOUT) == before
+        state = inspect(api_key)
+        assert state.persistent
+        assert not state.modified
+        assert not state.expired_attributes
+        await session.refresh(api_key)
+        assert api_key.last_used_at is not None
 
 
 class TestVerifyApiKeyRejection:

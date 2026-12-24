@@ -1,8 +1,8 @@
 """
 Requests with one API key at the same time, on connections of their own and with real commits.
 
-They do not wait for each other: no request holds the row of the key, and the time of the last use is written once a
-minute, after the request, and only if nobody else holds the row.
+They do not wait for each other: the time of the last use is written once a minute, in a transaction that ends before
+the endpoint begins, and only if nobody else holds the row of the key.
 """
 
 from __future__ import annotations
@@ -12,14 +12,13 @@ import hashlib
 from datetime import UTC, datetime, timedelta
 from http import HTTPStatus
 from typing import TYPE_CHECKING
+from uuid import uuid4
 
-import anyio
 import pytest
 from fastapi import Request  # noqa: TC002 - FastAPI resolves endpoint annotations at runtime
-from sqlalchemy import event, select, text
+from sqlalchemy import select
 
 from kwik.applications import Kwik
-from kwik.database import after_commit, create_async_session_factory
 from kwik.dependencies.api_key import LAST_USED_INTERVAL, ApiKeyContext
 from kwik.exceptions import EntityNotFoundError
 from kwik.models import ApiKey
@@ -37,9 +36,6 @@ KEY_HASH = hashlib.sha256(KEY.encode()).hexdigest()
 REQUESTS = 5
 # Only ends a test whose requests wait for each other.
 MEETING_TIMEOUT = 5.0
-# Shorter than the write waits for a table.
-LEAVES_AFTER = 0.02
-LOCK_TABLE = text("LOCK TABLE api_keys IN SHARE MODE")
 RECENTLY = LAST_USED_INTERVAL / 2
 LONG_AGO = LAST_USED_INTERVAL * 2
 
@@ -67,15 +63,40 @@ async def fail(_context: ApiKeyContext) -> None:
     raise EntityNotFoundError
 
 
-@router.get("/leave")
-async def leave(request: Request, context: ApiKeyContext) -> bool:
-    """Commit while a scope is cancelled, and return whether the callback of the commit has run."""
-    announced = asyncio.Event()
-    after_commit(context.session, announced.set)
-    with anyio.CancelScope() as scope:
-        asyncio.get_running_loop().call_later(request.app.state.leaves_after, scope.cancel)
-        await context.session.commit()
-    return scope.cancel_called and announced.is_set()
+@router.get("/overtaken")
+async def change_user_and_key(request: Request, context: ApiKeyContext) -> None:
+    """Change the user and then the key; the first request waits in between, until the second has changed the user."""
+    state = request.app.state
+    if not state.first_is_here.is_set():
+        state.first_is_here.set()
+        await state.user_is_changed.wait()
+    context.user.surname = str(uuid4())
+    await context.session.flush()
+    state.user_is_changed.set()
+    (await own_key(context)).name = str(uuid4())
+
+
+@router.get("/revoke")
+async def revoke(context: ApiKeyContext) -> None:
+    """Revoke the key of the request."""
+    (await own_key(context)).revoked_at = datetime.now(UTC)
+
+
+@router.get("/delete")
+async def delete(context: ApiKeyContext) -> None:
+    """Delete the key of the request."""
+    await context.session.delete(await own_key(context))
+
+
+@router.get("/deactivate")
+async def deactivate(context: ApiKeyContext) -> None:
+    """Deactivate the user of the key."""
+    context.user.is_active = False
+
+
+async def own_key(context: ApiKeyContext) -> ApiKey:
+    """Return the key of the request, as an endpoint reads it."""
+    return (await context.session.scalars(select(ApiKey).where(ApiKey.key_hash == KEY_HASH))).one()
 
 
 @pytest.fixture(scope="session")
@@ -98,14 +119,6 @@ async def last_use(client: KwikClient) -> datetime | None:
         return await session.scalar(select(ApiKey.last_used_at).where(ApiKey.key_hash == KEY_HASH))
 
 
-def assert_one_warning(messages: list[str], reason: str) -> None:
-    """Check that the log has one line about the time of the last use, which names the reason."""
-    (message,) = [message for message in messages if "last use" in message]
-    assert "WARNING" in message
-    assert reason in message
-    assert len(message.splitlines()) == 1
-
-
 async def test_they_run_at_the_same_time(concurrent_client: KwikClient, admin_user: User) -> None:
     """All of them are in the endpoint together, also when the time is due, and it is written."""
     await add_key(concurrent_client, admin_user)
@@ -118,25 +131,6 @@ async def test_they_run_at_the_same_time(concurrent_client: KwikClient, admin_us
     used = await last_use(concurrent_client)
     assert used is not None
     assert started <= used <= datetime.now(UTC)
-
-
-async def test_a_request_has_one_connection_at_a_time(concurrent_client: KwikClient, admin_user: User) -> None:
-    """The time is written after the first has gone back: with a pool that is empty nobody holds one and waits."""
-    await add_key(concurrent_client, admin_user)
-    concurrent_client.app.state.arrivals = asyncio.Barrier(1)
-    async with concurrent_client.app.state.SessionLocal() as session:
-        pool = session.bind.sync_engine.pool
-    in_use: list[int] = []
-
-    def note(*_arguments: object) -> None:
-        in_use.append(pool.checkedout())
-
-    event.listen(pool, "checkout", note)
-    await concurrent_client.get(f"{API}/meet", headers=HEADERS)
-    event.remove(pool, "checkout", note)
-
-    assert in_use == [1, 1]
-    assert await last_use(concurrent_client) is not None
 
 
 async def test_the_row_is_free_while_the_endpoint_runs(concurrent_client: KwikClient, admin_user: User) -> None:
@@ -175,57 +169,47 @@ async def test_a_row_that_somebody_holds_is_left_alone(concurrent_client: KwikCl
     assert await last_use(concurrent_client) is not None
 
 
-async def test_a_table_that_somebody_holds(
-    concurrent_client: KwikClient, admin_user: User, loguru_messages: list[str]
+async def test_requests_that_change_the_key_do_not_block_each_other(
+    concurrent_client: KwikClient, admin_user: User
 ) -> None:
-    """As the creation of an index does: the request gives up the time soon, and says so in one line."""
+    """Also when the one that wrote the time is overtaken: it holds no lock that the other needs."""
     await add_key(concurrent_client, admin_user)
-    concurrent_client.app.state.arrivals = asyncio.Barrier(1)
+    state = concurrent_client.app.state
+    state.first_is_here, state.user_is_changed = asyncio.Event(), asyncio.Event()
 
-    async with concurrent_client.app.state.SessionLocal() as holder:
-        await holder.execute(LOCK_TABLE)
-        async with asyncio.timeout(MEETING_TIMEOUT):
-            response = await concurrent_client.get(f"{API}/meet", headers=HEADERS)
-        assert response.status_code == HTTPStatus.OK
+    async with asyncio.timeout(MEETING_TIMEOUT), asyncio.TaskGroup() as group:
+        first = group.create_task(concurrent_client.get(f"{API}/overtaken", headers=HEADERS))
+        await state.first_is_here.wait()
+        second = group.create_task(concurrent_client.get(f"{API}/overtaken", headers=HEADERS))
 
-    assert_one_warning(loguru_messages, "LockNotAvailable")
-    await concurrent_client.get(f"{API}/meet", headers=HEADERS)
-    assert await last_use(concurrent_client) is not None
+    assert [first.result().status_code, second.result().status_code] == [HTTPStatus.OK] * 2
 
 
-async def test_a_database_that_is_only_read(
-    concurrent_client: KwikClient, admin_user: User, loguru_messages: list[str], monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("change", "reason"),
+    [
+        ("revoke", "API key has been revoked"),
+        ("delete", "Invalid API key"),
+        ("deactivate", "API key owner is inactive"),
+    ],
+)
+async def test_an_endpoint_that_ends_its_own_key(
+    concurrent_client: KwikClient, admin_user: User, change: str, reason: str
 ) -> None:
-    """The request is answered, with one line in the log and no traceback."""
+    """The change is kept, and the next request is refused."""
     await add_key(concurrent_client, admin_user)
-    concurrent_client.app.state.arrivals = asyncio.Barrier(1)
-    async with concurrent_client.app.state.SessionLocal() as session:
-        engine = session.bind.execution_options(postgresql_readonly=True)
-    monkeypatch.setattr(concurrent_client.app.state, "SessionLocal", create_async_session_factory(engine))
 
-    response = await concurrent_client.get(f"{API}/meet", headers=HEADERS)
+    assert (await concurrent_client.get(f"{API}/{change}", headers=HEADERS)).status_code == HTTPStatus.OK
 
-    assert response.status_code == HTTPStatus.OK
-    assert_one_warning(loguru_messages, "ReadOnlySqlTransaction")
+    refused = await concurrent_client.get(f"{API}/{change}", headers=HEADERS)
+    assert refused.status_code == HTTPStatus.UNAUTHORIZED
+    assert refused.json()["detail"] == reason
 
 
-async def test_a_cancelled_request_runs_its_callbacks(concurrent_client: KwikClient, admin_user: User) -> None:
-    """The write of the time comes before them, and whoever cancels the request does not interrupt it."""
-    await add_key(concurrent_client, admin_user)
-    concurrent_client.app.state.leaves_after = LEAVES_AFTER
-
-    async with concurrent_client.app.state.SessionLocal() as holder:
-        await holder.execute(LOCK_TABLE)
-        async with asyncio.timeout(MEETING_TIMEOUT):
-            response = await concurrent_client.get(f"{API}/leave", headers=HEADERS)
-
-    assert response.json() is True
-
-
-async def test_a_request_that_fails_does_not_count(concurrent_client: KwikClient, admin_user: User) -> None:
-    """Its transaction is rolled back, and nothing is written after it."""
+async def test_a_request_that_fails_counts(concurrent_client: KwikClient, admin_user: User) -> None:
+    """The key was accepted, whatever the endpoint does then."""
     await add_key(concurrent_client, admin_user)
 
     assert (await concurrent_client.get(f"{API}/fail", headers=HEADERS)).status_code == HTTPStatus.NOT_FOUND
 
-    assert await last_use(concurrent_client) is None
+    assert await last_use(concurrent_client) is not None
