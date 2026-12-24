@@ -83,8 +83,14 @@ async def test_only_what_is_missing_is_named(
             f"ALTER TABLE users_roles DROP CONSTRAINT {CONSTRAINTS['users_roles']}",
             f"CREATE UNIQUE INDEX {CONSTRAINTS['users_roles']} ON users_roles (user_id, role_id)",
         ],
+        # An application without the tables of kwik may have tables or views of the same names
+        [
+            "DROP TABLE roles_permissions, users_roles, permissions, roles CASCADE",
+            "CREATE TABLE roles (id serial PRIMARY KEY, name text)",
+            "CREATE VIEW permissions AS SELECT name FROM roles",
+        ],
     ],
-    ids=["tables-of-2.0", "no-tables", "index-for-constraint"],
+    ids=["tables-of-2.0", "no-tables", "index-for-constraint", "tables-of-the-application"],
 )
 async def test_nothing_is_said_where_nothing_is_missing(
     concurrent_client: KwikClient, settings: BaseKwikSettings, loguru_messages: list[str], statements: list[str]
@@ -97,14 +103,12 @@ async def test_tables_in_a_schema_of_the_search_path_are_found(
     concurrent_client: KwikClient, settings: BaseKwikSettings, loguru_messages: list[str]
 ) -> None:
     """The check looks at the tables that the statements of the application reach."""
-    moved = ["CREATE SCHEMA own", *(f"ALTER TABLE {table} SET SCHEMA own" for table in ("roles", "users_roles"))]
-    database = "SELECT current_database()"
+    tables = ("roles", "users_roles", "permissions", "roles_permissions")
+    moved = ["CREATE SCHEMA own", *(f"ALTER TABLE {table} SET SCHEMA own" for table in tables)]
     async with concurrent_client.app.state.SessionLocal() as session:
-        name = await session.scalar(text(database))
+        name = await session.scalar(text("SELECT current_database()"))
     statements = [*TABLES_OF_1_18, *moved, f'ALTER DATABASE "{name}" SET search_path TO own']
 
     [warning] = await warnings_at_start(concurrent_client, settings, loguru_messages, statements)
 
-    assert "ix_roles_name" in warning
-    assert CONSTRAINTS["users_roles"] in warning
-    assert "ix_permissions_name" not in warning
+    assert all(missing in warning for missing in [*INDEXES, *CONSTRAINTS.values()])

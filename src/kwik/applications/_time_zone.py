@@ -2,7 +2,9 @@
 The check that the database time zone is UTC, which the application runs at start-up, and with it that of `_tables`.
 
 The check reads only the URL and the dialect of the application's engine, and opens one short-lived sync connection of
-its own, never one of the engine's pool.
+its own, never one of the engine's pool. So it does not see what the application sets on its engine in another way, as a
+time zone or a search path in a callback of `kwik.database.on_engine_created`: with such a search path it says nothing
+about the tables of kwik, or looks at others of their names.
 """
 
 from __future__ import annotations
@@ -10,6 +12,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import anyio
+import anyio.from_thread
 import anyio.to_thread
 from sqlalchemy import create_engine as sqlalchemy_create_engine
 from sqlalchemy import text
@@ -19,8 +22,6 @@ from kwik.applications._tables import _read_missing_names, _warn_if_names_are_mi
 from kwik.logging import logger
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
-
     from sqlalchemy import Connection
     from sqlalchemy.engine import URL
     from sqlalchemy.ext.asyncio import AsyncEngine
@@ -54,12 +55,23 @@ def _read_database_time_zone(connection: Connection) -> str | None:
     return connection.scalar(text("SHOW timezone"))
 
 
-def _read_database(engine: AsyncEngine) -> tuple[str | None, Sequence[str]]:
-    """
-    Read the database time zone, and what the tables of kwik lack, over a short-lived connection.
+def _warn_if_time_zone_is_not_utc(time_zone: str | None) -> None:
+    """Warn when `time_zone`, that of the database, is not UTC, which kwik assumes for its naive timestamps."""
+    if time_zone not in UTC_TIME_ZONES:
+        logger.warning(
+            "Database time zone is {!r}, not UTC. Kwik stores naive UTC timestamps and assumes a UTC database "
+            "time zone; set the database time zone to UTC.",
+            time_zone,
+        )
 
-    The connection gives up after a few seconds, and so do its statements; the connection timeout does not cover DNS
-    resolution of the host name, which the overall bound of the caller does.
+
+def _read_and_warn(engine: AsyncEngine) -> None:
+    """
+    Read the database time zone, and what the tables of kwik lack, over a short-lived connection, and warn about each.
+
+    The first warning comes before the second statement runs, so it does not depend on it. The connection gives up after
+    a few seconds, and so do its statements; the connection timeout does not cover DNS resolution of the host name,
+    which the overall bound of the caller does. When that bound has given up on this thread, it logs nothing any more.
     """
     check_engine = sqlalchemy_create_engine(
         _check_url(engine),
@@ -68,7 +80,12 @@ def _read_database(engine: AsyncEngine) -> tuple[str | None, Sequence[str]]:
     )
     try:
         with check_engine.connect() as connection:
-            return _read_database_time_zone(connection), _read_missing_names(connection)
+            time_zone = _read_database_time_zone(connection)
+            anyio.from_thread.check_cancelled()
+            _warn_if_time_zone_is_not_utc(time_zone)
+            missing = _read_missing_names(connection)
+            anyio.from_thread.check_cancelled()
+            _warn_if_names_are_missing(missing)
     finally:
         check_engine.dispose()
 
@@ -96,20 +113,11 @@ async def _check_database(engine: AsyncEngine) -> None:
         return
     try:
         with anyio.fail_after(TIME_ZONE_CHECK_TIMEOUT_SECONDS):
-            time_zone, missing = await anyio.to_thread.run_sync(_read_database, engine, abandon_on_cancel=True)
+            await anyio.to_thread.run_sync(_read_and_warn, engine, abandon_on_cancel=True)
     except TimeoutError:
         logger.debug(
             "The check of the database time zone and of the tables of kwik did not answer within {} seconds.",
             TIME_ZONE_CHECK_TIMEOUT_SECONDS,
         )
-        return
     except Exception as error:  # noqa: BLE001
-        logger.debug("Could not read the database time zone and the tables of kwik: {}", _failure_reason(error))
-        return
-    if time_zone not in UTC_TIME_ZONES:
-        logger.warning(
-            "Database time zone is {!r}, not UTC. Kwik stores naive UTC timestamps and assumes a UTC database "
-            "time zone; set the database time zone to UTC.",
-            time_zone,
-        )
-    _warn_if_names_are_missing(missing)
+        logger.debug("Could not read the database time zone or the tables of kwik: {}", _failure_reason(error))

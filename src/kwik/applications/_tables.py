@@ -27,12 +27,13 @@ _NAMES = [
     for name in sorted(_unique_names(model))
 ]
 
-# `to_regclass` finds a table as a statement of the application does, by the search path, and gives null for none. A
+# `to_regclass` finds a table by the search path, as a statement does, and gives null for none. An application without
+# the tables of kwik may have a `roles` or `permissions` of its own, so nothing is missing unless all four exist. A
 # unique constraint is an index of its name, so one look at the indexes covers both.
 _MISSING_NAMES = text("""
     SELECT wanted.name
     FROM unnest(CAST(:tables AS text[]), CAST(:names AS text[])) WITH ORDINALITY AS wanted (table_name, name, position)
-    WHERE to_regclass(wanted.table_name) IS NOT NULL AND NOT EXISTS (
+    WHERE (SELECT bool_and(to_regclass(name) IS NOT NULL) FROM unnest(CAST(:tables AS text[])) AS name) AND NOT EXISTS (
         SELECT FROM pg_index JOIN pg_class ON pg_class.oid = pg_index.indexrelid
         WHERE pg_index.indrelid = to_regclass(wanted.table_name)
             AND pg_class.relname = wanted.name AND pg_index.indisunique AND pg_index.indisvalid
@@ -42,7 +43,7 @@ _MISSING_NAMES = text("""
 
 
 def _read_missing_names(connection: Connection) -> Sequence[str]:
-    """Return the unique indexes and constraints that the tables of kwik lack; one that does not exist lacks none."""
+    """Return the unique indexes and constraints that the tables of kwik lack: none unless all the tables exist."""
     parameters = {"tables": [table for table, _ in _NAMES], "names": [name for _, name in _NAMES]}
     return connection.scalars(_MISSING_NAMES, parameters).all()
 

@@ -807,6 +807,26 @@ class TestDatabaseTimeZoneCheck:
         assert len(warnings) == 1
         assert NON_UTC_TIME_ZONE in warnings[0]
 
+    async def test_lifespan_warns_when_the_tables_cannot_be_read(
+        self, settings: BaseKwikSettings, loguru_messages: list[str], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The warning about the time zone comes before the tables of kwik are looked at, and start-up continues."""
+
+        def failing_read(_connection: Connection) -> list[str]:
+            assert [message for message in loguru_messages if TIME_ZONE_WARNING in message]
+            message = "no right to read the catalog"
+            raise RuntimeError(message)
+
+        monkeypatch.setenv("PGTZ", NON_UTC_TIME_ZONE)
+        monkeypatch.setattr("kwik.applications._time_zone._read_missing_names", failing_read)
+
+        async with running(Kwik(settings=settings, api_router=api_router).app):
+            pass
+
+        warnings = [message for message in loguru_messages if TIME_ZONE_WARNING in message]
+        assert len(warnings) == 1
+        assert "no right to read the catalog" in "\n".join(loguru_messages)
+
     async def test_check_works_with_an_async_only_driver_name(
         self, settings: BaseKwikSettings, loguru_messages: list[str], monkeypatch: pytest.MonkeyPatch
     ) -> None:
