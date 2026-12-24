@@ -31,7 +31,7 @@ from kwik._security_core import (
 )
 from kwik.auth import require_active_session
 from kwik.crud import Context, crud_users
-from kwik.crud.users import _expect_reset
+from kwik.crud.users import _expect_reset, _forget_reset_token
 from kwik.database import _connection_given_back
 from kwik.exceptions import AccessDeniedError
 from kwik.exceptions.auth import InvalidBearerTokenError
@@ -90,8 +90,10 @@ async def verify_password_reset_token(token: str, settings: BaseKwikSettings, co
 
     The database connection is given back when the session is in no transaction at the call, so none is held while
     ``crud_users.reset_password`` hashes the new password. A reset in the same session then replaces only the password
-    that the token was made for, and raises ``TokenValidationError`` when it was changed meanwhile.
+    that the token was made for, and raises ``TokenValidationError`` when it was changed meanwhile, until the session
+    writes a password for the user or checks another token.
     """
+    _forget_reset_token(context.session)
     try:
         decoded_token = jwt.decode(token, settings.SECRET_KEY, algorithms=[ALGORITHM])
     except jwt.PyJWTError:

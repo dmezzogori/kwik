@@ -12,8 +12,9 @@ from http import HTTPStatus
 from typing import TYPE_CHECKING
 
 import pytest
-from sqlalchemy import Update, delete, select, update
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import Update, delete, event, select, text, update
+from sqlalchemy.ext.asyncio import AsyncSession, async_scoped_session
+from sqlalchemy.orm import selectinload
 
 import kwik.api.endpoints.users as users_endpoints
 import kwik.crud.users as users_module
@@ -21,10 +22,17 @@ from kwik.crud import Context, crud_users
 from kwik.database import KwikAsyncSession
 from kwik.exceptions import AuthenticationFailedError, InactiveUserError, UserNotFoundError
 from kwik.exceptions.base import TokenValidationError
-from kwik.models import User
+from kwik.models import Role, User, UserRole
 from kwik.schemas import UserPasswordChange
-from kwik.security import generate_password_reset_token, hash_password, verify_password, verify_password_reset_token
+from kwik.security import (
+    generate_password_reset_token,
+    get_password_hash,
+    hash_password,
+    verify_password,
+    verify_password_reset_token,
+)
 from kwik.testing import IdentityAwareTestClient
+from tests.shared import marker_name
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -32,6 +40,7 @@ if TYPE_CHECKING:
 
     from sqlalchemy import Engine
     from sqlalchemy.ext.asyncio import async_sessionmaker
+    from sqlalchemy.orm import Session
     from sqlalchemy.sql.dml import UpdateBase
 
     from kwik.crud import NoUserCtx
@@ -47,11 +56,24 @@ RESET_PATH = f"{API}/login/reset-password"
 OLD_PASSWORD = "regularpassword123"
 NEW_PASSWORD = "the-password-of-later"
 OTHER_PASSWORD = "the-password-of-meanwhile"
+LAST_PASSWORD = "the-password-of-the-end"
 NEW_EMAIL = "moved@example.com"
 NEW_SURNAME = "Renamed"
 TWO_REQUESTS = 2
 # Only ends a test whose requests wait for each other.
 MEETING_TIMEOUT = 30.0
+# A rule against passwords that were used before, in its simplest form.
+REFUSE_THE_SAME = text("""
+    CREATE FUNCTION refuse_the_same() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+        IF NEW.hashed_password = OLD.hashed_password THEN RAISE EXCEPTION 'used before'; END IF;
+        RETURN NEW;
+    END $$
+""")
+BEFORE_A_PASSWORD = text(
+    "CREATE TRIGGER before_a_password BEFORE UPDATE OF hashed_password ON users "
+    "FOR EACH ROW EXECUTE FUNCTION refuse_the_same()"
+)
 
 # Each gives the user the password.
 CHANGES: dict[str, Change] = {
@@ -216,23 +238,54 @@ async def test_a_reset_replaces_whatever_password_there_is(
     assert verify_password(NEW_PASSWORD, (await stored(sessions, regular_user)).hashed_password)
 
 
+def reset_token(user: User, settings: BaseKwikSettings, password: str = OLD_PASSWORD) -> str:
+    """Return a token to reset the password of the user, for the time that it is `password`."""
+    # The hash in the database, since bcrypt has one salt in tests.
+    return generate_password_reset_token(email=user.email, settings=settings, password_hash=get_password_hash(password))
+
+
 @pytest.mark.parametrize("name", RESETS)
 async def test_a_reset_token_is_for_the_password_that_it_was_made_for(
     sessions: Sessions, regular_user: User, settings: BaseKwikSettings, name: str
 ) -> None:
-    """A change after the check of the token ends it as one before the check does; the next reset needs no token."""
-    token = generate_password_reset_token(
-        email=regular_user.email, settings=settings, password_hash=regular_user.hashed_password
-    )
-
+    """A change after the check of the token ends it as one before the check does, however often a reset is tried."""
     async with sessions() as session:
         context = Context(session=session, user=None)
+        token = reset_token(regular_user, settings)
         assert await verify_password_reset_token(token, settings=settings, context=context) == regular_user.email
         await set_password(sessions, regular_user, OTHER_PASSWORD)
-        with pytest.raises(TokenValidationError):
-            await CHANGES[name](regular_user, NEW_PASSWORD, context)
-        await session.rollback()
+
+        for _ in range(TWO_REQUESTS):
+            with pytest.raises(TokenValidationError):
+                await CHANGES[name](regular_user, NEW_PASSWORD, context)
+            await session.rollback()
         assert verify_password(OTHER_PASSWORD, (await stored(sessions, regular_user)).hashed_password)
+
+        token = reset_token(regular_user, settings, OTHER_PASSWORD)
+        assert await verify_password_reset_token(token, settings=settings, context=context) == regular_user.email
+        await CHANGES[name](regular_user, NEW_PASSWORD, context)
+        await session.commit()
+
+    assert verify_password(NEW_PASSWORD, (await stored(sessions, regular_user)).hashed_password)
+
+
+@pytest.mark.parametrize("name", RESETS)
+@pytest.mark.parametrize("reason", ["a change in the session", "the refusal of the token"])
+async def test_a_reset_without_a_token_needs_none(
+    sessions: Sessions, regular_user: User, settings: BaseKwikSettings, name: str, reason: str
+) -> None:
+    """A token that was checked before in the same session, as in a script or a test, has nothing to do with it."""
+    async with sessions() as session:
+        context = Context(session=session, user=None)
+        token = reset_token(regular_user, settings)
+        assert await verify_password_reset_token(token, settings=settings, context=context) == regular_user.email
+        if reason == "a change in the session":
+            await CHANGES["change_password"](regular_user, OTHER_PASSWORD, context)
+            await session.commit()
+            await set_password(sessions, regular_user, LAST_PASSWORD)
+        else:
+            await set_password(sessions, regular_user, OTHER_PASSWORD)
+            assert await verify_password_reset_token(token, settings=settings, context=context) is None
 
         await CHANGES[name](regular_user, NEW_PASSWORD, context)
         await session.commit()
@@ -328,21 +381,119 @@ async def test_pending_changes_of_the_caller_are_written_too(
     assert verify_password(NEW_PASSWORD, after.hashed_password)
 
 
+@pytest.mark.parametrize("written", [(), (Update,)], ids=["flushes", "flushes and updates"])
 @pytest.mark.parametrize("name", CHANGES)
-async def test_a_session_that_reads_from_a_replica(sessions: Sessions, regular_user: User, name: str) -> None:
-    """The row is held with an update, which such a session sends to the primary database, as it does each flush."""
+async def test_a_session_that_reads_from_a_replica(
+    sessions: Sessions, regular_user: User, name: str, written: tuple[type[UpdateBase], ...]
+) -> None:
+    """The row is locked where the flush then writes it, also when nothing but a flush goes to the primary database."""
     async with sessions() as plain:
         primary = plain.bind
     replica = primary.execution_options(postgresql_readonly=True)
 
     class RoutingSession(KwikAsyncSession.sync_session_class):
         def get_bind(self, _mapper: object = None, clause: object = None, **_kwargs: object) -> Engine:
-            return (primary if self._flushing or isinstance(clause, Update) else replica).sync_engine
+            return (primary if self._flushing or isinstance(clause, written) else replica).sync_engine
 
     async with KwikAsyncSession(sync_session_class=RoutingSession) as session:
         await CHANGES[name](regular_user, NEW_PASSWORD, Context(session=session, user=None))
         await session.commit()
 
+    assert verify_password(NEW_PASSWORD, (await stored(sessions, regular_user)).hashed_password)
+
+
+@pytest.mark.parametrize("name", CHANGES)
+async def test_a_scoped_session(sessions: Sessions, regular_user: User, name: str) -> None:
+    """One that stands for the session of its scope works as that session does."""
+    scoped = async_scoped_session(sessions, scopefunc=asyncio.current_task)
+    try:
+        await CHANGES[name](regular_user, NEW_PASSWORD, Context(session=scoped, user=None))
+        await scoped.commit()
+    finally:
+        await scoped.remove()
+
+    assert verify_password(NEW_PASSWORD, (await stored(sessions, regular_user)).hashed_password)
+
+
+@pytest.mark.parametrize("name", CHANGES)
+async def test_only_the_caller_commits(sessions: Sessions, regular_user: User, name: str) -> None:
+    """The handlers of a commit hear of no other, as they would of the end of a savepoint."""
+    commits: list[Session] = []
+
     async with sessions() as session:
-        written = await session.scalar(select(User.hashed_password).where(User.id == regular_user.id))
-    assert verify_password(NEW_PASSWORD, written)
+        await session.get(User, regular_user.id)
+        event.listen(session.sync_session, "after_commit", commits.append)
+        await CHANGES[name](regular_user, NEW_PASSWORD, Context(session=session, user=None))
+        assert commits == []
+        await session.commit()
+
+    assert len(commits) == 1
+
+
+@pytest.mark.parametrize("name", CHANGES)
+async def test_the_password_is_written_once(sessions: Sessions, regular_user: User, name: str) -> None:
+    """A trigger of the application sees one update, with another password: here it refuses the one that is there."""
+    async with sessions.begin() as session:
+        await session.execute(REFUSE_THE_SAME)
+        await session.execute(BEFORE_A_PASSWORD)
+
+    async with sessions.begin() as session:
+        await CHANGES[name](regular_user, NEW_PASSWORD, Context(session=session, user=None))
+
+    assert verify_password(NEW_PASSWORD, (await stored(sessions, regular_user)).hashed_password)
+
+
+@pytest.mark.parametrize("begun", [False, True])
+@pytest.mark.parametrize(
+    ("name", "change"),
+    [
+        ("change_password", {"hashed_password": "another hash"}),
+        ("reset_password", {"is_active": False}),
+        ("admin_reset_password", {"is_active": False}),
+    ],
+)
+async def test_a_refusal_leaves_nothing_behind(  # noqa: PLR0913
+    sessions: Sessions,
+    regular_user: User,
+    monkeypatch: pytest.MonkeyPatch,
+    name: str,
+    change: dict[str, object],
+    *,
+    begun: bool,
+) -> None:
+    """The user is as before, and the session writes what comes next, but nothing that a listener has added for it."""
+    meanwhile(monkeypatch, lambda: write(sessions, update(User).where(User.id == regular_user.id).values(change)))
+    held, kept, noted = marker_name(), marker_name(), marker_name()
+    async with sessions.begin() as session:
+        role = Role(name=held, is_active=True, creator_user_id=regular_user.id)
+        session.add(role)
+        await session.flush()
+        session.add(UserRole(user_id=regular_user.id, role_id=role.id, creator_user_id=regular_user.id))
+
+    def note(session: Session, _flush_context: object, _instances: object) -> None:
+        if user in session.dirty and session.is_modified(user):
+            session.add(Role(name=noted, is_active=True, creator_user_id=user.id))
+
+    async with sessions() as session:
+        statement = select(User).where(User.id == regular_user.id).options(selectinload(User.roles))
+        user = (await session.scalars(statement)).one()
+        if begun:
+            session.add(Role(name=kept, is_active=True, creator_user_id=user.id))
+        else:
+            await session.commit()
+        event.listen(session.sync_session, "before_flush", note)
+
+        with pytest.raises((AuthenticationFailedError, InactiveUserError)):
+            await CHANGES[name](regular_user, NEW_PASSWORD, Context(session=session, user=None))
+
+        assert (user.hashed_password, user.email) == (regular_user.hashed_password, regular_user.email)
+        assert [role.name for role in user.roles] == [held]
+        assert user not in session.dirty
+        if not begun:
+            session.add(Role(name=kept, is_active=True, creator_user_id=user.id))
+        await session.commit()
+
+    async with sessions() as session:
+        assert list(await session.scalars(select(Role.name).where(Role.name.in_([kept, noted])))) == [kept]
+        written = await session.get(User, regular_user.id)
+        assert {key: getattr(written, key) for key in change} == change

@@ -178,7 +178,7 @@ Every datetime is timezone-aware UTC, on the way in and on the way out; normalis
 | `revoke(session_id, *, at)` | Set `revoked_at` on the session and on every session whose `parent_session_id` is it. |
 | `revoke_user(user_id, *, at, except_session_id=None)` | Revoke every session the user signed in to (`user_id` matches and `impersonator_user_id` is null) and the impersonation sessions opened from them, except `except_session_id`. |
 
-kwik calls `revoke_user` when a password is changed or reset (`PUT /users/me/password`, `PUT /users/{id}/password`, `PUT /users/{id}/reset-password`, `POST /login/reset-password`), keeping the session the change was made from. Your own code can do the same with `await kwik.auth.revoke_user_sessions(user_id=..., store=...)`.
+kwik calls `revoke_user` when a password is changed or reset (`PUT /users/me/password`, `PUT /users/{id}/password`, `PUT /users/{id}/reset-password`, `POST /login/reset-password`), keeping the session the change was made from. The request has locked the row of the user by then, so a store with a connection of its own must not lock that row in `revoke_user`: the two would wait for each other without end. Your own code can do the same with `await kwik.auth.revoke_user_sessions(user_id=..., store=...)`.
 
 `rotate` must be atomic. Two concurrent refreshes with the same token must not both win, so do it as one statement:
 

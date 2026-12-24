@@ -18,14 +18,16 @@ then as the schemas write it. `get_by_email`, and with it the login, compares ex
 
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, ClassVar, NamedTuple
 
-from sqlalchemy import distinct, func, select, update
+from sqlalchemy import distinct, event, func, inspect, select
+from sqlalchemy.orm.attributes import set_committed_value
 
 from kwik._security_core import burn_password_check_async, check_password, hash_password
 from kwik.database import _connection_given_back, _session_itself
 from kwik.exceptions import AuthenticationFailedError, InactiveUserError, UserNotFoundError
-from kwik.exceptions.base import TokenValidationError
+from kwik.exceptions.base import KwikError, TokenValidationError
 from kwik.models import Permission, Role, RolePermission, User, UserRole
 from kwik.schemas import UserPasswordChange, UserProfileUpdate, UserRegistration
 
@@ -36,12 +38,13 @@ from .autocrud import AutoCRUD
 from .context import MaybeUserCtx
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import AsyncGenerator, Callable, Sequence
 
     from sqlalchemy.ext.asyncio import AsyncSession
+    from sqlalchemy.orm import Session, UOWTransaction
 
-# In the `info` of a session: the hash that a reset token was made for, by the id of the user.
-_RESET_TOKENS_KEY = "kwik_reset_tokens"
+# In the `info` of a session: the id of the user whose reset token was checked last, and the hash that it was made for.
+_CHECKED_RESET_KEY = "kwik_checked_reset"
 
 
 class _Account(NamedTuple):
@@ -52,35 +55,56 @@ class _Account(NamedTuple):
     hashed_password: str
 
 
-async def _hold_account(user: User, session: AsyncSession) -> _Account:
+@asynccontextmanager
+async def _account_held(
+    user: User, session: AsyncSession, refuse: Callable[[_Account], None]
+) -> AsyncGenerator[None, None]:
     """
-    Lock the row of `user` until the transaction ends, and return what it has now, whatever the object has loaded.
+    Lock the row of `user` at the next flush in the block, until the transaction ends, and let `refuse` see what it has.
 
-    For a write after a password was hashed or checked, which leaves others the time to change the row. An update that
-    changes nothing takes the lock: a session may send each select to a replica, which can lock nothing.
+    For a write after a password was hashed or checked, which leaves others the time to change the row. When `refuse`
+    raises, nothing of that flush is written.
+
+    The lock is taken inside of the flush, because it needs the connection to which the flush writes: a session may send
+    all else to a replica, which can lock nothing, and `get_bind` can tell the two apart only then.
 
     Raises:
         UserNotFoundError: If the row is gone
 
     """
+    session = _session_itself(session)
     # What the caller has changed counts, also in a session without autoflush.
     await session.flush()
-    statement = (
-        update(User)
-        .where(User.id == user.id)
-        .values(hashed_password=User.hashed_password)
-        .returning(User.is_active, User.hashed_password)
-        .execution_options(synchronize_session=False)
-    )
-    row = (await session.execute(statement)).one_or_none()
-    if row is None:
-        raise UserNotFoundError
-    return _Account(was_deactivated=user.is_active and not row.is_active, hashed_password=row.hashed_password)
+    table = User.__table__
+    statement = select(table.c.is_active, table.c.hashed_password).where(table.c.id == user.id)
+    # As the update that follows locks it: rows that refer to the user can still be added.
+    statement = statement.with_for_update(key_share=True)
+    was_active = user.is_active
+
+    def hold(flushing: Session, _flush_context: UOWTransaction, _instances: object) -> None:
+        connection = flushing.connection(bind_arguments={"mapper": inspect(User)})
+        row = connection.execute(statement).one_or_none()
+        if row is None:
+            raise UserNotFoundError
+        refuse(_Account(was_deactivated=was_active and not row.is_active, hashed_password=row.hashed_password))
+
+    event.listen(session.sync_session, "before_flush", hold, once=True)
+    try:
+        yield
+    finally:
+        event.remove(session.sync_session, "before_flush", hold)
 
 
 def _expect_reset(user: User, session: AsyncSession) -> None:
-    """Let the next reset in `session` replace only the password that `user` has now, which a reset token is for."""
-    _session_itself(session).info.setdefault(_RESET_TOKENS_KEY, {})[user.id] = user.hashed_password
+    """Let resets of `user` in `session` replace only the password that they have now, which a reset token is for."""
+    _session_itself(session).info[_CHECKED_RESET_KEY] = (user.id, user.hashed_password)
+
+
+def _forget_reset_token(session: AsyncSession, user: User | None = None) -> None:
+    """Undo `_expect_reset`, for whichever user, or only if it was for `user`."""
+    info = _session_itself(session).info
+    if user is None or info.get(_CHECKED_RESET_KEY, (None,))[0] == user.id:
+        info.pop(_CHECKED_RESET_KEY, None)
 
 
 class _CRUDUsers(AutoCRUD[MaybeUserCtx, User, UserRegistration, UserProfileUpdate, int]):
@@ -189,12 +213,11 @@ class _CRUDUsers(AutoCRUD[MaybeUserCtx, User, UserRegistration, UserProfileUpdat
         await self.authenticate(email=user_db.email, password=obj_in.old_password, context=context)
         checked = user_db.hashed_password
 
-        hashed_password = await hash_password(obj_in.new_password)
-        now = await _hold_account(user_db, context.session)
-        if now.was_deactivated or now.hashed_password != checked:
-            raise AuthenticationFailedError
+        def refuse(now: _Account) -> None:
+            if now.was_deactivated or now.hashed_password != checked:
+                raise AuthenticationFailedError
 
-        return await self._write_password(user_db, hashed_password, context)
+        return await self._write_password(user_db, await hash_password(obj_in.new_password), context, refuse)
 
     async def reset_password(self, *, email: str, password: str, context: MaybeUserCtx) -> User:
         """
@@ -202,7 +225,8 @@ class _CRUDUsers(AutoCRUD[MaybeUserCtx, User, UserRegistration, UserProfileUpdat
 
         It replaces whatever password there is, also one that was set meanwhile. Only when
         `kwik.security.verify_password_reset_token` has checked a token for the user in the same session, it has to be
-        the one that the token was made for.
+        the one that the token was made for. This holds until the session writes a password for the user, or checks
+        another token.
 
         Raises:
             UserNotFoundError: If the user does not exist, or not any more
@@ -237,22 +261,44 @@ class _CRUDUsers(AutoCRUD[MaybeUserCtx, User, UserRegistration, UserProfileUpdat
 
         self.is_active(user_db)
 
-        hashed_password = await hash_password(password)
-        now = await _hold_account(user_db, context.session)
-        if now.was_deactivated:
-            raise InactiveUserError
-        expected = _session_itself(context.session).info.get(_RESET_TOKENS_KEY, {}).pop(user_db.id, None)
-        if expected is not None and expected != now.hashed_password:
-            raise TokenValidationError
+        def refuse(now: _Account) -> None:
+            if now.was_deactivated:
+                raise InactiveUserError
+            user_id, expected = _session_itself(context.session).info.get(_CHECKED_RESET_KEY, (None, None))
+            if user_id == user_db.id and expected != now.hashed_password:
+                raise TokenValidationError
 
-        return await self._write_password(user_db, hashed_password, context)
+        return await self._write_password(user_db, await hash_password(password), context, refuse)
 
     @staticmethod
-    async def _write_password(user_db: User, hashed_password: str, context: MaybeUserCtx) -> User:
-        """Write the hash of the new password."""
-        user_db.hashed_password = hashed_password
-        context.session.add(user_db)
-        await context.session.flush()
+    async def _write_password(
+        user_db: User, hashed_password: str, context: MaybeUserCtx, refuse: Callable[[_Account], None]
+    ) -> User:
+        """
+        Write the hash of the new password, unless `refuse` raises for what has become of the account.
+
+        Then the user is as before, what listeners of the flush have added to the session is gone, and the session can
+        go on. No savepoint does this, because SQLAlchemy tells the handlers of a commit of its end too.
+        """
+        session = _session_itself(context.session)
+        async with _account_held(user_db, session, refuse):
+            state = inspect(user_db)
+            loaded = {name: value for name, value in state.dict.items() if name in state.mapper.attrs}
+            user_db.hashed_password = hashed_password
+            session.add(user_db)
+            try:
+                await session.flush()
+            except KwikError:
+                # Nothing was pending before this write. One object can take others with it.
+                for added in session.new:
+                    if added in session:
+                        session.expunge(added)
+                # Only an expired object is no longer among those to write.
+                session.expire(user_db)
+                for name, value in loaded.items():
+                    set_committed_value(user_db, name, value)
+                raise
+        _forget_reset_token(session, user_db)
 
         return user_db
 
