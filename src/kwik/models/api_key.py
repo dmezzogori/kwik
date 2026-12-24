@@ -38,9 +38,10 @@ class ApiKey(Base):
         key_suffix: Last 4 characters of the plaintext key.
         expires_at: Optional expiry timestamp; null means never expires.
         revoked_at: Timestamp when revoked; null means active.
-        last_used_at: When the key was last accepted, whether the request succeeded then or
-            not, at most about a minute behind: a request writes it only when the stored
-            time is older than that, and only if no other transaction holds the row.
+        last_used_at: When the key was last accepted, at most about a minute behind: a request
+            writes it only when the stored time is older than that, and only if no other
+            transaction holds the row. A request that fails then counts too, unless the
+            session was in a transaction already.
         created_at: Auto-set on row creation.
         user: Relationship to the owning ``User``.
 

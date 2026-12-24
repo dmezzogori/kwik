@@ -77,6 +77,13 @@ async def fail(_context: ApiKeyContext) -> None:
     raise EntityNotFoundError
 
 
+@router.get("/begin")
+async def begin_a_transaction(context: ApiKeyContext) -> int:
+    """Begin a transaction, which SQLAlchemy refuses to a session that is in one."""
+    async with context.session.begin():
+        return await context.session.scalar(select(User.id))
+
+
 @router.get("/tenant")
 async def name_of_the_tenant(context: ApiKeyContext) -> str:
     """Return what the session was told at the beginning of its transaction."""
@@ -196,6 +203,13 @@ async def test_nobody_waits_for_the_key(client: KwikClient, tenant: AsyncEngine)
         await holder.execute(select(ApiKey.id).with_for_update())
         async with asyncio.timeout(WAIT_LIMIT):
             assert (await client.get(f"{API}/", headers=HEADERS)).status_code == HTTPStatus.OK
+
+
+async def test_the_endpoint_begins_outside_of_a_transaction(client: KwikClient) -> None:
+    """Whether the time was due, as for the first request, or not: what works once works again."""
+    answers = [await client.get(f"{API}/begin", headers=HEADERS) for _ in range(2)]
+
+    assert [answer.status_code for answer in answers] == [HTTPStatus.OK] * 2
 
 
 async def test_a_request_that_fails_counts(client: KwikClient, tenant: AsyncEngine) -> None:

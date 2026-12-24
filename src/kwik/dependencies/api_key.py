@@ -71,13 +71,18 @@ async def _verify_api_key(
     and returns a ``Context(session, user)`` for the CRUD services the endpoint
     calls.
 
-    When ``last_used_at`` is older than ``LAST_USED_INTERVAL``, it is written
-    and committed before the endpoint runs, so a key that was accepted counts
-    as used also if the endpoint fails. A session that is in a transaction
-    already, as after a ``SET LOCAL`` of the application, is not committed: the
-    row of the key stays locked until that transaction ends, and an endpoint
-    that changes this row after others can meet a deadlock with a request that
-    has the same key.
+    The transaction that has read the key is committed, so the endpoint begins
+    outside of one. When ``last_used_at`` is older than ``LAST_USED_INTERVAL``,
+    it is written and committed before that too: a key that was accepted counts
+    as used also if the endpoint fails. With ``REPEATABLE READ`` or
+    ``SERIALIZABLE`` the write itself can fail the request, when another one
+    has written the time at the same moment.
+
+    A session that is in a transaction already, as after a dependency that
+    queries before this one, is not committed: the time is written in that
+    transaction and is lost if it rolls back. The row of the key stays locked
+    until it ends, and an endpoint that changes this row after others can meet
+    a deadlock with a request that has the same key.
 
     Args:
         request: The incoming HTTP request (used to store resolved user).
@@ -129,10 +134,11 @@ async def _verify_api_key(
             detail="API key owner is inactive",
         )
 
+    # Whether the time is due or not, so that an endpoint always begins in the same state. And before the write, since a
+    # session may send that to another engine: no request holds one connection while it waits for another.
+    if not has_begun:
+        await _commit_own_transaction(session)
     if api_key.last_used_at is None or api_key.last_used_at <= now - LAST_USED_INTERVAL:
-        # A session may send the write to another engine: the connection that has read the key goes back first.
-        if not has_begun:
-            await _commit_own_transaction(session)
         await session.execute(_write_of_use(api_key.id, now))
         if not has_begun:
             await _commit_own_transaction(session)

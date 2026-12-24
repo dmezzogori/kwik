@@ -564,6 +564,9 @@ async def _commit_own_transaction(session: AsyncSession) -> None:
 
     A session with ``expire_on_commit=True`` does not expire its objects at this commit. Those that have values got them
     in this transaction, since the end of the one before has expired them.
+
+    A session that has joined a connection with ``join_transaction_mode="control_fully"`` commits what the caller has
+    done there, as each commit of such a session does.
     """
     session = _session_itself(session)
     sync_session = session.sync_session

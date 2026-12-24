@@ -369,8 +369,13 @@ These rules of authentication and access are new:
 
 `ApiKey.last_used_at` is no longer exact: it may be a minute old, because a request writes it only when the stored time
 is older than that. It does so when the key is accepted, before the endpoint runs, so a request that fails then counts
-too. If your override of `_get_session` gives a session whose `get_bind` sends only flushes to the primary database, let
-it send each `Update` there too, or this write fails and the request answers 500.
+too, unless its session was in a transaction already. If your override of `_get_session` gives a session whose
+`get_bind` sends only flushes to the primary database, let it send each `Update` there too, or this write fails and the
+request answers 500.
+
+kwik commits the session itself once it has read the key of a request or the user of a login, so an endpoint with an API
+key begins outside of a transaction. A handler of SQLAlchemy's commit events that you register before runs then too,
+whatever the request does later. A callback of [`after_commit`](#after-commit) waits for your commit.
 
 Raise `kwik.exceptions.BadRequestError` where you raised a `ValueError` to answer 400 with a text for the client. It is
 a `ValueError` too, and the one that kwik raises for a wrong filter or sort field and a wrong path of an upload. Any
