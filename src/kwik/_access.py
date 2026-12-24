@@ -13,7 +13,7 @@ from sqlalchemy import select
 
 from kwik.core.enum import Permissions
 from kwik.crud import crud_users
-from kwik.crud._names import ExactName
+from kwik.crud._names import exact_names
 from kwik.exceptions import AccessDeniedError
 from kwik.logging import logger
 from kwik.models import Permission, Role, RolePermission, UserRole
@@ -77,8 +77,7 @@ async def _holds_exactly(user: User, names: set[str], context: MaybeUserCtx) -> 
     One that protects an account or is handed out is never replaced by another, also when the database does not have
     it: a class that replaces ``crud_users.get_permissions`` may have added it.
     """
-    exact = [ExactName.of(name) for name in sorted(names)]
-    return await crud_users.has_permissions(user=user, permissions=exact, context=context)
+    return await crud_users.has_permissions(user=user, permissions=exact_names(names), context=context)
 
 
 async def _refusal(  # noqa: PLR0913

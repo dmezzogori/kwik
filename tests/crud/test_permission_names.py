@@ -14,6 +14,7 @@ import pytest
 from fastapi import APIRouter
 
 from kwik.applications import Kwik
+from kwik.core.enum import PermissionNamesBase
 from kwik.crud import crud_users
 from kwik.dependencies import forbid_privilege_escalation, has_permission
 from kwik.exceptions import AccessDeniedError
@@ -41,6 +42,13 @@ ONE_STATEMENT = 1
 TWO_STATEMENTS = 2
 
 router = APIRouter()
+
+
+class Docs(PermissionNamesBase):
+    """The permissions of an application."""
+
+    read = STORED
+    write = OTHER
 
 
 @router.get("/docs", dependencies=(has_permission(CAPITALS),))
@@ -201,6 +209,52 @@ async def test_the_guard_takes_every_name_as_it_is(
     monkeypatch.setattr(crud_users, "__class__", _ProtectingCRUDUsers)
     with pytest.raises(AccessDeniedError):
         await forbid_privilege_escalation(**guard, target=regular_user)
+
+
+class _RewritingCRUDUsers(_ProtectingCRUDUsers):
+    """A class that makes new strings of the names that it is asked for."""
+
+    async def has_permissions(self, *, user: User, permissions: Sequence[str], context: UserCtx) -> bool:
+        """Hand them on to the original."""
+        return await super().has_permissions(
+            user=user, permissions=[str(name) for name in permissions], context=context
+        )
+
+
+class _ReadingCRUDUsers(type(crud_users)):
+    """A class that takes the members of an enum."""
+
+    async def has_permissions(self, *, user: User, permissions: Sequence[Docs], context: UserCtx) -> bool:
+        """Hand their values on to the original."""
+        return await super().has_permissions(user=user, permissions=[one.value for one in permissions], context=context)
+
+
+async def test_the_guard_compares_exactly_through_a_replaced_method(
+    holder_of: HolderFactory,
+    regular_user: User,
+    settings: BaseKwikSettings,
+    admin_context: UserCtx,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Also when the method hands on what `str` makes of the names."""
+    holder = await holder_of(STORED)
+    monkeypatch.setattr(crud_users, "__class__", _RewritingCRUDUsers)
+
+    with pytest.raises(AccessDeniedError):
+        await forbid_privilege_escalation(actor=holder, target=regular_user, settings=settings, context=admin_context)
+
+
+async def test_the_guard_hands_the_names_on_as_they_came(
+    holder_of: HolderFactory, settings: BaseKwikSettings, admin_context: UserCtx, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A replaced method gets the members of the enum of the application."""
+    holder = await holder_of(STORED)
+    monkeypatch.setattr(crud_users, "__class__", _ReadingCRUDUsers)
+    guard = {"actor": holder, "settings": settings, "context": admin_context}
+
+    await forbid_privilege_escalation(**guard, permissions=[Docs.read])
+    with pytest.raises(AccessDeniedError):
+        await forbid_privilege_escalation(**guard, permissions=[Docs.read, Docs.write])
 
 
 async def test_the_guard_lets_the_holder_of_the_same_name_pass(
