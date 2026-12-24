@@ -54,7 +54,7 @@ The minimum is ``PASSWORD_MIN_LENGTH`` characters (12 by default), configured by
 ``Kwik`` at startup; validating with ``context={"password_policy": False}`` skips it
 for accounts created from configuration.
 
-Public so downstream schemas that collect a password and forward it to kwik can
+Public so the schemas of an application that collect a password and forward it to kwik can
 apply the same bounds at *their* request boundary. Without it the constraint fires
 only when kwik builds its own schema deeper in the call stack, where a Pydantic
 ``ValidationError`` surfaces as a 500 rather than a 422.
