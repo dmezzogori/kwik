@@ -10,10 +10,12 @@ from __future__ import annotations
 import asyncio
 import subprocess
 import sys
+import traceback
 from http import HTTPStatus
 from typing import TYPE_CHECKING
 
 import pytest
+from pydantic import SecretStr
 from sqlalchemy import delete, func, select, text
 
 from kwik import Kwik, api_router
@@ -22,13 +24,12 @@ from kwik.crud import Context, crud_permissions, crud_roles, crud_users
 from kwik.models import Permission, Role, RolePermission, User, UserRole
 from kwik.schemas import PermissionDefinition, RoleDefinition, RoleUpdate, UserPasswordChange, UserRegistration
 from kwik.seed import ADMIN_ROLE, seed_admin_user
+from kwik.settings import BaseKwikSettings
 from kwik.testing import KwikClient, fixtures, seed
 from tests.support import running, until_one_waits
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
-
-    from kwik.settings import BaseKwikSettings
 
 BUILT_IN = {permission.value for permission in Permissions}
 RIGHT_TO_ADMINISTER = (Permissions.role_update.value, Permissions.permission_update.value)
@@ -36,6 +37,9 @@ ONE = 1
 WORKERS = 4
 OTHER_EMAIL = "other@example.com"
 OWN_PASSWORD = "a password of their own"
+LONG_PASSWORD = "0123456789" * 8
+# Fewer characters than pydantic quotes of a long value
+QUOTED = 10
 OWN_ROLE = "a role of their own"
 CREATED = "Created the first administrator"
 NOT_CREATED = "No administrator created"
@@ -342,6 +346,47 @@ async def test_production_refuses_the_default_password(
         admin = await seed_admin_user(session, configured)
     async with sessions.begin() as session:
         assert (await seed_admin_user(session, production)).id == admin.id
+
+
+@pytest.fixture
+def secret_settings(settings: BaseKwikSettings) -> BaseKwikSettings:
+    """Return the settings of an application that declares the password as a secret."""
+
+    class SecretSettings(BaseKwikSettings):
+        FIRST_SUPERUSER_PASSWORD: SecretStr
+
+    return SecretSettings(**settings.model_dump())
+
+
+async def test_the_password_may_be_a_secret(
+    sessions: async_sessionmaker[AsyncSession], secret_settings: BaseKwikSettings
+) -> None:
+    """A settings class can declare it as a `SecretStr`; the default password is refused in production there too."""
+    production = secret_settings.model_copy(update={"APP_ENV": "production"})
+    with pytest.raises(ValueError, match="default password"):
+        async with sessions.begin() as session:
+            await seed_admin_user(session, production)
+
+    configured = production.model_copy(update={"FIRST_SUPERUSER_PASSWORD": SecretStr(OWN_PASSWORD)})
+    async with sessions.begin() as session:
+        admin = await seed_admin_user(session, configured)
+        context = Context(session=session, user=None)
+        await crud_users.authenticate(email=admin.email, password=OWN_PASSWORD, context=context)
+
+
+async def test_the_error_for_a_password_that_is_too_long_does_not_quote_it(
+    sessions: async_sessionmaker[AsyncSession], settings: BaseKwikSettings
+) -> None:
+    """The error of pydantic, which has the first and the last characters, would reach the log of the start."""
+    too_long = settings.model_copy(update={"FIRST_SUPERUSER_PASSWORD": LONG_PASSWORD})
+
+    with pytest.raises(ValueError, match=r"FIRST_SUPERUSER_PASSWORD.*must not exceed 72 bytes") as raised:
+        async with sessions.begin() as session:
+            await seed_admin_user(session, too_long)
+
+    text_of_error = "".join(traceback.format_exception(raised.value))
+    assert LONG_PASSWORD[:QUOTED] not in text_of_error
+    assert LONG_PASSWORD[-QUOTED:] not in text_of_error
 
 
 def test_the_old_import_paths_give_the_same_function() -> None:

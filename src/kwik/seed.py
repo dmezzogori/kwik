@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from pydantic import ValidationError
 from sqlalchemy import and_, func, literal, select, true
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import selectinload, undefer
@@ -23,7 +24,7 @@ from kwik.crud import Context, crud_roles, crud_users
 from kwik.logging import logger
 from kwik.models import Permission, Role, RolePermission, User
 from kwik.schemas import RoleDefinition, RoleUpdate, UserRegistration
-from kwik.settings import BaseKwikSettings
+from kwik.settings import BaseKwikSettings, _plain
 
 if TYPE_CHECKING:
     from sqlalchemy import ColumnElement
@@ -123,26 +124,37 @@ async def _register_first_administrator(session: AsyncSession, settings: BaseKwi
     Create the user of the first administrator, without a role.
 
     Raises:
-        ValueError: If the application is in production and its settings have kwik's default password.
+        ValueError: If the application is in production and its settings have kwik's default password, or if the email
+            or the password of the settings cannot be used. It does not quote the password.
 
     """
-    if settings.APP_ENV == "production" and settings.FIRST_SUPERUSER_PASSWORD == _DEFAULT_PASSWORD:
+    password = _plain(settings.FIRST_SUPERUSER_PASSWORD)
+    if settings.APP_ENV == "production" and password == _DEFAULT_PASSWORD:
         msg = (
             "the first administrator cannot be created in production with the default password: "
             "set FIRST_SUPERUSER_PASSWORD, for example with the environment variable KWIK_FIRST_SUPERUSER_PASSWORD"
         )
         raise ValueError(msg)
     # The password comes from configuration, so it bypasses the minimum-length policy, as any seed should.
-    registration = UserRegistration.model_validate(
-        {
-            "name": "admin",
-            "surname": "admin",
-            "email": settings.FIRST_SUPERUSER,
-            "password": settings.FIRST_SUPERUSER_PASSWORD,
-            "is_active": True,
-        },
-        context={"password_policy": False},
-    )
+    try:
+        registration = UserRegistration.model_validate(
+            {
+                "name": "admin",
+                "surname": "admin",
+                "email": settings.FIRST_SUPERUSER,
+                "password": password,
+                "is_active": True,
+            },
+            context={"password_policy": False},
+        )
+    except ValidationError as error:
+        # The error of pydantic quotes the beginning and the end of the password.
+        reasons = "; ".join(f"{detail['loc'][0]}: {detail['msg']}" for detail in error.errors(include_input=False))
+        msg = (
+            "the first administrator cannot be created with FIRST_SUPERUSER and FIRST_SUPERUSER_PASSWORD of the "
+            f"settings: {reasons}"
+        )
+        raise ValueError(msg) from None
     return await crud_users.create(obj_in=registration, context=Context(session=session, user=None))
 
 
@@ -182,7 +194,8 @@ async def seed_admin_user(session: AsyncSession, settings: BaseKwikSettings) -> 
         The administrator, or the user who was found in place of one, with the roles and their permissions loaded.
 
     Raises:
-        ValueError: If the user has to be created in production and the settings have kwik's default password.
+        ValueError: If the user has to be created in production and the settings have kwik's default password, or if the
+            email or the password of the settings cannot be used, such as a password of more than 72 bytes.
 
     """
     # Until the end of the transaction. The one who waits here sees what the other has committed.
