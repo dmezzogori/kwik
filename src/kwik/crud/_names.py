@@ -1,14 +1,23 @@
 """
-How the name of a role or a permission is written and looked up.
+How the name of a role or a permission, and the email of a user, are written and looked up.
 
-Their schemas write and show a name in lower case and without spaces around it, so the row that was created from
-``" Editor "`` has the name ``editor``. A database can also hold a name that did not come through the schemas and has
-capitals.
+The schemas write and show a name in lower case and without spaces around it, so the row that was created from
+``" Editor "`` has the name ``editor``. In an email they write the domain in lower case. A database can also hold a name
+or an email that did not come through the schemas and is written in another way.
 """
 
 from __future__ import annotations
 
-__all__ = ["by_each_spelling", "schema_spelling"]
+from typing import TYPE_CHECKING, Final
+
+from pydantic import EmailStr, TypeAdapter, ValidationError
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+__all__ = ["by_each_spelling", "email_spelling", "schema_spelling"]
+
+_EMAIL: Final[TypeAdapter[str]] = TypeAdapter(EmailStr)
 
 
 def schema_spelling(name: str) -> str:
@@ -16,13 +25,23 @@ def schema_spelling(name: str) -> str:
     return name.strip().lower()
 
 
-def by_each_spelling(filters: dict[str, str]) -> list[dict[str, str]]:
-    """
-    Return `filters` with the ``name`` as it was given, and then as the schemas write it when that differs.
+def email_spelling(email: str) -> str:
+    """Return an email as the schemas write it, or as it is when they refuse it."""
+    try:
+        return _EMAIL.validate_python(email)
+    except ValidationError:
+        return email
 
-    A name that is no string, such as the None of an optional value, has no other spelling, and finds nothing.
+
+def by_each_spelling(
+    filters: dict[str, str], field: str = "name", spelling: Callable[[str], str] = schema_spelling
+) -> list[dict[str, str]]:
     """
-    given = filters.get("name")
+    Return `filters` with the `field` as it was given, and then as the schemas write it when that differs.
+
+    A value that is no string, such as the None of an optional value, has no other spelling, and finds nothing.
+    """
+    given = filters.get(field)
     if not isinstance(given, str):
         return [filters]
-    return [{**filters, "name": name} for name in dict.fromkeys((given, schema_spelling(given)))]
+    return [{**filters, field: value} for value in dict.fromkeys((given, spelling(given)))]

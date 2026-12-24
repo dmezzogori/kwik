@@ -7,6 +7,9 @@ whatever the user object has loaded, and on a user detached from any session.
 
 An email belongs to one user. `create` and `update` raise ``DuplicatedEntityError`` for one that another user has, also
 when another transaction writes it at the same time, and the transaction of the context can go on.
+
+The schemas write the domain of an email in lower case. `create_if_not_exist` looks for an email as it was given, and
+then as the schemas write it. `get_by_email`, and with it the login, compares exactly.
 """
 
 from __future__ import annotations
@@ -23,6 +26,7 @@ from kwik.schemas import UserPasswordChange, UserProfileUpdate, UserRegistration
 
 from ._duplicates import refuse_duplicate
 from ._loading import roles_with_user_count
+from ._names import by_each_spelling, email_spelling
 from .autocrud import AutoCRUD
 from .context import MaybeUserCtx
 
@@ -36,8 +40,12 @@ class _CRUDUsers(AutoCRUD[MaybeUserCtx, User, UserRegistration, UserProfileUpdat
     # Expose only safe/public fields for list filtering/sorting
     list_allowed_fields: ClassVar[set[str]] = {"id", "name", "surname", "email", "is_active"}
 
+    def _filters_to_try(self, filters: dict[str, str]) -> list[dict[str, str]]:
+        """Look for an email as it was given, and then as the schemas write it."""
+        return by_each_spelling(filters, "email", email_spelling)
+
     async def get_by_email(self, *, email: str, context: MaybeUserCtx) -> User | None:
-        """Get user by email address."""
+        """Get user by email address, which is compared exactly with the one that is stored."""
         stmt = select(User).where(User.email == email)
         return (await context.session.execute(stmt)).scalar_one_or_none()
 

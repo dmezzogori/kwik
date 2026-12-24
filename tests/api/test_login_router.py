@@ -119,6 +119,21 @@ class TestLoginRouter:
 
         assert response.status_code == HTTPStatus.UNAUTHORIZED
 
+    async def test_access_token_email_with_another_spelling(
+        self, client: KwikClient, settings: BaseKwikSettings
+    ) -> None:
+        """An email whose domain is not written as it is stored gets the answer for an unknown one."""
+        name, _, domain = settings.FIRST_SUPERUSER.partition("@")
+        password = settings.FIRST_SUPERUSER_PASSWORD
+
+        answers = [
+            await client.post(LOGIN_URL, data={"username": email, "password": password})
+            for email in (f"{name}@{domain.upper()}", f"nobody@{domain}")
+        ]
+
+        assert [answer.status_code for answer in answers] == [HTTPStatus.UNAUTHORIZED] * len(answers)
+        assert answers[0].json() == answers[1].json()
+
     async def test_access_token_invalid_password(self, client: KwikClient, settings: BaseKwikSettings) -> None:
         """Test login with invalid password."""
         response = await client.post(

@@ -86,6 +86,7 @@ kwik is asynchronous throughout. Every function and method that uses the databas
 - **WebSocket routes did not work in a `Kwik` application**, not even one without dependencies. They do now, with `Session`, `Settings` and `AuthSessions`.
 - The usage text of the `kwik` command and the docstring of `kwik.run` named an argument that does not start, `myproject.main`. The one that works is `myproject.main:kwik_app`, the module and the name of its `Kwik` object.
 - **`create_if_not_exist` of `crud_roles` and `crud_permissions` did not find a name with capitals or spaces around it**, which is stored in lower case, and wrote another row at each call. It finds the row now, and so does `get_by_name`.
+- **`crud_users.create_if_not_exist` did not find an email with capitals in the domain**, which is stored in lower case: the second call failed. It looks for the email as it is given and then as it is stored. `get_by_email` and the login still compare exactly.
 - `Scenario` keeps copies of the lists of roles and permissions that it is given. It added the admin role to the caller's own list.
 
 ### Removed

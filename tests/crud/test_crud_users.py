@@ -18,6 +18,7 @@ from kwik.exceptions import (
 )
 from kwik.models import RolePermission, UserRole
 from kwik.schemas import RoleProfile, UserPasswordChange, UserProfileUpdate, UserRegistration
+from kwik.testing import assert_max_queries
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -32,6 +33,9 @@ INACTIVE_PERMISSION = "reports:write"
 ACTIVE_ROLE = "reporter"
 INACTIVE_ROLE = "former-reporter"
 UNKNOWN_EMAIL = "nonexistent@example.com"
+GIVEN_EMAIL = "Anna@Example.COM"
+STORED_EMAIL = "Anna@example.com"
+ONE_PASSWORD = "the-password-of-one"
 UNKNOWN_PASSWORD = "anypassword"
 ONE_STATEMENT = 1
 ONE_HOLDER = 1
@@ -123,6 +127,47 @@ class TestUserCRUD:
         """Test getting a user by non-existent email returns None."""
         retrieved_user = await crud_users.get_by_email(email=UNKNOWN_EMAIL, context=no_user_context)
         assert retrieved_user is None
+
+    async def test_create_if_not_exist_finds_the_email_as_it_was_given(self, no_user_context: NoUserCtx) -> None:
+        """The schema writes the domain in lower case, and the filter has it as the caller wrote it."""
+        obj_in = UserRegistration(name="a", surname="b", email=GIVEN_EMAIL, password=ONE_PASSWORD)
+        filters = {"email": GIVEN_EMAIL}
+
+        created = await crud_users.create_if_not_exist(obj_in=obj_in, filters=filters, context=no_user_context)
+        found = await crud_users.create_if_not_exist(obj_in=obj_in, filters=filters, context=no_user_context)
+
+        assert created.email == STORED_EMAIL
+        assert found.id == created.id
+
+    @pytest.mark.parametrize("email", ["no email", None])
+    async def test_create_if_not_exist_with_a_filter_that_is_no_email(
+        self, no_user_context: NoUserCtx, email: str
+    ) -> None:
+        """The schema refuses it, and it finds nobody."""
+        obj_in = UserRegistration(name="a", surname="b", email=GIVEN_EMAIL, password=ONE_PASSWORD)
+
+        created = await crud_users.create_if_not_exist(
+            obj_in=obj_in, filters={"email": email}, context=no_user_context, raise_on_error=True
+        )
+
+        assert created.email == STORED_EMAIL
+
+    async def test_create_if_not_exist_prefers_the_email_as_it_was_given(
+        self, session: KwikAsyncSession, no_user_context: NoUserCtx, user_factory: UserFactory
+    ) -> None:
+        """A row that did not come through the schema can have capitals in the domain, beside one without."""
+        await user_factory(email=STORED_EMAIL)
+        other = await user_factory(email=UNKNOWN_EMAIL)
+        other.email = GIVEN_EMAIL
+        await session.flush()
+
+        found = await crud_users.create_if_not_exist(
+            obj_in=UserRegistration(name="a", surname="b", email=GIVEN_EMAIL, password=ONE_PASSWORD),
+            filters={"email": GIVEN_EMAIL},
+            context=no_user_context,
+        )
+
+        assert found.id == other.id
 
     async def test_update_user(self, no_user_context: NoUserCtx, user_factory: UserFactory) -> None:
         """Test updating a user."""
@@ -686,6 +731,29 @@ async def test_authenticate_unknown_email_burns_a_check(
     with pytest.raises(AuthenticationFailedError):
         await crud_users.authenticate(email=UNKNOWN_EMAIL, password=UNKNOWN_PASSWORD, context=no_user_context)
     assert burned == [UNKNOWN_PASSWORD]
+
+
+async def test_the_login_compares_the_email_exactly(
+    monkeypatch: pytest.MonkeyPatch,
+    session: KwikAsyncSession,
+    no_user_context: NoUserCtx,
+    user_factory: UserFactory,
+) -> None:
+    """Another spelling of the domain costs what an unknown email costs: one statement and one check of a password."""
+    await user_factory(email=STORED_EMAIL, password=ONE_PASSWORD)
+    burned: list[str] = []
+
+    async def burn(plain_password: str) -> None:
+        burned.append(plain_password)
+
+    monkeypatch.setattr(users_module, "burn_password_check_async", burn)
+
+    for email in (UNKNOWN_EMAIL, GIVEN_EMAIL):
+        burned.clear()
+        with assert_max_queries(session, ONE_STATEMENT) as statements, pytest.raises(AuthenticationFailedError):
+            await crud_users.authenticate(email=email, password=ONE_PASSWORD, context=no_user_context)
+        assert len(statements) == ONE_STATEMENT
+        assert burned == [ONE_PASSWORD]
 
 
 async def test_get_permissions_lists_a_shared_permission_once_per_role_in_assignment_order(

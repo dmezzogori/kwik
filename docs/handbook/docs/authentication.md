@@ -13,7 +13,7 @@ Clients send the token in the `Authorization` header:
 Authorization: Bearer <access_token>
 ```
 
-OpenAPI declares one HTTP scheme, `bearer`, so Swagger UI asks for the token directly. `POST /login/access-token` still takes the OAuth2 password form (`username`, `password`) and returns the token.
+OpenAPI declares one HTTP scheme, `bearer`, so Swagger UI asks for the token directly. `POST /login/access-token` still takes the OAuth2 password form (`username`, `password`) and returns the token. The `username` is the email as it is stored, with the domain in lower case: another spelling answers `401`, as an unknown email does. To accept more, [override `authenticate`](autocrud.md#overriding).
 
 A request without a valid token gets `401` with a `WWW-Authenticate` header:
 
