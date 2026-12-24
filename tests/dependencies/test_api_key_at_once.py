@@ -120,22 +120,22 @@ async def test_they_run_at_the_same_time(concurrent_client: KwikClient, admin_us
     assert started <= used <= datetime.now(UTC)
 
 
-async def test_a_request_takes_one_connection(concurrent_client: KwikClient, admin_user: User) -> None:
-    """The time is written on the one that has read the key: with a pool that is empty nobody waits for a second."""
+async def test_a_request_has_one_connection_at_a_time(concurrent_client: KwikClient, admin_user: User) -> None:
+    """The time is written after the first has gone back: with a pool that is empty nobody holds one and waits."""
     await add_key(concurrent_client, admin_user)
     concurrent_client.app.state.arrivals = asyncio.Barrier(1)
     async with concurrent_client.app.state.SessionLocal() as session:
         pool = session.bind.sync_engine.pool
-    checkouts: list[object] = []
+    in_use: list[int] = []
 
-    def note(*arguments: object) -> None:
-        checkouts.append(arguments)
+    def note(*_arguments: object) -> None:
+        in_use.append(pool.checkedout())
 
     event.listen(pool, "checkout", note)
     await concurrent_client.get(f"{API}/meet", headers=HEADERS)
     event.remove(pool, "checkout", note)
 
-    assert len(checkouts) == 1
+    assert in_use == [1, 1]
     assert await last_use(concurrent_client) is not None
 
 
