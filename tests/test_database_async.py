@@ -133,16 +133,18 @@ async def test_login_with_special_characters(settings: BaseKwikSettings, engine:
     password = ODD_CHARACTERS.replace("%", "%%")  # psycopg reads one alone as a placeholder; `quoted` has two already
     async with engine.begin() as connection:
         await connection.exec_driver_sql(f"CREATE ROLE {quoted} LOGIN PASSWORD '{password}'")
-    async_engine, sync_engine = create_async_engine(odd, poolclass=NullPool), create_engine(odd)
     try:
-        async with async_engine.connect() as connection:
+        async with create_async_engine(odd, poolclass=NullPool).connect() as connection:
             assert await connection.scalar(CURRENT_USER) == role
-        with sync_engine.connect() as connection:
-            assert connection.scalar(CURRENT_USER) == role
+        sync_engine = create_engine(odd)
+        try:
+            with sync_engine.connect() as connection:
+                assert connection.scalar(CURRENT_USER) == role
+        finally:
+            sync_engine.dispose()
         with pytest.raises(OperationalError, match="password authentication failed"):
             await create_async_engine(wrong, poolclass=NullPool).connect()
     finally:
-        sync_engine.dispose()
         async with engine.begin() as connection:
             await connection.exec_driver_sql(f"DROP ROLE {quoted}")
 
