@@ -47,7 +47,6 @@ Provided values:
 - `POSTGRES_DB = "kwik_test"`
 - `POSTGRES_USER = "postgres"`
 - `POSTGRES_PASSWORD = "root"`
-- `SQLALCHEMY_DATABASE_URI = ""`, which asks for the URI built from these fields, also when the environment has one
 - `FIRST_SUPERUSER`, set to its default so that the environment cannot change it
 
 Override: Provide your own `settings` fixture returning `BaseKwikSettings` (or your subclass) to point to an external DB or adjust credentials. With pytest-xdist it has to name another database for each worker.
@@ -337,11 +336,10 @@ def settings() -> BaseKwikSettings:
         POSTGRES_DB="kwik_test",
         POSTGRES_USER="postgres",
         POSTGRES_PASSWORD="root",
-        SQLALCHEMY_DATABASE_URI="",  # not the one that the environment may have for the application
     )
 ```
 
-The empty `SQLALCHEMY_DATABASE_URI` belongs to it: a URI in the environment, as `KWIK_SQLALCHEMY_DATABASE_URI` for the application, wins over the `POSTGRES_*` fields otherwise, and the tests would run on that database.
+These arguments name the database, also when the environment has a `KWIK_SQLALCHEMY_DATABASE_URI` for the application. Give all five: one that is missing comes from the environment.
 
 Use an empty database that is only for tests. The run creates the tables and drops them at its end. If one of them is there at the beginning, the run stops and leaves the database as it is:
 

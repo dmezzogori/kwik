@@ -142,7 +142,6 @@ def settings() -> BaseKwikSettings:
         POSTGRES_USER={settings.POSTGRES_USER!r},
         POSTGRES_PASSWORD={settings.POSTGRES_PASSWORD!r},
         POSTGRES_DB={database!r},
-        SQLALCHEMY_DATABASE_URI="",
     )
 """
 

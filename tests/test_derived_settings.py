@@ -16,13 +16,14 @@ from pydantic import (
     ValidationInfo,
     field_validator,
 )
+from pydantic_settings import InitSettingsSource
 
 from kwik.settings import REDACTED, SECRET_KEY_MIN_BYTES, BaseKwikSettings, ServerSettings, redacted_settings_dump
 
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from pydantic_settings import BaseSettings, SettingsConfigDict
+    from pydantic_settings import BaseSettings, PydanticBaseSettingsSource, SettingsConfigDict
 
 STRONG_KEY = "k" * SECRET_KEY_MIN_BYTES
 SEVERAL_WORKERS = 4
@@ -107,6 +108,84 @@ class TestDatabaseUri:
         assert UriSettings(SQLALCHEMY_DATABASE_URI=GIVEN_URI).SQLALCHEMY_DATABASE_URI == GIVEN_URI
         monkeypatch.setenv("KWIK_SQLALCHEMY_DATABASE_URI", GIVEN_URI)
         assert UriSettings().SQLALCHEMY_DATABASE_URI == GIVEN_URI
+
+    @pytest.mark.parametrize("config", [{}, {"validate_default": False}, {"frozen": True}, {"case_sensitive": False}])
+    def test_a_part_as_an_argument_wins_over_a_uri_from_elsewhere(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, config: SettingsConfigDict
+    ) -> None:
+        """An argument wins over the environment for every field, and a part names the database as the URI does."""
+
+        class UriSettings(ShopSettings):
+            SQLALCHEMY_DATABASE_URI: str = OTHER_URI
+
+            model_config = config
+
+        dotenv = tmp_path / ".env"
+        dotenv.write_text(f"KWIK_SQLALCHEMY_DATABASE_URI={GIVEN_URI}\n")
+        built = SHOP_URI.replace("/shop", "/test")
+
+        assert UriSettings(_env_file=dotenv).SQLALCHEMY_DATABASE_URI == GIVEN_URI
+        assert built == UriSettings(_env_file=dotenv, POSTGRES_DB="test").SQLALCHEMY_DATABASE_URI
+        monkeypatch.setenv("KWIK_SQLALCHEMY_DATABASE_URI", GIVEN_URI)
+        assert UriSettings().SQLALCHEMY_DATABASE_URI == GIVEN_URI
+        assert built == UriSettings(POSTGRES_DB="test").SQLALCHEMY_DATABASE_URI
+        assert built == UriSettings.model_validate({"POSTGRES_DB": "test"}).SQLALCHEMY_DATABASE_URI
+        both = UriSettings(POSTGRES_DB="test", SQLALCHEMY_DATABASE_URI=OTHER_URI)
+        assert both.SQLALCHEMY_DATABASE_URI == OTHER_URI
+        # The other parts come from where they came from before.
+        monkeypatch.setenv("KWIK_POSTGRES_SERVER", "db.test")
+        assert built.replace("db.internal", "db.test") == UriSettings(POSTGRES_DB="test").SQLALCHEMY_DATABASE_URI
+
+    def test_a_part_as_an_argument_under_other_names(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """The names of a class count for the arguments too, and so do the keys of one variable."""
+
+        class AliasSettings(ShopSettings):
+            POSTGRES_SERVER: str = Field("db.internal", validation_alias=AliasChoices("DATABASE_HOST", "PGHOST"))
+            SQLALCHEMY_DATABASE_URI: str = Field(OTHER_URI, validation_alias=AliasChoices("DATABASE_URL", "PGURL"))
+
+        class PathSettings(ShopSettings):
+            POSTGRES_SERVER: str = Field("db.internal", validation_alias=AliasPath("DATABASE", "host"))
+            SQLALCHEMY_DATABASE_URI: str = Field(OTHER_URI, validation_alias=AliasPath("DATABASE", "url"))
+
+        built = SHOP_URI.replace("db.internal", "db.test")
+        monkeypatch.setenv("PGURL", GIVEN_URI)
+        monkeypatch.setenv("DATABASE", json.dumps({"url": GIVEN_URI}))
+
+        assert AliasSettings().SQLALCHEMY_DATABASE_URI == GIVEN_URI
+        assert built == AliasSettings(PGHOST="db.test").SQLALCHEMY_DATABASE_URI
+        assert AliasSettings(PGHOST="db.test", PGURL=OTHER_URI).SQLALCHEMY_DATABASE_URI == OTHER_URI
+        assert PathSettings().SQLALCHEMY_DATABASE_URI == GIVEN_URI
+        assert built == PathSettings(DATABASE={"host": "db.test"}).SQLALCHEMY_DATABASE_URI
+
+    def test_the_sources_of_a_class_keep_their_order(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A class that puts the environment before the arguments does so here too; one with a source more has it."""
+
+        class EnvironmentFirst(ShopSettings):
+            @classmethod
+            def settings_customise_sources(
+                cls,
+                settings_cls: type[BaseSettings],  # noqa: ARG003
+                init_settings: PydanticBaseSettingsSource,
+                env_settings: PydanticBaseSettingsSource,
+                **_others: PydanticBaseSettingsSource,
+            ) -> tuple[PydanticBaseSettingsSource, ...]:
+                return env_settings, init_settings
+
+        class OwnSource(ShopSettings):
+            @classmethod
+            def settings_customise_sources(
+                cls,
+                settings_cls: type[BaseSettings],
+                init_settings: PydanticBaseSettingsSource,
+                **_others: PydanticBaseSettingsSource,
+            ) -> tuple[PydanticBaseSettingsSource, ...]:
+                return init_settings, InitSettingsSource(settings_cls, {"SQLALCHEMY_DATABASE_URI": GIVEN_URI})
+
+        monkeypatch.setenv("KWIK_SQLALCHEMY_DATABASE_URI", OTHER_URI)
+
+        assert EnvironmentFirst(POSTGRES_DB="test").SQLALCHEMY_DATABASE_URI == OTHER_URI
+        assert OwnSource().SQLALCHEMY_DATABASE_URI == GIVEN_URI
+        assert SHOP_URI.replace("/shop", "/test") == OwnSource(POSTGRES_DB="test").SQLALCHEMY_DATABASE_URI
 
     @pytest.mark.parametrize(
         "parts", [{"host": "db.test"}, {"host": "db.test", "url": ""}, {"host": "db.test", "a": 1}]

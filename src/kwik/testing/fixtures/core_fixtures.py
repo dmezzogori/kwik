@@ -76,19 +76,13 @@ def postgres() -> Generator[PostgresContainer, None, None]:
 
 @pytest.fixture(scope="session")
 def settings(postgres: PostgresContainer) -> BaseKwikSettings:
-    """
-    Return settings for the test container; the errors of its database show the parameters of the statement.
-
-    The empty URI asks for the one built from these fields. One that the environment has for the application would win
-    over them, and the tests would use its database.
-    """
+    """Return settings for the test container; the errors of its database show the parameters of the statement."""
     return BaseKwikSettings(
         POSTGRES_SERVER=postgres.get_container_host_ip(),
         POSTGRES_PORT=str(postgres.get_exposed_port(_POSTGRES_PORT)),
         POSTGRES_DB=_DATABASE,
         POSTGRES_USER=_USER,
         POSTGRES_PASSWORD=_PASSWORD,
-        SQLALCHEMY_DATABASE_URI="",
         POSTGRES_HIDE_PARAMETERS=False,
         FIRST_SUPERUSER=_ADMIN_EMAIL,
     )

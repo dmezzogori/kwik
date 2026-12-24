@@ -684,6 +684,10 @@ with something else, say so where you make them: `ApiKey(..., prefix="tbk_")`.
 - A default for `SQLALCHEMY_DATABASE_URI` counts only if the environment, the `.env` file and the arguments give none of
   `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_SERVER`, `POSTGRES_PORT` and `POSTGRES_DB`. An application whose
   environment names the database there stays on the one that it had in 1.x.
+- One of these five as an argument wins over a `SQLALCHEMY_DATABASE_URI` in the environment or the `.env` file:
+  `BaseKwikSettings(POSTGRES_DB="shop_test")` builds the URI, where in 1.x the one of the environment won. The parts that
+  are no arguments come from the `POSTGRES_*` variables, and not from that URI. If your code makes the settings with some
+  of them and relies on the URI of the environment, take the arguments out.
 - The validators `BaseKwikSettings.validate_interdependent_fields` and `ServerSettings.derive_hotreload` are gone. A class
   that calls one of them with `super()` gets an `AttributeError`: remove the call. What your own method does still counts,
   but it runs before kwik derives a value. One that reads what kwik had put there, such as
@@ -1021,8 +1025,9 @@ def kwik_schema(settings: BaseKwikSettings) -> None:
 `kwik_schema` drops at the end only what it has created, where the fixtures of 1.18 dropped the tables of any database
 that they were given. If one of the tables is there at the beginning, the run stops and leaves the database as it is.
 So if your `settings` name a database that has the tables, give the tests
-[an empty one](testing-fixtures.md#use-an-existing-database-no-container), or override `kwik_schema` as above. Add
-`SQLALCHEMY_DATABASE_URI=""` to `settings` that give `POSTGRES_*` fields: a URI in the environment wins over these.
+[an empty one](testing-fixtures.md#use-an-existing-database-no-container), or override `kwik_schema` as above. A
+`KWIK_SQLALCHEMY_DATABASE_URI` in the environment no longer takes the tests to another database than the one that the
+`POSTGRES_*` arguments of your `settings` [name](#application-settings).
 
 An override of `session` makes it with `async with rolled_back_session(engine)`, since `client` refuses any other.
 

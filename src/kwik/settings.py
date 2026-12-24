@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 import re
 import secrets
-from typing import Annotated, Any, Final, Literal, Self, cast
+from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, Self, cast
 
 from pydantic import (
     AliasChoices,
@@ -26,7 +26,7 @@ from pydantic import (
     model_validator,
 )
 from pydantic_core import PydanticUndefined
-from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
+from pydantic_settings import BaseSettings, InitSettingsSource, NoDecode, SettingsConfigDict
 
 from kwik.core import BCRYPT_MAX_PASSWORD_BYTES, DEFAULT_PASSWORD_MIN_LENGTH
 from kwik.logging import LOG_LEVELS, logger
@@ -42,6 +42,7 @@ SECRET_KEY_MIN_BYTES: Final[int] = 32
 _ACCESS_TOKEN_MINUTES: Final[int] = 10_080  # 7 days
 _SESSION_ACCESS_TOKEN_MINUTES: Final[int] = 15
 
+_DATABASE_URI: Final = "SQLALCHEMY_DATABASE_URI"
 _DATABASE_PARTS: Final[tuple[str, ...]] = tuple(
     f"POSTGRES_{part}" for part in ("USER", "PASSWORD", "SERVER", "PORT", "DB")
 )
@@ -81,6 +82,18 @@ def _with_input(data: dict[str, object], path: list[str | int], value: object) -
     inner = data.get(key, {})
     changed = _with_input(inner, rest, value) if isinstance(inner, dict) else None
     return None if changed is None else {**data, key: changed}
+
+
+def _has_database_part(cls: type[BaseSettings], data: dict[str, object]) -> bool:
+    """Tell whether the input has one of the fields that name the database."""
+    return any(_find_input(cls, part, data) is not PydanticUndefined for part in _DATABASE_PARTS)
+
+
+def _with_empty_uri(cls: type[BaseSettings], data: dict[str, object]) -> dict[str, object]:
+    """Return a copy of the input that asks for the built URI, or the input where no name of the field can say so."""
+    # Under an alias if the field has one.
+    inputs = (_with_input(data, path.path, "") for path in _input_paths(cls, _DATABASE_URI)[:-1])
+    return next((changed for changed in inputs if changed is not None), data)
 
 
 def _plain(value: object) -> object:
@@ -202,7 +215,10 @@ class BaseKwikSettings(ServerSettings, UploadSettings):
     POSTGRES_POOL_TIMEOUT: PositiveFloat = 10.0  # seconds a checkout waits before failing
     # Leave the values of a row (e-mail addresses, password hashes) out of the errors of the database, which are logged.
     POSTGRES_HIDE_PARAMETERS: bool = True
-    # Built from the five fields above that name the database, unless it is given; see `choose_database`.
+    # Built from the five fields above that name the database, unless it is given. The first of these that is there
+    # counts: the URI as an argument, one of the five as an argument, the URI from the environment or another source,
+    # one of the five from there, a URI that is the default of the class, the defaults of the five. An empty URI asks
+    # for the built one. See `__init__` and `choose_database`.
     SQLALCHEMY_DATABASE_URI: str = ""
 
     # Project settings
@@ -216,6 +232,23 @@ class BaseKwikSettings(ServerSettings, UploadSettings):
     # Minimum characters of a new password (create, change, reset). Seeds created from
     # configuration, like the first superuser, bypass it; see kwik.schemas.NewPassword.
     PASSWORD_MIN_LENGTH: int = Field(default=DEFAULT_PASSWORD_MIN_LENGTH, ge=1, le=BCRYPT_MAX_PASSWORD_BYTES)
+
+    if not TYPE_CHECKING:  # a type checker takes the fields for the arguments, as in every class of settings
+
+        def __init__(self, /, **values: object) -> None:
+            """
+            Make the settings from the arguments and the other sources.
+
+            An argument wins over the environment for each field. Arguments that name the database by its parts have to
+            win over a URI from there too, which is another field, and once the sources are merged nobody knows any more
+            what was an argument. So the empty URI, which asks for the built one, goes along with them here.
+            """
+            cls = type(self)
+            # As pydantic-settings reads them, which knows the aliases, and names in lower case where a class allows it.
+            arguments = InitSettingsSource(cls, values).init_kwargs
+            if _find_input(cls, _DATABASE_URI, arguments) is PydanticUndefined and _has_database_part(cls, arguments):
+                values = _with_empty_uri(cls, values)
+            super().__init__(**values)
 
     @field_validator("BACKEND_CORS_ORIGINS", mode="before")
     @classmethod
@@ -236,22 +269,20 @@ class BaseKwikSettings(ServerSettings, UploadSettings):
         Decide between the URI and the POSTGRES_* fields that name the database.
 
         A URI that is given wins, then such a field that is given, then a URI that is the default of the class, then the
-        defaults of the fields. So the environment always wins over a class. An empty URI asks for the built one.
+        defaults of the fields. So the environment always wins over a class. An empty URI asks for the built one;
+        `__init__` has put one here if one of the fields is an argument and the URI is not.
         """
-        name = "SQLALCHEMY_DATABASE_URI"
         if not isinstance(data, dict):
             return data
-        given = _find_input(cls, name, data)
+        given = _find_input(cls, _DATABASE_URI, data)
         if given is not PydanticUndefined and given:
             return data
-        field = cls.model_fields[name]
+        field = cls.model_fields[_DATABASE_URI]
         has_default = not field.is_required() and (field.default_factory is not None or bool(field.default))
-        has_part = any(_find_input(cls, part, data) is not PydanticUndefined for part in _DATABASE_PARTS)
-        if has_default and not has_part:
+        if has_default and not _has_database_part(cls, data):
             return data
-        # Asked for in the input, since a class can leave its defaults without validation; under an alias if it has one.
-        inputs = (_with_input(data, path.path, "") for path in _input_paths(cls, name)[:-1])
-        return next((changed for changed in inputs if changed is not None), data)
+        # Asked for in the input, since a class can leave its defaults without validation.
+        return _with_empty_uri(cls, data)
 
     @field_validator("SQLALCHEMY_DATABASE_URI", mode="before")
     @classmethod
