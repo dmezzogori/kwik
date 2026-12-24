@@ -579,16 +579,27 @@ def test_bases_that_cannot_be_resolved(tmp_path: Path) -> None:
 
 
 def test_the_class_of_an_object_of_kwik_as_a_base(tmp_path: Path) -> None:
-    """``type(crud_users)`` names the class of kwik, also in a variable; of an object of the project it is not known."""
+    """
+    ``type(crud_users)`` and ``crud_users.__class__`` name the class of kwik, also in a variable.
+
+    That of an object of the project is not known.
+    """
     s = project(
         tmp_path,
         {
             "src/app/own.py": "from kwik.crud import crud_users\ndef type(x): ...\nclass Own(type(crud_users)): ...\n",
+            "src/app/bases.py": "from kwik.crud import crud_roles\nOfRoles = crud_roles.__class__\n",
             "src/app/m.py": (
                 "import kwik.crud\nfrom kwik.crud import crud_roles as roles, crud_users\nfrom vendor import other\n"
+                "from app import bases\nfrom app.bases import OfRoles\n"
+                "class Asked(crud_users.__class__): ...\nclass Imported(OfRoles): ...\nclass Read(bases.OfRoles): ...\n"
+                "def make():\n    base = type(crud_users)\n    class Inner(base): ...\n"
+                "    asked = crud_users.__class__\n    class Second(asked): ...\n"
+                "    twice = type(crud_users)\n    twice = other\n    class Third(twice): ...\n"
                 "class Users(type(crud_users)): ...\nclass Roles(type(roles)): ...\n"
                 "Base = type(kwik.crud.crud_permissions)\nclass Permissions(Base): ...\nclass More(Users): ...\n"
                 "mine = Users()\nclass Mine(type(mine)): ...\nclass Other(type(other)): ...\n"
+                "class Itself(mine.__class__): ...\n"
                 "class Made(type('Made', (), {})): ...\n"
                 "again = crud_users\nagain = mine\nclass Again(type(again)): ...\n"
             ),
@@ -602,7 +613,13 @@ def test_the_class_of_an_object_of_kwik_as_a_base(tmp_path: Path) -> None:
         "m.Roles": ["kwik.crud.roles.CRUDRole"],
         "m.Permissions": ["kwik.crud.permissions.CRUDPermission"],
         "m.More": ["app.m.Users"],
-        **{name: [UNKNOWN] for name in ("m.Mine", "m.Other", "m.Made", "m.Again")},
+        "m.Asked": [users],
+        "m.Imported": ["kwik.crud.roles.CRUDRole"],
+        "m.Read": ["kwik.crud.roles.CRUDRole"],
+        "m.make.<locals>.Inner": [users],
+        "m.make.<locals>.Second": [users],
+        **{name: [UNKNOWN] for name in ("m.Mine", "m.Other", "m.Made", "m.Again", "m.Itself")},
+        "m.make.<locals>.Third": [UNKNOWN],
     }
     assert s.mro("app.m.More") == ["app.m.More", "app.m.Users", users, AUTOCRUD]
     assert s.find_method("app.m.More", "has_roles") == f"{users}.has_roles"

@@ -879,7 +879,7 @@ def test_a_class_that_is_no_store(tmp_path: Path) -> None:
     assert (a.stores, a.forced, a.to_async) == (frozenset(), frozenset(), frozenset())
 
 
-@pytest.mark.parametrize("base", ["_CRUDUsers", "type(crud_users)"])
+@pytest.mark.parametrize("base", ["_CRUDUsers", "type(crud_users)", "crud_users.__class__"])
 @pytest.mark.parametrize(
     ("parameters", "is_reported"),
     [("*, user, roles", True), ("*, user, roles, context", False), ("*, user, **more", False)],

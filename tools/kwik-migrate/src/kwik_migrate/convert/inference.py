@@ -2631,18 +2631,28 @@ class Inference:
         return tuple(found)
 
     def _class_of_object(self, node: libcst.BaseExpression, scope: Scope) -> str | None:
-        """Return the class that ``type(crud_users)`` gives, or a variable with that value: only for those of kwik."""
-        match self.variable_bindings(self._path(node, scope)):
-            case [Assigned(value=libcst.Call() as value, scope=evaluated)]:
+        """
+        Return the class that ``type(crud_users)`` or ``crud_users.__class__`` gives, or a variable with that value.
+
+        Only an object of kwik has one here.
+        """
+        bindings = self.variable_bindings(self._path(node, scope) or self._defined_as(node, scope))
+        if not bindings and isinstance(node, libcst.Name):
+            _, bindings = self.possible_bindings(node.value, scope)
+        match bindings:
+            case [Assigned(value=libcst.Call() | libcst.Attribute() as value, scope=evaluated)]:
                 node, scope = value, evaluated
         match node:
             case libcst.Call(func=func, args=[libcst.Arg(value=instance)]) if (
                 self._path(func, scope) == "builtins.type"
             ):
                 name = self._path(instance, scope) or ""
-                cls = None if self._is_defined(name) else self.manifest.class_of_instance(name)
-                return None if cls is None else self.canonical(cls)
-        return None
+            case libcst.Attribute(value=instance, attr=libcst.Name(value="__class__")):
+                name = self._path(instance, scope) or ""
+            case _:
+                return None
+        cls = None if self._is_defined(name) else self.manifest.class_of_instance(name)
+        return None if cls is None else self.canonical(cls)
 
     def _bases(self, cls: str) -> tuple[str, ...]:
         raw = self._raw_classes.get(cls)
