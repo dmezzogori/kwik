@@ -72,9 +72,16 @@ database at the same time. The others wait in line.
   user first. Do slow work [after the commit](#after-commit), or call
   `await context.session.commit()` before it: that saves what was written so far and gives the
   connection back, and the objects stay loaded.
-- The login holds no connection while it checks the password, which takes about 0.2 seconds of
-  a processor. The checks have worker threads of their own, one for each processor. Kwik does
-  not limit how often a client may try, so do that in front of the application.
+- The login and `POST /login/reset-password` hold no connection while they check or hash the
+  password, which takes about 0.2 seconds of a processor. These have worker threads of their
+  own, one for each processor. Kwik does not limit how often a client may try, so do that in
+  front of the application.
+- The methods of `crud_users` that check or hash a password do the same, if the session is in
+  no transaction when you call them: they commit the transaction in which they read the user. A
+  transaction that has begun stays open, with its connection, because it may hold work of
+  yours, or settings such as those of `SET LOCAL`. So the routes that need the user of a bearer
+  token keep their connection while they hash. In a route of your own you can call
+  `await context.session.commit()` first, if nothing speaks against it.
 - A [WebSocket](writing-endpoints.md#websockets) or a [stream](writing-endpoints.md#streaming)
   keeps its connection until it commits.
 

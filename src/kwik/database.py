@@ -581,9 +581,9 @@ async def _commit_own_transaction(session: AsyncSession) -> None:
     """
     Commit the transaction that kwik itself has begun on the session of a caller, which gives the connection back.
 
-    For the login and the check of an API key. It is a commit also after a transaction that has only read, since a
-    rollback takes the values away from all objects of the session. The callbacks that wait for a commit of the caller
-    go on waiting.
+    For what reads a user before bcrypt works, and the check of an API key. It is a commit also after a transaction that
+    has only read, since a rollback takes the values away from all objects of the session. The callbacks that wait for a
+    commit of the caller go on waiting.
 
     A session with ``expire_on_commit=True`` does not expire its objects at this commit. Those that have values got them
     in this transaction, since the end of the one before has expired them.
@@ -600,6 +600,21 @@ async def _commit_own_transaction(session: AsyncSession) -> None:
             await session.commit()
     finally:
         sync_session.expire_on_commit = expires
+
+
+@asynccontextmanager
+async def _connection_given_back(session: AsyncSession) -> AsyncGenerator[None, None]:
+    """
+    Give back the connection that the block, which only reads, has taken: what follows takes long and needs none.
+
+    A transaction that the caller has begun stays open, also when it has written nothing. It may have settings that hold
+    until its end (``SET LOCAL``, ``set_config(..., true)``), as for row-level security, or advisory locks, and
+    PostgreSQL shows neither in a way that tells them from those of the session.
+    """
+    has_begun = _session_itself(session).in_transaction()
+    yield
+    if not has_begun and _session_itself(session).in_transaction():
+        await _commit_own_transaction(session)
 
 
 def after_commit[**P](

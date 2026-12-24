@@ -31,6 +31,8 @@ from kwik._security_core import (
 )
 from kwik.auth import require_active_session
 from kwik.crud import Context, crud_users
+from kwik.crud.users import _expect_reset
+from kwik.database import _connection_given_back
 from kwik.exceptions import AccessDeniedError
 from kwik.exceptions.auth import InvalidBearerTokenError
 
@@ -85,6 +87,10 @@ async def verify_password_reset_token(token: str, settings: BaseKwikSettings, co
     claim, and returns the email only when the user exists, is active, and the ``pwd``
     fingerprint matches a freshly recomputed fingerprint of the current ``hashed_password``.
     Returns ``None`` on any JWT error, another kind of token, unknown/inactive user, or mismatch.
+
+    The database connection is given back when the session is in no transaction at the call, so none is held while
+    ``crud_users.reset_password`` hashes the new password. A reset in the same session then replaces only the password
+    that the token was made for, and raises ``TokenValidationError`` when it was changed meanwhile.
     """
     try:
         decoded_token = jwt.decode(token, settings.SECRET_KEY, algorithms=[ALGORITHM])
@@ -99,13 +105,15 @@ async def verify_password_reset_token(token: str, settings: BaseKwikSettings, co
     if email is None or fingerprint is None:
         return None
 
-    user = await crud_users.get_by_email(email=email, context=context)
+    async with _connection_given_back(context.session):
+        user = await crud_users.get_by_email(email=email, context=context)
     if user is None or not user.is_active:
         return None
 
     if password_fingerprint(user.hashed_password) != fingerprint:
         return None
 
+    _expect_reset(user, context.session)
     return email
 
 

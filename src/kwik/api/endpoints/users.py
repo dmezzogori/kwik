@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 from kwik.auth import revoke_user_sessions
 from kwik.core.enum import Permissions
 from kwik.crud import crud_users
+from kwik.crud.users import _hold_account
 from kwik.dependencies import (
     AuthSessions,
     ListQuery,
@@ -81,18 +82,19 @@ async def update_myself(user: current_user, user_in: UserSelfUpdate, context: Us
     Update details of the logged in user.
 
     Raises:
-        AccessDeniedError: If the email changes and ``current_password`` is missing or wrong.
+        AccessDeniedError: If the email changes and ``current_password`` is missing or wrong, or if the password was
+            changed or the user deactivated while it was checked.
         DuplicatedEntityError: If another user has the email.
 
     """
-    if (
-        user_in.email is not None
-        and user_in.email != user.email
-        and (
-            user_in.current_password is None or not await check_password(user_in.current_password, user.hashed_password)
-        )
-    ):
-        raise AccessDeniedError(detail="Changing the email requires the current password")
+    if user_in.email is not None and user_in.email != user.email:
+        checked = user.hashed_password
+        refusal = AccessDeniedError(detail="Changing the email requires the current password")
+        if user_in.current_password is None or not await check_password(user_in.current_password, checked):
+            raise refusal
+        now = await _hold_account(user, context.session)
+        if now.was_deactivated or now.hashed_password != checked:
+            raise refusal
     changes = UserProfileUpdate(**user_in.model_dump(exclude_unset=True, exclude={"current_password"}))
     return await crud_users.update(entity_id=user.id, obj_in=changes, context=context)
 
