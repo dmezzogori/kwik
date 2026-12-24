@@ -673,21 +673,27 @@ with something else, say so where you make them: `ApiKey(..., prefix="tbk_")`.
   `POSTGRES_*` fields for `SQLALCHEMY_DATABASE_URI`, `APP_ENV` for `DEBUG`, and `APP_ENV` and `BACKEND_WORKERS` for
   `HOTRELOAD`. So do defaults for `SQLALCHEMY_DATABASE_URI` and `HOTRELOAD` themselves. Up to 1.18 kwik read only the
   environment and the arguments there and took its own defaults otherwise. If your class has such defaults, look at the
-  values that the application starts with.
+  values that the application starts with. The server that the command `kwik main:kwik_app` starts does not see them:
+  as in 1.x, the command reads `APP_ENV`, the `BACKEND_*` fields, `HOTRELOAD` and `LOG_LEVEL` from the environment only.
+  `kwik.run("main:kwik_app", settings=settings)` starts it with those of your class.
 - A default for `SQLALCHEMY_DATABASE_URI` counts only if the environment, the `.env` file and the arguments give none of
   `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_SERVER`, `POSTGRES_PORT` and `POSTGRES_DB`. An application whose
   environment names the database there stays on the one that it had in 1.x.
 - The validators `BaseKwikSettings.validate_interdependent_fields` and `ServerSettings.derive_hotreload` are gone. A class
-  that calls one of them with `super()` gets an `AttributeError`: remove the call. What your own method does still counts.
-  kwik switches `HOTRELOAD` and `DEBUG` off after the fields are validated, so a field validator of yours can still see
-  them on in production.
+  that calls one of them with `super()` gets an `AttributeError`: remove the call. What your own method does still counts,
+  but it runs before kwik derives a value. One that reads what kwik had put there, such as
+  `values["SQLALCHEMY_DATABASE_URI"]`, raises a `KeyError`: make it a `model_validator(mode="after")`, which reads the
+  final values from `self`. kwik switches `HOTRELOAD` and `DEBUG` off after the fields are validated, so a field
+  validator of yours can still see them on in production.
 - `ACCESS_TOKEN_EXPIRE_MINUTES` has to be positive and `BACKEND_WORKERS` a number, or the settings raise a
   `ValidationError`. A test that needs an expired token passes `expires_at=` to `create_token`.
 - With an auth session store, an access token lives for `SESSION_ACCESS_TOKEN_EXPIRE_MINUTES`, which is new: 15 minutes
   and not seven days, or the value of `ACCESS_TOKEN_EXPIRE_MINUTES` if you give that one, in the environment, as an
   argument, or as a default of your settings class. A client that never calls `/login/refresh` is logged out after 15
   minutes, so let it refresh, or give a value. Without a store it stays seven days. The value is decided when the settings
-  are made: `model_copy(update=...)` or an assignment to `ACCESS_TOKEN_EXPIRE_MINUTES` does not reach it afterwards.
+  are made: `model_copy(update=...)` or an assignment to `ACCESS_TOKEN_EXPIRE_MINUTES` does not reach it afterwards. A
+  field validator of yours for `SESSION_ACCESS_TOKEN_EXPIRE_MINUTES` runs only when that one is given itself: limit the
+  lifetimes in a `model_validator(mode="after")`.
 - The errors of the database no longer show the values of a row, which went to the log with them. Code that searches the
   text of an `IntegrityError` for a value has to read `error.orig.diag` instead. `POSTGRES_HIDE_PARAMETERS=False` brings
   them back: see [What a database error says](database.md#error-values).
@@ -1227,6 +1233,7 @@ are worth a test each, one that expects the refusal.
 | 503 with `The server is busy, try again later`, and `No database connection for ...` in the log | All connections of the pool were taken until `POSTGRES_POOL_TIMEOUT`; it was a 500. | See [what the size limits](database.md#pool-size), and look for requests that [wait with a connection](#blocking). |
 | `(hidden, see POSTGRES_HIDE_PARAMETERS)` or `[SQL parameters hidden due to hide_parameters=True]` in an error | The errors of the database leave out the values of the row. | [`POSTGRES_HIDE_PARAMETERS=False`](#application-settings) for local work. |
 | `AttributeError: 'super' object has no attribute 'validate_interdependent_fields'`, or `'derive_hotreload'` | Your settings class calls a validator of kwik that is gone. | [Remove the call](#application-settings). |
+| `KeyError: 'SQLALCHEMY_DATABASE_URI'` when the settings are made | A validator of yours reads the value before kwik has built it. | [A validator after the model](#application-settings) |
 | `there is no unique or exclusion constraint matching the ON CONFLICT specification` when the application starts, or `The tables of kwik lack the unique indexes or constraints ...` in its log | The database still has the tables of 1.18, or an index of its tables has another name. | [Migrate them](#tables), or rename the index. |
 | `DuplicatedEntityError` from a factory, a scenario or `crud_roles.create` in a test | The name or the email exists already, as the role `admin` does from `admin_user` on. | [Give another one](#tests-client). |
 | ``the database `...` on ... has tables already``, and the run of the tests stops | `kwik_schema` drops the tables at the end of a run, and it has not created these. | An [empty database](testing-fixtures.md#use-an-existing-database-no-container) only for tests, one for each worker of pytest-xdist; or an [override of `kwik_schema`](#tests-client), if your own code creates the tables. |

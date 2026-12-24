@@ -168,7 +168,8 @@ class BaseKwikSettings(ServerSettings, UploadSettings):
     # The same for a token of an auth session, which a refresh renews. Unless given it is the value given for
     # ACCESS_TOKEN_EXPIRE_MINUTES, and 15 if that is not given either. `resolve_token_lifetimes` puts it in the place of
     # the default, None. The None is seen by the validators and the default factories of a class of settings, which run
-    # before that, and in `model_construct()`, `model_fields` and the JSON schema.
+    # before that, and in `model_construct()`, `model_fields` and the JSON schema. A field validator of a class runs
+    # only for a value that is given, so a limit belongs in a validator after the model.
     SESSION_ACCESS_TOKEN_EXPIRE_MINUTES: PositiveInt = Field(default=cast("Any", None), validate_default=False)
     REFRESH_TOKEN_EXPIRE_MINUTES: PositiveInt = 43_200  # 30 days
     # Seconds during which a just-rotated refresh token is still accepted (lost-response retries).
