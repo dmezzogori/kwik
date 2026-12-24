@@ -2341,6 +2341,19 @@ blocking = false
 note = "Same identity; now an async def dependency that also takes the request, the session and the settings"
 
 [[symbol]]
+name = "kwik.dependencies.token._http_request"
+kind = "function"
+fate = "new"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Gives the dependencies that authenticate their HTTP request; for a WebSocket it raises a TypeError that names the way"
+
+[[symbol]]
 name = "kwik.dependencies.token.bearer_scheme"
 kind = "instance"
 fate = "unchanged"

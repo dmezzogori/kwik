@@ -39,7 +39,7 @@ projects_router = AuthenticatedRouter(prefix="/projects")
 
 Under the hood, this attaches dependencies to all routes that check the token and its account. If the token is missing or invalid, or the account inactive, requests are rejected before hitting your handler.
 
-The router is for HTTP routes: a WebSocket route belongs on a plain `APIRouter` and authenticates with `authenticate_from_token`, see [WebSocket Routes](#websockets).
+The router is for HTTP routes, as `ApiKeyRouter` is: a WebSocket route belongs on a plain `APIRouter` and authenticates with `authenticate_from_token`, see [WebSocket Routes](#websockets).
 
 
 ## Defining Routes with Schemas {#defining-routes}
@@ -591,6 +591,8 @@ async def count_projects(websocket: WebSocket, session: Session, settings: Setti
         await session.commit()
         await websocket.send_json({"total": total})
 ```
+
+On an `AuthenticatedRouter` or an `ApiKeyRouter`, or on a router that one of them includes, such a route logs a warning when it is declared or included, and each connection fails with a `TypeError` that says the same. It works there only where `app.dependency_overrides` replaces the authentication, as in a test.
 
 The socket has one session for as long as it is open. Commit or roll back before you wait for the client, or each open socket holds a connection of the pool.
 

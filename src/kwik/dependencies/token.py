@@ -14,9 +14,9 @@ error refuses the request.
 
 from __future__ import annotations
 
-from typing import Annotated
+from typing import Annotated, Any, Final
 
-from fastapi import Depends, Request
+from fastapi import Depends, WebSocket
 from fastapi.requests import HTTPConnection  # noqa: TC002 - FastAPI resolves annotations at runtime
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
@@ -31,6 +31,36 @@ from .session import Session  # noqa: TC001
 from .settings import Settings  # noqa: TC001
 
 bearer_scheme = HTTPBearer(auto_error=False, scheme_name="bearer")
+
+_WEBSOCKET_ADVICE: Final = (
+    "Declare it on a plain APIRouter, without these dependencies, and authenticate with "
+    "kwik.security.authenticate_from_token, see "
+    "https://davide.mezzogori.com/kwik/writing-endpoints/#websockets"
+)
+
+
+async def _http_request(connection: HTTPConnection) -> HTTPConnection:
+    """
+    Return the HTTP request that is to be authenticated.
+
+    FastAPI calls a dependency with a parameter of the type ``Request`` without it for a WebSocket, and the error of
+    that call does not say why.
+
+    Raises:
+        TypeError: For a WebSocket, with its path and what to do instead.
+
+    """
+    if isinstance(connection, WebSocket):
+        msg = (
+            f"WebSocket {connection.url.path} cannot be authenticated: the bearer and API key dependencies of kwik, "
+            f"and the routers that use them, need an HTTP request. {_WEBSOCKET_ADVICE}"
+        )
+        raise TypeError(msg)
+    return connection
+
+
+# `Any`, since FastAPI allows no `Depends` for a parameter of the type `Request`.
+_HttpRequest = Annotated[Any, Depends(_http_request)]
 
 
 async def _get_auth_session_store(
@@ -58,7 +88,7 @@ async def _bearer_token(
 
 
 async def _bearer_payload(
-    request: Request,
+    request: _HttpRequest,
     raw_token: Annotated[str | None, Depends(_bearer_token)],
     settings: Settings,
     store: AuthSessions,

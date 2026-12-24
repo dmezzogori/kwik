@@ -15,14 +15,19 @@ from kwik.dependencies import (  # noqa: TC001 - FastAPI resolves endpoint annot
     AuthSessions,
     Session,
     Settings,
+    UserContext,
 )
+from kwik.dependencies.api_key import verify_api_key
+from kwik.dependencies.token import get_token
+from kwik.dependencies.users import _get_current_user
 from kwik.models import Role
+from kwik.routers import ApiKeyRouter, AuthenticatedRouter
 from kwik.security import authenticate_from_token
 from tests.shared import marker_name
 from tests.support import running
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Callable, Mapping
 
     from fastapi import FastAPI
     from sqlalchemy.ext.asyncio import AsyncEngine
@@ -34,6 +39,10 @@ if TYPE_CHECKING:
 
 SOCKET_PATH = "/socket"
 NORMAL_CLOSURE = 1000
+GUARDED_PREFIX = "/guarded"
+INNER_PREFIX = "/inner"
+WAY_OUT = "plain APIRouter, without these dependencies, and authenticate with kwik.security.authenticate_from_token"
+WAY_OUT_GUIDE = "https://davide.mezzogori.com/kwik/writing-endpoints/#websockets"
 
 
 async def converse(app: FastAPI, path: str, *texts: str) -> list[Message]:
@@ -153,3 +162,106 @@ async def test_socket_authenticates_from_a_token(
     async with running(kwik.app):
         assert texts_of(await converse(kwik.app, path, token)) == [admin_user.email]
     assert [type(connection) for connection in connections] == ([WebSocket] if by_factory else [])
+
+
+async def greet(websocket: WebSocket) -> None:
+    """Accept the socket and send one text."""
+    await websocket.accept()
+    await websocket.send_text("hello")
+
+
+async def greet_over_http() -> str:
+    """Return one text."""
+    return "hello"
+
+
+def by_decorator(router: APIRouter) -> str:
+    """Declare `greet` with the decorator, and return its path."""
+    router.websocket(SOCKET_PATH)(greet)
+    return SOCKET_PATH
+
+
+def by_method(router: APIRouter) -> str:
+    """Declare `greet` with the method behind the decorator, and return its path."""
+    router.add_api_websocket_route(path=SOCKET_PATH, endpoint=greet)
+    return SOCKET_PATH
+
+
+def by_inclusion(router: APIRouter) -> str:
+    """Include a router that includes one with `greet`, and return the path of `greet`."""
+    innermost, inner = APIRouter(), APIRouter()
+    innermost.websocket(SOCKET_PATH)(greet)
+    inner.include_router(innermost, prefix=INNER_PREFIX)
+    router.include_router(inner, prefix=INNER_PREFIX)
+    return f"{INNER_PREFIX}{INNER_PREFIX}{SOCKET_PATH}"
+
+
+@pytest.mark.parametrize("make_router", [AuthenticatedRouter, ApiKeyRouter])
+class TestSocketsOnRoutersThatAuthenticate:
+    """The two routers authenticate HTTP requests; a WebSocket route on them says so, and names the way."""
+
+    @pytest.mark.parametrize("declare", [by_decorator, by_method, by_inclusion])
+    async def test_the_declaration_warns_and_the_connection_fails(
+        self,
+        settings: BaseKwikSettings,
+        loguru_messages: list[str],
+        make_router: type[AuthenticatedRouter | ApiKeyRouter],
+        declare: Callable[[APIRouter], str],
+    ) -> None:
+        """One warning names the route, its function and the router; the error of a connection names the route."""
+        router = make_router(GUARDED_PREFIX)
+
+        path = f"{GUARDED_PREFIX}{declare(router)}"
+
+        (warning,) = loguru_messages
+        assert "WARNING" in warning
+        for part in (f" {path} ", f"{__name__}.greet", make_router.__name__, WAY_OUT, WAY_OUT_GUIDE):
+            assert part in warning
+        path = f"{settings.API_V1_STR}{path}"
+        app = Kwik(settings=settings, api_router=router).app
+        async with running(app):
+            with pytest.raises(TypeError, match=f"WebSocket {path} .* need an HTTP request") as refused:
+                await converse(app, path)
+        assert WAY_OUT in str(refused.value)
+        assert WAY_OUT_GUIDE in str(refused.value)
+
+    async def test_a_socket_works_when_the_authentication_is_replaced(
+        self, settings: BaseKwikSettings, make_router: type[AuthenticatedRouter | ApiKeyRouter]
+    ) -> None:
+        """An override that needs no HTTP request, as tests have them, leaves nothing that refuses the connection."""
+        router = make_router(GUARDED_PREFIX)
+        by_decorator(router)
+        app = Kwik(settings=settings, api_router=router).app
+        app.dependency_overrides = dict.fromkeys((get_token, _get_current_user, verify_api_key), lambda: None)
+
+        async with running(app):
+            messages = await converse(app, f"{settings.API_V1_STR}{GUARDED_PREFIX}{SOCKET_PATH}")
+
+        assert texts_of(messages) == ["hello"]
+
+    def test_other_routes_do_not_warn(
+        self, loguru_messages: list[str], make_router: type[AuthenticatedRouter | ApiKeyRouter]
+    ) -> None:
+        """Neither an HTTP route, included or not, nor a socket on a plain router beside them."""
+        router, inner, plain = make_router(GUARDED_PREFIX), APIRouter(), APIRouter()
+        for each in (router, inner):
+            each.get("/http")(greet_over_http)
+        router.include_router(inner)
+        by_decorator(plain)
+        plain.include_router(router)
+
+        assert loguru_messages == []
+
+
+async def test_a_socket_that_asks_for_the_user_gets_the_same_error(settings: BaseKwikSettings) -> None:
+    """The dependencies that authenticate need an HTTP request on a plain router too."""
+    router = APIRouter()
+
+    @router.websocket(SOCKET_PATH)
+    async def own_name(websocket: WebSocket, context: UserContext) -> None:
+        await websocket.send_text(context.user.name)
+
+    app = Kwik(settings=settings, api_router=router).app
+    async with running(app):
+        with pytest.raises(TypeError, match=WAY_OUT):
+            await converse(app, f"{settings.API_V1_STR}{SOCKET_PATH}")

@@ -19,7 +19,7 @@ import hashlib
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Annotated, Final
 
-from fastapi import Depends, Header, HTTPException, Request, status
+from fastapi import Depends, Header, HTTPException, status
 from sqlalchemy import or_, select, update
 
 from kwik.crud import Context, UserCtx
@@ -27,6 +27,7 @@ from kwik.database import _commit_own_transaction, _session_itself
 from kwik.models.api_key import ApiKey
 
 from .session import Session  # noqa: TC001
+from .token import _HttpRequest  # noqa: TC001
 
 if TYPE_CHECKING:
     from sqlalchemy import Update
@@ -52,7 +53,7 @@ def _write_of_use(key_id: int, now: datetime) -> Update:
 
 async def _verify_api_key(
     *,
-    request: Request,
+    request: _HttpRequest,
     x_api_key: Annotated[str | None, Header()] = None,
     session: Session,
 ) -> UserCtx:

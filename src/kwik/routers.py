@@ -2,14 +2,59 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING, Any
+
 from fastapi import APIRouter, Depends
+from fastapi.routing import APIWebSocketRoute, iter_route_contexts
 
+from kwik._callables import describe_callable
 from kwik.dependencies.api_key import verify_api_key
-from kwik.dependencies.token import get_token
+from kwik.dependencies.token import _WEBSOCKET_ADVICE, get_token
 from kwik.dependencies.users import _get_current_user
+from kwik.logging import logger
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 
-class AuthenticatedRouter(APIRouter):
+class _WarnsAboutWebSockets:
+    """
+    What a router does that authenticates HTTP requests: it warns about a WebSocket route, to which no client connects.
+
+    It is a warning and no error, since the route works where ``app.dependency_overrides`` replaces the authentication.
+    The connection fails with an error that says the same, see ``kwik.dependencies.token._http_request``.
+    """
+
+    prefix: str
+
+    def _warn_about_websocket(self, path: str, endpoint: Callable[..., Any]) -> None:
+        logger.warning(
+            "The WebSocket route {} ({}) is on a router of the class {}, whose dependencies need an HTTP request to "
+            "authenticate: every connection fails, unless dependency overrides replace them. {}",
+            f"{self.prefix}{path}",
+            describe_callable(endpoint),
+            type(self).__name__,
+            _WEBSOCKET_ADVICE,
+        )
+
+    if not TYPE_CHECKING:  # a type checker takes the signatures of `APIRouter`
+
+        def add_api_websocket_route(
+            self, path: str, endpoint: Callable[..., Any], *args: object, **kwargs: object
+        ) -> None:
+            """Add a WebSocket route, as the decorator ``websocket`` does too, and warn about it."""
+            super().add_api_websocket_route(path, endpoint, *args, **kwargs)
+            self._warn_about_websocket(path, endpoint)
+
+        def include_router(self, router: APIRouter, *, prefix: str = "", **kwargs: object) -> None:
+            """Include a router, and warn about each WebSocket route that it has, at any depth."""
+            super().include_router(router, prefix=prefix, **kwargs)
+            for route in iter_route_contexts(router.routes):
+                if isinstance(route.original_route, APIWebSocketRoute):
+                    self._warn_about_websocket(f"{prefix}{route.path}", route.original_route.endpoint)
+
+
+class AuthenticatedRouter(_WarnsAboutWebSockets, APIRouter):
     """
     Router that requires bearer-token authentication for all registered routes.
 
@@ -31,7 +76,8 @@ class AuthenticatedRouter(APIRouter):
     where the route asks for none of them.
 
     It is for HTTP routes: a WebSocket route belongs on a plain ``APIRouter`` and authenticates
-    with ``kwik.security.authenticate_from_token``.
+    with ``kwik.security.authenticate_from_token``. One that is declared here logs a warning, and
+    its connections fail with a ``TypeError``.
     """
 
     def __init__(self, prefix: str) -> None:
@@ -45,7 +91,7 @@ class AuthenticatedRouter(APIRouter):
         )
 
 
-class ApiKeyRouter(APIRouter):
+class ApiKeyRouter(_WarnsAboutWebSockets, APIRouter):
     """
     Router that authenticates requests via API key.
 
@@ -57,6 +103,8 @@ class ApiKeyRouter(APIRouter):
     The resolved user is stored on ``request.state.api_key_user``, which
     allows shared dependencies like ``has_permission`` to work
     transparently on both router types.
+
+    It is for HTTP routes too, see ``AuthenticatedRouter``.
 
     Args:
         prefix: URL prefix for all routes on this router.
