@@ -44,8 +44,6 @@ _DATABASE_URI: Final = "SQLALCHEMY_DATABASE_URI"
 _DATABASE_PARTS: Final[tuple[str, ...]] = tuple(
     f"POSTGRES_{part}" for part in ("USER", "PASSWORD", "SERVER", "PORT", "DB")
 )
-# The characters at which SQLAlchemy ends a part of the URI, and reads what follows as another one.
-_ENDS_OF_PARTS: Final = {"POSTGRES_USER": ":/", "POSTGRES_PASSWORD": "@", "POSTGRES_DB": "?"}
 
 
 def _derive(settings: BaseSettings, name: str, value: object) -> None:
@@ -96,18 +94,15 @@ def _plain(value: object) -> object:
     return value.get_secret_value() if isinstance(value, SecretStr) else value
 
 
-def _uri_part(name: str, value: object) -> str:
+def _uri_part(value: object, ends: str) -> str:
     """
-    Return the value of a field as a part of the URI: as it is, or encoded as a whole if a character would end it.
+    Return the user or the password as a part of the URI: as it is, or encoded as a whole if a character would end it.
 
-    SQLAlchemy decodes the parts, so a value without such a character may be percent-encoded already. What follows the
-    name of the database as `?name=value` are options of the connection, which have no field of their own.
+    SQLAlchemy ends the part at each of the characters `ends`, and decodes it. So a value without one of them may be
+    percent-encoded already.
     """
-    text = str(_plain(value))
-    has_options = name == "POSTGRES_DB" and "=" in text.partition("?")[2]
-    if has_options or not any(end in text for end in _ENDS_OF_PARTS[name]):
-        return text
-    return quote(text, safe="")
+    text = str(value)
+    return quote(text, safe="") if any(end in text for end in ends) else text
 
 
 _KWIK_SETTINGS_CONFIG: Final = SettingsConfigDict(
@@ -297,10 +292,11 @@ class BaseKwikSettings(ServerSettings, UploadSettings):
         if v or not parts.keys() >= set(_DATABASE_PARTS):
             # A part is missing when its own validation has failed, which is reported then.
             return v
-        user, password, database = (_uri_part(name, parts[name]) for name in _ENDS_OF_PARTS)
-        server, port = (_plain(parts[name]) for name in ("POSTGRES_SERVER", "POSTGRES_PORT"))
+        user, password, server, port, database = (_plain(parts[part]) for part in _DATABASE_PARTS)
+        credentials = f"{_uri_part(user, ':/')}:{_uri_part(password, '@')}"
         address = f"{server}:{port}" if port else server
-        return f"postgresql+psycopg://{user}:{password}@{address}/{database}"
+        # The database stays as it is: what follows a `?` in it are options of the connection, which have no field.
+        return f"postgresql+psycopg://{credentials}@{address}/{database}"
 
     @model_validator(mode="after")
     def switch_debug_off_in_production(self) -> Self:

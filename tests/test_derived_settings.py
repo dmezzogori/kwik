@@ -39,7 +39,6 @@ SESSION_MINUTES = 15
 SHORT_MINUTES = 5
 # Each of the characters that a URI knows, and a `%` with and without the digits of an escape.
 ODD_TEXT = "a@b/c:d?e#f[g]h%i%41j +&=é€"
-ODD_NAME = ODD_TEXT.replace("=", "")
 WORKERS_WARNING = "each of the 4 workers generates its own"
 
 
@@ -332,7 +331,8 @@ class TestDatabaseUri:
             ("PASSWORD", "p@ss%40", "p%40ss%2540"),
             ("DB", "a@b/c:d#e[f] %zz+é", "a@b/c:d#e[f] %zz+é"),
             ("DB", "a%3Fb", "a%3Fb"),
-            ("DB", "a?b%20c", "a%3Fb%2520c"),
+            ("DB", "shop?", "shop?"),
+            ("DB", "shop?sslmode=require&options=-c%20jit%3Doff", "shop?sslmode=require&options=-c%20jit%3Doff"),
         ],
     )
     def test_a_part_is_encoded_only_where_it_would_break_the_uri(self, part: str, value: str, written: str) -> None:
@@ -343,21 +343,31 @@ class TestDatabaseUri:
         assert expected == ShopSettings(**{f"POSTGRES_{part}": value}).SQLALCHEMY_DATABASE_URI
 
     def test_sqlalchemy_reads_the_parts_as_they_were_given(self) -> None:
-        """Also with every special character in each of them, and with a secret password."""
+        """Also with every special character in the user and in a secret password."""
 
         class SecretSettings(ShopSettings):
             POSTGRES_PASSWORD: SecretStr = SecretStr(ODD_TEXT)
 
-        url = make_url(SecretSettings(POSTGRES_USER=ODD_TEXT, POSTGRES_DB=ODD_NAME).SQLALCHEMY_DATABASE_URI)
+        url = make_url(SecretSettings(POSTGRES_USER=ODD_TEXT).SQLALCHEMY_DATABASE_URI)
 
-        assert url.set(username="clerk", password="s3cret", database="shop") == make_url(SHOP_URI)
-        assert (url.username, url.password, url.database) == (ODD_TEXT, ODD_TEXT, ODD_NAME)
+        assert url.set(username="clerk", password="s3cret") == make_url(SHOP_URI)
+        assert (url.username, url.password) == (ODD_TEXT, ODD_TEXT)
 
-    def test_options_after_the_name_of_the_database_stay_options(self) -> None:
-        """There is no field for them, so they are given with the name."""
-        settings = ShopSettings(POSTGRES_DB="shop?sslmode=require&application_name=till")
+    @pytest.mark.parametrize(
+        ("value", "database", "options"),
+        [
+            ("shop?sslmode=require", "shop", {"sslmode": "require"}),
+            ("shop?", "shop", {}),
+            ("shop%3F", "shop?", {}),
+        ],
+    )
+    def test_what_follows_the_name_of_the_database_are_options(
+        self, value: str, database: str, options: dict[str, str]
+    ) -> None:
+        """There is no field for them, so they are given with the name; a `?` in the name itself is encoded."""
+        url = make_url(ShopSettings(POSTGRES_DB=value).SQLALCHEMY_DATABASE_URI)
 
-        assert f"{SHOP_URI}?sslmode=require&application_name=till" == settings.SQLALCHEMY_DATABASE_URI
+        assert (url.database, dict(url.query)) == (database, options)
 
 
 class TestProduction:
