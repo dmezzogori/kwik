@@ -55,6 +55,7 @@ if TYPE_CHECKING:
 
     type Act = Callable[[], Awaitable[object]]
     type LogIn = Callable[[], Awaitable[httpx2.Response]]
+    type ChangeBy = Callable[[User, KwikClient, User], LogIn]
 
 API = "/api/v1"
 LOGIN_URL = f"{API}/login/access-token"
@@ -345,6 +346,16 @@ def reset_by(admin: User, client: KwikClient, user: User) -> LogIn:
     return lambda: IdentityAwareTestClient(client).put_as(admin, path, json={"new_password": NEW_PASSWORD})
 
 
+def deactivate_by(admin: User, client: KwikClient, user: User) -> LogIn:
+    """Return a function that deactivates the user through the route for administrators."""
+    path = f"{API}/users/{user.id}"
+    return lambda: IdentityAwareTestClient(client).put_as(admin, path, json={"is_active": False})
+
+
+# The changes that end the sessions of a user.
+ENDS = pytest.mark.parametrize("change_by", [reset_by, deactivate_by])
+
+
 async def write(sessions: async_sessionmaker[KwikAsyncSession], statement: object) -> None:
     """Commit a statement in a session of its own."""
     async with sessions.begin() as session:
@@ -381,6 +392,7 @@ async def test_a_login_needs_the_account_of_now(  # noqa: PLR0913, PLR0917
     assert await saved(concurrent_client, regular_user) == []
 
 
+@ENDS
 async def test_a_change_that_comes_when_the_session_is_opened(  # noqa: PLR0913, PLR0917
     concurrent_client: KwikClient,
     sessions: async_sessionmaker[KwikAsyncSession],
@@ -389,9 +401,10 @@ async def test_a_change_that_comes_when_the_session_is_opened(  # noqa: PLR0913,
     regular_user: User,
     monkeypatch: pytest.MonkeyPatch,
     log_in: LogIn,
+    change_by: ChangeBy,
 ) -> None:
     """The change is done, or waits, before the login goes on. Whichever it is, the session ends."""
-    change = Meanwhile(sessions, reset_by(admin_user, concurrent_client, regular_user))
+    change = Meanwhile(sessions, change_by(admin_user, concurrent_client, regular_user))
     then(monkeypatch, CLASSES[kind_of_store], "create", change)
 
     response = await log_in()
@@ -401,15 +414,17 @@ async def test_a_change_that_comes_when_the_session_is_opened(  # noqa: PLR0913,
     assert await usable(concurrent_client, regular_user) == []
 
 
+@ENDS
 @pytest.mark.usefixtures("kind_of_store")
 async def test_a_change_waits_for_a_login_that_is_done_but_not_committed(
     concurrent_client: KwikClient,
     sessions: async_sessionmaker[KwikAsyncSession],
     admin_user: User,
     regular_user: User,
+    change_by: ChangeBy,
 ) -> None:
     """The login was right when it ended; the change then finds its session and revokes it."""
-    change = Meanwhile(sessions, reset_by(admin_user, concurrent_client, regular_user))
+    change = Meanwhile(sessions, change_by(admin_user, concurrent_client, regular_user))
     concurrent_client.app.state.before_commit = change
 
     response = await concurrent_client.post(
@@ -423,6 +438,7 @@ async def test_a_change_waits_for_a_login_that_is_done_but_not_committed(
     assert (await concurrent_client.get(ME_URL, headers=headers)).status_code == HTTPStatus.UNAUTHORIZED
 
 
+@ENDS
 @pytest.mark.usefixtures("kind_of_store")
 @pytest.mark.parametrize("path", [LOGIN_URL, CHECKED_LOGIN_URL])
 async def test_a_login_waits_for_a_change_that_is_done_but_not_committed(  # noqa: PLR0913, PLR0917
@@ -432,13 +448,14 @@ async def test_a_login_waits_for_a_change_that_is_done_but_not_committed(  # noq
     regular_user: User,
     monkeypatch: pytest.MonkeyPatch,
     path: str,
+    change_by: ChangeBy,
 ) -> None:
-    """The change has revoked what there was, and the login sees the new password only after the commit."""
+    """The change has revoked what there was, and the login sees the account of now only after the commit."""
     form = {"username": regular_user.email, "password": OLD_PASSWORD}
     login = Meanwhile(sessions, lambda: concurrent_client.post(path, data=form))
     then(monkeypatch, users_endpoints, "revoke_user_sessions", login)
 
-    response = await reset_by(admin_user, concurrent_client, regular_user)()
+    response = await change_by(admin_user, concurrent_client, regular_user)()
 
     assert response.status_code == HTTPStatus.OK
     assert (await login.response()).status_code == HTTPStatus.UNAUTHORIZED

@@ -146,9 +146,16 @@ async def read_user_by_id(user_id: int, context: UserContext) -> User:
     response_model=UserProfile,
     dependencies=(has_permission(Permissions.user_update),),
 )
-async def update_user(user_id: int, user_in: UserProfileUpdate, context: UserContext, settings: Settings) -> User:
+async def update_user(
+    user_id: int,
+    user_in: UserProfileUpdate,
+    context: UserContext,
+    settings: Settings,
+    # A route of an application that calls this function without it, as it could before, revokes nothing.
+    store: AuthSessions = None,
+) -> User:
     """
-    Update a user.
+    Update a user, and revoke the user's sessions when the update deactivates the account.
 
     Raises:
         AccessDeniedError: If the user holds permissions the caller lacks.
@@ -157,7 +164,11 @@ async def update_user(user_id: int, user_in: UserProfileUpdate, context: UserCon
     """
     target = await crud_users.get_if_exist(entity_id=user_id, context=context)
     await forbid_privilege_escalation(actor=context.user, target=target, settings=settings, context=context)
-    return await crud_users.update(entity_id=user_id, obj_in=user_in, context=context)
+    updated = await crud_users.update(entity_id=user_id, obj_in=user_in, context=context)
+    if user_in.is_active is False:
+        # After the update, which has locked the row: a login at the same time waits for it, or is seen here.
+        await revoke_user_sessions(user_id=user_id, store=store)
+    return updated
 
 
 @users_router.get(

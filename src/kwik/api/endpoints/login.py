@@ -199,9 +199,9 @@ async def refresh(body: RefreshRequest, settings: Settings, store: AuthSessions,
     Raises:
         AuthSessionsNotConfiguredError: If the application configured no auth session store.
         InvalidBearerTokenError: If the refresh token is invalid or expired.
-        SessionRevokedError: If the token was reused, or its session is an impersonation that may not go on, because
-            the parent session is dead, the impersonator may not impersonate any more, or the user has gained a
-            permission that the impersonator lacks; the session is revoked.
+        SessionRevokedError: If the token was reused, the user is inactive or gone, or its session is an impersonation
+            that may not go on, because the parent session is dead, the impersonator may not impersonate any more, or
+            the user has gained a permission that the impersonator lacks; the session is revoked.
 
     """
     if store is None:

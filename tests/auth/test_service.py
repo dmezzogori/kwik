@@ -44,17 +44,18 @@ ADMIN_ID = 1
 ONE_SECOND = timedelta(seconds=1)
 ONE_HOUR = timedelta(hours=1)
 ROTATIONS = 3
-# Only the refresh of an impersonation reads anything with it, and the tests that do one replace that check and `users`.
+# A refresh reads the accounts of the session with it: `users` stands for them, and the tests of an impersonation
+# replace its check too.
 CONTEXT = Context(session=AsyncSession(), user=None)
 
 
-@pytest.fixture
+@pytest.fixture(autouse=True)
 def users(monkeypatch: pytest.MonkeyPatch) -> set[int]:
     """Return the ids of the accounts that the service finds, without a database: those of the tests at first."""
     ids = {USER_ID, ADMIN_ID}
 
     async def get(*, entity_id: int, context: object) -> SimpleNamespace | None:  # noqa: ARG001
-        return SimpleNamespace(id=entity_id) if entity_id in ids else None
+        return SimpleNamespace(id=entity_id, is_active=True) if entity_id in ids else None
 
     monkeypatch.setattr(crud_users, "get", get)
     return ids
@@ -322,6 +323,21 @@ async def test_refresh_unknown_generation_revokes_session(
         await refresh_session(
             refresh_token=current.refresh_token, settings=settings, store=store, context=CONTEXT, now=now
         )
+
+
+async def test_refresh_without_the_account_revokes_the_session(
+    settings: BaseKwikSettings, store: InMemoryAuthSessionStore, users: set[int], now: datetime
+) -> None:
+    """The session of a user who has been deleted ends at its next refresh."""
+    token = await open_session(user_id=USER_ID, settings=settings, store=store, now=now)
+    users.discard(USER_ID)
+
+    with pytest.raises(SessionRevokedError):
+        await refresh_session(
+            refresh_token=token.refresh_token, settings=settings, store=store, context=CONTEXT, now=now
+        )
+
+    assert (await _record(store, _sid(token, settings))).revoked_at == now
 
 
 async def test_refresh_revoked_session_refused(

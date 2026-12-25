@@ -240,6 +240,64 @@ class TestImpersonationTokenLifetime:
         assert await _is_accepted(legacy_client, stopped)
 
 
+class TestDeactivatedAccount:
+    """Deactivating a user ends the sessions that the user signed in to."""
+
+    async def test_deactivation_ends_the_sessions_for_good(
+        self, client: KwikClient, settings: BaseKwikSettings, regular_user: User
+    ) -> None:
+        """The tokens of before stay refused when the account is active again."""
+        admin = _bearer(await _admin_login(client, settings))
+        login = await client.post(LOGIN_URL, data={"username": regular_user.email, "password": REGULAR_PASSWORD})
+        pair = login.json()
+        url = f"{API}/users/{regular_user.id}"
+
+        deactivated = await client.put(url, headers=admin, json={"is_active": False})
+        activated = await client.put(url, headers=admin, json={"is_active": True})
+
+        assert [deactivated.status_code, activated.status_code] == [HTTPStatus.OK] * 2
+        assert not await _is_accepted(client, pair["access_token"])
+        refreshed = await client.post(REFRESH_URL, json={"refresh_token": pair["refresh_token"]})
+        assert refreshed.status_code == HTTPStatus.UNAUTHORIZED
+
+    async def test_other_updates_leave_the_sessions_alone(
+        self, client: KwikClient, settings: BaseKwikSettings, regular_user: User
+    ) -> None:
+        """Neither a new name nor an account that is said to be active, as it is, ends a session."""
+        admin = _bearer(await _admin_login(client, settings))
+        token = await _login(client, regular_user.email, REGULAR_PASSWORD)
+
+        updated = await client.put(
+            f"{API}/users/{regular_user.id}", headers=admin, json={"name": "Renamed", "is_active": True}
+        )
+
+        assert updated.status_code == HTTPStatus.OK
+        assert await _is_accepted(client, token)
+
+    async def test_refresh_ends_the_session_of_an_inactive_account(
+        self,
+        client: KwikClient,
+        settings: BaseKwikSettings,
+        session: KwikAsyncSession,
+        auth_store: InMemoryAuthSessionStore,
+        regular_user: User,
+    ) -> None:
+        """An account that something else than the route has deactivated gets no new tokens."""
+        login = await client.post(LOGIN_URL, data={"username": regular_user.email, "password": REGULAR_PASSWORD})
+        pair = login.json()
+        user = await session.get_one(User, regular_user.id)
+        user.is_active = False
+        await session.flush()
+
+        refreshed = await client.post(REFRESH_URL, json={"refresh_token": pair["refresh_token"]})
+
+        assert refreshed.status_code == HTTPStatus.UNAUTHORIZED
+        assert refreshed.headers["WWW-Authenticate"] == 'Bearer error="invalid_token"'
+        record = await auth_store.get(decode_token(token=pair["access_token"], settings=settings).sid)
+        assert record is not None
+        assert record.revoked_at is not None
+
+
 class TestImpersonationEnds:
     """An impersonation lasts as long as the rights that allowed it."""
 
@@ -369,10 +427,10 @@ class TestImpersonationEnds:
 
         assert statements == [OWN_TOKEN_STATEMENTS, IMPERSONATION_STATEMENTS]
 
-    async def test_refresh_of_an_own_session_reads_no_account(
+    async def test_refresh_of_an_own_session_reads_the_account_alone(
         self, client: KwikClient, settings: BaseKwikSettings, count_statements: Callable[[], int]
     ) -> None:
-        """Only the refresh of an impersonation asks the database who may do what."""
+        """Only the refresh of an impersonation asks the database who may do what as well."""
         login = await client.post(
             LOGIN_URL, data={"username": settings.FIRST_SUPERUSER, "password": settings.FIRST_SUPERUSER_PASSWORD}
         )
@@ -381,7 +439,7 @@ class TestImpersonationEnds:
         refreshed = await client.post(REFRESH_URL, json={"refresh_token": login.json()["refresh_token"]})
 
         assert refreshed.status_code == HTTPStatus.OK
-        assert count_statements() == before
+        assert count_statements() == before + OWN_TOKEN_STATEMENTS
 
 
 class TestPrivilegeEscalationGuard:

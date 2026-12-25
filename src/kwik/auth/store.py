@@ -76,7 +76,8 @@ class AuthSessionStore(Protocol):
         Set ``revoked_at`` on every session the user signed in to, except ``except_session_id``.
 
         Those are the sessions whose ``user_id`` is ``user_id`` and whose ``impersonator_user_id`` is null, and with
-        them the impersonation sessions opened from them. kwik calls it when a password is changed or reset.
+        them the impersonation sessions opened from them. kwik calls it when a password is changed or reset, and when
+        the user is deactivated.
         """
 
 
