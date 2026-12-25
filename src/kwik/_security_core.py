@@ -6,6 +6,7 @@ JWT and password-hash helpers that need no database.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Final, Literal
@@ -155,12 +156,15 @@ def verify_password(plain_password: str, hashed_password: str) -> bool:
 
     Returns ``False`` rather than raising for malformed hashes and for passwords
     longer than :data:`~kwik.core.BCRYPT_MAX_PASSWORD_BYTES`, which bcrypt >=5.0.0
-    rejects outright.
+    rejects outright. A malformed hash takes the time of a check all the same, so
+    that a login does not tell the account from an unknown one.
     """
     try:
         return bcrypt.checkpw(plain_password.encode("utf-8"), hashed_password.encode("utf-8"))
     except (ValueError, TypeError):
-        # Return False for invalid hash formats
+        # Either the hash is malformed, or bcrypt refuses the password, as it does here again, at once.
+        with contextlib.suppress(ValueError):
+            bcrypt.checkpw(plain_password.encode("utf-8"), _HASH_OF_NO_ACCOUNT.encode("utf-8"))
         return False
 
 

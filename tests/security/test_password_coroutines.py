@@ -167,3 +167,29 @@ def test_security_reexports_the_coroutines() -> None:
     assert security.hash_password is security_core.hash_password
     assert security.check_password is security_core.check_password
     assert security.burn_password_check_async is security_core.burn_password_check_async
+
+
+@pytest.mark.parametrize("stored", [MALFORMED_HASH, "", "$2b$12$short"])
+def test_a_hash_that_cannot_match_costs_a_check(stored: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An account with such a hash answers no faster than an unknown one, so its time does not tell it apart."""
+    spent: list[str] = []
+    check = security_core.bcrypt.checkpw
+
+    def spy(password: bytes, hashed: bytes) -> bool:
+        matches = check(password, hashed)
+        spent.append(hashed.decode())
+        return matches
+
+    monkeypatch.setattr(security_core.bcrypt, "checkpw", spy)
+    security.burn_password_check(PASSWORD)
+
+    assert security.verify_password(PASSWORD, stored) is False
+
+    assert spent == [spent[0]] * 2
+
+
+@pytest.mark.parametrize("password", ["with a \x00 in it", "\ud800", "x" * (BCRYPT_MAX_PASSWORD_BYTES + 1)])
+def test_a_password_that_bcrypt_refuses_matches_no_hash(password: str) -> None:
+    """Whatever the stored hash is, the answer is no and not an error."""
+    assert security.verify_password(password, MALFORMED_HASH) is False
+    security.burn_password_check(password)
