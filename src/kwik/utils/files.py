@@ -4,10 +4,15 @@ from pathlib import Path
 from uuid import uuid4
 
 import aiofiles
+import anyio
 from fastapi import UploadFile
 
+from kwik.concurrency import run_blocking
 from kwik.exceptions.base import BadRequestError, FileTooLargeError
 from kwik.settings import UploadSettings
+
+# Large enough for few reads, and small enough to keep many uploads at once out of memory.
+_CHUNK_BYTES = 65536
 
 
 async def store_file(
@@ -53,68 +58,63 @@ async def store_file(
     if max_size is None:
         max_size = settings.UPLOADS_MAX_BYTES
 
-    # Base uploads directory from settings
-    base_uploads_dir = Path(settings.UPLOADS_DIR).resolve()
-
-    # Ensure base uploads directory exists
-    base_uploads_dir.mkdir(parents=True, exist_ok=True)
-
-    # Handle optional subdirectory path with security validation
-    target_dir = base_uploads_dir
-    relative_subpath = ""
-
-    if path is not None:
-        # Clean the path and ensure it's relative
-        clean_path = path.strip("/").strip("\\")
-        if not clean_path:
-            msg = "Invalid path: empty after cleaning"
-            raise BadRequestError(msg)
-
-        # Construct the target path using pathlib
-        potential_path = base_uploads_dir / clean_path
-
-        try:
-            # Resolve the path and check it's within the base directory
-            resolved_path = potential_path.resolve()
-            resolved_path.relative_to(base_uploads_dir.resolve())
-            target_dir = resolved_path
-            relative_subpath = clean_path
-        except ValueError as e:
-            msg = "Invalid path: directory traversal detected"
-            raise BadRequestError(msg) from e
-
-        # Create subdirectory structure if it doesn't exist
-        target_dir.mkdir(parents=True, exist_ok=True)
+    target_dir, relative_subpath = await run_blocking(_make_target_directory, settings.UPLOADS_DIR, path)
 
     # Random filename: unique, and not guessable (uuid1 would embed the host MAC and the time)
     file_name = str(uuid4())
     out_file_path = target_dir / file_name
+    # The file gets its name when it is whole
+    unfinished = target_dir / f"{file_name}.part"
 
-    # Build relative path for return value
-    relative_file_path = f"{relative_subpath}/{file_name}" if relative_subpath else file_name
+    try:
+        file_size = await _write(in_file, unfinished, max_size)
+        await run_blocking(unfinished.rename, out_file_path)
+    except BaseException:
+        # Nobody learns the name, so nobody else could remove it. Shielded: a cancelled scope would end this too.
+        with anyio.CancelScope(shield=True):
+            await run_blocking(unfinished.unlink, missing_ok=True)
+        raise
 
-    # Track file size during streaming
+    return f"{relative_subpath}/{file_name}" if relative_subpath else file_name, file_size
+
+
+def _make_target_directory(uploads_dir: str, path: str | None) -> tuple[Path, str]:
+    """
+    Make the directory for a file, and return it with its path in the uploads directory, empty for that one itself.
+
+    Raises:
+        BadRequestError: If `path` is empty or leads out of the uploads directory.
+
+    """
+    base_uploads_dir = Path(uploads_dir).resolve()
+    target_dir = base_uploads_dir
+    if path is not None:
+        clean_path = path.strip("/").strip("\\")
+        if not clean_path:
+            msg = "Invalid path: empty after cleaning"
+            raise BadRequestError(msg)
+        target_dir = (base_uploads_dir / clean_path).resolve()
+        if not target_dir.is_relative_to(base_uploads_dir):
+            msg = "Invalid path: directory traversal detected"
+            raise BadRequestError(msg)
+    target_dir.mkdir(parents=True, exist_ok=True)
+    relative = target_dir.relative_to(base_uploads_dir)
+    return target_dir, "" if relative == Path() else relative.as_posix()
+
+
+async def _write(in_file: UploadFile, target: Path, max_size: int) -> int:
+    """
+    Copy an upload to `target` in chunks, and return its size.
+
+    Raises:
+        FileTooLargeError: If the file is larger than `max_size`, unless that is 0.
+
+    """
     file_size = 0
-
-    # Stream file content in 64KB chunks to handle large files efficiently
-    chunk_size = 65536  # 64KB
-    too_large = False
-    async with aiofiles.open(out_file_path, "wb") as out_file:
-        # Read first chunk
-        content = await in_file.read(chunk_size)
-        file_size += len(content)
-
-        # Continue reading and writing chunks until file is complete
-        while content:
-            if max_size and file_size > max_size:
-                too_large = True
-                break
-            await out_file.write(content)
-            content = await in_file.read(chunk_size)
+    async with aiofiles.open(target, "wb") as out_file:
+        while content := await in_file.read(_CHUNK_BYTES):
             file_size += len(content)
-
-    if too_large:
-        out_file_path.unlink(missing_ok=True)
-        raise FileTooLargeError(detail=f"File exceeds the maximum size of {max_size} bytes")
-
-    return relative_file_path, file_size
+            if max_size and file_size > max_size:
+                raise FileTooLargeError(detail=f"File exceeds the maximum size of {max_size} bytes")
+            await out_file.write(content)
+    return file_size

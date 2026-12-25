@@ -2,23 +2,27 @@
 
 from __future__ import annotations
 
+import asyncio
 import shutil
 import tempfile
+import threading
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 from uuid import UUID
 
+import anyio
 import pytest
 from fastapi import UploadFile
 
 from kwik.exceptions import BadRequestError, FileTooLargeError
-from kwik.settings import BaseKwikSettings
+from kwik.settings import BaseKwikSettings, UploadSettings
 from kwik.utils.files import store_file
 
 TEST_CONTENT = b"test content"
 TEST_CONTENT_SIZE = len(TEST_CONTENT)
 CHUNK = b"x" * 10
 MAX_SIZE = 15
+DEADLINE_SECONDS = 0.05
 UUID_RANDOM_VERSION = 4
 
 
@@ -268,3 +272,94 @@ class TestStoreFile:
             _, size = await store_file(in_file=self._upload(CHUNK, CHUNK), settings=settings, max_size=0)
 
             assert size == len(CHUNK) * 2
+
+
+def failing_upload(error: BaseException) -> MagicMock:
+    """Build an upload whose connection ends after the first chunk."""
+    upload = MagicMock(spec=UploadFile)
+    upload.read = AsyncMock(side_effect=[CHUNK, error])
+    return upload
+
+
+@pytest.mark.parametrize("error", [OSError("the disk is full"), asyncio.CancelledError()], ids=["error", "cancelled"])
+async def test_an_upload_that_ends_early_leaves_nothing(tmp_path: Path, error: BaseException) -> None:
+    """Nobody learns the name of what was written, so nobody could remove it."""
+    settings = UploadSettings(UPLOADS_DIR=str(tmp_path))
+
+    with pytest.raises(type(error)):
+        await store_file(in_file=failing_upload(error), path="documents", settings=settings)
+
+    assert [found for found in tmp_path.rglob("*") if found.is_file()] == []
+
+
+async def test_a_deadline_during_an_upload_leaves_nothing(tmp_path: Path) -> None:
+    """The file goes also when AnyIO cancels everything that follows."""
+    chunks = iter([CHUNK])
+    upload = MagicMock(spec=UploadFile)
+
+    async def read(_: int) -> bytes:
+        for chunk in chunks:
+            return chunk
+        await anyio.sleep_forever()
+        return b""
+
+    upload.read = read
+
+    with anyio.move_on_after(DEADLINE_SECONDS) as scope:
+        await store_file(in_file=upload, settings=UploadSettings(UPLOADS_DIR=str(tmp_path)))
+
+    assert scope.cancelled_caught
+    assert list(tmp_path.iterdir()) == []
+
+
+async def test_a_file_has_its_name_only_when_it_is_whole(tmp_path: Path) -> None:
+    """Whoever looks into the directory meanwhile can tell an unfinished one."""
+    seen: list[list[str]] = []
+    upload = MagicMock(spec=UploadFile)
+
+    async def read(_: int) -> bytes:
+        seen.append([found.suffix for found in tmp_path.iterdir()])
+        return CHUNK if len(seen) == 1 else b""
+
+    upload.read = read
+
+    name, _ = await store_file(in_file=upload, settings=UploadSettings(UPLOADS_DIR=str(tmp_path)))
+
+    assert seen == [[".part"]] * 2
+    assert [found.name for found in tmp_path.iterdir()] == [name]
+
+
+@pytest.mark.parametrize(
+    ("path", "directory"),
+    [("a/../b", "b/"), (".", ""), ("a//b", "a/b/"), ("./a", "a/"), ("/a/b/", "a/b/"), ("a/b/..", "a/")],
+)
+async def test_the_path_that_is_returned_finds_the_file(tmp_path: Path, path: str, directory: str) -> None:
+    """It is that of the place, whatever way the caller has described it."""
+    upload = MagicMock(spec=UploadFile)
+    upload.read = AsyncMock(side_effect=[CHUNK, b""])
+
+    stored, _ = await store_file(in_file=upload, path=path, settings=UploadSettings(UPLOADS_DIR=str(tmp_path)))
+
+    assert (tmp_path / stored).read_bytes() == CHUNK
+    assert stored.removesuffix(Path(stored).name) == directory
+
+
+async def test_the_file_system_is_not_touched_on_the_event_loop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A slow disk holds up the request, and not every other one."""
+    threads: set[int] = set()
+    make_directory = Path.mkdir
+
+    def mkdir(self: Path, *args: object, **kwargs: object) -> None:
+        threads.add(threading.get_ident())
+        make_directory(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "mkdir", mkdir)
+    upload = MagicMock(spec=UploadFile)
+    upload.read = AsyncMock(side_effect=[CHUNK, b""])
+
+    await store_file(in_file=upload, path="a", settings=UploadSettings(UPLOADS_DIR=str(tmp_path / "uploads")))
+
+    assert threads
+    assert threading.get_ident() not in threads
