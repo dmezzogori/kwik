@@ -2351,7 +2351,7 @@ added_params = []
 replacement = ""
 context_manager = false
 blocking = false
-note = "Gives the dependencies that authenticate their HTTP request; for a WebSocket it raises a TypeError that names the way"
+note = "Since 2.1. Gives the dependencies that authenticate their HTTP request; for a WebSocket it raises a TypeError that names the way"
 
 [[symbol]]
 name = "kwik.dependencies.token.bearer_scheme"
