@@ -8,6 +8,7 @@ import pytest
 from pydantic import ValidationError
 
 from kwik.core import DEFAULT_PASSWORD_MIN_LENGTH
+from kwik.runner import AsyncRunner
 from kwik.schemas import AdminPasswordReset, UserPasswordChange, UserRegistration
 from kwik.security import configure_password_policy, password_min_length
 from kwik.settings import BaseKwikSettings
@@ -94,3 +95,15 @@ def test_setting_bounds(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("KWIK_PASSWORD_MIN_LENGTH", "73")
     with pytest.raises(ValidationError):
         BaseKwikSettings()
+
+
+def test_a_task_has_the_minimum_of_its_settings() -> None:
+    """A process without a `Kwik`, as a worker, takes it from the settings of the runner."""
+    runner = AsyncRunner(lambda: BaseKwikSettings(PASSWORD_MIN_LENGTH=STRICTER))
+
+    async def change_a_password() -> None:
+        async with runner.transaction():
+            AdminPasswordReset(new_password=LONG_ENOUGH)
+
+    with pytest.raises(ValidationError, match=f"at least {STRICTER} characters"):
+        runner.run(change_a_password)

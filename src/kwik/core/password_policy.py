@@ -3,8 +3,9 @@ Process-wide minimum length for new passwords.
 
 Lives in ``kwik.core`` because ``kwik.schemas`` enforces it and ``kwik.security``
 imports ``kwik.schemas``. ``Kwik`` configures it from ``PASSWORD_MIN_LENGTH`` when
-the application is built; processes that never build a ``Kwik`` app (scripts,
-background workers) keep the default, which equals the setting's default.
+the application is built, and ``AsyncRunner`` when its first task needs the settings:
+the last one counts for the whole process. A process with neither keeps the default,
+which equals the setting's default.
 """
 
 from __future__ import annotations

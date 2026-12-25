@@ -24,6 +24,7 @@ from sqlalchemy import event
 from sqlalchemy.pool import NullPool
 
 from kwik._callables import describe_callable
+from kwik.core.password_policy import configure_password_policy
 from kwik.database import async_session_scope, create_async_engine, create_async_session
 from kwik.logging import logger
 
@@ -453,7 +454,10 @@ class AsyncRunner:
         """Return the settings, made by the first call."""
         with self._settings_lock:
             if self._settings is None:
-                self._settings = self._settings_factory()
+                settings = self._settings_factory()
+                # As `Kwik` does for a server: a worker or a script may have none.
+                configure_password_policy(min_length=settings.PASSWORD_MIN_LENGTH)
+                self._settings = settings
             return self._settings
 
     def run[**P, T](self, coro_fn: Callable[P, Awaitable[T]], /, *args: P.args, **kwargs: P.kwargs) -> T:
