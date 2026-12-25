@@ -30,6 +30,7 @@ from tests.shared import marker_name
 
 if TYPE_CHECKING:
     from kwik.auth import AuthSession
+    from kwik.crud import MaybeUserCtx
     from kwik.settings import BaseKwikSettings
     from kwik.testing.client import KwikClient
 
@@ -81,8 +82,22 @@ async def test_another_request_is_answered_during_the_hashing(
     assert login.status_code == HTTPStatus.OK
 
 
-async def test_a_login_leaves_the_connection_to_the_store(concurrent_client: KwikClient, regular_user: User) -> None:
+class StampingCRUDUsers(type(crud_users)):
+    """A class that sets something on the user at each login."""
+
+    async def authenticate(self, *, email: str, password: str, context: MaybeUserCtx) -> User:
+        """Check the password, and set the surname."""
+        user = await super().authenticate(email=email, password=password, context=context)
+        user.surname = "Stamped"
+        return user
+
+
+@pytest.mark.parametrize("replaced", [type(crud_users), StampingCRUDUsers])
+async def test_a_login_leaves_the_connection_to_the_store(
+    concurrent_client: KwikClient, regular_user: User, monkeypatch: pytest.MonkeyPatch, replaced: type
+) -> None:
     """A store that saves the session on a connection of its own gets the only one, as many logins at once need it."""
+    monkeypatch.setattr(crud_users, "__class__", replaced)
     state = concurrent_client.app.state
 
     class BusyStore(InMemoryAuthSessionStore):

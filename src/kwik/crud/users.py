@@ -21,7 +21,7 @@ from __future__ import annotations
 from contextlib import suppress
 from typing import TYPE_CHECKING, ClassVar, NamedTuple
 
-from sqlalchemy import distinct, event, func, inspect, select, update
+from sqlalchemy import and_, distinct, event, func, inspect, literal_column, select, update
 from sqlalchemy.orm.attributes import flag_dirty
 
 from kwik._security_core import burn_password_check_async, check_password, hash_password
@@ -29,6 +29,7 @@ from kwik._sqlalchemy_private import connection_of_a_flush
 from kwik.database import _connection_given_back, _session_itself
 from kwik.exceptions import AuthenticationFailedError, InactiveUserError, UserNotFoundError
 from kwik.exceptions.base import TokenValidationError
+from kwik.logging import logger
 from kwik.models import Permission, Role, RolePermission, User, UserRole
 from kwik.schemas import UserPasswordChange, UserProfileUpdate, UserRegistration
 
@@ -41,12 +42,17 @@ from .context import MaybeUserCtx
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-    from sqlalchemy import Row
+    from sqlalchemy import ColumnElement, Row
     from sqlalchemy.ext.asyncio import AsyncSession
     from sqlalchemy.orm import Session, UOWTransaction
 
 # In the `info` of a session: the id of the user whose reset token was checked last, and the hash that it was made for.
 _CHECKED_RESET_KEY = "kwik_checked_reset"
+# Whether PostgreSQL allows `SELECT ... FOR UPDATE` on a row of the table that a statement reads, policies aside.
+_MAY_UPDATE = and_(
+    func.current_setting("transaction_read_only") == "off",
+    func.has_any_column_privilege(literal_column("tableoid"), "UPDATE"),
+).label("may_update")
 
 
 class _Account(NamedTuple):
@@ -126,28 +132,73 @@ class _CheckedAccount(NamedTuple):
         """Return what `user` has loaded; what it has not, which a replaced `authenticate` may leave, is read."""
         return await _session_itself(session).run_sync(lambda _: cls(user.id, user.is_active, user.hashed_password))
 
-    async def is_unchanged(self, session: AsyncSession, *, lock: bool = False) -> bool:
+    async def is_still(self, now: Row | None) -> bool:
         """
-        Return whether the account is there with the same password, and was not deactivated.
+        Return whether the row, as `_UserRow` has read it, has the same password and was not deactivated.
 
-        With `lock` it stays so until the transaction of `session` ends: a change of the row waits for that. The row is
-        read and locked where a flush would write it, as `_hold_account` does, but without a flush: this is for each
-        login, and there no listener of the application may take the user for one that is written.
+        A coroutine because it is one of the checks for `_save_session` of the login, and another one asks the store.
         """
-        table = User.__table__
-        statement = select(table.c.is_active, table.c.hashed_password).where(table.c.id == self.id)
-        if lock:
-            statement = statement.with_for_update(key_share=True)
-
-        def read(sync_session: Session) -> Row | None:
-            # The statement is for a `get_bind` that goes by its kind.
-            connection = connection_of_a_flush(sync_session, mapper=inspect(User), clause=update(User))
-            return connection.execute(statement).one_or_none()
-
-        now = await _session_itself(session).run_sync(read)
         if now is None or now.hashed_password != self.hashed_password:
             return False
         return now.is_active or not self.is_active
+
+
+class _UserRow:
+    """
+    The row of a user, which is read and locked where a flush would write it, but without a flush.
+
+    For whatever opens an auth session, as each login does. `_hold_account` needs the flush for what it does besides the
+    lock; here no listener of the application may take the user for one that is written.
+    """
+
+    def __init__(self, user_id: int, session: AsyncSession) -> None:
+        """Keep whose row it is, and the session whose transaction has the lock."""
+        self._user_id = user_id
+        self._session = _session_itself(session)
+        self._can_be_locked: bool | None = None
+
+    async def _fetch(self, *further: ColumnElement[bool], lock: bool = False) -> Row | None:
+        """Return whether the user is active, the hash of the password, and what else is asked for."""
+        table = User.__table__
+        statement = select(table.c.is_active, table.c.hashed_password, *further).where(table.c.id == self._user_id)
+        if lock:
+            statement = statement.with_for_update(key_share=True)
+
+        def fetch(session: Session) -> Row | None:
+            # The statement is for a `get_bind` that goes by its kind.
+            connection = connection_of_a_flush(session, mapper=inspect(User), clause=update(User))
+            return connection.execute(statement).one_or_none()
+
+        return await self._session.run_sync(fetch)
+
+    async def read(self) -> Row | None:
+        """Return what the row has now, or None when it is gone."""
+        row = await self._fetch(_MAY_UPDATE)
+        self._can_be_locked = row is not None and row.may_update
+        return row
+
+    async def lock(self) -> Row | None:
+        """
+        Lock the row until the transaction ends, and return what it has.
+
+        A database that lets a request read the row need not let it lock the row. Then the row is only read, and a
+        warning says what stays open. `read` knows beforehand whether the transaction is read-only or the role may not
+        update the table, since to try it would be an error that ends the transaction. When row-level security is the
+        reason, the lock finds no row, as if it was gone.
+        """
+        if self._can_be_locked is None:
+            await self.read()
+        row = await self._fetch(lock=True) if self._can_be_locked else None
+        if row is None and (row := await self.read()) is not None:
+            logger.warning(
+                "The database lets a request that opens an auth session read the row of the user, but not lock it: {}. "
+                "The request goes on, but a session that is opened while the password is changed can stay open after "
+                "the change, see https://davide.mezzogori.com/kwik/authentication/#store",
+                "its transaction is read-only there, or its role may not update the table"
+                if not self._can_be_locked
+                else "no policy of the table shows it the row for an update",
+            )
+        return row
 
 
 def _expect_reset(user: User, session: AsyncSession) -> None:

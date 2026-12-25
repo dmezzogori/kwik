@@ -8,14 +8,12 @@ from __future__ import annotations
 
 import secrets
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Final
 
 from kwik._security_core import create_refresh_token, create_token
 
 if TYPE_CHECKING:
-    from datetime import datetime
-
     from kwik.schemas import Token
     from kwik.settings import BaseKwikSettings
 
@@ -67,6 +65,38 @@ def _whole_seconds(moment: datetime) -> datetime:
 def _refresh_expiry(now: datetime, settings: BaseKwikSettings) -> datetime:
     """Return the refresh expiry for a session opened or rotated at ``now``."""
     return _whole_seconds(now + timedelta(minutes=settings.REFRESH_TOKEN_EXPIRE_MINUTES))
+
+
+def _new_record(  # noqa: PLR0913
+    *,
+    user_id: int,
+    settings: BaseKwikSettings,
+    impersonator_user_id: int | None = None,
+    parent_session_id: str | None = None,
+    continues: AuthSession | None = None,
+    now: datetime | None = None,
+) -> AuthSession:
+    """
+    Return the record of a new session, which no store has yet. `kwik.auth.open_session` describes the arguments.
+
+    Raises:
+        ValueError: If ``impersonator_user_id`` is given without ``parent_session_id``.
+
+    """
+    if impersonator_user_id is not None and parent_session_id is None:
+        msg = "An impersonation session needs the impersonator's parent_session_id"
+        raise ValueError(msg)
+    now = now or datetime.now(UTC)
+    expires_at = _refresh_expiry(now, settings)
+    return AuthSession(
+        id=_new_id(),
+        user_id=user_id,
+        created_at=now if continues is None else continues.created_at,
+        expires_at=expires_at if continues is None else min(expires_at, _whole_seconds(continues.expires_at)),
+        refresh_token_id=_new_id(),
+        impersonator_user_id=impersonator_user_id,
+        parent_session_id=parent_session_id,
+    )
 
 
 def _pair(record: AuthSession, settings: BaseKwikSettings) -> Token:

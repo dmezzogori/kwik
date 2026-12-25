@@ -21,6 +21,7 @@ from kwik.auth._records import (  # noqa: F401
     ID_BYTES,
     AuthSession,
     _new_id,
+    _new_record,
     _pair,
     _refresh_expiry,
     _whole_seconds,
@@ -72,19 +73,13 @@ async def open_session(  # noqa: PLR0913
         ValueError: If ``impersonator_user_id`` is given without ``parent_session_id``.
 
     """
-    if impersonator_user_id is not None and parent_session_id is None:
-        msg = "An impersonation session needs the impersonator's parent_session_id"
-        raise ValueError(msg)
-    now = now or datetime.now(UTC)
-    expires_at = _refresh_expiry(now, settings)
-    record = AuthSession(
-        id=_new_id(),
+    record = _new_record(
         user_id=user_id,
-        created_at=now if continues is None else continues.created_at,
-        expires_at=expires_at if continues is None else min(expires_at, _whole_seconds(continues.expires_at)),
-        refresh_token_id=_new_id(),
+        settings=settings,
         impersonator_user_id=impersonator_user_id,
         parent_session_id=parent_session_id,
+        continues=continues,
+        now=now,
     )
     await store.create(record)
     return _pair(record, settings)
