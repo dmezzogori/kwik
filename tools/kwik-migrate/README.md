@@ -5,10 +5,10 @@ Helps applications move from kwik 1.x (synchronous SQLAlchemy) to kwik 2.0 (asyn
 The tool has no dependency on kwik and runs against a kwik 1.x project.
 
 It is not on PyPI, so do not install a package of this name from there. `uvx` builds it from the kwik repository, at the
-tag of kwik 2.0. This alias for bash and zsh gives the command that the text below uses:
+tag of kwik 2.1. This alias for bash and zsh gives the command that the text below uses:
 
 ```bash
-alias kwik-migrate='uvx --from "git+https://github.com/dmezzogori/kwik@v2.0.0#subdirectory=tools/kwik-migrate" kwik-migrate'
+alias kwik-migrate='uvx --from "git+https://github.com/dmezzogori/kwik@v2.1.0#subdirectory=tools/kwik-migrate" kwik-migrate'
 kwik-migrate --help
 ```
 
@@ -269,7 +269,7 @@ read them.
 Install the recorder extra in the application's development dependencies. It needs SQLAlchemy 2.1:
 
 ```bash
-uv add --dev "kwik-migrate[recorder] @ git+https://github.com/dmezzogori/kwik@v2.0.0#subdirectory=tools/kwik-migrate"
+uv add --dev "kwik-migrate[recorder] @ git+https://github.com/dmezzogori/kwik@v2.1.0#subdirectory=tools/kwik-migrate"
 ```
 
 Run the application's tests with the plugin loaded, then merge the records:

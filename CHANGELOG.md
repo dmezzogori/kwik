@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.1.0] - 2026-12-25
+
+An application that works with 2.0.0 should need no change. The entries say what it may notice, and the few cases in which there is something to look at. Three corrections concern the security of an application: the login beside a change of the password, for those with an auth session store; plain Starlette routes on a router that authenticates, which now log a warning; and guards that `kwik-migrate` of 2.0.0 left without an `await`.
+
 ### Added
 
 - **`integrity_error_handler`, `operational_error_handler` and `stale_data_error_handler`** in `kwik.exceptions`. kwik registers them for the errors of the database that are described below; a handler of your own can call one for what it does not answer itself. ([Errors of the database](https://davide.mezzogori.com/kwik/writing-endpoints/#database-errors))

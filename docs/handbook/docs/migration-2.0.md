@@ -25,11 +25,11 @@ Work on a branch. The tool changes files in place, so commit before each command
 
 `kwik-migrate` does most of the mechanical work. Its [README][tool] describes each step, option and limit in detail;
 this page tells you what to plan for. The tool is not on PyPI, so do not install a package of this name from there.
-`uvx` builds it from the repository of kwik, at the tag of 2.0. This alias for bash and zsh gives the command that the
+`uvx` builds it from the repository of kwik, at the tag of 2.1. This alias for bash and zsh gives the command that the
 rest of this page uses:
 
 ```bash
-alias kwik-migrate='uvx --from "git+https://github.com/dmezzogori/kwik@v2.0.0#subdirectory=tools/kwik-migrate" kwik-migrate'
+alias kwik-migrate='uvx --from "git+https://github.com/dmezzogori/kwik@v2.1.0#subdirectory=tools/kwik-migrate" kwik-migrate'
 ```
 
 ### Before the upgrade, on 1.18 {#prepare}
@@ -65,7 +65,7 @@ The list comes from the source alone. The recorder adds the loads that happen wh
 relationships that the list does not have (`LZ011`):
 
 ```bash
-uv add --dev "kwik-migrate[recorder] @ git+https://github.com/dmezzogori/kwik@v2.0.0#subdirectory=tools/kwik-migrate"
+uv add --dev "kwik-migrate[recorder] @ git+https://github.com/dmezzogori/kwik@v2.1.0#subdirectory=tools/kwik-migrate"
 uv run pytest -p kwik_migrate.recorder --kwik-recorder-identity-map
 uv run kwik-migrate prepare lazy-loads src --recorded ".kwik-migrate/lazy-loads.json*"
 ```
@@ -1806,8 +1806,8 @@ after a request of this client, so the test calls `await session.refresh(x)` bef
 
 <!-- api-table:end -->
 
-[tool]: https://github.com/dmezzogori/kwik/blob/v2.0.0/tools/kwik-migrate/README.md#a-conversion-step-by-step
-[tool-settings]: https://github.com/dmezzogori/kwik/blob/v2.0.0/tools/kwik-migrate/README.md#settings
-[tool-codes]: https://github.com/dmezzogori/kwik/blob/v2.0.0/tools/kwik-migrate/README.md#report-codes
-[tool-limits]: https://github.com/dmezzogori/kwik/blob/v2.0.0/tools/kwik-migrate/README.md#limits
+[tool]: https://github.com/dmezzogori/kwik/blob/v2.1.0/tools/kwik-migrate/README.md#a-conversion-step-by-step
+[tool-settings]: https://github.com/dmezzogori/kwik/blob/v2.1.0/tools/kwik-migrate/README.md#settings
+[tool-codes]: https://github.com/dmezzogori/kwik/blob/v2.1.0/tools/kwik-migrate/README.md#report-codes
+[tool-limits]: https://github.com/dmezzogori/kwik/blob/v2.1.0/tools/kwik-migrate/README.md#limits
 [changelog]: https://github.com/dmezzogori/kwik/blob/main/CHANGELOG.md
