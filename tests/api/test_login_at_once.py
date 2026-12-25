@@ -927,6 +927,43 @@ async def make_administrator(sessions: async_sessionmaker[KwikAsyncSession], adm
         session.add(UserRole(user_id=user.id, role_id=role_id, creator_user_id=admin.id))
 
 
+@pytest.mark.parametrize("moment", ["before the store has it", "after that", "not committed"])
+async def test_an_impersonation_needs_the_session_of_now(  # noqa: PLR0913, PLR0917
+    concurrent_client: KwikClient,
+    sessions: async_sessionmaker[KwikAsyncSession],
+    kind_of_store: str,
+    settings: BaseKwikSettings,
+    admin_user: User,
+    regular_user: User,
+    monkeypatch: pytest.MonkeyPatch,
+    moment: str,
+) -> None:
+    """A change of the password ends the session of the impersonator, and with it each one that was opened from it."""
+    headers = await bearer_of(concurrent_client, settings)
+    await make_administrator(sessions, admin_user, regular_user)
+
+    def send() -> Awaitable[httpx2.Response]:
+        return concurrent_client.post(IMPERSONATE_URL, params={"user_id": regular_user.id}, headers=headers)
+
+    change = reset_by(regular_user, concurrent_client, admin_user)
+    if moment == "not committed":
+        meanwhile = Meanwhile(sessions, send)
+        then(monkeypatch, users_endpoints, "revoke_user_sessions", meanwhile)
+        changed, response = await change(), await meanwhile.response()
+    else:
+        meanwhile = Meanwhile(sessions, change)
+        before = moment == "before the store has it"
+        owner, name = (login_endpoints, "forbid_privilege_escalation") if before else (CLASSES[kind_of_store], "create")
+        then(monkeypatch, owner, name, meanwhile)
+        response, changed = await send(), await meanwhile.response()
+
+    assert changed.status_code == HTTPStatus.OK
+    assert response.status_code == HTTPStatus.UNAUTHORIZED
+    assert response.headers["WWW-Authenticate"] == INVALID_TOKEN
+    children = [one for one in await usable(concurrent_client, regular_user) if one.impersonator_user_id is not None]
+    assert children == []
+
+
 async def test_who_stops_impersonating_needs_the_password_of_now(  # noqa: PLR0913, PLR0917
     concurrent_client: KwikClient,
     sessions: async_sessionmaker[KwikAsyncSession],

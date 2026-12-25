@@ -10,7 +10,7 @@ from fastapi import APIRouter, Body, Depends
 from fastapi.security import OAuth2PasswordRequestForm  # noqa: TC002
 from sqlalchemy.exc import IntegrityError
 
-from kwik.auth import open_session, refresh_session, revoke_session, revoke_user_sessions
+from kwik.auth import refresh_session, revoke_session, revoke_user_sessions
 from kwik.auth._records import _new_record, _pair
 from kwik.core.enum import Permissions
 from kwik.crud import crud_users
@@ -91,7 +91,7 @@ async def _save_session(  # noqa: PLR0913
     """
     Let the store save the session, and undo it and raise `refusal` when `may_open` says no to what `row` has then.
 
-    `row` is the user whose password lets the request open this one. Whoever changes that password
+    `row` is the user whose password, or own session, lets the request open this one. Whoever changes that password
     revokes the sessions that there are, and does not see one that is opened meanwhile. So `may_open` is asked after the
     store has the session, with the row locked until the commit of the request: a change that was first is seen here,
     and one that comes later waits, and then finds the session and revokes it.
@@ -255,6 +255,7 @@ async def impersonate(  # noqa: PLR0913, PLR0917
     Raises:
         AccessDeniedError: If the caller is already impersonating (no chains), or the user to
             impersonate holds permissions the caller lacks.
+        InvalidBearerTokenError: If the caller's own session has ended meanwhile.
 
     """
     if token.kwik_impersonate != "":
@@ -270,13 +271,22 @@ async def impersonate(  # noqa: PLR0913, PLR0917
             settings=settings,
         )
 
-    return await open_session(
-        user_id=user_to_impersonate.id,
-        impersonator_user_id=user.id,
-        parent_session_id=token.sid,
-        settings=settings,
+    async def has_own_session(now: Row | None) -> bool:
+        own = await store.get(token.sid)
+        return now is not None and own is not None and own.is_active(now=datetime.now(UTC))
+
+    record = _new_record(
+        user_id=user_to_impersonate.id, impersonator_user_id=user.id, parent_session_id=token.sid, settings=settings
+    )
+    await _save_session(
+        record,
+        row=_UserRow(user.id, context.session),
+        may_open=has_own_session,
+        refusal=InvalidBearerTokenError(),
+        session=context.session,
         store=store,
     )
+    return _pair(record, settings)
 
 
 @login_router.post("/is_impersonating", response_model=bool)
