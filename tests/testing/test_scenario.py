@@ -22,6 +22,7 @@ if TYPE_CHECKING:
     from kwik.database import KwikAsyncSession
     from kwik.models import User
 
+MANY_PERMISSIONS = 8
 EDITOR_PERMISSION = "posts:read"
 ADMIN_ROLE = "admin"
 NO_STATEMENTS = 0
@@ -504,3 +505,21 @@ async def test_a_role_of_a_name_that_exists_is_refused(session: KwikAsyncSession
     """The role `admin` exists from the seed on."""
     with pytest.raises(DuplicatedEntityError):
         await Scenario().with_role(ADMIN_ROLE).build(session=session, admin_user=admin_user)
+
+
+async def test_permissions_are_created_in_the_order_of_their_names_in_the_scenario(
+    session: KwikAsyncSession, admin_user: User
+) -> None:
+    """Each run gives them the same order, whatever the process hashes a text to."""
+    names = [f"scenario:{number}" for number in range(MANY_PERMISSIONS)]
+
+    result = await (
+        Scenario()
+        .with_role("first", permissions=names)
+        .with_role("second", permissions=names[:1])
+        .build(session=session, admin_user=admin_user)
+    )
+
+    assert list(result.permissions) == names
+    ids = [permission.id for permission in result.permissions.values()]
+    assert ids == sorted(ids)

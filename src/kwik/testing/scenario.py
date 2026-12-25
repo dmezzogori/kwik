@@ -83,7 +83,8 @@ class Scenario:
         """Initialize a new scenario builder with empty specifications."""
         self._user_specs: list[UserSpec] = []
         self._role_specs: list[RoleSpec] = []
-        self._custom_permissions: set[str] = set()
+        # A dict, not a set, for the order of the names.
+        self._custom_permissions: dict[str, None] = {}
 
     def with_user(  # noqa: PLR0913
         self,
@@ -194,7 +195,7 @@ class Scenario:
 
         # Track custom permissions for creation
         for perm in role_permissions:
-            self._custom_permissions.add(perm)
+            self._custom_permissions[perm] = None
 
         self._role_specs.append(
             RoleSpec(
