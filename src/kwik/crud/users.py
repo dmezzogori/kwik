@@ -21,10 +21,11 @@ from __future__ import annotations
 from contextlib import suppress
 from typing import TYPE_CHECKING, ClassVar, NamedTuple
 
-from sqlalchemy import distinct, event, func, inspect, select
+from sqlalchemy import distinct, event, func, inspect, select, update
 from sqlalchemy.orm.attributes import flag_dirty
 
 from kwik._security_core import burn_password_check_async, check_password, hash_password
+from kwik._sqlalchemy_private import connection_of_a_flush
 from kwik.database import _connection_given_back, _session_itself
 from kwik.exceptions import AuthenticationFailedError, InactiveUserError, UserNotFoundError
 from kwik.exceptions.base import TokenValidationError
@@ -110,6 +111,42 @@ async def _hold_account(user: User, session: AsyncSession) -> _Account:
     if not rows:
         raise UserNotFoundError
     return _Account(was_deactivated=user.is_active and not rows[0].is_active, hashed_password=rows[0].hashed_password)
+
+
+class _CheckedAccount(NamedTuple):
+    """An account as it was when a password was checked for it."""
+
+    id: int
+    is_active: bool
+    hashed_password: str
+
+    @classmethod
+    async def of(cls, user: User, session: AsyncSession) -> _CheckedAccount:
+        """Return what `user` has loaded; what it has not, which a replaced `authenticate` may leave, is read."""
+        return await _session_itself(session).run_sync(lambda _: cls(user.id, user.is_active, user.hashed_password))
+
+    async def is_unchanged(self, session: AsyncSession, *, lock: bool = False) -> bool:
+        """
+        Return whether the account is there with the same password, and was not deactivated.
+
+        With `lock` it stays so until the transaction of `session` ends: a change of the row waits for that. The row is
+        read and locked where a flush would write it, as `_hold_account` does, but without a flush: this is for each
+        login, and there no listener of the application may take the user for one that is written.
+        """
+        table = User.__table__
+        statement = select(table.c.is_active, table.c.hashed_password).where(table.c.id == self.id)
+        if lock:
+            statement = statement.with_for_update(key_share=True)
+
+        def read(sync_session: Session) -> Row | None:
+            # The statement is for a `get_bind` that goes by its kind.
+            connection = connection_of_a_flush(sync_session, mapper=inspect(User), clause=update(User))
+            return connection.execute(statement).one_or_none()
+
+        now = await _session_itself(session).run_sync(read)
+        if now is None or now.hashed_password != self.hashed_password:
+            return False
+        return now.is_active or not self.is_active
 
 
 def _expect_reset(user: User, session: AsyncSession) -> None:

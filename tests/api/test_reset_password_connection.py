@@ -1,8 +1,8 @@
 """
 An application with one database connection: a password that is hashed holds none, and may then get none.
 
-Others go on being answered. When the method finds no connection afterwards, it has failed, and nothing that the caller
-does later writes its password.
+Others go on being answered, and the auth session store gets one at a login. When the method finds no connection
+afterwards, it has failed, and nothing that the caller does later writes its password.
 """
 
 from __future__ import annotations
@@ -18,6 +18,7 @@ from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 import kwik.crud.users as users_module
 from kwik.api.api import build_api_router
 from kwik.applications import Kwik
+from kwik.auth import InMemoryAuthSessionStore
 from kwik.crud import Context, crud_users
 from kwik.dependencies import Session  # noqa: TC001 - FastAPI resolves endpoint annotations at runtime
 from kwik.exceptions import AuthenticationFailedError
@@ -28,6 +29,7 @@ from kwik.security import generate_password_reset_token, hash_password, verify_p
 from tests.shared import marker_name
 
 if TYPE_CHECKING:
+    from kwik.auth import AuthSession
     from kwik.settings import BaseKwikSettings
     from kwik.testing.client import KwikClient
 
@@ -76,6 +78,25 @@ async def test_another_request_is_answered_during_the_hashing(
 
     assert meanwhile == [HTTPStatus.OK]
     assert reset.status_code == HTTPStatus.OK
+    assert login.status_code == HTTPStatus.OK
+
+
+async def test_a_login_leaves_the_connection_to_the_store(concurrent_client: KwikClient, regular_user: User) -> None:
+    """A store that saves the session on a connection of its own gets the only one, as many logins at once need it."""
+    state = concurrent_client.app.state
+
+    class BusyStore(InMemoryAuthSessionStore):
+        async def create(self, session: AuthSession) -> None:
+            async with state.SessionLocal() as own:
+                await own.execute(text("SELECT 1"))
+            await super().create(session)
+
+    state.auth_session_store = BusyStore()
+
+    login = await concurrent_client.post(
+        f"{API}/login/access-token", data={"username": regular_user.email, "password": OLD_PASSWORD}
+    )
+
     assert login.status_code == HTTPStatus.OK
 
 

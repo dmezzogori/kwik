@@ -138,9 +138,58 @@ async def refresh_from_cookie(
 api_router.include_router(build_api_router(exclude=[("POST", "/login/refresh")]))
 ```
 
-`context` is for the sessions of an [impersonation](#impersonation), which are checked again at the refresh. The login sets the cookie for the first time, so it is re-declared in the same way.
+`context` is for the sessions of an [impersonation](#impersonation), which are checked again at the refresh. The login sets the cookie for the first time, so it is re-declared too, see [A login route of your own](#own-login).
 
 `POST /login/logout` revokes the current session, so its access and refresh tokens stop working.
+
+### A login route of your own {#own-login}
+
+Checking a password takes long. If the password is changed meanwhile, the change revokes the sessions that there are by then, so a login must not open one after it. `POST /login/access-token` compares the account again when it opens the session, and answers `401`, as for a wrong password, if the password is another one or the user was deactivated or deleted. A route of yours that takes the same form leaves this to kwik's function:
+
+```python
+from typing import Annotated
+
+from fastapi import Depends, Response
+from fastapi.security import OAuth2PasswordRequestForm
+from kwik.api.endpoints.login import login_access_token
+from kwik.dependencies import AuthSessions, NoUserContext, Settings
+from kwik.schemas import Token
+
+
+@api_router.post("/login/access-token", response_model=Token)
+async def login_with_cookie(
+    response: Response,
+    form_data: Annotated[OAuth2PasswordRequestForm, Depends()],
+    settings: Settings,
+    context: NoUserContext,
+    store: AuthSessions,
+) -> Token:
+    pair = await login_access_token(form_data, settings, context, store)
+    response.set_cookie("refresh_token", pair.refresh_token, httponly=True, secure=True, samesite="strict")
+    return pair.model_copy(update={"refresh_token": None})
+```
+
+`build_api_router` then excludes `("POST", "/login/access-token")` as well. A route that calls `crud_users.authenticate` and `open_session` itself compares the account between the two, and locks its row until the commit:
+
+```python
+from kwik.auth import open_session
+from kwik.crud import crud_users
+from kwik.exceptions import AuthenticationFailedError
+from kwik.models import User
+from sqlalchemy import select
+
+user = await crud_users.authenticate(email=email, password=password, context=context)
+unchanged = (
+    select(User.id)
+    .where(User.id == user.id, User.is_active, User.hashed_password == user.hashed_password)
+    .with_for_update(key_share=True)
+)
+if await context.session.scalar(unchanged) is None:
+    raise AuthenticationFailedError
+pair = await open_session(user_id=user.id, settings=settings, store=store)
+```
+
+A change of the password that comes later waits for the commit, and then finds the session and revokes it. If your sessions read from a replica, this statement has to go to the primary database. If your store locks or updates the row of the user in `create` on a connection of its own, it would wait for this request without end: there, open the session first, compare afterwards, and revoke the session when the comparison fails. Without a store there is nothing to compare: give `create_token` the `password_hash=user.hashed_password`, and the token ends with that password.
 
 ### Rotation and reuse {#rotation}
 
@@ -178,7 +227,14 @@ Every datetime is timezone-aware UTC, on the way in and on the way out; normalis
 | `revoke(session_id, *, at)` | Set `revoked_at` on the session and on every session whose `parent_session_id` is it. |
 | `revoke_user(user_id, *, at, except_session_id=None)` | Revoke every session the user signed in to (`user_id` matches and `impersonator_user_id` is null) and the impersonation sessions opened from them, except `except_session_id`. |
 
-kwik calls `revoke_user` when a password is changed or reset (`PUT /users/me/password`, `PUT /users/{id}/password`, `PUT /users/{id}/reset-password`, `POST /login/reset-password`), keeping the session the change was made from. The request has locked the row of the user by then, so a store with a connection of its own must not lock that row in `revoke_user`: the two would wait for each other without end. Your own code can do the same with `await kwik.auth.revoke_user_sessions(user_id=..., store=...)`.
+kwik calls `revoke_user` when a password is changed or reset (`PUT /users/me/password`, `PUT /users/{id}/password`, `PUT /users/{id}/reset-password`, `POST /login/reset-password`), keeping the session the change was made from. The request has locked the row of the user by then, so a store with a connection of its own must not lock that row in `revoke_user`: the two would wait for each other without end. The same goes for `revoke`, which `POST /login/stop_impersonating` calls with the row of the impersonator locked. Your own code can do the same with `await kwik.auth.revoke_user_sessions(user_id=..., store=...)`, after it has written the new password and flushed it.
+
+`create` runs at each login. Kwik compares the account before it and once more after it, then with the row of the user locked until the commit, so that no session is left that was opened with a password that is changed meanwhile. If the second comparison fails, it rolls back the session of the request, and calls `revoke` if `get` still finds the new session. For a store this means:
+
+- `create` returns only after it has saved the session, in the transaction of the request or in one of its own.
+- While `create` runs, the login has locked nothing, and holds no database connection unless a dependency of yours has begun a transaction. So a store with a connection of its own may also write to the row of the user there.
+- A store on the session of the request that changes *other* sessions of the user in `create`, for example to limit their number, first locks the row of the user, with `select(User.id).where(User.id == session.user_id).with_for_update(key_share=True)`. A change of the password goes in this order too. Otherwise the two can wait for each other when they come at the same time, and PostgreSQL ends one of them with an error.
+- At the isolation level `REPEATABLE READ`, which is not the default of PostgreSQL, a change of the password does not see what others have committed since its transaction began. A store on the session of the request can then miss a session that was opened meanwhile, so revoke on a connection of its own there.
 
 `rotate` must be atomic. Two concurrent refreshes with the same token must not both win, so do it as one statement:
 

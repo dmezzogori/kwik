@@ -11,6 +11,8 @@ from fastapi.security import OAuth2PasswordRequestForm  # noqa: TC002
 from kwik.auth import open_session, refresh_session, revoke_session, revoke_user_sessions
 from kwik.core.enum import Permissions
 from kwik.crud import crud_users
+from kwik.crud.users import _CheckedAccount
+from kwik.database import _connection_given_back
 from kwik.dependencies import (
     AuthSessions,
     NoUserContext,
@@ -21,15 +23,19 @@ from kwik.dependencies import (
     forbid_privilege_escalation,
     has_permission,
 )
-from kwik.exceptions import AuthSessionsNotConfiguredError
+from kwik.exceptions import AuthenticationFailedError, AuthSessionsNotConfiguredError
 from kwik.exceptions.auth import InvalidBearerTokenError
 from kwik.exceptions.base import AccessDeniedError, TokenValidationError
 from kwik.schemas import NewPassword, RefreshRequest, Token, UserProfile
-from kwik.security import _assert_acting_account_active, create_token, verify_password_reset_token
+from kwik.security import _assert_acting_account_active, create_token, decode_token, verify_password_reset_token
 
 if TYPE_CHECKING:
+    from kwik.auth import AuthSession, AuthSessionStore
+    from kwik.crud import NoUserCtx
+    from kwik.exceptions.base import KwikError
     from kwik.models import User
     from kwik.schemas import TokenPayload
+    from kwik.settings import BaseKwikSettings
 
 login_router = APIRouter(prefix="/login", tags=["login"])
 
@@ -37,6 +43,52 @@ login_router = APIRouter(prefix="/login", tags=["login"])
 def _expiry_of(token: TokenPayload) -> datetime | None:
     """Return the expiry of a decoded token, which a token derived from it must not outlive."""
     return None if token.exp is None else datetime.fromtimestamp(token.exp, tz=UTC)
+
+
+async def _open_session_if_unchanged(  # noqa: PLR0913
+    user: User,
+    *,
+    refusal: KwikError,
+    settings: BaseKwikSettings,
+    context: NoUserCtx,
+    store: AuthSessionStore,
+    continues: AuthSession | None = None,
+    now: datetime | None = None,
+) -> Token:
+    """
+    Open a session for `user`, or raise `refusal` when the account is no longer as `user` has it.
+
+    Whoever changes a password revokes the sessions that there are, and does not see one that is opened meanwhile. So
+    the account is compared again after the store has the session, with its row locked until the commit of the request:
+    a change that was first is seen here, and one that comes later waits, and then finds the session and revokes it.
+
+    The comparison before it is there to open no session for what changed while the password was checked. It locks
+    nothing, and the store gets no connection held in front of it: one that saves the session on a connection of its own
+    may lock the row of the user too, or find the pool empty. What it has saved is revoked when the login fails after
+    that. Nobody has got the tokens then.
+    """
+    session = context.session
+    account = await _CheckedAccount.of(user, session)
+
+    async def compare(*, lock: bool) -> None:
+        if not await account.is_unchanged(session, lock=lock):
+            raise refusal
+
+    async with _connection_given_back(session):
+        # What a replaced `authenticate` has set on the user is no change by somebody else.
+        await session.flush()
+        await compare(lock=False)
+    token = await open_session(user_id=account.id, settings=settings, store=store, continues=continues, now=now)
+    try:
+        await compare(lock=True)
+    except Exception:
+        # Releases the row, which the store may lock, and removes a session that was saved in this transaction.
+        await session.rollback()
+        session_id = decode_token(token=token.access_token, settings=settings).sid
+        if await store.get(session_id) is not None:
+            await revoke_session(session_id=session_id, store=store)
+        raise
+    return token
 
 
 @login_router.post("/access-token", response_model=Token)
@@ -53,13 +105,16 @@ async def login_access_token(
     response also carries a refresh token; otherwise it returns a plain access token.
 
     Raises:
-        AuthenticationFailedError: If the provided credentials are incorrect
+        AuthenticationFailedError: If the provided credentials are incorrect, or, with a store, if the password was
+            changed or the user deactivated or deleted while they were checked
 
     """
     user = await crud_users.authenticate(email=form_data.username, password=form_data.password, context=context)
     if store is None:
         return create_token(user_id=user.id, password_hash=user.hashed_password, settings=settings)
-    return await open_session(user_id=user.id, settings=settings, store=store)
+    return await _open_session_if_unchanged(
+        user, refusal=AuthenticationFailedError(), settings=settings, context=context, store=store
+    )
 
 
 @login_router.post("/refresh", response_model=Token)
@@ -200,8 +255,19 @@ async def stop_impersonating(
     parent = await store.get(child.parent_session_id) if child is not None and child.parent_session_id else None
     if child is None or parent is None or not parent.is_active(now=now):
         raise InvalidBearerTokenError
+    opened = await _open_session_if_unchanged(
+        impersonator,
+        refusal=InvalidBearerTokenError(),
+        settings=settings,
+        context=context,
+        store=store,
+        continues=parent,
+        now=now,
+    )
+    # Last, since a change of the password locks the user before the sessions too. The other way round, the two could
+    # wait for each other, and PostgreSQL would end one of them with an error.
     await revoke_session(session_id=child.id, store=store, now=now)
-    return await open_session(user_id=impersonator_user_id, settings=settings, store=store, continues=parent, now=now)
+    return opened
 
 
 @login_router.post("/reset-password")

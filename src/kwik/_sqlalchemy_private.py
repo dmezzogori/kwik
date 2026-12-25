@@ -4,7 +4,7 @@ What kwik needs of SQLAlchemy and nothing public gives, each in one function, wh
 A release of SQLAlchemy can change these names, also one that kwik's requirement allows. A function that does not find
 what it knows raises `RuntimeError`, which names the versions and says what to do. It never goes on with a guess.
 
-`is_flushing` is for `kwik.bridge`, the others are for the testing plugin.
+`is_flushing` is for `kwik.bridge`, `connection_of_a_flush` for the login, and the others are for the testing plugin.
 """
 
 from __future__ import annotations
@@ -60,6 +60,23 @@ def is_flushing(session: Session) -> bool:
     if not isinstance(flushing, bool):
         _fail_changed("Session._flushing")
     return flushing
+
+
+def connection_of_a_flush(session: Session, **bind_arguments: object) -> Connection:
+    """
+    Return the connection to which a flush of `session` writes what `bind_arguments` name, without a flush.
+
+    Sets `Session._flushing` while the session looks for it. A session that reads from a replica tells a flush by this
+    flag in its `get_bind`, as the documentation of SQLAlchemy shows it. A real flush needs an object that has changed,
+    and tells every ``before_flush`` listener of it.
+    """
+    if is_flushing(session):
+        return session.connection(bind_arguments=bind_arguments)
+    session._flushing = True  # noqa: SLF001 - see above
+    try:
+        return session.connection(bind_arguments=bind_arguments)
+    finally:
+        session._flushing = False  # noqa: SLF001
 
 
 class _GuardedCalls:

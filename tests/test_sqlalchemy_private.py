@@ -32,6 +32,8 @@ from kwik import _sqlalchemy_private as private
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator
 
+    from sqlalchemy import Engine
+
 USE = "use"
 END = "end"
 REFUSED = "refused by the test"
@@ -106,6 +108,57 @@ def test_a_flag_of_another_shape_is_refused(changed: Session) -> None:
     """A session without the flag, or with one that is no bool, is neither flushing nor not."""
     with pytest.raises(RuntimeError, match=has_changed("Session._flushing")):
         private.is_flushing(changed)
+
+
+def test_the_connection_of_a_flush_needs_no_flush(session: Session) -> None:
+    """`get_bind` is asked as in a flush, which none of the listeners hears of; what is pending stays pending."""
+    asked: list[bool] = []
+    heard: list[object] = []
+
+    class RoutingSession(Session):
+        def get_bind(self, *_: object, **__: object) -> Engine:
+            asked.append(self._flushing)
+            return session.get_bind()
+
+    with RoutingSession() as routing:
+        event.listen(routing, "before_flush", lambda *_: heard.append("a flush"))
+        item = Item()
+        routing.add(item)
+
+        connection = private.connection_of_a_flush(routing, mapper=sqlalchemy.inspect(Item))
+
+        assert connection in routing.get_transaction().connections
+        assert (asked, heard) == ([True], [])
+        assert item in routing.new
+        assert not private.is_flushing(routing)
+
+
+def test_no_flush_goes_on_after_an_error(session: Session) -> None:
+    """The session can flush when it had no connection to give."""
+
+    def refuse(*_: object) -> None:
+        raise ValueError(REFUSED)
+
+    event.listen(session, "after_begin", refuse)
+    with pytest.raises(ValueError, match=REFUSED):
+        private.connection_of_a_flush(session)
+
+    assert not private.is_flushing(session)
+
+
+def test_the_connection_in_a_flush_is_that_of_the_flush(session: Session) -> None:
+    """A listener can ask for it, and the flush goes on."""
+    seen: list[bool] = []
+
+    def ask(flushing: Session, *_: object) -> None:
+        private.connection_of_a_flush(flushing)
+        seen.append(private.is_flushing(flushing))
+
+    event.listen(session, "before_flush", ask)
+    session.add(Item())
+    session.flush()
+
+    assert seen == [True]
 
 
 # The calls with which a transaction uses its connection and ends.
