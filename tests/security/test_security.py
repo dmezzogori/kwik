@@ -46,6 +46,7 @@ HOUR_MINUTES = 60
 WEEK_MINUTES = 10_080
 THIRTY_DAYS_IN_MINUTES = 43_200
 GRACE_SECONDS = 30
+LIFETIME = timedelta(minutes=2)
 
 
 def test_generate_password_reset_token(settings: BaseKwikSettings) -> None:
@@ -457,3 +458,13 @@ def test_access_token_with_fractional_expiry_decodes(settings: BaseKwikSettings)
     token = jwt.encode({"exp": expiry, "sub": "1", "kwik_impersonate": ""}, settings.SECRET_KEY, algorithm=ALGORITHM)
 
     assert decode_token(token=token, settings=settings).exp == expiry
+
+
+@pytest.mark.parametrize(("lifetime", "expected"), [(LIFETIME, LIFETIME.seconds), (-LIFETIME, 0)])
+def test_the_lifetime_that_a_token_reports_is_its_own(
+    settings: BaseKwikSettings, lifetime: timedelta, expected: int
+) -> None:
+    """With an expiry of its own the answer does not name that of the settings."""
+    token = create_token(user_id=1, session_id="session", expires_at=datetime.now(UTC) + lifetime, settings=settings)
+
+    assert token.expires_in == pytest.approx(expected, abs=1)

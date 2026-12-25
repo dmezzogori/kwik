@@ -75,8 +75,10 @@ def create_token(  # noqa: PLR0913
     """
     has_session = session_id is not None
     minutes = settings.SESSION_ACCESS_TOKEN_EXPIRE_MINUTES if has_session else settings.ACCESS_TOKEN_EXPIRE_MINUTES
+    now = datetime.now(UTC)
+    expiry = expires_at or now + timedelta(minutes=minutes)
     claims: dict[str, object] = {
-        "exp": expires_at or datetime.now(UTC) + timedelta(minutes=minutes),
+        "exp": expiry,
         "sub": str(user_id),
         "kwik_impersonate": "" if impersonator_user_id is None else str(impersonator_user_id),
     }
@@ -86,7 +88,7 @@ def create_token(  # noqa: PLR0913
     if session_id is not None:
         claims["sid"] = session_id
         claims["typ"] = "access"
-        expires_in = minutes * SECONDS_PER_MINUTE
+        expires_in = max(0, int((expiry - now).total_seconds()))
 
     access_token = jwt.encode(claims, _signing_key(settings), algorithm=ALGORITHM)
 
