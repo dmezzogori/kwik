@@ -75,6 +75,14 @@ def test_server_settings_fall_back_to_one_worker(production_env: pytest.MonkeyPa
 
 
 @pytest.mark.usefixtures("production_env")
+@pytest.mark.parametrize("given", ["debug", "Debug"])
+def test_the_log_level_may_be_in_lower_case(monkeypatch: pytest.MonkeyPatch, given: str) -> None:
+    """The variable sets the level of the log and of the server, which read it alike."""
+    monkeypatch.setenv("KWIK_LOG_LEVEL", given)
+
+    assert ServerSettings().LOG_LEVEL == "DEBUG"
+
+
 def test_upload_settings_need_no_secret_key_in_production(monkeypatch: pytest.MonkeyPatch) -> None:
     """UploadSettings builds in production without a secret key and keeps the upload defaults."""
     for name in ("KWIK_UPLOADS_DIR", "KWIK_UPLOADS_MAX_BYTES"):

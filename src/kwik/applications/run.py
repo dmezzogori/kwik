@@ -30,7 +30,7 @@ Configuration:
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Final
 
 import uvicorn
 
@@ -40,6 +40,10 @@ from .gunicorn import KwikGunicornApplication
 
 if TYPE_CHECKING:
     from .kwik import Kwik
+
+# The levels of LOG_LEVEL that a server does not have, and what it gets in their place. The others have the same names.
+_UVICORN_LEVELS: Final = {"SUCCESS": "info"}
+_GUNICORN_LEVELS: Final = {"SUCCESS": "info", "TRACE": "debug"}
 
 
 def run(kwik_app: str | Kwik, *, settings: ServerSettings | None = None) -> None:
@@ -118,7 +122,7 @@ def run(kwik_app: str | Kwik, *, settings: ServerSettings | None = None) -> None
             fastapi_app,  # ASGI application (string path or callable)
             host=settings.BACKEND_HOST,  # Server host (default: localhost)
             port=settings.BACKEND_PORT,  # Server port (default: 8080)
-            log_level=settings.LOG_LEVEL.lower(),  # Logging verbosity
+            log_level=_UVICORN_LEVELS.get(settings.LOG_LEVEL, settings.LOG_LEVEL.lower()),  # Logging verbosity
             reload=reload,  # Hot-reload for development (file watching)
             http="httptools",  # Use httptools for better HTTP parsing performance
             proxy_headers=True,  # Handle X-Forwarded-* headers (reverse proxy support)
@@ -139,6 +143,8 @@ def run(kwik_app: str | Kwik, *, settings: ServerSettings | None = None) -> None
             # uvicorn's graceful shutdown a margin earlier so open streams are cancelled
             # and their cleanup runs.
             "graceful_timeout": settings.BACKEND_GRACEFUL_TIMEOUT,
+            # Logging verbosity of gunicorn, which its workers take over
+            "loglevel": _GUNICORN_LEVELS.get(settings.LOG_LEVEL, settings.LOG_LEVEL.lower()),
         }
 
         # Initialize and run Gunicorn application with custom configuration

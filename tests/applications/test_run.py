@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 from unittest.mock import patch
 
 import pytest
+import uvicorn.config
 from pydantic_settings import SettingsConfigDict
 
 from kwik.api.api import api_router
@@ -16,6 +17,8 @@ from kwik.settings import BaseKwikSettings, ServerSettings
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+    from kwik.logging import LOG_LEVELS
 
 MODULE = "some.module"
 CONFIGURED_HOST = "0.0.0.0"  # noqa: S104
@@ -108,3 +111,27 @@ def test_run_in_production_with_the_key_only_in_a_secrets_dir(tmp_path: Path) ->
 
     assert application.call_args.args[0] == f"{MODULE}.app"
     application.return_value.run.assert_called_once_with()
+
+
+@pytest.mark.parametrize(
+    ("level", "expected"), [("DEBUG", "debug"), ("SUCCESS", "info"), ("TRACE", "debug"), ("CRITICAL", "critical")]
+)
+@pytest.mark.usefixtures("production_env")
+def test_the_log_level_reaches_gunicorn(level: LOG_LEVELS, expected: str) -> None:
+    """In production too the setting counts, with the closest level where gunicorn does not have one."""
+    with patch("kwik.applications.run.KwikGunicornApplication") as application:
+        run(MODULE, settings=ServerSettings(LOG_LEVEL=level))
+
+    options = application.call_args.args[1]
+    assert options["loglevel"] == expected
+
+
+@pytest.mark.parametrize(("level", "expected"), [("DEBUG", "debug"), ("SUCCESS", "info"), ("TRACE", "trace")])
+def test_the_log_level_reaches_uvicorn(level: LOG_LEVELS, expected: str) -> None:
+    """uvicorn, which has no level for success, does not stop at it."""
+    with patch("kwik.applications.run.uvicorn.run") as uvicorn_run:
+        run(MODULE, settings=ServerSettings(APP_ENV="development", LOG_LEVEL=level))
+
+    given = uvicorn_run.call_args.kwargs["log_level"]
+    assert given == expected
+    assert given in uvicorn.config.LOG_LEVELS

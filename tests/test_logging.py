@@ -12,6 +12,9 @@ import pytest
 if TYPE_CHECKING:
     from pathlib import Path
 
+# loguru colours the output of some CI services, although it is no terminal.
+PLAIN_TERMINAL = {"NO_COLOR": "1", "GITHUB_ACTIONS": "", "CI": ""}
+
 HANDLERS_BEFORE_THE_IMPORT = """
 import sys
 from loguru import logger
@@ -72,3 +75,45 @@ def test_handlers_that_are_gone_already(tmp_path: Path) -> None:
 
     assert log.read_text().splitlines() == ["after the import", "only in the file", "once"]
     assert printed.count("again") == 1
+
+
+LOG_AN_ERROR = """
+import sys
+from kwik.logging import configure_logging, logger
+
+{before}
+try:
+    raise ValueError("the reason")
+except ValueError:
+    logger.exception("an error")
+"""
+ESCAPE = "\x1b"
+
+
+@pytest.mark.parametrize("before", ["", "configure_logging()"])
+def test_no_colours_where_nobody_sees_them(tmp_path: Path, before: str) -> None:
+    """What is written to a file or a pipe, as in a container, has no escape sequences, also not in a traceback."""
+    printed = run(LOG_AN_ERROR.format(before=before), tmp_path, **PLAIN_TERMINAL)
+
+    assert "ValueError: the reason" in printed
+    assert ESCAPE not in printed
+
+
+def test_colours_on_request(tmp_path: Path) -> None:
+    """An application that wants them everywhere says so."""
+    printed = run(LOG_AN_ERROR.format(before="configure_logging(colorize=True)"), tmp_path, **PLAIN_TERMINAL)
+
+    assert ESCAPE in printed
+
+
+@pytest.mark.parametrize(("level", "shown"), [("", False), ("debug", True), ("DEBUG", True)])
+def test_the_level_of_the_environment(tmp_path: Path, level: str, *, shown: bool) -> None:
+    """An empty variable, as compose files write it, is an unset one, and lower case is as good as upper case."""
+    printed = run(
+        "from kwik.logging import logger; logger.debug('a detail'); logger.info('a fact')",
+        tmp_path,
+        KWIK_LOG_LEVEL=level,
+    )
+
+    assert "a fact" in printed
+    assert ("a detail" in printed) is shown

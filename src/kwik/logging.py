@@ -53,8 +53,8 @@ LOG_LEVELS = Literal["TRACE", "DEBUG", "INFO", "SUCCESS", "WARNING", "ERROR", "C
 # The time, the level, the module with its file and line, and the message
 DEFAULT_FORMAT = "{time:YYYY-MM-DD HH:mm:ss.SSS} | {level: <8} | {name} [{file.name}:{line}] | {message}"
 
-# Get log level from environment or default to INFO
-DEFAULT_LEVEL = os.getenv("KWIK_LOG_LEVEL", "INFO")
+# Get log level from environment or default to INFO, which an empty variable stands for too, as in the settings
+DEFAULT_LEVEL = (os.getenv("KWIK_LOG_LEVEL") or "INFO").upper()
 
 # The handler that loguru adds when it is imported, unless LOGURU_AUTOINIT is one of these words. Then the first handler
 # of the application has the number.
@@ -76,7 +76,7 @@ _handler_id = _logger.add(
     sys.stderr,
     format=DEFAULT_FORMAT,
     level=DEFAULT_LEVEL,
-    colorize=True,
+    colorize=None,  # only on a terminal
     backtrace=True,
     # diagnose=True would write the values of local variables (passwords, tokens) into tracebacks.
     diagnose=False,
@@ -90,7 +90,7 @@ def configure_logging(
     level: LOG_LEVELS = "INFO",
     format_string: str | None = None,
     *,
-    colorize: bool = True,
+    colorize: bool | None = None,
     diagnose: bool = False,
     **kwargs: object,
 ) -> None:
@@ -100,7 +100,8 @@ def configure_logging(
     Args:
         level: Logging level (DEBUG, INFO, WARNING, ERROR, CRITICAL)
         format_string: Custom format string, uses default if None
-        colorize: Enable colored output
+        colorize: Colour the output; unless given, loguru does so where it finds a terminal that shows colours, and
+            what goes to a file or a pipe has no escape sequences.
         diagnose: Annotate logged tracebacks with the values of local variables. Off by default
             because those values can be passwords and tokens; switch it on only for local debugging.
         **kwargs: Additional arguments passed to logger.add()

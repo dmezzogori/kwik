@@ -141,6 +141,12 @@ class ServerSettings(BaseSettings):
     HOTRELOAD: bool = True
     LOG_LEVEL: LOG_LEVELS = "INFO"
 
+    @field_validator("LOG_LEVEL", mode="before")
+    @classmethod
+    def write_level_in_capitals(cls, v: object) -> object:
+        """Take the level in lower case too, as the log does, which reads the same variable."""
+        return v.upper() if isinstance(v, str) else v
+
     @field_validator("BACKEND_WORKERS")
     @classmethod
     def get_number_of_workers(cls, v: int) -> int:
