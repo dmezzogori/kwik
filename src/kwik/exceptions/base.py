@@ -15,6 +15,10 @@ class KwikError(Exception):
         self.headers = headers
         super().__init__()
 
+    def __str__(self) -> str:
+        """Return the detail: a log, a traceback and a task have nothing else to say what happened."""
+        return str(self.detail)
+
     @property
     def http_exc(self) -> HTTPException:
         """Convert Kwik exception to FastAPI HTTPException."""
