@@ -234,7 +234,7 @@ That's it! You now have a complete REST API with:
     - `skip`, `limit` for pagination
     - `sorting` as comma-separated fields with optional `:asc`/`:desc` (e.g., `?sorting=name:asc,email:desc`)
     - `filter_key` and `value` for simple equality filters (e.g., `?filter_key=name&value=Ada`)
-- Stable default order: when not specified, results are ordered by primary key ascending to ensure deterministic pagination.
+- Stable order: results are ordered by primary key ascending when no sort is given, and rows with equal values within one, to ensure deterministic pagination.
 - Sort/filter fields that `list_allowed_fields` of the CRUD class does not name return HTTP 400 with a clear error.
 
 

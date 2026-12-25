@@ -380,6 +380,22 @@ async def delete_project(project_id: int, context: UserContext) -> Project:
 If the model has a `relationship()` to the rows that refer to it, SQLAlchemy first sets their foreign key to NULL. Where that column is `NOT NULL`, the error is another one, and a 500. With `passive_deletes="all"` in the relationship SQLAlchemy leaves these rows alone, and PostgreSQL refuses the deletion, which is the 409.
 
 
+## Logging {#logging}
+
+`kwik.logging.logger` is the logger of [loguru](https://loguru.readthedocs.io/). Its placeholders are braces:
+
+```python
+from kwik.logging import logger
+
+logger.info("Project {} archived by user {}", project.id, context.user.id)
+logger.exception("The export of project {} failed", project.id)  # with the traceback, in an `except` block
+```
+
+!!! warning "No `%s`"
+    `logger.info("Project %s archived", project.id)`, as with `logging` of the standard library, writes `%s` and drops the value, without an error. A brace in such a message raises one. Never put text of a client into the message itself: give it as an argument.
+
+`KWIK_LOG_LEVEL` sets the level, `INFO` unless given, and `configure_logging` the level, the format and the rest of the handler of Kwik; handlers of your own stay. The output has colours where loguru finds that they can be shown, as on a terminal; `configure_logging(colorize=True)` gives them everywhere. Started with `kwik.run`, the server logs at `LOG_LEVEL` of the settings too, which that variable sets as well.
+
 ## Complete Walkthrough: Projects {#example-projects}
 
 Below is a complete “Projects” walkthrough you can adapt in your app. It shows permissions, schemas, the CRUD class, and the router.

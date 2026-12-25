@@ -7,6 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+Corrections only: an application that works with 2.1.0 should need no change. If yours replaces `crud_users.has_permissions`, read the first entry.
+
+### Security
+
+- **An account whose rights come from a replaced `has_permissions` may be without protection.** The example of the migration guide gave an account every permission through that method alone. The escalation guard asks `get_permissions` what an account holds, so somebody who may reset passwords, or update or impersonate users, could take that account over. And its rule rested on the email, which users can change themselves, so that anybody could take the rights. The code of kwik has not changed, and the example has: replace both methods with the same rule, and let it rest on something that no route lets people write. ([Replacing methods of `crud_users`](https://davide.mezzogori.com/kwik/migration-2.0/#override-contract))
+- **Deactivating a user ends the sessions that the user signed in to**, and the impersonations begun from them, for applications with an auth session store. `PUT /users/{id}` revokes them, so the tokens of before no longer work again when the account is activated again, and `refresh_session` revokes the session of a user who is inactive or gone, where it gave out new tokens. A refresh sends one statement more, so the `context` that you pass needs a session with a database, also where no impersonation is refreshed. An administrator can still impersonate an inactive user. A route of your own that calls the endpoint function `update_user` passes its `AuthSessions` as `store`; without it nothing is revoked, as before. ([The store](https://davide.mezzogori.com/kwik/authentication/#store))
+- **The settings no longer print their secrets.** `repr()` and `str()` show for each field what `redacted_settings_dump` shows, also for the fields of your own class and for the models in them, and the error of a refused configuration, which stops the start, no longer quotes the input. A validator of yours that puts the value into its message still shows it. `model_dump()` and `ValidationError.errors()` are as they were.
+- **A stored hash that is no bcrypt hash takes the time of a check**, so a login no longer tells such an account from an unknown one.
+
+### Fixed
+
+- **Pages of a sorted list neither repeat nor leave out rows.** `get_multi` orders rows with equal values by the primary key. ([AutoCRUD](https://davide.mezzogori.com/kwik/autocrud/))
+- **A null for a field of a user or a role answers 422.** With another field beside it, it was a 500. `UserProfileUpdate`, `UserSelfUpdate` and `RoleUpdate` refuse it, also when your code makes one with `name=None`: leave the field out.
+- **A request that is refused answers 422 also when its body holds a `NaN` or `Infinity`**, and no longer 400 with a text about serialization. A field of the type `float` takes such a number, as before.
+- **`store_file` leaves nothing of an upload that ends early**, by an error, a cancellation or a full disk. Until it is whole, a file has the suffix `.part`. The path that it returns is that of the directory it has written to: for `path="a/../b"` it named a directory that does not exist. The file system is called in a worker thread.
+- **`SECRET_KEY` and `SQLALCHEMY_DATABASE_URI` can be declared as `SecretStr`** in a settings class of yours, as the two passwords could.
+- **`LOG_LEVEL` reaches gunicorn**, which logged at `info` whatever it said. `SUCCESS` no longer stops uvicorn, and an empty `KWIK_LOG_LEVEL` no longer stops the import of kwik. The level may be in lower case.
+- **The log has colours only where they can be shown**, as on a terminal, which loguru finds out. Tracebacks in a file or in the log of a container had escape sequences. `configure_logging(colorize=True)` gives them everywhere. ([Logging](https://davide.mezzogori.com/kwik/writing-endpoints/#logging))
+- **A task has the `PASSWORD_MIN_LENGTH` of its settings.** `AsyncRunner` applies it, as `Kwik` does; a worker without a `Kwik` took 12 characters. The length is one for the process: where a runner has other settings than the `Kwik` beside it, the last one counts.
+- **`create_token` reports the lifetime that the token has** in `expires_in`, also with an `expires_at` of its own.
+- **`AutoCRUD` finds its model through a base class with parameters of its own and behind a mixin**, and `get` of a class with `select_options` takes a composite key as a list or a dict.
+- **`str()` of a `KwikError` is its detail.** It was empty, so a task or a log did not say what had happened. If a detail quotes data, it can be read in a log now.
+- **A `Scenario` creates its permissions in the order that it names them.**
+
+### Documentation
+
+- The handbook says how to log, and that `%s` in a message drops the value. ([Logging](https://davide.mezzogori.com/kwik/writing-endpoints/#logging))
+
 ## [2.1.0] - 2026-12-25
 
 An application that works with 2.0.0 should need no change. The entries say what it may notice, and the few cases in which there is something to look at. Three corrections concern the security of an application: the login beside a change of the password, for those with an auth session store; plain Starlette routes on a router that authenticates, which now log a warning; and guards that `kwik-migrate` of 2.0.0 left without an `await`.

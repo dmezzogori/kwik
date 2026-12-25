@@ -66,7 +66,7 @@ count, rows = await crud.get_multi(
 
 Notes:
 
-- Sorting uses a list of `(field, direction)` pairs. If not set, results default to primary key(s) ascending for stable pagination.
+- Sorting uses a list of `(field, direction)` pairs. Rows with equal values come in the order of the primary key(s), which is also the order when no sort is given, so that pages neither repeat nor leave out a row.
 - Filters are passed as keyword arguments. AutoCRUD validates both sort and filter fields; invalid ones raise `BadRequestError`, a 400 for the client. So does a value that the column cannot hold: a text for a number, or a number out of its range.
 - In routes, prefer the `ListQuery` dependency to build these parameters consistently:
 
