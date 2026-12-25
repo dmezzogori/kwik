@@ -602,6 +602,16 @@ async def _commit_own_transaction(session: AsyncSession) -> None:
         sync_session.expire_on_commit = expires
 
 
+def _holds_connection(session: AsyncSession) -> bool:
+    """
+    Return whether something was sent in the transaction of `session`, which then has a connection until its end.
+
+    A transaction in which objects have only been changed or added has none.
+    """
+    transaction = _session_itself(session).sync_session.get_transaction()
+    return transaction is not None and bool(transaction.connections)
+
+
 @asynccontextmanager
 async def _connection_given_back(session: AsyncSession) -> AsyncGenerator[None, None]:
     """

@@ -15,7 +15,7 @@ from kwik.auth._records import _new_record, _pair
 from kwik.core.enum import Permissions
 from kwik.crud import crud_users
 from kwik.crud.users import _CheckedAccount, _UserRow
-from kwik.database import _commit_own_transaction, _session_itself
+from kwik.database import _commit_own_transaction, _holds_connection, _session_itself
 from kwik.dependencies import (
     AuthSessions,
     NoUserContext,
@@ -124,21 +124,23 @@ async def _open_session_after_check(
     """
     Open a session for `user`, whose password was checked, which takes long.
 
-    The first comparison is there to open none for what has changed meanwhile. Unless a transaction `had_begun` before
-    the check, it is ended here, also with what a replaced `authenticate` has written: so the store has no lock and no
-    held connection in front of it.
+    The first comparison is there to open none for what has changed meanwhile. Its transaction is committed before the
+    store saves the session, with what a replaced `authenticate` has set on the user: so the store has no lock and no
+    held connection in front of it. But a transaction that `had_begun` before the check goes on until the commit of the
+    request, and so does one in which the method has sent something, since a setting or a lock may have to last.
 
     Raises:
         AuthenticationFailedError: If the account is no longer as `user` has it. It is an `_AccountChangedError` when
             the password can be checked once more.
 
     """
+    goes_on = had_begun or _holds_connection(session)
     account = await _CheckedAccount.of(user, session)
     row = _UserRow(account.id, session)
     # What a replaced `authenticate` has set on the user is no change by somebody else.
     await session.flush()
     now = await row.read()
-    if not had_begun:
+    if not goes_on:
         await _commit_own_transaction(session)
     if not await account.is_still(now):
         if user in session:
@@ -255,7 +257,7 @@ async def impersonate(  # noqa: PLR0913, PLR0917
     Raises:
         AccessDeniedError: If the caller is already impersonating (no chains), or the user to
             impersonate holds permissions the caller lacks.
-        InvalidBearerTokenError: If the caller's own session has ended meanwhile.
+        InvalidBearerTokenError: If the caller's password was changed meanwhile, which has ended their own session.
 
     """
     if token.kwik_impersonate != "":

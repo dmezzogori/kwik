@@ -21,7 +21,7 @@ from __future__ import annotations
 from contextlib import suppress
 from typing import TYPE_CHECKING, ClassVar, NamedTuple
 
-from sqlalchemy import and_, distinct, event, func, inspect, literal_column, select, update
+from sqlalchemy import and_, column, distinct, event, func, inspect, select, table, update
 from sqlalchemy.orm.attributes import flag_dirty
 
 from kwik._security_core import burn_password_check_async, check_password, hash_password
@@ -48,10 +48,15 @@ if TYPE_CHECKING:
 
 # In the `info` of a session: the id of the user whose reset token was checked last, and the hash that it was made for.
 _CHECKED_RESET_KEY = "kwik_checked_reset"
-# Whether PostgreSQL allows `SELECT ... FOR UPDATE` on a row of the table that a statement reads, policies aside.
+# What `_UserRow` reads. PostgreSQL gives a whole row the type of the table or view that it comes from. So nothing has
+# to name that, with its schema and quotes, or needs the system columns, which a view has not.
+_ROW = User.__table__.alias("kwik_user")
+_TYPES = table("pg_type", column("oid"), column("typrelid"), schema="pg_catalog")
+_RELATION = select(_TYPES.c.typrelid).where(_TYPES.c.oid == func.pg_typeof(_ROW.table_valued())).correlate(_ROW)
+# Whether PostgreSQL allows `SELECT ... FOR UPDATE` on the row, policies aside.
 _MAY_UPDATE = and_(
     func.current_setting("transaction_read_only") == "off",
-    func.has_any_column_privilege(literal_column("tableoid"), "UPDATE"),
+    func.has_any_column_privilege(_RELATION.scalar_subquery(), "UPDATE"),
 ).label("may_update")
 
 
@@ -94,8 +99,8 @@ async def _hold_account(user: User, session: AsyncSession, *, changes_email: boo
     held = user if user in session else await session.get(User, user.id)
     if held is None:
         raise UserNotFoundError
-    table = User.__table__
-    statement = select(table.c.is_active, table.c.hashed_password).where(table.c.id == user.id)
+    users = User.__table__
+    statement = select(users.c.is_active, users.c.hashed_password).where(users.c.id == user.id)
     # As the update that follows locks it. For a password, rows that refer to the user can still be added. The email has
     # a unique index, so its update waits for those who have added such rows: better here, before this holds anything.
     statement = statement.with_for_update(key_share=not changes_email)
@@ -159,8 +164,7 @@ class _UserRow:
 
     async def _fetch(self, *further: ColumnElement[bool], lock: bool = False) -> Row | None:
         """Return whether the user is active, the hash of the password, and what else is asked for."""
-        table = User.__table__
-        statement = select(table.c.is_active, table.c.hashed_password, *further).where(table.c.id == self._user_id)
+        statement = select(_ROW.c.is_active, _ROW.c.hashed_password, *further).where(_ROW.c.id == self._user_id)
         if lock:
             statement = statement.with_for_update(key_share=True)
 

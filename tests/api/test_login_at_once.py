@@ -19,7 +19,7 @@ import bcrypt
 import pytest
 from fastapi import APIRouter, Depends, Request
 from fastapi.security import OAuth2PasswordRequestForm  # noqa: TC002 - FastAPI resolves annotations at runtime
-from sqlalchemy import DateTime, ForeignKey, String, delete, event, select, text, update
+from sqlalchemy import DateTime, ForeignKey, String, delete, event, func, select, text, update
 from sqlalchemy.ext.asyncio import async_sessionmaker
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
 
@@ -604,7 +604,7 @@ async def test_the_statements_of_a_login(
         ON_ITS_OWN: ["SELECT users.id", "INSERT INTO kwik_test_login_session"],
         IN_MEMORY: [],
     }[kind_of_store]
-    again = "SELECT users.is_active, users.hashed_password"
+    again = "SELECT kwik_user.is_active, kwik_user.hashed_password"
     expected = ["SELECT users.", again, *of_the_store, again]
     assert len(statements) == len(expected)
     assert all(sent.startswith(start) for sent, start in zip(statements, expected, strict=True))
@@ -779,6 +779,8 @@ class _CRUDUsersWithBetterHashes(type(crud_users)):
             table, checked = User.__table__, user.hashed_password
             statement = update(table).where(table.c.id == user.id, table.c.hashed_password == checked)
             await context.session.execute(statement.values(hashed_password=await hash_password(password)))
+            # For the store that locks the user on a connection of its own.
+            await context.session.commit()
         return user
 
 
@@ -815,6 +817,7 @@ class _CRUDUsersOfTheHandbook(type(crud_users)):
         user = await super().authenticate(email=email, password=password, context=context)
         statement = update(User).where(User.id == user.id, User.hashed_password == user.hashed_password)
         await context.session.execute(statement.values(hashed_password=await hash_password(password)))
+        await context.session.commit()
         return user
 
 
@@ -892,6 +895,139 @@ async def test_only_a_password_that_was_right_is_checked_again(  # noqa: PLR0913
 
     assert response.status_code == (HTTPStatus.OK if case == "right" else HTTPStatus.UNAUTHORIZED)
     assert asked == [password] * checks
+
+
+def beginning_with(sessions: async_sessionmaker[KwikAsyncSession], *statements: str) -> async_sessionmaker:
+    """Return a factory of sessions like `sessions` that send the statements at the beginning of each transaction."""
+
+    class PreparedSession(KwikAsyncSession.sync_session_class):
+        """A class of its own, so that the listener goes with it."""
+
+    def prepare(_session: object, _transaction: object, connection: Connection) -> None:
+        for statement in statements:
+            connection.exec_driver_sql(statement)
+
+    event.listen(PreparedSession, "after_begin", prepare)
+    return async_sessionmaker(**sessions.kw | {"class_": KwikAsyncSession, "sync_session_class": PreparedSession})
+
+
+class _CRUDUsersWithASetting(type(crud_users)):
+    """A class that says for the rest of the transaction who has logged in."""
+
+    async def authenticate(self, *, email: str, password: str, context: MaybeUserCtx) -> User:
+        """Check the password, and make the setting."""
+        user = await super().authenticate(email=email, password=password, context=context)
+        await context.session.execute(select(func.set_config("kwik.user", str(user.id), True)))  # noqa: FBT003
+        return user
+
+
+async def test_a_setting_of_a_replaced_method_lasts_until_the_commit(
+    concurrent_client: KwikClient,
+    sessions: async_sessionmaker[KwikAsyncSession],
+    limited_role: str,
+    monkeypatch: pytest.MonkeyPatch,
+    log_in: LogIn,
+) -> None:
+    """A policy on the table of the sessions may need it when the store saves one."""
+    await use_store(concurrent_client, sessions, ON_REQUEST)
+    table = SessionRow.__tablename__
+    for statement in (
+        f"GRANT UPDATE ON users TO {limited_role}",
+        f"GRANT SELECT, INSERT ON {table} TO {limited_role}",
+        f"ALTER TABLE {table} ENABLE ROW LEVEL SECURITY",
+        f"CREATE POLICY own ON {table} USING (CAST(user_id AS text) = current_setting('kwik.user', true))",
+    ):
+        await write(sessions, text(statement))
+    concurrent_client.app.state.SessionLocal = beginning_with(sessions, f"SET LOCAL ROLE {limited_role}")
+    monkeypatch.setattr(crud_users, "__class__", _CRUDUsersWithASetting)
+
+    assert (await log_in()).status_code == HTTPStatus.OK
+
+    async with sessions() as session:
+        assert len((await session.scalars(select(SessionRow))).all()) == 1
+
+
+class _CRUDUsersWithALock(type(crud_users)):
+    """A class that lets one login of each user go on at a time."""
+
+    async def authenticate(self, *, email: str, password: str, context: MaybeUserCtx) -> User:
+        """Check the password, and take a lock for the user until the commit."""
+        user = await super().authenticate(email=email, password=password, context=context)
+        await context.session.execute(select(func.pg_advisory_xact_lock(user.id)))
+        return user
+
+
+class OneSessionStore(RequestStore):
+    """A store that ends the other sessions of a user who logs in."""
+
+    async def create(self, session: AuthSession) -> None:
+        """Revoke what the user has, and add the row."""
+        await self.revoke_user(session.user_id, at=session.created_at)
+        await super().create(session)
+
+
+async def test_a_lock_of_a_replaced_method_lasts_until_the_commit(
+    concurrent_client: KwikClient,
+    sessions: async_sessionmaker[KwikAsyncSession],
+    regular_user: User,
+    monkeypatch: pytest.MonkeyPatch,
+    log_in: LogIn,
+) -> None:
+    """With it a store keeps each user to one session, also when two logins come at once."""
+    await use_store(concurrent_client, sessions, ON_REQUEST)
+    concurrent_client.app.state.auth_session_store_factory = lambda _request, session, _settings: OneSessionStore(
+        session
+    )
+    monkeypatch.setattr(crud_users, "__class__", _CRUDUsersWithALock)
+    second = Meanwhile(sessions, log_in)
+    then(monkeypatch, OneSessionStore, "create", second)
+
+    first = await log_in()
+
+    assert first.status_code == (await second.response()).status_code == HTTPStatus.OK
+    assert len(await usable(concurrent_client, regular_user)) == 1
+
+
+@pytest.mark.parametrize("may_update", [True, False])
+@pytest.mark.parametrize("place", ["a view", "the search path", "a translated schema"])
+async def test_the_users_may_be_elsewhere(  # noqa: PLR0913, PLR0917
+    concurrent_client: KwikClient,
+    sessions: async_sessionmaker[KwikAsyncSession],
+    limited_role: str,
+    loguru_messages: list[str],
+    log_in: LogIn,
+    place: str,
+    *,
+    may_update: bool,
+) -> None:
+    """Whether the login may lock the user is asked of what its statement reads, whatever that is and is called."""
+    await use_store(concurrent_client, sessions, IN_MEMORY)
+    schema = '"Our Users"'
+    if place == "a view":
+        # The view has the name, and its owner the right to the table under it.
+        moves = ["ALTER TABLE users RENAME TO people", "CREATE VIEW users AS SELECT * FROM people"]
+        relation = "users"
+    else:
+        # Another table with the name, for which the answer would be the wrong one.
+        moves = [f"CREATE SCHEMA {schema}", f"ALTER TABLE users SET SCHEMA {schema}", "CREATE TABLE users (id int)"]
+        moves += [f"GRANT USAGE ON SCHEMA {schema} TO {limited_role}"]
+        moves += [] if may_update else [f"GRANT UPDATE ON public.users TO {limited_role}"]
+        relation = f"{schema}.users"
+    rights = "SELECT, UPDATE" if may_update else "SELECT"
+    for statement in (*moves, f"GRANT {rights} ON {relation} TO {limited_role}"):
+        await write(sessions, text(statement))
+    path = [f"SET LOCAL search_path TO {schema}, public"] if place == "the search path" else []
+    requests = beginning_with(sessions, *path, f"SET LOCAL ROLE {limited_role}")
+    engine = sessions.kw["bind"]
+    if place == "a translated schema":
+        requests.configure(bind=engine.execution_options(schema_translate_map={None: "Our Users"}))
+    concurrent_client.app.state.SessionLocal = requests
+
+    with captured_statements(engine.sync_engine) as statements:
+        assert (await log_in()).status_code == HTTPStatus.OK
+
+    assert any(sent.endswith("FOR NO KEY UPDATE") for sent in statements) is may_update
+    assert len([message for message in loguru_messages if "not lock it" in message]) == (0 if may_update else 1)
 
 
 class _CRUDUsersWithInactive(type(crud_users)):
