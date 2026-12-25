@@ -41,6 +41,8 @@ Under the hood, this attaches dependencies to all routes that check the token an
 
 The router is for HTTP routes, as `ApiKeyRouter` is: a WebSocket route belongs on a plain `APIRouter` and authenticates with `authenticate_from_token`, see [WebSocket Routes](#websockets).
 
+Declare the routes with `get`, `post` and the other decorators, or with `add_api_route`. `route`, `add_route`, `websocket_route` and `add_websocket_route`, which every router has from Starlette, are not for these two: no dependency runs for what they declare, so anybody can call it, and it does not get the prefix of the router. Such a route logs a warning that names it, when it is declared or when a router that has it is included. An application that you `mount` on the router is not authenticated either, and gives no warning: FastAPI treats it as one that stands for itself.
+
 
 ## Defining Routes with Schemas {#defining-routes}
 
@@ -594,7 +596,7 @@ async def count_projects(websocket: WebSocket, session: Session, settings: Setti
         await websocket.send_json({"total": total})
 ```
 
-On an `AuthenticatedRouter` or an `ApiKeyRouter`, or on a router that one of them includes, such a route logs a warning when it is declared or included, and each connection fails with a `TypeError` that says the same. It works there only where `app.dependency_overrides` replaces the authentication, as in a test.
+On an `AuthenticatedRouter` or an `ApiKeyRouter`, or on a router that one of them includes, such a route logs a warning when it is declared or included, and each connection fails with a `TypeError` that says the same. It works there only where `app.dependency_overrides` replaces the authentication, as in a test. One that is declared there with `websocket_route` or `add_websocket_route`, which come from Starlette, does connect, but without any authentication and without the prefix of the router. It logs a warning too; declare it as above.
 
 The socket has one session for as long as it is open. Commit or roll back before you wait for the client, or each open socket holds a connection of the pool.
 

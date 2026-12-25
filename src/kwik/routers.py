@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Final
 
 from fastapi import APIRouter, Depends
-from fastapi.routing import APIWebSocketRoute, iter_route_contexts
+from fastapi.routing import APIRoute, APIWebSocketRoute, iter_route_contexts
+from starlette.routing import Route, WebSocketRoute
 
 from kwik._callables import describe_callable
 from kwik.dependencies.api_key import verify_api_key
@@ -23,14 +24,24 @@ if TYPE_CHECKING:
 _AUTHENTICATING = (get_token, _get_current_user, verify_api_key)
 
 
-class _WarnsAboutWebSockets:
-    """
-    What a router does that authenticates HTTP requests: it warns about a WebSocket route, to which no client connects.
+_HTTP_ADVICE: Final = (
+    "Declare it with the decorators of the router, such as get and post, see "
+    "https://davide.mezzogori.com/kwik/writing-endpoints/#router"
+)
 
-    A router whose class has replaced the dependencies of kwik by others does not warn, since these may take a
-    WebSocket. It is a warning and no error, since the route works where ``app.dependency_overrides`` replaces the
-    authentication.
+
+class _WarnsAboutRoutes:
+    """
+    What a router does that authenticates HTTP requests: it warns about the routes that it cannot authenticate.
+
+    To a WebSocket route no client connects. A router whose class has replaced the dependencies of kwik by others does
+    not warn, since these may take a WebSocket. It is a warning and no error, since the route works where
+    ``app.dependency_overrides`` replaces the authentication.
     The connection fails with an error that says the same, see ``kwik.dependencies.token._http_request``.
+
+    A plain route of Starlette, which ``route``, ``websocket_route`` and the methods behind them declare, is open to
+    anybody: no dependency runs for it, whichever the router has, so a class with others warns too. That is no error
+    either, since the route works. A mounted application, which FastAPI documents as independent, does not warn.
     """
 
     prefix: str
@@ -48,6 +59,19 @@ class _WarnsAboutWebSockets:
             _WEBSOCKET_ADVICE,
         )
 
+    def _warn_about_plain_route(self, path: str, endpoint: Callable[..., Any], advice: str) -> None:
+        if not self.dependencies:
+            return
+        logger.warning(
+            "The route {} ({}) on a router of the class {} has no authentication: anybody can call it, unless its "
+            "function checks the request itself. It is a plain route of Starlette: no dependency of the router runs "
+            "for it, and it does not get the prefix of the router on which it is declared. {}",
+            path,
+            describe_callable(endpoint),
+            type(self).__name__,
+            advice,
+        )
+
     if not TYPE_CHECKING:  # a type checker takes the signatures of `APIRouter`
 
         def add_api_websocket_route(
@@ -57,15 +81,30 @@ class _WarnsAboutWebSockets:
             super().add_api_websocket_route(path, endpoint, *args, **kwargs)
             self._warn_about_websocket(path, endpoint)
 
+        def add_route(self, path: str, endpoint: Callable[..., Any], *args: object, **kwargs: object) -> None:
+            """Add a plain route of Starlette, as the decorator ``route`` does too, and warn about it."""
+            super().add_route(path, endpoint, *args, **kwargs)
+            self._warn_about_plain_route(path, endpoint, _HTTP_ADVICE)
+
+        def add_websocket_route(self, path: str, endpoint: Callable[..., Any], *args: object, **kwargs: object) -> None:
+            """Add a plain WebSocket route, as the decorator ``websocket_route`` does too, and warn about it."""
+            super().add_websocket_route(path, endpoint, *args, **kwargs)
+            self._warn_about_plain_route(path, endpoint, _WEBSOCKET_ADVICE)
+
         def include_router(self, router: APIRouter, *, prefix: str = "", **kwargs: object) -> None:
-            """Include a router, and warn about each WebSocket route that it has, at any depth."""
+            """Include a router, and warn about the WebSocket routes and the plain routes in it, at any depth."""
             super().include_router(router, prefix=prefix, **kwargs)
             for route in iter_route_contexts(router.routes):
-                if isinstance(route.original_route, APIWebSocketRoute):
-                    self._warn_about_websocket(f"{prefix}{route.path}", route.original_route.endpoint)
+                original, path = route.original_route, f"{prefix}{route.path}"
+                if isinstance(original, APIWebSocketRoute):
+                    self._warn_about_websocket(path, original.endpoint)
+                elif isinstance(original, WebSocketRoute):
+                    self._warn_about_plain_route(f"{self.prefix}{path}", original.endpoint, _WEBSOCKET_ADVICE)
+                elif isinstance(original, Route) and not isinstance(original, APIRoute):
+                    self._warn_about_plain_route(f"{self.prefix}{path}", original.endpoint, _HTTP_ADVICE)
 
 
-class AuthenticatedRouter(_WarnsAboutWebSockets, APIRouter):
+class AuthenticatedRouter(_WarnsAboutRoutes, APIRouter):
     """
     Router that requires bearer-token authentication for all registered routes.
 
@@ -89,6 +128,9 @@ class AuthenticatedRouter(_WarnsAboutWebSockets, APIRouter):
     It is for HTTP routes: a WebSocket route belongs on a plain ``APIRouter`` and authenticates
     with ``kwik.security.authenticate_from_token``. One that is declared here logs a warning, and
     its connections fail with a ``TypeError``.
+
+    ``route``, ``websocket_route`` and the methods behind them, which come from Starlette, declare
+    routes for which no dependency runs: anybody can call them. Each logs a warning.
     """
 
     def __init__(self, prefix: str) -> None:
@@ -102,7 +144,7 @@ class AuthenticatedRouter(_WarnsAboutWebSockets, APIRouter):
         )
 
 
-class ApiKeyRouter(_WarnsAboutWebSockets, APIRouter):
+class ApiKeyRouter(_WarnsAboutRoutes, APIRouter):
     """
     Router that authenticates requests via API key.
 
