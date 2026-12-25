@@ -566,6 +566,10 @@ Of the `prepare` commands:
   `register(limit("user"))`, also from a variable or a table: look for these yourself. Calls of such a `check`, as in
   `limit("user")(request, session)`, may share one `CV022`, which has the line of the first in the function. Correct all
   of them at once: a later run names those that are left, but not `functools.partial(limit("user"), request)(session)`.
+- A dependency that you name yourself, as in `Depends(check)`, becomes a coroutine function too. There is no entry where
+  your code hands `check` on by its name to code that is not followed, as in `register(check)`, `register({"a": check})`
+  or `registry.check = check`, nor where it calls `check` through a decorator, as in `logged(check)(request, session)`.
+  Look for these yourself: nothing awaits the coroutine there, unless the other code does.
 - The static list does not see relationships declared with `backref=` (the reverse side), relationships declared
   under `@declared_attr` on mixins, assignments to several targets (`a = b = relationship(...)`), or a relationship that
   a statement after the class gives it (`Shelf.books = relationship(...)`). The recorder finds them only when the tests

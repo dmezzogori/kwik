@@ -489,7 +489,8 @@ class UnresolvedCalls:
         if called.method != DEPENDENCY or not isinstance(func, libcst.Attribute):
             return []
         things = [] if called.runs is None else self._facts.fixtures.things(func, site.scope)
-        is_known = site.node in self._callees or any(one.kind in {"function", "class", "instance"} for one in things)
+        is_known = site.node in self._callees and not self._may_have_another(site, func.value)
+        is_known = is_known or any(one.kind in {"function", "class", "instance"} for one in things)
         if is_known or site.module in self._facts.test_modules:
             return []
         holders = self.reader.read(func.value, site.scope)
@@ -500,6 +501,24 @@ class UnresolvedCalls:
         of_kwik = names.OF_ROUTERS if is_of_kwik else self._markers_of_kwik
         found = [*found, *((name, signatures.of_kwik(name)) for name in sorted(of_kwik))]
         return [name for name, parameters in found if parameters and signatures.fits(called.call, parameters)]
+
+    def _may_have_another(self, site: Site[libcst.Call], marker: libcst.BaseExpression) -> bool:
+        """
+        Tell whether a parameter or an attribute may have another marker than those in sight, which all stay sync.
+
+        What comes out of a table of Python is in sight.
+        """
+        functions, coroutines = self._facts.fixtures.unproven.get(site.node, ()), self._analysis.to_async
+        if not functions or any(
+            name in coroutines or name not in self._symbols.functions or self._is_already(name) for name in functions
+        ):
+            return False
+        name = marker.value if isinstance(marker, libcst.Name) else ""
+        bindings = self._symbols.possible_bindings(name, site.scope)[1]
+        if not isinstance(marker, libcst.Attribute) and not any(isinstance(one, Received) for one in bindings):
+            return False
+        things = [one for one in self.reader.read(marker, site.scope) if not one.name.startswith("builtins.")]
+        return any(map(self._may_be_marker, things))
 
     def _may_be_marker(self, thing: Thing) -> bool:
         """Tell whether something may be a ``Depends``."""

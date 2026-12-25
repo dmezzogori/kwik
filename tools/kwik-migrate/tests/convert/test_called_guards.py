@@ -372,6 +372,76 @@ def test_a_marker_that_is_not_known(tmp_path: Path, marker: str) -> None:
 
 
 @pytest.mark.parametrize(
+    "other",
+    [
+        "enforce(request.state.guard, request, session)",
+        "enforce(wrap(request), request, session)",
+        "functools.partial(enforce, limit(1))(request, session)",
+        "list(map(enforce, [limit(1)], [request], [session]))",
+        "{'a': enforce}['a'](limit(1), request, session)",
+        "for run in [enforce]: run(limit(1), request, session)",
+        "enforce(*options)",
+        "enforce(**options)",
+        "wrap(enforce)",
+    ],
+)
+def test_a_guard_that_only_one_call_shows(tmp_path: Path, other: str) -> None:
+    """It stays ``def``, which says nothing of the one that another call may give."""
+    enforce = f"def enforce(guard, request, session):\n    guard.dependency{CALL}\n"
+    source = f"{enforce}def gives(request, session, options):\n    enforce(free(1), request, session)\n    {other}\n"
+    text, entries = converted(tmp_path, source)
+    [entry] = [one for one in entries if one.code == "CV010" and "`guard.dependency` in" in one.message]
+    assert (text, entry.severity) == (source, "review")
+    assert "`guard.dependency` in `app.m.enforce` may be `app.guards.Maker.limit" in entry.message
+
+
+@pytest.mark.parametrize(("body", "read"), [("self.guard = guard", "self.guard"), ("self.other = guard", "guard")])
+def test_a_guard_that_only_one_call_shows_to_an_object(tmp_path: Path, body: str, read: str) -> None:
+    """The same for what an object keeps, and for a method."""
+    run = f"def run(self, guard, request, session): {read}.dependency{CALL}"
+    calls = "\n".join(f"    Service({one}).run({one}, 1, 2)" for one in ("free(1)", "request.state.guard"))
+    source = f"class Service:\n    def __init__(self, guard): {body}\n    {run}\ndef gives(request):\n{calls}\n"
+    text, [entry] = converted(tmp_path, source)
+    assert (text, entry.code) == (source, "CV010")
+    assert f"`{read}.dependency` in `app.m.Service.run` may be `app.guards.Maker.limit" in entry.message
+
+
+def test_a_guard_that_has_only_a_type(tmp_path: Path) -> None:
+    """The type of a parameter says that it is a marker, and not which one."""
+    enforce = f"def enforce(guard: params.Depends, request, session):\n    guard.dependency{CALL}\n"
+    calls = "".join(f"    enforce({one}, 1, 2)\n" for one in ("free(1)", "request.state.guard"))
+    text, [entry] = converted(tmp_path, f"from fastapi import params\n{enforce}def gives(request):\n{calls}")
+    assert (f"    guard.dependency{CALL}\n" in text, entry.code) == (True, "CV010")
+
+
+@pytest.mark.parametrize(
+    ("one", "two"),
+    [
+        ("free(1)", "free(2)"),
+        ("free(1)", "kept"),
+        ("KNOWN['a']", "KNOWN.get('a')"),
+        ("KNOWN['a']", "next(iter(KNOWN.values()))"),
+    ],
+)
+def test_a_guard_that_every_call_shows(tmp_path: Path, one: str, two: str) -> None:
+    """All of them stay ``def``, and there is nothing to look at."""
+    enforce = f"KNOWN = {{'a': free(1)}}\ndef enforce(guard, request, session):\n    guard.dependency{CALL}\n"
+    calls = f"    kept = free(3)\n    enforce({one}, 1, 2)\n    enforce({two}, 1, 2)\n"
+    source = f"{enforce}def gives():\n{calls}"
+    assert converted(tmp_path, source) == (source, [])
+
+
+@pytest.mark.parametrize(("line", "code"), [(f"self.check{CALL}", "CV022"), ("wrap(self.check)", "CV011")])
+def test_a_guard_out_of_a_table_beside_one_that_stays_sync(tmp_path: Path, line: str, code: str) -> None:
+    """The entry names the one that becomes a coroutine, though a call shows the other one at once."""
+    body = f"    def __init__(self, check): self.check = check\n    def run(self, request, session): {line}\n"
+    source = f"class Service:\n{body}Service(free(1).dependency)\nService(GUARDS['a'].dependency)\n"
+    text, [entry] = converted(tmp_path, source)
+    assert (text, entry.code) == (source, code)
+    assert f"`{CHECK_OF.format('limit')}`" in entry.message
+
+
+@pytest.mark.parametrize(
     "line",
     [
         "request.state.guard.dependency(1, 2, 3, 4, 5)",

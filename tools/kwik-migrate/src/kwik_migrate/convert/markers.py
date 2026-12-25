@@ -443,9 +443,11 @@ class _Finder:
                 calls[site.node] = functions[0]
             elif functions and (is_through or (self._reader.is_made and site.node not in self._known)):
                 unproven[site.node] = tuple(functions)
+                in_tables += [site] if UNKNOWN in things else []  # a table may have another one
             elif not functions and site.node not in self._known:
                 in_tables.append(site)
-        unproven |= self._out_of_tables(in_tables)
+        for node, others in self._out_of_tables(in_tables).items():
+            unproven[node] = tuple(dict.fromkeys((*unproven.get(node, ()), *others)))
         return GivenCalls(calls, unproven, tuple(self._passed_on()))
 
     def _is_resolved(self, site: Site[libcst.Call]) -> bool:
@@ -534,8 +536,8 @@ class _Finder:
         """Yield the functions that an expression takes out of a marker, which a table or a loop may have."""
         things = self._reader.things(site.node, site.scope)
         functions = dict.fromkeys(filter(None, map(self._reader.runs, things))) if self._reader.is_through else {}
-        if not functions:
-            functions = self._tables.functions(self._behind(site.node, site.scope), self._reader)
+        if not functions or UNKNOWN in things:
+            functions |= self._tables.functions(self._behind(site.node, site.scope), self._reader)
         for function in functions:
             yield reference_to(function, site, use, call, self._graph.code, self._symbols)
 
