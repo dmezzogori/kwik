@@ -226,7 +226,7 @@ class AppUserCRUD(type(crud_users)):
 crud_users.__class__ = AppUserCRUD
 ```
 
-Derive the class from that of `crud_users`, so that it keeps every method Kwik calls: besides those above these are `get_by_email`, `authenticate`, `change_password`, `reset_password`, `admin_reset_password`, `has_permissions`, `get_permissions` and `get_roles`. Kwik awaits each and passes `context=`. An override that is a plain function, or that takes no `context`, fails at the first request that needs it.
+Derive the class from that of `crud_users`, so that it keeps every method Kwik calls: besides those above these are `get_by_email`, `authenticate`, `change_password`, `reset_password`, `admin_reset_password`, `has_permissions`, `get_permissions` and `get_roles`. Kwik awaits each and passes `context=`. An override that is a plain function, or that takes no `context`, fails at the first request that needs it. Replace `has_permissions` and `get_permissions` together, with the same rule: the [escalation guard](authentication.md#escalation-guard) protects an account by what the second returns. The rule must not rest on a field that the routes let people change, as the email: the [migration guide](migration-2.0.md#override-contract) has an example.
 
 ## Tips {#tips}
 

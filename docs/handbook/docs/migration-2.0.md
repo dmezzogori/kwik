@@ -397,16 +397,36 @@ Register yours for `sqlalchemy.exc.TimeoutError` and `BadRequestError` to answer
 
 kwik's own dependencies and routes call the methods of the instance `crud_users`. An application that replaces some of
 them keeps this contract: the names and the keyword arguments stay, each method that queries is `async def`, and
-`has_permissions`, `has_roles`, `get_permissions` and `get_roles` take `context=`, whose session they use. For the
-[escalation guard](authentication.md#escalation-guard), a `get_permissions` of yours can add to what protects an
-account: what it leaves out of a role protects the account all the same.
+`has_permissions`, `has_roles`, `get_permissions` and `get_roles` take `context=`, whose session they use.
+
+`has_permissions` and `get_permissions` have to agree. The [escalation guard](authentication.md#escalation-guard) asks
+the first what the caller holds, and the second what protects the account that the caller acts on. A class that gives an
+account more in `has_permissions` than its roles grant, and leaves `get_permissions` as it is, leaves that account
+without protection: somebody who may only reset passwords can take it over. The other way round nothing opens: what your
+`get_permissions` leaves out of a role protects the account all the same.
+
+And the rule must rest on something that nobody can write who should not have the rights. The guard compares what two
+accounts hold at the moment of a request, so it does not see that a change of a field will give one of them more. The
+email is such a field: users change their own with `PUT /users/me`, `user_update` changes that of others, and
+`user_create` chooses it. A rule for the addresses of a domain gives its rights to whoever takes such an address.
 
 ```python
+from kwik.models import Permission
+from sqlalchemy import select
+
+director_ids = set[int]()  # filled at the start, from the settings of the application
+
+
 class LibraryUsers(type(crud_users)):
     async def has_permissions(self, *, user: User, permissions: Sequence[str], context: MaybeUserCtx) -> bool:
-        if user.email.endswith("@library.example"):
+        if user.id in director_ids:
             return True
         return await super().has_permissions(user=user, permissions=permissions, context=context)
+
+    async def get_permissions(self, *, user: User, context: MaybeUserCtx) -> list[Permission]:
+        if user.id in director_ids:
+            return list(await context.session.scalars(select(Permission)))
+        return await super().get_permissions(user=user, context=context)
 
 
 crud_users.__class__ = LibraryUsers

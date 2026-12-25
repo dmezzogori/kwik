@@ -8,7 +8,8 @@ escalation guard protects.
 from __future__ import annotations
 
 from http import HTTPStatus
-from typing import TYPE_CHECKING
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 import pytest
 from sqlalchemy import delete, update
@@ -411,6 +412,45 @@ class TestProtectedAccounts:
         assert while_active.status_code == HTTPStatus.FORBIDDEN
         assert while_active.json()["detail"] == BEYOND_USER
         assert [response.status_code for response in responses] == [HTTPStatus.OK] * len(responses)
+
+
+GUIDE = Path(__file__).resolve().parents[2] / "docs" / "handbook" / "docs" / "migration-2.0.md"
+
+
+@pytest.fixture
+def director_ids(monkeypatch: pytest.MonkeyPatch) -> set[int]:
+    """Replace the class of `crud_users` as the example of the migration guide does, and return whom it favours."""
+    if not GUIDE.is_file():
+        pytest.skip("the handbook is not part of this distribution")
+    monkeypatch.setattr(crud_users, "__class__", type(crud_users))
+    section = GUIDE.read_text("utf-8").split("{#override-contract}", 1)[1]
+    names: dict[str, Any] = {"crud_users": crud_users}
+    exec(section.split("```python\n", 1)[1].split("```", 1)[0], names)  # noqa: S102 - the handbook of this repository
+    return names["director_ids"]
+
+
+async def test_an_account_whose_rights_come_from_a_replaced_class_is_protected(
+    identity_aware_client: IdentityAwareTestClient,
+    holder_of: HolderFactory,
+    user_factory: UserFactory,
+    director_ids: set[int],
+) -> None:
+    """The example of the guide gives rights that no role grants, and the guard has to know them."""
+    director = await user_factory(name="director")
+    director_ids.add(director.id)
+    holder = await holder_of(Permissions.password_reset, Permissions.user_update, Permissions.impersonification)
+
+    reads = await identity_aware_client.get_as(director, f"{API}/roles/")
+    responses = [
+        await identity_aware_client.put_as(
+            holder, f"{API}/users/{director.id}/reset-password", json={"new_password": NEW_PASSWORD}
+        ),
+        await identity_aware_client.put_as(holder, f"{API}/users/{director.id}", json={"name": "Renamed"}),
+        await identity_aware_client.post_as(holder, f"{API}/login/impersonate", params={"user_id": director.id}),
+    ]
+
+    assert reads.status_code == HTTPStatus.OK
+    assert [response.json()["detail"] for response in responses] == [BEYOND_USER] * len(responses)
 
 
 @pytest.fixture
