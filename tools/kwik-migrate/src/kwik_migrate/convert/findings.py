@@ -404,6 +404,7 @@ RUN_AS_TASK = (
     ' `name="{}"` for the name that the task has now'
 )
 ADD_FIXTURE = "put its module in the path of the tests (`tests_path`), or add it to `async_roots`"
+ENTER_ASYNC = "give it to `asynccontextmanager`, and enter that with `async with`, in an `async def` function"
 READ_IT = "read it with `async for`, or `await anext(...)`, in an `async def` function"
 GIVE_ASYNC_TOO = "give an `async def` function in its place"
 MAKE_ASYNC_TOO = "make it an `async def` function, and await its other calls"

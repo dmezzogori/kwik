@@ -1227,11 +1227,17 @@ class _Outcome:
             reason, fix = self._why_hidden(use.target, use.code.node)
             self._block(use.code, use.target, use.site, use=use, detail=reason, fix=fix)
         elif use.kind == "project" and facts.symbols.functions[use.target].is_generator:
-            detail = findings.ITERATED if use.target in self.converted else findings.IS_ITERATED
-            self._block(use.code, use.target, use.site, use=use, detail=detail)
+            self._block_iterated(use)
         else:
             return False
         return True
+
+    def _block_iterated(self, use: Use) -> None:
+        """Record the call of an async generator; the function has the entry where ``contextmanager`` gets it."""
+        func = getattr(use.code.node, "func", None)
+        if not isinstance(func, libcst.Call) or not self._makes_manager(func, use.code.scope):
+            detail = findings.ITERATED if use.target in self.converted else findings.IS_ITERATED
+            self._block(use.code, use.target, use.site, use=use, detail=detail)
 
     def _place_need_of(self, use: Use) -> None:
         """
@@ -1594,11 +1600,10 @@ class _Outcome:
         """
         Tell whether a function stays as it is and something else speaks for it, as for all of a task of Celery.
 
-        A task that reaches no coroutine has no finding. What it does with the function of a ``Depends`` has one then.
+        Where a task hands on the function of a ``Depends``, the finding of the task does not say so, if it has one.
         """
         facts = self.facts
-        is_told = facts.is_in_reported_task(holder) or site not in self._given_away_at
-        return holder in facts.excluded or (holder in facts.in_task and is_told)
+        return holder in facts.excluded or (holder in facts.in_task and site not in self._given_away_at)
 
     @cached_property
     def _given_away_at(self) -> set[CallSite]:
@@ -3454,9 +3459,7 @@ class _Outcome:
             is_right = bool(calls) and all(self._is_awaited(one) or _at(self.facts, one) in reported for one in calls)
             given = self.facts.references.given_to(reference)
             is_right = is_right or (given is not None and given.handling == "awaited")
-            is_right = is_right or (
-                reference.call is not None and self._place_in(reference, reference.call) in registered
-            )
+            is_right = is_right or self._place_in(reference, reference.call or reference.node) in registered
             is_new = self._becomes_coroutine(reference.function)
             if (is_new or reference.function in self.coroutines) and not is_right:
                 is_placed = self._place_passed(reference)
@@ -3503,7 +3506,8 @@ class _Outcome:
             self._place_callback(site, function, holder, reason)
         elif self._is_managed(reference, scope):
             key = self._key_at(site, reference.node, "CV022", ("holder", holder))
-            self._record(Blocked(site, function, holder, "CV022", findings.MANAGED), key)
+            fix = findings.ENTER_ASYNC if reference.node in self._taken_out else None
+            self._record(Blocked(site, function, holder, "CV022", findings.MANAGED, fix=fix), key)
         else:
             return False
         return True

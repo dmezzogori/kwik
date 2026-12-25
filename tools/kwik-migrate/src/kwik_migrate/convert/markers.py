@@ -16,14 +16,16 @@ whose functions are coroutines in 2.0: ``has_permission("a")`` gives one, and ``
   function gives itself, as ``limit("user")(request)``, where an attribute, a parameter or a table has it: the graph of
   the calls has the others.
 
-It also has the places that give such a function to code that is not followed. What the tests give a function says
-nothing of the application, so the calls in the tests do not count.
+It also has the places that give the function of a marker to code that is not followed, also where the marker comes out
+of a table or a loop. There is none for what a function gives itself. What the tests give a function says nothing of the
+application, so the calls in the tests do not count.
 """
 
 from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass, replace
+from functools import cached_property
 from typing import TYPE_CHECKING, override
 
 import libcst
@@ -38,9 +40,9 @@ from kwik_migrate.convert.callables import (
     Thing,
 )
 from kwik_migrate.convert.calls import reference_to
-from kwik_migrate.convert.inference import TYPING, argument
+from kwik_migrate.convert.inference import PROPERTIES, TYPING, argument
 from kwik_migrate.convert.resolve import Resolved, _is_certain, resolve_call
-from kwik_migrate.convert.scopes import Assigned, Derived, Received
+from kwik_migrate.convert.scopes import Assigned, Defined, Derived, Received
 from kwik_migrate.convert.tables import Tables
 from kwik_migrate.convert.tables import Thing as Taken
 
@@ -374,6 +376,13 @@ class _Reader(MarkerReader, LimitedReader):
                 found += self._read(value.node, value.scope, (), seen)
         return found
 
+    @override
+    def _bound(self, binding: Binding, frames: tuple[_Frame, ...], seen: set[object]) -> Iterable[Thing]:
+        functions, name = self.symbols.functions, binding.name if isinstance(binding, Defined) else ""
+        if name in functions and not PROPERTIES.isdisjoint(functions[name].decorators):
+            return [thing for raw in self.symbols.definitions_of(name) for thing in self._given(raw, frames, seen)]
+        return super()._bound(binding, frames, seen)
+
     def _may_be_same(self, target: libcst.Attribute, at: Scope, read: libcst.Attribute, scope: Scope) -> bool:
         """Tell whether an attribute that is written may be one that is read, of a module or a class that is known."""
         symbols, known = self.symbols, self.symbols.type_of(read.value, scope)
@@ -386,6 +395,19 @@ class _Reader(MarkerReader, LimitedReader):
         return written is None or written in symbols.family(known) or known in symbols.family(written)
 
 
+class _Tables(MarkerTables):
+    """Reads the application, where a function may also get what another one takes out of a table."""
+
+    def __init__(self, symbols: SymbolIndex, graph: CallGraph, reader: _Reader) -> None:
+        self._reader = reader
+        super().__init__(symbols, graph)
+
+    @override
+    def _from_callers(self, function: RawFunction, position: int) -> frozenset[Taken]:
+        given = (self._read(*one) for one in self._reader.passed(function, position))
+        return super()._from_callers(function, position).union(*given)
+
+
 class _Finder:
     """Finds the calls of what markers and factories give, and the places that give it away."""
 
@@ -394,6 +416,7 @@ class _Finder:
         callers = {raw: [one for one in given if one.scope.module not in tests] for raw, given in graph.callers.items()}
         self._symbols, self._graph = symbols, replace(graph, callers=callers)
         self._reader = _Reader(symbols, self._graph)
+        self._tables = _Tables(symbols, self._graph, self._reader)
         self._calls = [site for site in graph.code.calls if site.module not in without and not site.is_quoted]
         self._without = without
         self._known = {edge.node for edge in graph.edges if edge.kind in {"call", "unproven"}}
@@ -444,11 +467,11 @@ class _Finder:
 
     def _out_of_tables(self, sites: Sequence[Site[libcst.Call]]) -> dict[libcst.Call, tuple[str, ...]]:
         """Return the calls of what a table or a loop gives, each with the functions that it may run."""
-        tables, reader = MarkerTables(self._symbols, self._graph), self._reader
+        tables, reader = self._tables, self._reader
         found = dict[libcst.Call, tuple[str, ...]]()
         for site in sites:
             func, scope = self._symbols.callee(site.node.func, site.scope)
-            functions = tables.functions([*markers_behind(func, scope, self._symbols)], reader)
+            functions = tables.functions(self._behind(func, scope), reader)
             for one in tables.markers(func, scope):
                 things = reader.things(one.node, one.scope)
                 if reader.is_made or reader.is_through:  # one that is named there has an entry where it is
@@ -457,12 +480,48 @@ class _Finder:
                 found[site.node] = tuple(sorted(functions))
         return found
 
+    def _behind(self, node: libcst.BaseExpression, scope: Scope) -> list[tuple[libcst.BaseExpression, Scope]]:
+        """Return the markers whose ``.dependency`` an expression is, also where a parameter or an attribute has it."""
+        symbols, found = self._symbols, [*markers_behind(node, scope, self._symbols)]
+        match node:
+            case libcst.Name(value=name):
+                received = (one for one in symbols.possible_bindings(name, scope)[1] if isinstance(one, Received))
+                found += [marker for one in received for marker in self._given_dependencies[one.function, one.position]]
+            case libcst.Attribute(value=holder, attr=libcst.Name(value=name)) if name != DEPENDENCY:
+                cls = symbols.type_of(holder, scope)
+                for one, _ in symbols.attribute_bindings(cls, name) if cls in symbols.classes else ():
+                    if isinstance(one, Assigned) and isinstance(one.value, libcst.Name):
+                        found += self._behind(one.value, one.scope)
+                    elif isinstance(one, Assigned) and one.value is not None:
+                        found += markers_behind(one.value, one.scope, symbols)
+        return found
+
+    @cached_property
+    def _given_dependencies(self) -> defaultdict[object, dict[tuple[libcst.BaseExpression, Scope], None]]:
+        """The same for each parameter that a call in sight gives one, also from a parameter of the caller."""
+        found: defaultdict[object, dict[tuple[libcst.BaseExpression, Scope], None]] = defaultdict(dict)
+        pending: list[tuple[object, tuple[libcst.BaseExpression, Scope]]] = []
+        leads_to: defaultdict[object, list[object]] = defaultdict(list)
+        for parameter in ((raw, position) for raw in self._graph.callers for position in range(len(raw.parameters))):
+            for node, scope in self._reader.passed(*parameter):
+                pending += [(parameter, marker) for marker in markers_behind(node, scope, self._symbols)]
+                name = node.value if isinstance(node, libcst.Name) else ""
+                for binding in self._symbols.possible_bindings(name, scope)[1]:
+                    if isinstance(binding, Received):
+                        leads_to[binding.function, binding.position].append(parameter)
+        for parameter, marker in pending:  # it grows
+            if marker not in found[parameter]:
+                found[parameter][marker] = None
+                pending += [(other, marker) for other in leads_to[parameter]]
+        return found
+
     # -- what is given away ------------------------------------------------------------------------------------
 
     def _passed_on(self) -> Iterator[ValueReference]:
         """Yield the places that give the function of a marker to something that is not followed, or keep it there."""
         code = self._graph.code
-        for site, use, call in code.named:
+        items = [(site, "item", None) for site in code.reads if _is_item(site)]
+        for site, use, call in (*code.named, *items):
             if use != "value" and site.module not in self._without and not self._is_followed(site, call):
                 yield from self._leaving(site, use, call)
         for target, site in code.stored:
@@ -472,10 +531,12 @@ class _Finder:
     def _leaving(
         self, site: Site[libcst.BaseExpression], use: Use, call: libcst.Call | None
     ) -> Iterator[ValueReference]:
-        """Yield the functions that an expression takes out of a marker."""
+        """Yield the functions that an expression takes out of a marker, which a table or a loop may have."""
         things = self._reader.things(site.node, site.scope)
-        functions = dict.fromkeys(filter(None, map(self._reader.runs, things)))
-        for function in functions if self._reader.is_through else ():
+        functions = dict.fromkeys(filter(None, map(self._reader.runs, things))) if self._reader.is_through else {}
+        if not functions:
+            functions = self._tables.functions(self._behind(site.node, site.scope), self._reader)
+        for function in functions:
             yield reference_to(function, site, use, call, self._graph.code, self._symbols)
 
     def _is_followed(self, site: Site[libcst.BaseExpression], call: libcst.Call | None) -> bool:
@@ -503,3 +564,9 @@ class _Finder:
                 _, bindings = self._symbols.possible_bindings(name, scope)
                 return any(isinstance(one, Received) and one.function.scope.self_name == name for one in bindings)
         return False
+
+
+def _is_item(site: Site[libcst.Attribute]) -> bool:
+    """Tell whether an attribute is what a comprehension puts in its table: ``code.named`` has no such names."""
+    around = site.within[-1] if site.within else None
+    return site.node in (getattr(around, "elt", None), getattr(around, "value", None))

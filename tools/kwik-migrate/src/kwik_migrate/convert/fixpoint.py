@@ -361,11 +361,6 @@ class Facts:
         self.kept |= {name: outer for name, outer in left.items() if name not in self.forced | self.asynchronous}
         return frozenset(filter(self.is_test_code, external)) | left.keys()
 
-    def is_in_reported_task(self, name: str) -> bool:
-        """Tell whether a function is a task of Celery that has a finding, or in one: it speaks for all of the task."""
-        task = self.tasks.get(self.in_task.get(name, ""))
-        return task is not None and task.state != "untouched"
-
     def left_with(self, name: str) -> str:
         """Return the test that a function is left with, or the function itself."""
         return next((outer for outer in _around(name) if outer in self.left), name)

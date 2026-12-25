@@ -264,6 +264,14 @@ def test_a_guard_that_an_object_may_have(tmp_path: Path, body: str, read: str, a
         ("wrap(functools.partial(limit(1).dependency, request))", "CV011"),
         (f"run = lambda: limit(1).dependency{CALL}", "CV030"),
         (f"any(limit(one).dependency{CALL} for one in (1, 2))", "CV034"),
+        ("wrap(GUARDS['a'].dependency)", "CV011"),
+        ("wrap([GUARDS.get('a').dependency])", "CV011"),
+        ("request.state.check = GUARDS['a'].dependency", "CV011"),
+        ("for guard in GUARDS.values(): wrap(guard.dependency, request, session)", "CV011"),
+        ("for guard in (limit(1), limit(2)): request.state.check = guard.dependency", "CV011"),
+        ("wrap([guard.dependency for guard in GUARDS.values()])", "CV011"),
+        ("wrap({name: guard.dependency for name, guard in GUARDS.items()})", "CV011"),
+        (f"threading.Thread(target=GUARDS['a'].dependency, args={CALL}).start()", "CV030"),
     ],
 )
 def test_a_guard_that_goes_elsewhere(tmp_path: Path, line: str, code: str) -> None:
@@ -272,6 +280,77 @@ def test_a_guard_that_goes_elsewhere(tmp_path: Path, line: str, code: str) -> No
     assert (f"    {line}\n" in text, entry.code) == (True, code)
     assert f"`{CHECK_OF.format('limit')}`" in entry.message
     assert "in the test" not in (entry.fix or "")
+
+
+@pytest.mark.parametrize(
+    ("line", "given"),
+    [
+        ("wrap(guard.dependency)", "GUARDS['a']"),
+        ("wrap(guard)", "GUARDS['a'].dependency"),
+        ("wrap(guard.dependency)", "limit(1)), hands(GUARDS['a']"),
+        ("wrap(guard) if guard else hands(guard)", "GUARDS['a'].dependency"),
+    ],
+)
+def test_a_guard_that_a_function_gets_and_gives_away(tmp_path: Path, line: str, given: str) -> None:
+    """The entry is where it leaves the code in sight, wherever it came from."""
+    text, [entry] = converted(tmp_path, f"def hands(guard):\n    {line}\ndef gives(): hands({given})\n")
+    assert (f"    {line}\n" in text, entry.code) == (True, "CV011")
+    assert f"`{CHECK_OF.format('limit')}` becomes a coroutine, and in `app.m.hands`" in entry.message
+
+
+@pytest.mark.parametrize(
+    ("body", "given", "read"),
+    [
+        ("check = GUARDS['a'].dependency", "", "check"),
+        ("def __init__(self): self.check = GUARDS['a'].dependency", "", "check"),
+        ("def __init__(self, check): self.check = check", "GUARDS['a'].dependency", "check"),
+        ("def __init__(self, guard): self.guard = guard", "GUARDS['a']", "guard.dependency"),
+    ],
+)
+def test_a_guard_out_of_a_table_that_an_object_keeps(tmp_path: Path, body: str, given: str, read: str) -> None:
+    """The methods of the class are in sight, so the entry is where one of them gives it away."""
+    source = f"class Service:\n    {body}\n    def run(self): wrap(self.{read})\nService({given})\n"
+    text, [entry] = converted(tmp_path, source)
+    assert (text, entry.code) == (source, "CV011")
+    assert f"`{CHECK_OF.format('limit')}` becomes a coroutine, and in `app.m.Service.run`" in entry.message
+
+
+@pytest.mark.parametrize("decorator", ["property", "functools.cached_property"])
+def test_a_guard_of_a_property(tmp_path: Path, decorator: str) -> None:
+    """A read of the property gives what its function gives: the call is awaited, and the place reported."""
+    body = f"@{decorator}\n    def guard(self): return limit(1)"
+    given = "def gives(service: Service): wrap(service.guard.dependency)\n"
+    text, [entry] = converted(tmp_path, f"{CLASS.format(body, 'guard.dependency')}{given}{USED}")
+    assert f"await self.guard.dependency{CALL}" in text
+    assert (entry.code, "`app.m.gives`" in entry.message) == ("CV011", True)
+
+
+def test_a_guard_of_a_property_that_a_class_replaces(tmp_path: Path) -> None:
+    """The object may be of the derived class, whose guard is another one."""
+    body = "@property\n    def guard(self): return limit(1)"
+    other = "class Other(Service):\n    @property\n    def guard(self): return free(1)\n"
+    text, [entry] = converted(tmp_path, f"{CLASS.format(body, 'guard.dependency')}{other}{USED}")
+    assert "await" not in text
+    assert (entry.code, "`app.m.Service.run` uses `app.guards." in entry.message) == ("CV022", True)
+
+
+@pytest.mark.parametrize("guard", ["yielded(1)", "guards.YIELDED['a']"])
+def test_a_guard_that_a_context_manager_enters(tmp_path: Path, guard: str) -> None:
+    """There is one entry for the place, with what helps there."""
+    source = f"{ELSEWHERE}with contextmanager({guard}.dependency){CALL}: ...\n"
+    text, [entry] = converted(tmp_path, source, guards=f"{GUARDS}YIELDED = {{'a': yielded(1)}}\n")
+    assert (text, entry.code) == (source, "CV022")
+    assert entry.message.endswith("it becomes an async generator, which `contextmanager` cannot use")
+    assert "`asynccontextmanager`" in (entry.fix or "")
+
+
+@pytest.mark.parametrize("guard", ["limit(1)", "GUARDS['a']"])
+def test_a_guard_that_takes_the_place_of_a_dependency(tmp_path: Path, guard: str) -> None:
+    """FastAPI awaits it: there is only the question of the registration."""
+    source = f"from vendor import app\napp.dependency_overrides[plain] = {guard}.dependency\n"
+    text, [entry] = converted(tmp_path, source)
+    assert (text, entry.code) == (source, "CV011")
+    assert entry.message.startswith("dependency: registers something that is not known to be a function")
 
 
 def test_each_place_that_gives_a_guard_away(tmp_path: Path) -> None:
@@ -374,6 +453,30 @@ def test_a_guard_that_a_task_gives_away(tmp_path: Path, line: str, code: str) ->
     text, entries = converted(tmp_path, source)
     assert (text, [entry.code for entry in entries]) == (source, [code, code])
     assert ["app.m.nightly" in entries[0].message, "app.m.by_hand" in entries[1].message] == [True, True]
+
+
+@pytest.mark.parametrize(
+    ("head", "line", "own"),
+    [
+        ("@shared_task(bind=True)\ndef nightly(self, name):\n", "with session_scope() as db: db.scalar(1)", "CV040"),
+        ("@shared_task\ndef nightly(name):\n", "limit(name).dependency(None, made(name))", "CV042"),
+    ],
+)
+def test_a_guard_that_a_task_with_an_entry_gives_away(tmp_path: Path, head: str, line: str, own: str) -> None:
+    """The entry of the task says to move its body, and nothing of what the body gives away: that has its own."""
+    given = {
+        "wrap(limit(name).dependency)": "CV011",
+        "wrap.check = limit(name).dependency": "CV011",
+        "wrap(GUARDS[name].dependency)": "CV011",
+        "threading.Thread(target=limit(name).dependency).start()": "CV030",
+    }
+    imports = "from celery import shared_task\nfrom kwik.database import session_scope\nfrom vendor import made\n"
+    source = f"{imports}{head}{indent('\n'.join([line, *given]), '    ')}\n"
+    text, entries = converted(tmp_path, source)
+    assert (text, [entry.code for entry in entries]) == (source, [own, *given.values()])
+    _, first, *others = entries
+    assert [entry.line - first.line for entry in others] == [*range(1, len(given))]
+    assert all(f"`{CHECK_OF.format('limit')}`" in entry.message for entry in (first, *others))
 
 
 def test_a_task_that_calls_a_guard_with_its_session(tmp_path: Path) -> None:

@@ -552,17 +552,20 @@ Of the `prepare` commands:
   gives, as in `except errors_of(db):`. Look for these yourself.
 - A guard that a function of yours makes, as `limit("user")` that returns `Depends(check)`, becomes a coroutine
   function. `convert` awaits the calls that your own code makes of it, as `limit("user").dependency(request, session)`,
-  also when a variable, a parameter or an attribute holds the guard. It leaves the call as it is and reports it when
-  another function may run there too, when the guard comes out of a list, a dictionary or a loop, and when `limit` gives
-  `check` itself, as in `limit("user")(request, session)` (`CV022`); when the function of the guard goes to other code,
-  as in `run_in_threadpool(limit("user").dependency, ...)` (`CV011`); and when nothing shows what `x` is in
-  `x.dependency(...)`, where the arguments fit one of your dependencies (`CV010`). Until you add the `await`, such a
+  also when a variable, a parameter, an attribute or a property has the guard. It leaves the call as it is and reports
+  it when another function may run there too, when the guard comes out of a list, a dictionary or a loop, and when
+  `limit` gives `check` itself, as in `limit("user")(request, session)` (`CV022`); when the function of the guard goes
+  to other code, as in `run_in_threadpool(limit("user").dependency, ...)` (`CV011`); and when nothing shows what `x` is
+  in `x.dependency(...)`, where the arguments fit one of your dependencies (`CV010`). Until you add the `await`, such a
   guard refuses nothing. The same holds for what kwik gives: `has_permission("read").dependency(user)`, and the function
   in one of its annotated names, as in `current_user.__metadata__[0].dependency(...)`. Five of these take other
   arguments in 2.0, and a call without them has a `CV023` besides the `await`: those of `has_permission(...)`,
   `AuthSessions`, `current_token`, `current_user` and `resolved_user`. There is neither an `await` nor an entry where
   `dependency` is no attribute in the code, as in `vars(limit("user"))["dependency"](...)` and
-  `attrgetter("dependency")(limit("user"))(...)`: look for these yourself.
+  `attrgetter("dependency")(limit("user"))(...)`, nor where `limit` gives `check` itself and you hand that on, as in
+  `register(limit("user"))`, also from a variable or a table: look for these yourself. Calls of such a `check`, as in
+  `limit("user")(request, session)`, may share one `CV022`, which has the line of the first in the function. Correct all
+  of them at once: a later run names those that are left, but not `functools.partial(limit("user"), request)(session)`.
 - The static list does not see relationships declared with `backref=` (the reverse side), relationships declared
   under `@declared_attr` on mixins, assignments to several targets (`a = b = relationship(...)`), or a relationship that
   a statement after the class gives it (`Shelf.books = relationship(...)`). The recorder finds them only when the tests
