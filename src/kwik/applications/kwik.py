@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 
 import anyio
 from fastapi import Depends, FastAPI
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.routing import iter_route_contexts
 from sqlalchemy.exc import IntegrityError, OperationalError
@@ -40,6 +41,7 @@ from kwik.exceptions import (
     stale_data_error_handler,
     value_error_handler,
 )
+from kwik.exceptions.handler import _invalid_request_handler
 from kwik.logging import logger
 from kwik.settings import redacted_settings_dump
 
@@ -375,6 +377,7 @@ class Kwik:
 
         app.exception_handler(KwikError)(kwik_exception_handler)
         app.exception_handler(ValueError)(value_error_handler)
+        app.exception_handler(RequestValidationError)(_invalid_request_handler)
         app.exception_handler(PoolTimeoutError)(pool_timeout_handler)
         app.exception_handler(OperationalError)(operational_error_handler)
         app.exception_handler(IntegrityError)(integrity_error_handler)

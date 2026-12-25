@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 
+from kwik.schemas import RoleUpdate, UserProfileUpdate, UserSelfUpdate
 from tests.support import admin_headers_for
 
 if TYPE_CHECKING:
@@ -402,6 +403,41 @@ class TestUsersRouter:
         assert response.status_code == HTTPStatus.OK
         data = response.json()
         assert data["name"] == update_data["name"]
+
+    @pytest.mark.parametrize("path", ["/api/v1/users/me", "/api/v1/users/{id}"])
+    @pytest.mark.parametrize("field", ["name", "surname", "email"])
+    async def test_null_is_no_value_of_a_field_of_a_user(
+        self, identity_aware_client: IdentityAwareTestClient, admin_user: User, path: str, field: str
+    ) -> None:
+        """Every column of a user needs one, so the answer names the field."""
+        given = {"name": "Renamed", "surname": "Renamed", field: None}
+
+        response = await identity_aware_client.put_as(admin_user, path.format(id=admin_user.id), json=given)
+
+        assert response.status_code == HTTPStatus.UNPROCESSABLE_ENTITY
+        assert [error["loc"] for error in response.json()["detail"]] == [["body", field]]
+
+    def test_the_schemas_of_an_update_name_no_other(self) -> None:
+        """Whoever makes a client of the OpenAPI document gets the fields as they are, and no type for each."""
+        for schema in (UserProfileUpdate, UserSelfUpdate, RoleUpdate):
+            document = schema.model_json_schema()
+            assert "$defs" not in document
+            assert document["properties"]["name"]["title"] == "Name"
+
+    @pytest.mark.parametrize("number", ["NaN", "Infinity", "-1e999", '[1, {"deep": NaN}]'])
+    async def test_a_number_that_json_does_not_have_is_answered_as_any_wrong_value(
+        self, identity_aware_client: IdentityAwareTestClient, admin_user: User, number: str
+    ) -> None:
+        """The answer quotes what was sent, which must not make an answer of its own fail."""
+        response = await identity_aware_client.put_as(
+            admin_user,
+            "/api/v1/users/me",
+            content=f'{{"name": {number}}}',
+            headers={"content-type": "application/json"},
+        )
+
+        assert response.status_code == HTTPStatus.UNPROCESSABLE_ENTITY
+        assert [error["loc"] for error in response.json()["detail"]] == [["body", "name"]]
 
     async def test_update_current_user_empty_data(
         self, identity_aware_client: IdentityAwareTestClient, admin_user: User

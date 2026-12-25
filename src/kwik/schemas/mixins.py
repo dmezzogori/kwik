@@ -1,9 +1,24 @@
 """Pydantic schemas for orm and record info validation."""
 
 from datetime import datetime
-from typing import Self
+from typing import Annotated, Self, TypeVar
 
-from pydantic import BaseModel, ConfigDict, model_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, model_validator
+
+_T = TypeVar("_T")
+
+
+def _check_given[T](value: T | None) -> T:
+    """Refuse a null that a client has sent. The default of a field that is left out is not checked."""
+    if value is None:
+        msg = "must not be null; leave the field out to keep its value"
+        raise ValueError(msg)
+    return value
+
+
+# A field of an update that may be left out, for a column that needs a value.
+# An alias of the old kind: pydantic gives one that is made with `type` a schema of its own in the OpenAPI document.
+_Given = Annotated[_T | None, AfterValidator(_check_given)]
 
 
 class ORMMixin(BaseModel):

@@ -10,7 +10,7 @@ from pydantic.types import StringConstraints
 from kwik.core import BCRYPT_MAX_PASSWORD_BYTES
 from kwik.core.password_policy import password_min_length
 
-from .mixins import AtLeastOneFieldMixin, ORMMixin
+from .mixins import AtLeastOneFieldMixin, ORMMixin, _Given
 
 _UserName = Annotated[str, StringConstraints(min_length=1)]
 _UserSurname = Annotated[str, StringConstraints(min_length=1)]
@@ -78,10 +78,10 @@ class UserRegistration(BaseModel):
 class UserProfileUpdate(AtLeastOneFieldMixin):
     """Schema for updating user profile information."""
 
-    name: _UserName | None = None
-    surname: _UserSurname | None = None
-    email: EmailStr | None = None
-    is_active: bool | None = None
+    name: _Given[_UserName] = None
+    surname: _Given[_UserSurname] = None
+    email: _Given[EmailStr] = None
+    is_active: _Given[bool] = None
 
 
 class UserSelfUpdate(BaseModel):
@@ -92,9 +92,9 @@ class UserSelfUpdate(BaseModel):
     the login identifier, needs ``current_password``.
     """
 
-    name: _UserName | None = None
-    surname: _UserSurname | None = None
-    email: EmailStr | None = None
+    name: _Given[_UserName] = None
+    surname: _Given[_UserSurname] = None
+    email: _Given[EmailStr] = None
     current_password: str | None = None
 
     @model_validator(mode="after")

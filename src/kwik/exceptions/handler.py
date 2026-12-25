@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import math
 from functools import partial
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Any, Final, cast
 
+from fastapi.encoders import jsonable_encoder
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from sqlalchemy.exc import SQLAlchemyError
 from starlette.responses import JSONResponse
 
@@ -70,6 +74,27 @@ async def value_error_handler(request: Request, exc: ValueError) -> JSONResponse
         _describe_request(request),
     )
     return JSONResponse(status_code=400, content={"detail": str(exc) if type(exc) is ValueError else "Invalid request"})
+
+
+def _without_non_finite_numbers(value: object) -> object:
+    """Return a value as JSON can have it: with a text in place of each number that is infinite or none."""
+    if isinstance(value, float) and not math.isfinite(value):
+        return str(value)
+    if isinstance(value, dict):
+        return {key: _without_non_finite_numbers(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_without_non_finite_numbers(item) for item in value]
+    return value
+
+
+async def _invalid_request_handler(request: Request, exc: RequestValidationError) -> JSONResponse:
+    """
+    Answer an invalid request as FastAPI does, also one with a ``NaN`` or an infinite number.
+
+    Python reads these in a JSON body, and FastAPI quotes them in its answer, which cannot have them.
+    """
+    errors = _without_non_finite_numbers(jsonable_encoder(exc.errors()))
+    return await request_validation_exception_handler(request, RequestValidationError(cast("list[Any]", errors)))
 
 
 def _handler_of_the_application(request: Request, exc: SQLAlchemyError, own: AsyncHandler) -> AsyncHandler | None:

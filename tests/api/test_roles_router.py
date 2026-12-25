@@ -14,12 +14,15 @@ from __future__ import annotations
 from http import HTTPStatus
 from typing import TYPE_CHECKING
 
+import pytest
+
 from kwik.core.enum import Permissions
 
 if TYPE_CHECKING:
     from kwik.models import User
     from kwik.testing import IdentityAwareTestClient
     from kwik.testing.client import KwikClient
+    from kwik.testing.fixtures.factories import RoleFactory
 
 
 NONEXISTENT_ROLE_ID = 99999
@@ -1243,3 +1246,18 @@ class TestRolesRouter:
 
         assert response.status_code == HTTPStatus.OK
         assert response.json() == {**role, "is_active": True}
+
+
+@pytest.mark.parametrize("field", ["name", "is_active"])
+async def test_null_is_no_value_of_a_field_of_a_role(
+    identity_aware_client: IdentityAwareTestClient, admin_user: User, role_factory: RoleFactory, field: str
+) -> None:
+    """Every column of a role needs one, so the answer names the field."""
+    role = await role_factory(name="nullable")
+
+    response = await identity_aware_client.put_as(
+        admin_user, f"/api/v1/roles/{role.id}", json={"name": "renamed", "is_active": True, field: None}
+    )
+
+    assert response.status_code == HTTPStatus.UNPROCESSABLE_ENTITY
+    assert [error["loc"] for error in response.json()["detail"]] == [["body", field]]
