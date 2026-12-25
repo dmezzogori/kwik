@@ -32,6 +32,9 @@ from pydantic_settings import BaseSettings, InitSettingsSource, NoDecode, Settin
 from kwik.core import BCRYPT_MAX_PASSWORD_BYTES, DEFAULT_PASSWORD_MIN_LENGTH
 from kwik.logging import LOG_LEVELS, logger
 
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+
 # Used when no SECRET_KEY is configured. It differs in every process, so it only suits a
 # single development process: tokens die on restart and are not shared between workers.
 _GENERATED_SECRET_KEY: Final[str] = secrets.token_urlsafe(32)
@@ -112,6 +115,8 @@ _KWIK_SETTINGS_CONFIG: Final = SettingsConfigDict(
     extra="allow",
     env_prefix="KWIK_",
     env_ignore_empty=True,
+    # A refused configuration stops the start with an error in the log, where the values would be read.
+    hide_input_in_errors=True,
 )
 
 
@@ -179,6 +184,7 @@ class BaseKwikSettings(ServerSettings, UploadSettings):
 
     # Security settings
     # Required in production, at least SECRET_KEY_MIN_BYTES bytes; generated per process otherwise.
+    # A subclass may declare this one, the passwords and the URI of the database as `SecretStr`.
     SECRET_KEY: str = _GENERATED_SECRET_KEY
     # How long an access token lives: one without an auth session, and one of a session, which a refresh renews.
     ACCESS_TOKEN_EXPIRE_MINUTES: PositiveInt = 10_080  # 7 days
@@ -248,6 +254,17 @@ class BaseKwikSettings(ServerSettings, UploadSettings):
             if _find_input(cls, _DATABASE_URI, arguments) is PydanticUndefined and _has_database_part(cls, arguments):
                 values = _with_empty_uri(cls, values)
             super().__init__(**values)
+
+    def __repr_args__(self) -> Iterator[tuple[str | None, object]]:
+        """
+        Give ``repr()`` and ``str()`` the values that `redacted_settings_dump` gives the log.
+
+        They come from the dump, where a model inside is a dictionary, whose keys tell which of its values are secret.
+        What a field leaves out of the dump is not shown.
+        """
+        shown = redacted_settings_dump(self)
+        for name, value in super().__repr_args__():
+            yield name, value if name is None else shown.get(name, REDACTED)
 
     @field_validator("BACKEND_CORS_ORIGINS", mode="before")
     @classmethod
@@ -320,9 +337,10 @@ class BaseKwikSettings(ServerSettings, UploadSettings):
         Development only warns about a short key, and may run on the generated one, with a warning when there are
         several workers.
         """
-        key_bytes = len(self.SECRET_KEY.encode("utf-8"))
+        key = str(_plain(self.SECRET_KEY))
+        key_bytes = len(key.encode("utf-8"))
         if self.APP_ENV == "production":
-            if self.SECRET_KEY == _GENERATED_SECRET_KEY:
+            if key == _GENERATED_SECRET_KEY:
                 msg = "SECRET_KEY must be set in production (KWIK_SECRET_KEY)"
                 raise ValueError(msg)
             if key_bytes < SECRET_KEY_MIN_BYTES:
@@ -332,7 +350,7 @@ class BaseKwikSettings(ServerSettings, UploadSettings):
             logger.warning(
                 f"SECRET_KEY is {key_bytes} bytes; production requires at least {SECRET_KEY_MIN_BYTES}",
             )
-        elif self.SECRET_KEY == _GENERATED_SECRET_KEY and self.BACKEND_WORKERS > 1:
+        elif key == _GENERATED_SECRET_KEY and self.BACKEND_WORKERS > 1:
             logger.warning(
                 f"SECRET_KEY is not set, so each of the {self.BACKEND_WORKERS} workers generates its own and refuses "
                 "the tokens of the others: set KWIK_SECRET_KEY",

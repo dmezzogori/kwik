@@ -23,12 +23,18 @@ from kwik.core import BCRYPT_MAX_PASSWORD_BYTES
 from kwik.core.password_policy import configure_password_policy, password_min_length  # noqa: F401
 from kwik.exceptions.base import TokenValidationError
 from kwik.exceptions.users import PasswordTooLongError
+from kwik.settings import _plain
 
 if TYPE_CHECKING:
     from kwik.settings import BaseKwikSettings
 
 ALGORITHM: Final[str] = "HS256"
 SECONDS_PER_MINUTE: Final[int] = 60
+
+
+def _signing_key(settings: BaseKwikSettings) -> str:
+    """Return the key that signs the tokens, which a class of settings may declare as a `SecretStr`."""
+    return str(_plain(settings.SECRET_KEY))
 
 
 def password_fingerprint(password_hash: str) -> str:
@@ -82,7 +88,7 @@ def create_token(  # noqa: PLR0913
         claims["typ"] = "access"
         expires_in = minutes * SECONDS_PER_MINUTE
 
-    access_token = jwt.encode(claims, settings.SECRET_KEY, algorithm=ALGORITHM)
+    access_token = jwt.encode(claims, _signing_key(settings), algorithm=ALGORITHM)
 
     return schemas.Token(access_token=access_token, token_type="bearer", expires_in=expires_in)  # noqa: S106
 
@@ -110,7 +116,7 @@ def create_refresh_token(
             "jti": token_id,
             "exp": expires_at,
         },
-        settings.SECRET_KEY,
+        _signing_key(settings),
         algorithm=ALGORITHM,
     )
 
@@ -123,7 +129,7 @@ def decode_token(
 ) -> schemas.TokenPayload:
     """Decode and validate a JWT, returning its payload; the token must be of ``token_type``."""
     try:
-        claims = jwt.decode(token, settings.SECRET_KEY, algorithms=[ALGORITHM])
+        claims = jwt.decode(token, _signing_key(settings), algorithms=[ALGORITHM])
         if claims.get("typ") == "refresh":
             # Refresh tokens carry no impersonation claim; the payload schema requires one.
             claims.setdefault("kwik_impersonate", "")
@@ -235,6 +241,6 @@ def generate_password_reset_token(*, email: str, settings: BaseKwikSettings, pas
     fingerprint = password_fingerprint(password_hash)
     return jwt.encode(
         {"typ": "reset", "exp": exp, "nbf": now, "sub": email, "pwd": fingerprint},
-        settings.SECRET_KEY,
+        _signing_key(settings),
         algorithm=ALGORITHM,
     )

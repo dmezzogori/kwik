@@ -15,6 +15,7 @@ from kwik._access import impersonation_may_go_on
 from kwik._security_core import (
     ALGORITHM,
     SECONDS_PER_MINUTE,
+    _signing_key,
     burn_password_check,
     burn_password_check_async,
     check_password,
@@ -95,7 +96,7 @@ async def verify_password_reset_token(token: str, settings: BaseKwikSettings, co
     """
     _forget_reset_token(context.session)
     try:
-        decoded_token = jwt.decode(token, settings.SECRET_KEY, algorithms=[ALGORITHM])
+        decoded_token = jwt.decode(token, _signing_key(settings), algorithms=[ALGORITHM])
     except jwt.PyJWTError:
         return None
 

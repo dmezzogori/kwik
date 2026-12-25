@@ -44,13 +44,14 @@ from sqlalchemy.pool import QueuePool
 from kwik._callables import describe_callable, is_coroutine_callable
 from kwik.concurrency import run_blocking
 from kwik.logging import logger
+from kwik.settings import _plain
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Callable, Generator
     from types import TracebackType
 
     from psycopg.errors import Diagnostic
-    from sqlalchemy.engine import Engine, ExceptionContext
+    from sqlalchemy.engine import URL, Engine, ExceptionContext
     from sqlalchemy.ext.asyncio import AsyncConnection
     from sqlalchemy.pool import Pool
 
@@ -219,6 +220,11 @@ def _prepare_engine(engine: Engine | AsyncEngine, settings: BaseKwikSettings) ->
     _notify_engine_created(engine)
 
 
+def _database_url(settings: BaseKwikSettings) -> URL:
+    """Return the URL of the database, which a class of settings may declare as a `SecretStr`."""
+    return make_url(str(_plain(settings.SQLALCHEMY_DATABASE_URI)))
+
+
 def create_engine(settings: BaseKwikSettings) -> Engine:
     """
     Create a SQLAlchemy engine with optimized connection pool settings.
@@ -241,7 +247,7 @@ def create_engine(settings: BaseKwikSettings) -> Engine:
         ``on_engine_created`` are called with it.
 
     """
-    engine = _create_engine(settings.SQLALCHEMY_DATABASE_URI, **_engine_arguments(settings, None))
+    engine = _create_engine(_database_url(settings), **_engine_arguments(settings, None))
     _prepare_engine(engine, settings)
     return engine
 
@@ -273,7 +279,7 @@ def create_async_engine(
         called with it.
 
     """
-    url = make_url(settings.SQLALCHEMY_DATABASE_URI)
+    url = _database_url(settings)
     if database is not None:
         url = url.set(database=database)
     engine = _create_async_engine(url, **_engine_arguments(settings, poolclass))

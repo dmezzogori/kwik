@@ -6,26 +6,40 @@ import json
 import pickle
 from datetime import UTC, datetime
 from http import HTTPStatus
+from typing import TYPE_CHECKING
 from unittest.mock import MagicMock
 
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from pydantic import BaseModel, TypeAdapter, ValidationError
+from pydantic import BaseModel, Field, SecretStr, TypeAdapter, ValidationError
 from sqlalchemy import select
 from starlette.testclient import WebSocketDenialResponse
 
 from kwik.auth import AuthSession, InMemoryAuthSessionStore, revoke_user_sessions
 from kwik.crud.autocrud import _is_sensitive_column, sort_query
+from kwik.database import create_async_engine, create_engine
 from kwik.exceptions import BadRequestError, KwikError, kwik_exception_handler, value_error_handler
 from kwik.models import User
+from kwik.security import (
+    create_refresh_token,
+    create_token,
+    decode_token,
+    generate_password_reset_token,
+    verify_password_reset_token,
+)
 from kwik.settings import REDACTED, SECRET_KEY_MIN_BYTES, BaseKwikSettings, redacted_settings_dump
 
+if TYPE_CHECKING:
+    from kwik.crud import NoUserCtx
+
 NOW = datetime(2026, 1, 1, tzinfo=UTC)
+FAR_AWAY = datetime(2100, 1, 1, tzinfo=UTC)
 USER_ID = 7
 STRONG_KEY = "k" * SECRET_KEY_MIN_BYTES
 SHORT_KEY = "k" * (SECRET_KEY_MIN_BYTES - 1)
 SECRET_INPUT = "the-secret-input-value"
+DATABASE_PASSWORD = "the-password-of-the-database"
 BAD_REQUEST = "Name a year after 1900"
 
 
@@ -63,6 +77,116 @@ class TestSettingsDefaults:
     def test_development_accepts_a_short_secret_key(self) -> None:
         """Development only warns about a short key."""
         assert BaseKwikSettings(SECRET_KEY=SHORT_KEY).SECRET_KEY == SHORT_KEY
+
+
+class TestSecretsStayOutOfTexts:
+    """What a class of settings prints of itself holds no secret."""
+
+    @pytest.fixture
+    def settings(self) -> BaseKwikSettings:
+        """Return settings whose secrets are known."""
+        return BaseKwikSettings(
+            SECRET_KEY=STRONG_KEY, POSTGRES_PASSWORD=DATABASE_PASSWORD, FIRST_SUPERUSER_PASSWORD=SECRET_INPUT
+        )
+
+    def test_settings_do_not_print_them(self, settings: BaseKwikSettings) -> None:
+        """Neither ``repr()`` nor ``str()`` has them, also not as a part of the URI; a dump keeps them."""
+        for text in (repr(settings), str(settings)):
+            assert [secret for secret in (STRONG_KEY, DATABASE_PASSWORD, SECRET_INPUT) if secret in text] == []
+
+        copy = BaseKwikSettings(**settings.model_dump())
+        assert copy.SECRET_KEY == STRONG_KEY
+        assert copy.SQLALCHEMY_DATABASE_URI == settings.SQLALCHEMY_DATABASE_URI
+
+    def test_the_secrets_of_a_subclass_neither(self) -> None:
+        """Whatever it declares anew or adds, by the names that count in the dump for the log."""
+
+        class Account(BaseModel):
+            number: str = "account-7"
+            password: str = SECRET_INPUT
+
+        class AppSettings(BaseKwikSettings):
+            SECRET_KEY: str = STRONG_KEY
+            PAYMENT_API_KEY: str = SECRET_INPUT
+            PAYMENT_URL: str = "https://pay.example.com"
+            PAYMENT_ACCOUNT: Account = Account()
+            LEFT_OUT: Account = Field(default=Account(), exclude=True)
+
+        printed = repr(AppSettings())
+
+        assert STRONG_KEY not in printed
+        assert SECRET_INPUT not in printed
+        assert "PAYMENT_URL='https://pay.example.com'" in printed
+        assert "account-7" in printed
+
+    @pytest.mark.parametrize(
+        "wrong", [{"SECRET_KEY": SHORT_KEY}, {"SECRET_KEY": STRONG_KEY, "POSTGRES_PASSWORD": [DATABASE_PASSWORD]}]
+    )
+    def test_a_refused_configuration_does_not_print_them(self, wrong: dict[str, object]) -> None:
+        """The error that stops the start names the field, and quotes nothing of what was given."""
+        with pytest.raises(ValidationError) as refused:
+            BaseKwikSettings(APP_ENV="production", FIRST_SUPERUSER_PASSWORD=SECRET_INPUT, **wrong)
+
+        text = str(refused.value)
+        assert [secret for secret in (SECRET_INPUT, DATABASE_PASSWORD, wrong["SECRET_KEY"]) if secret in text] == []
+
+
+class SecretSettings(BaseKwikSettings):
+    """Settings that declare each secret as one."""
+
+    SECRET_KEY: SecretStr
+    POSTGRES_PASSWORD: SecretStr
+    FIRST_SUPERUSER_PASSWORD: SecretStr
+    SQLALCHEMY_DATABASE_URI: SecretStr = SecretStr("")
+
+
+class TestSecretsAsSecretStr:
+    """A subclass may declare the secrets of kwik as `SecretStr`."""
+
+    @pytest.fixture
+    def secret_settings(self) -> SecretSettings:
+        """Return settings of such a class."""
+        return SecretSettings(
+            SECRET_KEY=SecretStr(STRONG_KEY),
+            POSTGRES_PASSWORD=SecretStr(DATABASE_PASSWORD),
+            FIRST_SUPERUSER_PASSWORD=SecretStr(SECRET_INPUT),
+        )
+
+    def test_tokens_are_signed_with_the_key(self, secret_settings: SecretSettings) -> None:
+        """As with the same key in a class that has it as a string."""
+        plain = BaseKwikSettings(SECRET_KEY=STRONG_KEY)
+
+        token = create_token(user_id=USER_ID, settings=secret_settings).access_token
+
+        assert decode_token(token=token, settings=plain).sub == USER_ID
+        assert decode_token(token=token, settings=secret_settings).sub == USER_ID
+
+    async def test_reset_and_refresh_tokens_too(
+        self, secret_settings: SecretSettings, no_user_context: NoUserCtx
+    ) -> None:
+        """Each function that signs or checks a token reads the key."""
+        refresh = create_refresh_token(
+            user_id=USER_ID, session_id="session", token_id="token", expires_at=FAR_AWAY, settings=secret_settings
+        )
+        reset = generate_password_reset_token(
+            email="nobody@example.com", settings=secret_settings, password_hash="hash"
+        )
+
+        assert decode_token(token=refresh, settings=secret_settings, token_type="refresh").sid == "session"
+        assert await verify_password_reset_token(token=reset, settings=secret_settings, context=no_user_context) is None
+
+    def test_the_engines_connect_with_the_password(self, secret_settings: SecretSettings) -> None:
+        """The URI is built from the parts, and both engines read it."""
+        assert create_engine(secret_settings).url.password == DATABASE_PASSWORD
+        assert create_async_engine(secret_settings).url.password == DATABASE_PASSWORD
+
+    def test_a_short_key_is_refused_in_production(self) -> None:
+        """The length of the key counts, and that of what stands for it in a text does not."""
+        given = {"POSTGRES_PASSWORD": DATABASE_PASSWORD, "FIRST_SUPERUSER_PASSWORD": SECRET_INPUT}
+
+        with pytest.raises(ValidationError, match="at least"):
+            SecretSettings(APP_ENV="production", SECRET_KEY=SHORT_KEY, **given)
+        assert SecretSettings(APP_ENV="production", SECRET_KEY=STRONG_KEY, **given).APP_ENV == "production"
 
 
 class TestRedaction:

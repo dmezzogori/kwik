@@ -19,13 +19,13 @@ from uuid import uuid4
 
 import anyio
 import pytest
-from sqlalchemy import event, make_url
+from sqlalchemy import event
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncEngine
 from sqlalchemy.pool import NullPool
 
 from kwik.concurrency import run_blocking
-from kwik.database import create_async_engine, create_async_session_factory
+from kwik.database import _database_url, create_async_engine, create_async_session_factory
 from kwik.testing.fixtures.app_client import client_with_sessions
 from kwik.testing.open_connections import describe_connections, open_connections
 
@@ -175,7 +175,7 @@ async def _cloned_database(
 
     `engines` are the ones that may be connected to the database; they connect again when they are next used.
     """
-    source = _cut(make_url(settings.SQLALCHEMY_DATABASE_URI).database or "", _NAME_BYTES)
+    source = _cut(_database_url(settings).database or "", _NAME_BYTES)
     clone = _clone_name(source)
     maintenance = create_async_engine(settings, poolclass=NullPool, database=_MAINTENANCE_DATABASE).execution_options(
         isolation_level="AUTOCOMMIT"
