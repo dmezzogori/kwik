@@ -63,6 +63,7 @@ ME_URL = f"{API}/users/me"
 # The one that the seed gives to `regular_user`.
 OLD_PASSWORD = "regularpassword123"
 NEW_PASSWORD = "the-password-of-later"
+NEW_EMAIL = "moved@example.com"
 STAMP = "seen by a listener"
 ID_LENGTH = 64
 TWO_LOGINS = 2
@@ -202,6 +203,7 @@ class MemoryStore(InMemoryAuthSessionStore):
 ON_REQUEST = "on the session of the request"
 ON_ITS_OWN = "on a connection of its own"
 IN_MEMORY = "in memory"
+CLASSES = {ON_REQUEST: RequestStore, ON_ITS_OWN: OwnConnectionStore, IN_MEMORY: MemoryStore}
 
 router = APIRouter()
 router.include_router(build_api_router())
@@ -292,17 +294,17 @@ async def usable(client: KwikClient, user: User) -> list[AuthSession]:
     return [record for record in await saved(client, user) if record.revoked_at is None]
 
 
-def then(monkeypatch: pytest.MonkeyPatch, module: ModuleType, name: str, act: Act) -> None:
-    """Run `act` once, when the function `name` of `module` has done its work and before its caller goes on."""
-    real = getattr(module, name)
+def then(monkeypatch: pytest.MonkeyPatch, owner: ModuleType | type, name: str, act: Act) -> None:
+    """Run `act` once, when the function `name` of `owner` has done its work and before its caller goes on."""
+    real = getattr(owner, name)
 
     async def and_act(*args: object, **kwargs: object) -> object:
         result = await real(*args, **kwargs)
-        monkeypatch.setattr(module, name, real)
+        monkeypatch.setattr(owner, name, real)
         await act()
         return result
 
-    monkeypatch.setattr(module, name, and_act)
+    monkeypatch.setattr(owner, name, and_act)
 
 
 class Meanwhile:
@@ -448,6 +450,28 @@ async def test_two_logins_at_once_both_succeed(
 
     assert first.status_code == (await second.response()).status_code == HTTPStatus.OK
     assert len(await usable(concurrent_client, regular_user)) == TWO_LOGINS
+
+
+async def test_a_login_and_a_change_of_the_email_both_succeed(  # noqa: PLR0913, PLR0917
+    concurrent_client: KwikClient,
+    sessions: async_sessionmaker[KwikAsyncSession],
+    kind_of_store: str,
+    regular_user: User,
+    monkeypatch: pytest.MonkeyPatch,
+    log_in: LogIn,
+) -> None:
+    """The row of a session refers to the user, which a new email waits for; it holds nothing that the login needs."""
+    change = Meanwhile(
+        sessions,
+        lambda: IdentityAwareTestClient(concurrent_client).put_as(
+            regular_user, ME_URL, json={"email": NEW_EMAIL, "current_password": OLD_PASSWORD}
+        ),
+    )
+    then(monkeypatch, CLASSES[kind_of_store], "create", change)
+
+    response = await log_in()
+
+    assert response.status_code == (await change.response()).status_code == HTTPStatus.OK
 
 
 async def test_the_login_of_the_handbook_opens_a_session(

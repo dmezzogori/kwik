@@ -92,7 +92,7 @@ async def update_myself(user: current_user, user_in: UserSelfUpdate, context: Us
         refusal = AccessDeniedError(detail="Changing the email requires the current password")
         if user_in.current_password is None or not await check_password(user_in.current_password, checked):
             raise refusal
-        now = await _hold_account(user, context.session)
+        now = await _hold_account(user, context.session, changes_email=True)
         if now.was_deactivated or now.hashed_password != checked:
             raise refusal
     changes = UserProfileUpdate(**user_in.model_dump(exclude_unset=True, exclude={"current_password"}))

@@ -65,7 +65,7 @@ class _RowLocked(BaseException):
     """
 
 
-async def _hold_account(user: User, session: AsyncSession) -> _Account:
+async def _hold_account(user: User, session: AsyncSession, *, changes_email: bool = False) -> _Account:
     """
     Lock the row of `user` until the transaction ends, and return what it has now, whatever the object has loaded.
 
@@ -90,8 +90,9 @@ async def _hold_account(user: User, session: AsyncSession) -> _Account:
         raise UserNotFoundError
     table = User.__table__
     statement = select(table.c.is_active, table.c.hashed_password).where(table.c.id == user.id)
-    # As the update that follows locks it: rows that refer to the user can still be added.
-    statement = statement.with_for_update(key_share=True)
+    # As the update that follows locks it. For a password, rows that refer to the user can still be added. The email has
+    # a unique index, so its update waits for those who have added such rows: better here, before this holds anything.
+    statement = statement.with_for_update(key_share=not changes_email)
     rows: list[Row] = []
 
     def lock(flushing: Session, _flush_context: UOWTransaction, _instances: object) -> None:
