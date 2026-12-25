@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, ClassVar
 import pytest
 from pydantic import BaseModel
 from sqlalchemy import BigInteger, Integer, Numeric, SmallInteger, inspect, select, update
-from sqlalchemy.orm import joinedload, selectinload, undefer
+from sqlalchemy.orm import joinedload, raiseload, selectinload, undefer
 
 from kwik.crud import ALL_FIELDS, AutoCRUD, Context, NoUserCtx
 from kwik.crud._query import is_out_of_range
@@ -25,6 +25,7 @@ from tests.crud.models_for_tests import DEFAULT_NOTES, Book, Child, Parent, Seat
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from sqlalchemy import Select
     from sqlalchemy.sql.base import ExecutableOption
     from sqlalchemy.types import TypeEngine
 
@@ -609,3 +610,94 @@ def test_the_range_of_a_type(column_type: TypeEngine[int], largest: int) -> None
 def test_only_integers_in_integer_columns_have_a_range(value: object, column_type: TypeEngine) -> None:
     """Whatever else is left to PostgreSQL."""
     assert not is_out_of_range(value, column_type)
+
+
+async def test_a_sort_ends_with_the_key(context: NoUserCtx) -> None:
+    """Rows with the same value have an order too, so that no page repeats or leaves out one of them."""
+    ordered: list[str] = []
+
+    class RecordedParentCRUD(ParentCRUD):
+        async def _all(self, statement: Select[Parent], context: NoUserCtx) -> list[Parent]:
+            ordered.append(str(statement).split("ORDER BY ", 1)[1].splitlines()[0].strip())
+            return await super()._all(statement, context)
+
+    for sort in ([("name", "desc")], [("id", "desc")], [("name", "asc"), ("id", "asc")], []):
+        await RecordedParentCRUD().get_multi(sort=sort, context=context)
+
+    name, key = f"{Parent.__tablename__}.name", f"{Parent.__tablename__}.id"
+    assert ordered == [f"{name} DESC, {key} ASC", f"{key} DESC", f"{name} ASC, {key} ASC", f"{key} ASC"]
+
+
+async def test_pages_of_equal_values_show_every_row_once(context: NoUserCtx) -> None:
+    """All the parents have one name, and the pages together have each of them, wherever the table has them."""
+    parents = [await _flushed_parent(context.session) for _ in range(PARENT_COUNT)]
+    # A row that is written again moves behind the others.
+    parents[0].notes = "moved"
+    await context.session.flush()
+    crud = ParentCRUD()
+
+    pages = [
+        await crud.get_multi(sort=[("name", "desc")], skip=skip, limit=1, context=context)
+        for skip in range(PARENT_COUNT)
+    ]
+
+    assert [row.id for _, rows in pages for row in rows] == [parent.id for parent in parents]
+
+
+@pytest.mark.parametrize("entity_id", [(1, 2), [1, 2], {"number": 2, "row": 1}], ids=["tuple", "list", "dict"])
+async def test_options_take_every_form_of_a_composite_key(
+    context: NoUserCtx, entity_id: tuple[int, int] | list[int] | dict[str, int]
+) -> None:
+    """A class with `select_options` reads the row by the same keys as one without."""
+
+    class OptionsSeatCRUD(SeatCRUD):
+        select_options = (raiseload("*"),)
+
+    context.session.add(Seat(row=1, number=2))
+    await context.session.flush()
+
+    for crud in (SeatCRUD(), OptionsSeatCRUD()):
+        seat = await crud.get(entity_id=entity_id, context=context)
+        assert seat is not None
+        assert (seat.row, seat.number) == (1, 2)
+
+
+class Described:
+    """A mixin of an application."""
+
+    description = "described"
+
+
+class NamedCRUD[Model: Base](AutoCRUD[NoUserCtx, Model, ParentCreate, ParentUpdate, int]):
+    """A base class of an application, whose only parameter is not the first of `AutoCRUD`."""
+
+
+class NamedParentCRUD(NamedCRUD[Parent]):
+    """Its class for parents."""
+
+
+class DescribedParentCRUD(Described, AutoCRUD[NoUserCtx, Parent, ParentCreate, ParentUpdate, int]):
+    """A class with a mixin in front."""
+
+
+class DescribedNamedCRUD(Described, NamedCRUD[Shelf]):
+    """A class with a mixin in front of a base class."""
+
+
+class InheritedCRUD(Described, NamedParentCRUD):
+    """A class that names no parameters itself."""
+
+
+@pytest.mark.parametrize(
+    ("crud", "model"),
+    [(NamedParentCRUD, Parent), (DescribedParentCRUD, Parent), (DescribedNamedCRUD, Shelf), (InheritedCRUD, Parent)],
+)
+def test_the_model_is_found_through_other_classes(crud: type[AutoCRUD], model: type[Base]) -> None:
+    """Wherever `AutoCRUD` stands among the bases, and whoever gives it its parameters."""
+    assert crud().model is model
+
+
+def test_a_base_class_without_its_model_is_refused() -> None:
+    """It has a variable where the model has to be, and the error says so."""
+    with pytest.raises(ValueError, match=r"^Model type must be specified via generic type parameters"):
+        NamedCRUD()

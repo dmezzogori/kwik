@@ -8,7 +8,8 @@ they eager-load) and the database-generated columns are readable without another
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, ClassVar, get_args
+from types import get_original_bases
+from typing import TYPE_CHECKING, Any, ClassVar, TypeVar, get_args, get_origin
 
 from pydantic import BaseModel
 from sqlalchemy import func, inspect, literal, select
@@ -38,7 +39,7 @@ from .context import Context, UserCtx
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-    from sqlalchemy import Select
+    from sqlalchemy import ColumnElement, Select
     from sqlalchemy.sql.base import ExecutableOption
 
     from kwik.dependencies.sorting_query import ParsedSortingQuery
@@ -52,6 +53,28 @@ _NO_PARAMETERS = (
     "Model type must be specified via generic type parameters: "
     "AutoCRUD[Context, Model, CreateSchema, UpdateSchema, PrimaryKeyType]"
 )
+
+
+def _type_parameters(crud: type) -> tuple[Any, ...]:
+    """
+    Return what a class gives `AutoCRUD` for its parameters, itself or through its base classes.
+
+    Raises:
+        ValueError: If no base class names them, or if one leaves the model to a class derived from it.
+
+    """
+    waiting: list[tuple[type, dict[object, object]]] = [(crud, {})]
+    for owner, known in waiting:
+        for base in get_original_bases(owner):
+            origin = get_origin(base) or base
+            if not (isinstance(origin, type) and issubclass(origin, AutoCRUD)):
+                continue
+            given = tuple(known.get(argument, argument) for argument in get_args(base))
+            if origin is not AutoCRUD:
+                waiting.append((origin, dict(zip(getattr(origin, "__parameters__", ()), given, strict=False))))
+            elif given and not isinstance(given[1], TypeVar):
+                return given
+    raise ValueError(_NO_PARAMETERS)
 
 
 class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, UpdateSchemaType: BaseModel, PkType]:
@@ -72,16 +95,8 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
 
         The model type is automatically extracted from the generic type parameters.
         """
-        # Extract model type from generic parameters
-        bases = getattr(self, "__orig_bases__", None)
-        if bases is not None:
-            args = get_args(bases[0])
-            if args:
-                self.model = args[1]
-            else:
-                raise ValueError(_NO_PARAMETERS)
-        else:
-            raise ValueError(_NO_PARAMETERS)
+        # Extract the types of the context and of the model from the generic parameters
+        ctx_type, self.model, *_ = _type_parameters(type(self))
 
         # Check for audit trail fields using SQLAlchemy introspection
         model_columns = inspect(self.model).columns
@@ -95,17 +110,14 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
             self._list_allowed_fields = set(self.list_allowed_fields or ())
 
         # Validate consistency: if model has audit fields, Context must be UserCtx
-        if (self.record_creator_user_id or self.record_modifier_user_id) and bases is not None:
-            # Extract Context type from generic parameters to validate it's UserCtx
-            ctx_type = get_args(bases[0])[0] if get_args(bases[0]) else None
-            if ctx_type is not UserCtx:
-                msg = (
-                    f"Model {self.model.__name__} has audit trail fields (creator_user_id/last_modifier_user_id) "
-                    f"but Context parameter is {ctx_type.__name__ if ctx_type else 'unknown'}. "
-                    f"Use UserCtx as the first generic parameter: AutoCRUD[UserCtx, {self.model.__name__}, ...] "
-                    f"to ensure user information is available for audit trail functionality."
-                )
-                raise ValueError(msg)
+        if (self.record_creator_user_id or self.record_modifier_user_id) and ctx_type is not UserCtx:
+            msg = (
+                f"Model {self.model.__name__} has audit trail fields (creator_user_id/last_modifier_user_id) "
+                f"but Context parameter is {getattr(ctx_type, '__name__', ctx_type)}. "
+                f"Use UserCtx as the first generic parameter: AutoCRUD[UserCtx, {self.model.__name__}, ...] "
+                f"to ensure user information is available for audit trail functionality."
+            )
+            raise ValueError(msg)
 
     def _reload_statement(self, primary_key: Sequence[object]) -> Select[ModelType]:
         """
@@ -207,8 +219,7 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
             return None
         if not self.select_options:
             return await context.session.get(self.model, entity_id)
-        # A composite key is a tuple of its values, as for `AsyncSession.get`.
-        statement = self._reload_statement(entity_id if isinstance(entity_id, tuple) else (entity_id,))
+        statement = self._reload_statement(self._key_values(entity_id))
         return one_or_none(await self._all(statement, context))
 
     async def get_multi(
@@ -244,20 +255,28 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
         count_stmt = select(func.count()).select_from(stmt.subquery())
         count = (await context.session.execute(count_stmt)).scalar() or 0
 
-        # Apply sorting if provided, otherwise default to primary key(s) ascending for stable pagination
+        # Apply sorting if provided
         if sort:
             # Validate sort fields against allowlist
             for key, _ in sort:
                 self._check_field("sort", key)
             stmt = sort_query(model=self.model, stmt=stmt, sort=sort)
-        else:
-            pk_cols = inspect(self.model).primary_key
-            if pk_cols:
-                stmt = stmt.order_by(*[c.asc() for c in pk_cols])
+        # Rows with the same values have an order too, or a page could repeat or leave out one of them
+        stmt = stmt.order_by(*self._rest_of_the_key(sort or []))
 
         # Apply pagination and execute
         stmt = stmt.offset(cap_rows(skip)).limit(cap_rows(limit))
         return count, await self._all(stmt, context)
+
+    def _rest_of_the_key(self, sort: ParsedSortingQuery) -> list[ColumnElement]:
+        """Return the columns of the primary key that `sort` does not name, in ascending order."""
+        mapper = inspect(self.model)
+        named = {field for field, _ in sort}
+        return [
+            column.asc()
+            for column in mapper.primary_key
+            if not named or mapper.get_property_by_column(column).key not in named
+        ]
 
     async def get_if_exist(self, *, entity_id: PkType, context: Ctx) -> ModelType:
         """Get record by entity ID or raise `EntityNotFoundError` if it doesn't exist."""

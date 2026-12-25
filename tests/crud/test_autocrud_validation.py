@@ -291,3 +291,17 @@ async def test_create_and_update_record_the_acting_user(admin_context: UserCtx, 
     updated = await crud.update(entity_id=created.id, obj_in=_UpdateSchema(name="renamed"), context=admin_context)
     assert updated.creator_user_id == admin_user.id
     assert updated.last_modifier_user_id == admin_user.id
+
+
+class _OwnedCRUD[Model: Base](AutoCRUD[NoUserCtx, Model, _CreateSchema, _UpdateSchema, int]):
+    """A base class whose context has no user."""
+
+
+def test_a_model_with_audit_fields_needs_a_user_through_a_base_class() -> None:
+    """The context counts that the base class gives."""
+
+    class TestCRUD(_OwnedCRUD[ModelWithAuditFields]):
+        pass
+
+    with pytest.raises(ValueError, match="Use UserCtx as the first generic parameter"):
+        TestCRUD()
