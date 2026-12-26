@@ -1184,6 +1184,19 @@ blocking = false
 note = ""
 
 [[symbol]]
+name = "kwik.crud.users.CRUDUsers"
+kind = "class"
+fate = "new"
+aliases = ["kwik.crud.CRUDUsers"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Since 2.3, the public name of the class of crud_users"
+
+[[symbol]]
 name = "kwik.crud.autocrud.ALL_FIELDS"
 kind = "attribute"
 fate = "new"
@@ -1860,6 +1873,19 @@ blocking = false
 note = ""
 
 [[symbol]]
+name = "kwik.crud.users._CRUDUsers.dormant_permission_names"
+kind = "method"
+fate = "new"
+aliases = ["kwik.crud.crud_users.dormant_permission_names", "kwik.crud.users.crud_users.dormant_permission_names"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Awaited; since 2.3, what inactive roles grant, which protects an account too"
+
+[[symbol]]
 name = "kwik.crud.users._CRUDUsers.get_by_email"
 kind = "method"
 fate = "coroutine"
@@ -1936,6 +1962,19 @@ replacement = ""
 context_manager = false
 blocking = false
 note = "Pure check; stays sync"
+
+[[symbol]]
+name = "kwik.crud.users._CRUDUsers.permission_names"
+kind = "method"
+fate = "new"
+aliases = ["kwik.crud.crud_users.permission_names", "kwik.crud.users.crud_users.permission_names"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Awaited; since 2.3, what a user may do: the one method to replace for another rule"
 
 [[symbol]]
 name = "kwik.crud.users._CRUDUsers.reset_password"

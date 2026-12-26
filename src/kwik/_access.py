@@ -9,14 +9,11 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Final
 
-from sqlalchemy import select
-
 from kwik.core.enum import Permissions
 from kwik.crud import crud_users
 from kwik.crud._names import exact_names
 from kwik.exceptions import AccessDeniedError
 from kwik.logging import logger
-from kwik.models import Permission, Role, RolePermission, UserRole
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -44,30 +41,6 @@ INACTIVE_ROLE: Final = "An inactive role of the user grants permissions that you
 async def administers_access(user: User, context: MaybeUserCtx) -> bool:
     """Return whether `user` holds the right to administer access control."""
     return await crud_users.has_permissions(user=user, permissions=ACCESS_ADMINISTRATION, context=context)
-
-
-async def _protecting_permissions(user: User, context: MaybeUserCtx) -> tuple[set[str], set[str]]:
-    """
-    Return the names of the permissions that protect the account of `user`: those held, and others of inactive roles.
-
-    What an active role of the user grants counts as held, and so does what ``crud_users.get_permissions`` gives: a
-    class that replaces that method can add to what protects an account, and not take from it. What only an inactive
-    role grants counts as well, because the user holds it again as soon as somebody activates the role.
-
-    One statement reads all roles, active or not, and no lock is taken. If another transaction switches a role or
-    changes an assignment before `get_permissions` reads, what the user had before counts, and what they have after it.
-    """
-    assigned = (
-        select(Permission.name, Role.is_active)
-        .join(RolePermission, RolePermission.permission_id == Permission.id)
-        .join(Role, Role.id == RolePermission.role_id)
-        .join(UserRole, UserRole.role_id == Role.id)
-        .where(UserRole.user_id == user.id)
-    )
-    grants = (await context.session.execute(assigned)).all()
-    held = {permission.name for permission in await crud_users.get_permissions(user=user, context=context)}
-    held |= {name for name, is_active in grants if is_active}
-    return held, {name for name, _ in grants} - held
 
 
 async def _holds_exactly(user: User, names: set[str], context: MaybeUserCtx) -> bool:
@@ -102,7 +75,7 @@ async def _refusal(  # noqa: PLR0913
         subject = f"user {target.id}"
         detail = BEYOND_USER
         if target.id != actor.id:
-            held, dormant = await _protecting_permissions(target, context)
+            held, dormant = await crud_users._names_that_protect(user=target, context=context)  # noqa: SLF001
             needed |= held
     if await _holds_exactly(actor, needed | dormant, context):
         return None
@@ -110,7 +83,7 @@ async def _refusal(  # noqa: PLR0913
         if await administers_access(actor, context):
             return None
         detail = INACTIVE_ROLE
-    own = {permission.name for permission in await crud_users.get_permissions(user=actor, context=context)}
+    own, _ = await crud_users._names_that_protect(user=actor, context=context)  # noqa: SLF001
     logger.warning(
         "The privilege escalation guard refused user {} an action on {}: missing permissions {}",
         actor.id,

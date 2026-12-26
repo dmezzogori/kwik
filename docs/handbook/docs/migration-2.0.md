@@ -410,23 +410,21 @@ accounts hold at the moment of a request, so it does not see that a change of a 
 email is such a field: users change their own with `PUT /users/me`, `user_update` changes that of others, and
 `user_create` chooses it. A rule for the addresses of a domain gives its rights to whoever takes such an address.
 
+Since kwik 2.3 there is one method for such a rule, from which both follow, so they cannot disagree. Replace this one, and not the two ([another rule for permissions](autocrud.md#permission-source)):
+
 ```python
-from kwik.models import Permission
+from kwik.crud import CRUDUsers, MaybeUserCtx, crud_users
+from kwik.models import Permission, User
 from sqlalchemy import select
 
 director_ids = set[int]()  # filled at the start, from the settings of the application
 
 
-class LibraryUsers(type(crud_users)):
-    async def has_permissions(self, *, user: User, permissions: Sequence[str], context: MaybeUserCtx) -> bool:
+class LibraryUsers(CRUDUsers):
+    async def permission_names(self, *, user: User, context: MaybeUserCtx) -> frozenset[str]:
         if user.id in director_ids:
-            return True
-        return await super().has_permissions(user=user, permissions=permissions, context=context)
-
-    async def get_permissions(self, *, user: User, context: MaybeUserCtx) -> list[Permission]:
-        if user.id in director_ids:
-            return list(await context.session.scalars(select(Permission)))
-        return await super().get_permissions(user=user, context=context)
+            return frozenset(await context.session.scalars(select(Permission.name)))
+        return await super().permission_names(user=user, context=context)
 
 
 crud_users.__class__ = LibraryUsers
@@ -1516,18 +1514,21 @@ after a request of this client, so the test calls `await session.refresh(x)` bef
 | `kwik.crud.roles.CRUDRole.remove_user` | method | coroutine | Also importable as `kwik.crud.crud_roles.remove_user`, `kwik.crud.roles.crud_roles.remove_user`. |
 | `kwik.crud.roles.CRUDRole.update` | method | coroutine | Raises DuplicatedEntityError when another role has the new name. Also importable as `kwik.crud.crud_roles.update`, `kwik.crud.roles.crud_roles.update`. |
 | `kwik.crud.roles.crud_roles` | instance | unchanged | Instance of `kwik.crud.roles.CRUDRole`. Also importable as `kwik.crud.crud_roles`. |
+| `kwik.crud.users.CRUDUsers` | class | new | Since 2.3, the public name of the class of crud_users. Also importable as `kwik.crud.CRUDUsers`. |
 | `kwik.crud.users._CRUDUsers` | class | unchanged | Bases: `kwik.crud.autocrud.AutoCRUD`. |
 | `kwik.crud.users._CRUDUsers.admin_reset_password` | method | coroutine | Also importable as `kwik.crud.crud_users.admin_reset_password`, `kwik.crud.users.crud_users.admin_reset_password`. |
 | `kwik.crud.users._CRUDUsers.authenticate` | method | coroutine | Also importable as `kwik.crud.crud_users.authenticate`, `kwik.crud.users.crud_users.authenticate`. |
 | `kwik.crud.users._CRUDUsers.change_password` | method | coroutine | Also importable as `kwik.crud.crud_users.change_password`, `kwik.crud.users.crud_users.change_password`. |
 | `kwik.crud.users._CRUDUsers.create` | method | coroutine | Raises DuplicatedEntityError when a user with the email exists. Also importable as `kwik.crud.crud_users.create`, `kwik.crud.users.crud_users.create`. |
 | `kwik.crud.users._CRUDUsers.create_if_not_exist` | method | coroutine | Also importable as `kwik.crud.crud_users.create_if_not_exist`, `kwik.crud.users.crud_users.create_if_not_exist`. |
+| `kwik.crud.users._CRUDUsers.dormant_permission_names` | method | new | Awaited; since 2.3, what inactive roles grant, which protects an account too. Also importable as `kwik.crud.crud_users.dormant_permission_names`, `kwik.crud.users.crud_users.dormant_permission_names`. |
 | `kwik.crud.users._CRUDUsers.get_by_email` | method | coroutine | Also importable as `kwik.crud.crud_users.get_by_email`, `kwik.crud.users.crud_users.get_by_email`. |
 | `kwik.crud.users._CRUDUsers.get_permissions` | method | coroutine | Takes context. New parameters, passed by keyword: `context`. Also importable as `kwik.crud.crud_users.get_permissions`, `kwik.crud.users.crud_users.get_permissions`. |
 | `kwik.crud.users._CRUDUsers.get_roles` | method | coroutine | Takes context. New parameters, passed by keyword: `context`. Also importable as `kwik.crud.crud_users.get_roles`, `kwik.crud.users.crud_users.get_roles`. |
 | `kwik.crud.users._CRUDUsers.has_permissions` | method | coroutine | Takes context and no longer falls back to a detached user. New parameters, passed by keyword: `context`. Also importable as `kwik.crud.crud_users.has_permissions`, `kwik.crud.users.crud_users.has_permissions`. |
 | `kwik.crud.users._CRUDUsers.has_roles` | method | coroutine | Takes context. New parameters, passed by keyword: `context`. Also importable as `kwik.crud.crud_users.has_roles`, `kwik.crud.users.crud_users.has_roles`. |
 | `kwik.crud.users._CRUDUsers.is_active` | method | unchanged | Pure check; stays sync. Also importable as `kwik.crud.crud_users.is_active`, `kwik.crud.users.crud_users.is_active`. |
+| `kwik.crud.users._CRUDUsers.permission_names` | method | new | Awaited; since 2.3, what a user may do: the one method to replace for another rule. Also importable as `kwik.crud.crud_users.permission_names`, `kwik.crud.users.crud_users.permission_names`. |
 | `kwik.crud.users._CRUDUsers.reset_password` | method | coroutine | Also importable as `kwik.crud.crud_users.reset_password`, `kwik.crud.users.crud_users.reset_password`. |
 | `kwik.crud.users._CRUDUsers.update` | method | coroutine | Raises DuplicatedEntityError when another user has the new email. Also importable as `kwik.crud.crud_users.update`, `kwik.crud.users.crud_users.update`. |
 | `kwik.crud.users.crud_users` | instance | unchanged | Instance of `kwik.crud.users._CRUDUsers`. Also importable as `kwik.crud.crud_users`. |

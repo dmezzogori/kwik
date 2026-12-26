@@ -48,7 +48,7 @@ SMALL_MAX_LIMIT = 3
 IMPERSONATION_ENDED = "Impersonation no longer allowed"
 OWN_TOKEN_STATEMENTS = 1
 # Both accounts, whether the impersonator may impersonate, and twice what the user holds.
-IMPERSONATION_STATEMENTS = 5
+IMPERSONATION_STATEMENTS = 4
 
 
 def _bearer(token: str) -> dict[str, str]:

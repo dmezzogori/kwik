@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`permission_names`** of `CRUDUsers`, the class of `crud_users`, says what a user may do. The permissions of a route, the lists of permissions, the escalation guard and every impersonation follow from it. An application whose permissions do not come from roles overrides this one method, where it had to replace `has_permissions` and `get_permissions` with the same rule. `dormant_permission_names` is for what inactive roles would grant. A class that replaces the two old methods works as before. ([Another rule for permissions](https://davide.mezzogori.com/kwik/autocrud/#permission-source))
+- **`CRUDUsers`** can be imported from `kwik.crud`, to derive a class from it that a type checker understands.
+
+### Changed
+
+- **`crud_users.get_permissions` lists each permission once**, and with it `GET /users/me/permissions` and `GET /users/{id}/permissions`. A permission that two roles grant was there twice.
+
 ## [2.2.0] - 2026-12-26
 
 Some of what kwik did for itself, applications can call now. Everything new is there to be asked for, but look at the four mistakes that kwik refuses now.

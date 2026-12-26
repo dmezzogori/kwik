@@ -275,11 +275,11 @@ class ProductCRUD(AutoCRUD[UserCtx, Product, ProductCreate, ProductUpdate, int])
 Kwik’s endpoints and dependencies use the instance `crud_users`. To change what they do, replace its class once, when the application is imported:
 
 ```python
-from kwik.crud import MaybeUserCtx, crud_users
+from kwik.crud import CRUDUsers, MaybeUserCtx, crud_users
 from kwik.models import User
 
 
-class AppUserCRUD(type(crud_users)):
+class AppUserCRUD(CRUDUsers):
     async def authenticate(self, *, email: str, password: str, context: MaybeUserCtx) -> User:
         return await super().authenticate(email=email.lower(), password=password, context=context)
 
@@ -287,7 +287,27 @@ class AppUserCRUD(type(crud_users)):
 crud_users.__class__ = AppUserCRUD
 ```
 
-Derive the class from that of `crud_users`, so that it keeps every method Kwik calls: besides those above these are `get_by_email`, `authenticate`, `change_password`, `reset_password`, `admin_reset_password`, `has_permissions`, `get_permissions` and `get_roles`. Kwik awaits each and passes `context=`. An override that is a plain function, or that takes no `context`, fails at the first request that needs it. Replace `has_permissions` and `get_permissions` together, with the same rule: the [escalation guard](authentication.md#escalation-guard) protects an account by what the second returns. The rule must not rest on a field that the routes let people change, as the email: the [migration guide](migration-2.0.md#override-contract) has an example.
+Derive the class from `CRUDUsers`, the class of `crud_users`, so that it keeps every method Kwik calls: besides those above these are `get_by_email`, `authenticate`, `change_password`, `reset_password`, `admin_reset_password`, `permission_names`, `dormant_permission_names`, `has_permissions`, `get_permissions` and `get_roles`. Kwik awaits each and passes `context=`. An override that is a plain function, or that takes no `context`, fails at the first request that needs it. 
+
+### Another rule for permissions {#permission-source}
+
+By default a user holds what their active roles grant. For another rule, such as a level or a plan, override `permission_names`, and only this: the permissions of a route, the lists of `GET /users/me/permissions`, the [escalation guard](authentication.md#escalation-guard) and every impersonation go by it.
+
+```python
+class StaffUsers(CRUDUsers):
+    async def permission_names(self, *, user: User, context: MaybeUserCtx) -> frozenset[str]:
+        level = await context.session.scalar(select(Staff.level).where(Staff.user_id == user.id))
+        return LEVELS.get(level, frozenset())  # yours: the names that each level gives
+
+
+crud_users.__class__ = StaffUsers
+```
+
+To give something besides the roles, add to what `await super().permission_names(user=user, context=context)` returns. Write the names in lower case. The method runs in every request that needs a permission, so keep it to one quick query.
+
+The guard also protects an account by what its inactive roles would grant, which `dormant_permission_names` returns. If your rule has nothing to do with roles, and the database still has some from before, override it too and return an empty `frozenset()`.
+
+The rule must not rest on a field that the routes let people change, as the email: the [migration guide](migration-2.0.md#override-contract) says why. A class that replaces `has_permissions` or `get_permissions` instead, as was the way before Kwik 2.3, works as before. The two have to agree there, and roles go on protecting an account whatever `get_permissions` returns.
 
 ## Tips {#tips}
 

@@ -21,7 +21,7 @@ from __future__ import annotations
 from contextlib import suppress
 from typing import TYPE_CHECKING, ClassVar, NamedTuple
 
-from sqlalchemy import and_, column, distinct, event, func, inspect, select, table, update
+from sqlalchemy import and_, column, event, func, inspect, select, table, update
 from sqlalchemy.exc import InvalidRequestError
 from sqlalchemy.orm.attributes import flag_dirty
 from sqlalchemy.orm.util import identity_key
@@ -44,7 +44,7 @@ from .context import MaybeUserCtx
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-    from sqlalchemy import ColumnElement, Row
+    from sqlalchemy import ColumnElement, Row, Select
     from sqlalchemy.ext.asyncio import AsyncSession
     from sqlalchemy.orm import Session, UOWTransaction
 
@@ -216,8 +216,25 @@ def _forget_reset_token(session: AsyncSession, user: User | None = None) -> None
         info.pop(_CHECKED_RESET_KEY, None)
 
 
+def _grants(user: User) -> Select[str, bool]:
+    """Return the select of the names that the roles of `user` grant, each with whether the role is active."""
+    return (
+        select(Permission.name, Role.is_active)
+        .join(RolePermission, RolePermission.permission_id == Permission.id)
+        .join(Role, Role.id == RolePermission.role_id)
+        .join(UserRole, UserRole.role_id == Role.id)
+        .where(UserRole.user_id == user.id)
+    )
+
+
 class _CRUDUsers(AutoCRUD[MaybeUserCtx, User, UserRegistration, UserProfileUpdate, int]):
-    """CRUD operations for users with authentication and authorization support."""
+    """
+    CRUD operations for users with authentication and authorization support.
+
+    An application derives a class from it to change what kwik does, and gives that to the instance that kwik uses,
+    when it is imported: ``crud_users.__class__ = MyUsers``. For another rule about what a user may do, it overrides
+    `permission_names`, from which everything else follows.
+    """
 
     # Expose only safe/public fields for list filtering/sorting
     list_allowed_fields: ClassVar[set[str]] = {"id", "name", "surname", "email", "is_active"}
@@ -408,13 +425,60 @@ class _CRUDUsers(AutoCRUD[MaybeUserCtx, User, UserRegistration, UserProfileUpdat
             raise InactiveUserError
         return user
 
+    async def permission_names(self, *, user: User, context: MaybeUserCtx) -> frozenset[str]:
+        """
+        Return the names of the permissions that the user holds: here those that active roles grant.
+
+        This is the one answer to what a user may do. `has_permissions`, `get_permissions`, the privilege escalation
+        guard and the check of an impersonation all go by it, so an application whose rule is not in its roles overrides
+        this method, and none of those. The names are as the schemas write them, in lower case and without spaces around
+        them. Every request that needs a permission asks, so it should be quick.
+
+        A deactivated role is held by no one, so its permissions do not count. One query over the association tables,
+        through the context's session, whatever the user object has loaded and whichever session it belongs to.
+        """
+        return frozenset(await context.session.scalars(_grants(user).where(Role.is_active.is_(True))))
+
+    async def dormant_permission_names(self, *, user: User, context: MaybeUserCtx) -> frozenset[str]:
+        """
+        Return the names of the permissions that the user would hold again without being given them: of inactive roles.
+
+        The privilege escalation guard lets them protect the account too, since somebody may activate the role. A class
+        whose `permission_names` does not go by the roles overrides this one as well, to return an empty set, when the
+        database still has rows of roles that no longer mean anything.
+        """
+        return frozenset(await context.session.scalars(_grants(user).where(Role.is_active.is_(False))))
+
+    def _is_kwiks_own(self, name: str) -> bool:
+        """Return whether nobody has replaced the method `name`, in a class or on the instance."""
+        return getattr(getattr(self, name), "__func__", None) is getattr(_CRUDUsers, name)
+
+    async def _names_that_protect(self, *, user: User, context: MaybeUserCtx) -> tuple[set[str], set[str]]:
+        """
+        Return the names of the permissions that the account of the user has, and others that it would have again.
+
+        For the privilege escalation guard. A class that replaces `get_permissions` instead of `permission_names` can
+        add to the first, and not take from them.
+
+        One statement reads all roles, active or not, and no lock is taken. If another transaction switches a role
+        meanwhile, the role counts as it was before or after it. With a statement for each kind, what it grants could
+        be missing from both.
+        """
+        if self._is_kwiks_own("permission_names") and self._is_kwiks_own("dormant_permission_names"):
+            grants = (await context.session.execute(_grants(user))).all()
+            held, granted = {name for name, is_active in grants if is_active}, {name for name, _ in grants}
+        else:
+            held = set(await self.permission_names(user=user, context=context))
+            granted = set(await self.dormant_permission_names(user=user, context=context))
+        if not self._is_kwiks_own("get_permissions"):
+            held |= {permission.name for permission in await self.get_permissions(user=user, context=context)}
+        return held, granted - held
+
     async def has_permissions(self, *, user: User, permissions: Sequence[str], context: MaybeUserCtx) -> bool:
         """
-        Check if the user has all the permissions provided, through active roles.
+        Check if the user has all the permissions provided: they are among those that `permission_names` gives.
 
-        A deactivated role is held by no one, so its permissions do not count. Runs a single aggregate query over the
-        users_roles/roles_permissions association tables through the context's session, whatever the user object has
-        loaded and whichever session, if any, it belongs to. No permissions asked: no query, and the answer is True.
+        No permissions asked: no query, and the answer is True.
 
         A name means the permission with exactly this name. When the database has none, it means the one with the name
         as the schemas write it, in lower case and without spaces around it: ``Docs:Read`` then asks for ``docs:read``.
@@ -424,16 +488,7 @@ class _CRUDUsers(AutoCRUD[MaybeUserCtx, User, UserRegistration, UserProfileUpdat
             return True
 
         required = await self._names_meant(set(permissions), context)
-        stmt = (
-            select(func.count(distinct(Permission.name)))
-            .select_from(Permission)
-            .join(RolePermission, RolePermission.permission_id == Permission.id)
-            .join(UserRole, UserRole.role_id == RolePermission.role_id)
-            .join(Role, Role.id == UserRole.role_id)
-            .where(UserRole.user_id == user.id, Role.is_active.is_(True), Permission.name.in_(required))
-        )
-        matched = (await context.session.execute(stmt)).scalar_one()
-        return matched == len(required)
+        return required <= await self.permission_names(user=user, context=context)
 
     @staticmethod
     async def _names_meant(names: set[str], context: MaybeUserCtx) -> set[str]:
@@ -452,20 +507,25 @@ class _CRUDUsers(AutoCRUD[MaybeUserCtx, User, UserRegistration, UserProfileUpdat
 
     async def get_permissions(self, *, user: User, context: MaybeUserCtx) -> list[Permission]:
         """
-        Get all permissions given to the user through active roles.
+        Get all permissions that the user holds, each once.
 
-        One query: the permissions of each active role the user holds, role by role in assignment order, so a
-        permission two roles grant appears once for each.
+        One query: the permissions of each active role the user holds, role by role in assignment order. A class that
+        overrides `permission_names` gets the rows with those names, in the order of the names; one that has no row is
+        held all the same, and not listed.
         """
-        stmt = (
-            select(Permission)
-            .join(RolePermission, RolePermission.permission_id == Permission.id)
-            .join(UserRole, UserRole.role_id == RolePermission.role_id)
-            .join(Role, Role.id == UserRole.role_id)
-            .where(UserRole.user_id == user.id, Role.is_active.is_(True))
-            .order_by(UserRole.id, RolePermission.id)
-        )
-        return list((await context.session.scalars(stmt)).all())
+        if self._is_kwiks_own("permission_names"):
+            stmt = (
+                select(Permission)
+                .join(RolePermission, RolePermission.permission_id == Permission.id)
+                .join(UserRole, UserRole.role_id == RolePermission.role_id)
+                .join(Role, Role.id == UserRole.role_id)
+                .where(UserRole.user_id == user.id, Role.is_active.is_(True))
+                .order_by(UserRole.id, RolePermission.id)
+            )
+        else:
+            names = await self.permission_names(user=user, context=context)
+            stmt = select(Permission).where(Permission.name.in_(names)).order_by(Permission.name)
+        return list((await context.session.scalars(stmt)).unique().all())
 
     async def get_roles(self, *, user: User, context: MaybeUserCtx) -> list[Role]:
         """
@@ -484,6 +544,10 @@ class _CRUDUsers(AutoCRUD[MaybeUserCtx, User, UserRegistration, UserProfileUpdat
         return await roles_with_user_count(context.session, stmt)
 
 
-crud_users = _CRUDUsers()
+# The public name, since kwik 2.3. The private one stays that of the class: applications import it, and `kwik-migrate`
+# knows its methods by it.
+CRUDUsers = _CRUDUsers
 
-__all__ = ["crud_users"]
+crud_users = CRUDUsers()
+
+__all__ = ["CRUDUsers", "crud_users"]

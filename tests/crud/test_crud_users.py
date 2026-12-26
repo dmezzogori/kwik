@@ -783,13 +783,13 @@ async def test_the_login_compares_the_email_exactly(
         assert burned == [ONE_PASSWORD]
 
 
-async def test_get_permissions_lists_a_shared_permission_once_per_role_in_assignment_order(
+async def test_get_permissions_lists_each_permission_once_in_assignment_order(
     admin_context: UserCtx, user_factory: UserFactory, role_factory: RoleFactory
 ) -> None:
     """
-    Permissions come role by role in assignment order, each role's in link order; one two roles grant comes twice.
+    Permissions come role by role in assignment order, each role's in link order.
 
-    The duplicate is the 1.x behaviour of ``user.permissions``.
+    One that two roles grant comes with the first of them.
     """
     user = await user_factory(name="exporter")
     first = await role_factory(name="first", permissions=[SHARED_PERMISSION, FIRST_ONLY_PERMISSION])
@@ -807,6 +807,4 @@ async def test_get_permissions_lists_a_shared_permission_once_per_role_in_assign
         SHARED_PERMISSION,
         FIRST_ONLY_PERMISSION,
         SECOND_ONLY_PERMISSION,
-        SHARED_PERMISSION,
     ]
-    assert permissions[0] is permissions[-1]
