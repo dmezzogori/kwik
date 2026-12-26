@@ -57,7 +57,9 @@ async def seed(session: AsyncSession, settings: BaseKwikSettings) -> None:
         await give_all_rights(admin, session)  # yours
 ```
 
-In production it refuses to create the user with the default password, in the same way.
+`seed_permissions` writes who has created a permission, so it needs a user at each start that has a new one to create. At the later starts, when `register_first_administrator` returns `None`, that is one that your application finds, such as one of its administrators.
+
+In production `register_first_administrator` refuses to create the user with the default password, as `seed_admin_user` does.
 
 ## Without a store (default) {#without-a-store}
 
