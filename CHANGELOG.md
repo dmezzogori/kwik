@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.2.0] - 2026-12-26
+
 Some of what kwik did for itself, applications can call now. Everything new is there to be asked for, but look at the four mistakes that kwik refuses now.
 
 ### What kwik refuses now
