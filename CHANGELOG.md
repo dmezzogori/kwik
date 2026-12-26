@@ -23,6 +23,12 @@ Four mistakes passed in silence. An application that has none of them needs no c
 - **`issue_session` and `rotate_session`** in `kwik.auth` do what `open_session` and `refresh_session` do, and return an `IssuedSession`: the record of the session and its tokens. So nobody has to decode a new token to learn the id of its session.
 - **`RefreshTokenReusedError`**, a `SessionRevokedError` for a refresh token that is presented again, which may be a theft. Every `SessionRevokedError` of kwik has the record of the session that was revoked, as `session`. The answers to the client are as they were.
 - **`AuthenticationFailedError` has a `reason` and a `user_id`** for the application, which the client never gets. ([Why a login failed](https://davide.mezzogori.com/kwik/authentication/#failed-login))
+- **`authenticate_from_payload`** in `kwik.security` checks the payload of a token again on a connection that stays open, as a stream or a WebSocket: the session, the account, its password and the impersonation, but not the expiry of the token. ([Connections that stay open](https://davide.mezzogori.com/kwik/authentication/#open-connections))
+- **`PASSWORD_RESET_TOKEN_EXPIRE_MINUTES`**, a setting for how long the token of `generate_password_reset_token` works. The default is the 48 hours of before.
+
+### Fixed
+
+- **`authenticate_from_token` sees what has become of an account that the session holds.** A second call with the same database session compared the user as the first one had read them, so a user who was deactivated meanwhile passed. It now reads the two columns that it compares again, with one statement for each such user.
 
 ## [2.1.1] - 2026-12-26
 

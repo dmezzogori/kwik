@@ -198,6 +198,8 @@ class BaseKwikSettings(ServerSettings, UploadSettings):
     REFRESH_TOKEN_EXPIRE_MINUTES: PositiveInt = 43_200  # 30 days
     # Seconds during which a just-rotated refresh token is still accepted (lost-response retries).
     REFRESH_REUSE_GRACE_SECONDS: NonNegativeInt = 30
+    # How long the token of `kwik.security.generate_password_reset_token` works: say the same in the mail with the link.
+    PASSWORD_RESET_TOKEN_EXPIRE_MINUTES: PositiveInt = 2880  # 48 hours
     # A JSON list or a comma-separated string; NoDecode hands the raw value to the validator.
     BACKEND_CORS_ORIGINS: Annotated[list[AnyHttpUrl], NoDecode] = []
     # Refuse to act on an account, or to change who holds what, beyond the caller's own permissions:

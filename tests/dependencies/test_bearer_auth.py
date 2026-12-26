@@ -12,18 +12,26 @@ from typing import TYPE_CHECKING
 import jwt
 import pytest
 from fastapi import APIRouter
+from sqlalchemy import delete, update
 
 from kwik.applications import Kwik
-from kwik.auth import InMemoryAuthSessionStore, open_session, revoke_session
+from kwik.auth import InMemoryAuthSessionStore, issue_session, open_session, revoke_session
 from kwik.core.enum import Permissions
 from kwik.dependencies import current_token, current_user  # noqa: TC001 - FastAPI resolves annotations at runtime
 from kwik.dependencies.permissions import has_permission
 from kwik.dependencies.token import _get_auth_session_store
+from kwik.exceptions import AccessDeniedError
 from kwik.exceptions.auth import InvalidBearerTokenError
-from kwik.models import User
+from kwik.models import User, UserRole
 from kwik.models.api_key import ApiKey
 from kwik.routers import ApiKeyRouter, AuthenticatedRouter
-from kwik.security import ALGORITHM, authenticate_from_token, create_token, decode_token
+from kwik.security import (
+    ALGORITHM,
+    authenticate_from_payload,
+    authenticate_from_token,
+    create_token,
+    decode_token,
+)
 from kwik.testing.client import KwikClient
 from kwik.testing.fixtures import bind_app_sessions
 from tests.support import running
@@ -34,7 +42,9 @@ if TYPE_CHECKING:
     from httpx2 import Response
 
     from kwik.database import KwikAsyncSession
+    from kwik.schemas import Token, TokenPayload
     from kwik.settings import BaseKwikSettings
+    from kwik.testing.fixtures.factories import UserFactory
 
 PROBE_PATH = "/probe"
 ME_PATH = "/probe/me"
@@ -463,6 +473,106 @@ async def test_authenticate_from_token_refuses_inactive(
     with pytest.raises(InvalidBearerTokenError) as excinfo:
         await authenticate_from_token(token=token.access_token, settings=settings, session=session)
     assert excinfo.value.detail == INACTIVE_DETAIL
+
+
+def _payload_of(token: Token, settings: BaseKwikSettings) -> TokenPayload:
+    """Return the payload of an access token, as a stream keeps it that was opened with the token."""
+    return decode_token(token=token.access_token, settings=settings)
+
+
+async def test_a_payload_is_checked_after_its_token_has_expired(
+    settings: BaseKwikSettings, session: KwikAsyncSession, admin_user: User
+) -> None:
+    """A stream outlives the access token that it was opened with, so the expiry of the token does not count."""
+    token = create_token(user_id=admin_user.id, settings=settings)
+    payload = _payload_of(token, settings).model_copy(update={"exp": 1})
+
+    user = await authenticate_from_payload(payload=payload, settings=settings, session=session)
+
+    assert user.id == admin_user.id
+
+
+async def test_a_payload_is_refused_after_its_session_has_ended(
+    settings: BaseKwikSettings, session: KwikAsyncSession, store: InMemoryAuthSessionStore, admin_user: User
+) -> None:
+    """The store is asked each time."""
+    issued = await issue_session(user_id=admin_user.id, settings=settings, store=store)
+    payload = _payload_of(issued.token, settings)
+    assert await authenticate_from_payload(payload=payload, settings=settings, session=session, store=store)
+
+    await revoke_session(session_id=issued.session.id, store=store)
+
+    with pytest.raises(InvalidBearerTokenError):
+        await authenticate_from_payload(payload=payload, settings=settings, session=session, store=store)
+
+
+async def test_a_payload_without_a_session_is_refused_where_there_are_sessions(
+    settings: BaseKwikSettings, session: KwikAsyncSession, store: InMemoryAuthSessionStore, admin_user: User
+) -> None:
+    """A payload that names no session cannot go past the store."""
+    payload = _payload_of(create_token(user_id=admin_user.id, settings=settings), settings)
+
+    with pytest.raises(InvalidBearerTokenError):
+        await authenticate_from_payload(payload=payload, settings=settings, session=session, store=store)
+
+
+@pytest.mark.parametrize("impersonated", [False, True])
+@pytest.mark.parametrize("change", [{"is_active": False}, {"hashed_password": OTHER_PASSWORD_HASH}])
+async def test_a_payload_is_checked_against_the_account_of_now(  # noqa: PLR0913
+    settings: BaseKwikSettings,
+    session: KwikAsyncSession,
+    admin_user: User,
+    regular_user: User,
+    change: dict[str, object],
+    *,
+    impersonated: bool,
+) -> None:
+    """What another transaction has changed counts, also when the session holds the acting account from before."""
+    token = create_token(
+        user_id=regular_user.id if impersonated else admin_user.id,
+        impersonator_user_id=admin_user.id if impersonated else None,
+        password_hash=admin_user.hashed_password,
+        settings=settings,
+    )
+    payload = _payload_of(token, settings)
+    assert await authenticate_from_payload(payload=payload, settings=settings, session=session)
+    held = await session.get(User, admin_user.id)
+
+    # Past the objects of the session, as somebody else writes it.
+    await session.execute(update(User.__table__).where(User.__table__.c.id == admin_user.id).values(change))
+
+    with pytest.raises(InvalidBearerTokenError):
+        await authenticate_from_payload(payload=payload, settings=settings, session=session)
+    assert held in session
+
+
+async def test_a_payload_of_a_user_who_is_gone_is_refused(
+    settings: BaseKwikSettings, session: KwikAsyncSession, user_factory: UserFactory
+) -> None:
+    """The session holds the user, whose row somebody else has deleted."""
+    user = await user_factory()
+    payload = _payload_of(create_token(user_id=user.id, settings=settings), settings)
+    held = await authenticate_from_payload(payload=payload, settings=settings, session=session)
+    assert held.id == user.id
+
+    await session.execute(delete(User.__table__).where(User.__table__.c.id == user.id))
+
+    with pytest.raises(AccessDeniedError):
+        await authenticate_from_payload(payload=payload, settings=settings, session=session)
+
+
+async def test_a_payload_is_refused_when_the_impersonator_loses_the_permission(
+    settings: BaseKwikSettings, session: KwikAsyncSession, admin_user: User, regular_user: User
+) -> None:
+    """An impersonation ends with the right to it, also on a connection that is open."""
+    token = create_token(user_id=regular_user.id, impersonator_user_id=admin_user.id, settings=settings)
+    payload = _payload_of(token, settings)
+    assert await authenticate_from_payload(payload=payload, settings=settings, session=session)
+
+    await session.execute(delete(UserRole.__table__).where(UserRole.__table__.c.user_id == admin_user.id))
+
+    with pytest.raises(InvalidBearerTokenError):
+        await authenticate_from_payload(payload=payload, settings=settings, session=session)
 
 
 async def test_api_key_owner_rule_unchanged(

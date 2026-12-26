@@ -22,7 +22,9 @@ from contextlib import suppress
 from typing import TYPE_CHECKING, ClassVar, NamedTuple
 
 from sqlalchemy import and_, column, distinct, event, func, inspect, select, table, update
+from sqlalchemy.exc import InvalidRequestError
 from sqlalchemy.orm.attributes import flag_dirty
+from sqlalchemy.orm.util import identity_key
 
 from kwik._security_core import burn_password_check_async, check_password, hash_password
 from kwik._sqlalchemy_private import connection_of_a_flush
@@ -180,6 +182,23 @@ class _UserRow:
                 else "no policy of the table shows it the row for an update",
             )
         return row
+
+
+async def _read_again(session: AsyncSession, *user_ids: int) -> None:
+    """
+    Read again what the check of an account compares, for each of the users that `session` holds.
+
+    `get` gives such a user as they were read before. A user whose row is gone leaves the session.
+    """
+    holder = _session_itself(session)
+    for user_id in user_ids:
+        held = holder.identity_map.get(identity_key(User, user_id))
+        if held is None:
+            continue
+        try:
+            await holder.refresh(held, ["is_active", "hashed_password"])
+        except InvalidRequestError:  # "Could not refresh instance"
+            holder.expunge(held)
 
 
 def _expect_reset(user: User, session: AsyncSession) -> None:

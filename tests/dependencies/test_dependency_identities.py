@@ -34,7 +34,12 @@ MODULES = (
 )
 # The module that defines the token and password helpers `security` re-exports.
 SHARED_MODULE = "kwik._security_core"
-SECURITY_COROUTINES = {"_assert_acting_account_active", "authenticate_from_token", "verify_password_reset_token"}
+SECURITY_COROUTINES = {
+    "_assert_acting_account_active",
+    "authenticate_from_payload",
+    "authenticate_from_token",
+    "verify_password_reset_token",
+}
 CHECK_PERMISSIONS = "has_permission.<locals>.check_permissions"
 
 ROOT = next(parent for parent in Path(__file__).resolve().parents if (parent / "pyproject.toml").is_file())

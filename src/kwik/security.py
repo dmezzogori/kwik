@@ -32,7 +32,7 @@ from kwik._security_core import (
 )
 from kwik.auth import require_active_session
 from kwik.crud import Context, crud_users
-from kwik.crud.users import _expect_reset, _forget_reset_token
+from kwik.crud.users import _expect_reset, _forget_reset_token, _read_again
 from kwik.database import _connection_given_back
 from kwik.exceptions import AccessDeniedError
 from kwik.exceptions.auth import InvalidBearerTokenError
@@ -49,6 +49,7 @@ if TYPE_CHECKING:
 __all__ = [
     "ALGORITHM",
     "SECONDS_PER_MINUTE",
+    "authenticate_from_payload",
     "authenticate_from_token",
     "burn_password_check",
     "burn_password_check_async",
@@ -186,9 +187,41 @@ async def authenticate_from_token(
 
     """
     payload = decode_token(token=token, settings=settings)
+    return await authenticate_from_payload(payload=payload, settings=settings, session=session, store=store)
+
+
+async def authenticate_from_payload(
+    *,
+    payload: schemas.TokenPayload,
+    settings: BaseKwikSettings,
+    session: AsyncSession,
+    store: AuthSessionStore | None = None,
+) -> User:
+    """
+    Check the payload of a token that was decoded before, against the accounts of now, and return its user.
+
+    For a connection that stays open, such as a stream or a WebSocket: call it from time to time with the payload that
+    the connection was opened with, and close the connection when it raises. It is `authenticate_from_token` without
+    the token, and refuses for the same reasons but one: ``exp`` is not read, since the connection outlives its access
+    token. How long it may last is for the caller to say.
+
+    A payload proves nothing by itself. It has to come from ``decode_token``, or from a place that only the application
+    writes to, and never from the client.
+
+    What the database has now counts, also for an account that `session` holds from an earlier call. A transaction that
+    does not see what others commit, as with ``REPEATABLE READ``, has to end between two calls.
+
+    Raises:
+        InvalidBearerTokenError: If ``store`` is given and the payload names no active session of it, or if the acting
+            account (the impersonator under impersonation) is missing or inactive, changed its password since, or may
+            not impersonate the user any more.
+        AccessDeniedError: If the user does not exist.
+
+    """
     await require_active_session(payload=payload, store=store)
     if payload.sub is None:
         raise AccessDeniedError
+    await _read_again(session, int(payload.sub), *([int(payload.kwik_impersonate)] if payload.kwik_impersonate else []))
     user = await crud_users.get(entity_id=int(payload.sub), context=Context(session=session, user=None))
     if user is None:
         raise AccessDeniedError

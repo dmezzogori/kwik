@@ -92,6 +92,7 @@ With sessions the access token is short, and the refresh token carries the long 
 | `KWIK_ACCESS_TOKEN_EXPIRE_MINUTES` | 10080 | Lifetime of an access token without a session, which an application with a store does not issue. |
 | `KWIK_REFRESH_TOKEN_EXPIRE_MINUTES` | 43200 | Refresh expiry, 30 days. It moves forward on every rotation. |
 | `KWIK_REFRESH_REUSE_GRACE_SECONDS` | 30 | How long the previous refresh token still works after a rotation. |
+| `KWIK_PASSWORD_RESET_TOKEN_EXPIRE_MINUTES` | 2880 | Lifetime of the token of `generate_password_reset_token`, 48 hours, with or without a store. |
 
 With a store, login and refresh return the `Token` body with two extra fields:
 
@@ -459,7 +460,21 @@ user = await authenticate_from_token(token=raw_token, settings=settings, session
 
 `store_for` calls a store factory with `None` instead of the request. It needs the application only for its state; in a process without one, make the store yourself.
 
-To check a decoded payload yourself, import `require_active_session` from `kwik.auth` and call `await require_active_session(payload=payload, store=store)`. It returns the `AuthSession`, or `None` when `store` is `None`. With a store it raises `InvalidBearerTokenError` when the token has no session id or is not an access token, or when the session is missing, revoked or expired. `open_session`, `refresh_session` and `revoke_session` are the same coroutine functions the login routes call. Outside a `Kwik` app, commit after a `SessionRevokedError` yourself if your store revokes through a session you control (see [Revocation must be durable](#store)).
+### Connections that stay open {#open-connections}
+
+A stream or a WebSocket lasts longer than its access token, and the check at its start says nothing about later. Keep the payload of the token, and check it again from time to time with `authenticate_from_payload`. It refuses what `authenticate_from_token` refuses, except for the expiry: a session that was revoked, an account that was deactivated or has another password, and an impersonation that is no longer allowed.
+
+```python
+from kwik.security import authenticate_from_payload, decode_token
+
+payload = decode_token(token=raw_token, settings=settings)
+...  # each half a minute, while the connection is open
+await authenticate_from_payload(payload=payload, settings=settings, session=session, store=store)
+```
+
+It raises an error when the connection has to end. Take a database session for each check, rather than one that keeps its connection as long as the client stays. A payload proves nothing by itself: take it from `decode_token`, or from a place that only your application writes to, never from the client. With a store, it has to name its session.
+
+To check only the session of a payload, import `require_active_session` from `kwik.auth` and call `await require_active_session(payload=payload, store=store)`. It returns the `AuthSession`, or `None` when `store` is `None`. With a store it raises `InvalidBearerTokenError` when the token has no session id or is not an access token, or when the session is missing, revoked or expired. `open_session`, `refresh_session` and `revoke_session` are the same coroutine functions the login routes call. Outside a `Kwik` app, commit after a `SessionRevokedError` yourself if your store revokes through a session you control (see [Revocation must be durable](#store)).
 
 !!! warning "Await the check"
     `authenticate_from_token(...)` or `require_active_session(...)` without `await` checks nothing and raises nothing. A line that only guards, without using the result, is where this goes unnoticed; see [Async endpoints](writing-endpoints.md#async) for what finds it.

@@ -47,6 +47,8 @@ WEEK_MINUTES = 10_080
 THIRTY_DAYS_IN_MINUTES = 43_200
 GRACE_SECONDS = 30
 LIFETIME = timedelta(minutes=2)
+TWO_DAYS = 2 * 24 * 60
+HOUR = 60
 
 
 def test_generate_password_reset_token(settings: BaseKwikSettings) -> None:
@@ -59,6 +61,20 @@ def test_generate_password_reset_token(settings: BaseKwikSettings) -> None:
     assert "exp" in decoded_token
     assert "nbf" in decoded_token
     assert decoded_token["pwd"] == hashlib.sha256(PASSWORD_HASH.encode("utf-8")).hexdigest()[:16]
+
+
+@pytest.mark.parametrize(
+    ("setting", "minutes"), [({}, TWO_DAYS), ({"PASSWORD_RESET_TOKEN_EXPIRE_MINUTES": HOUR}, HOUR)]
+)
+def test_a_password_reset_token_lives_as_long_as_the_settings_say(setting: dict[str, int], minutes: int) -> None:
+    """The lifetime is 48 hours unless the settings have another one."""
+    settings = BaseKwikSettings(**setting)
+    token = generate_password_reset_token(email=EMAIL, settings=settings, password_hash=PASSWORD_HASH)
+
+    claims = jwt.decode(token, settings.SECRET_KEY, algorithms=[ALGORITHM])
+
+    assert int(claims["exp"]) - claims["nbf"] == minutes * SECONDS_PER_MINUTE
+    assert minutes == settings.PASSWORD_RESET_TOKEN_EXPIRE_MINUTES
 
 
 async def _make_user(context: NoUserCtx, *, email: str, password: str, is_active: bool = True) -> User:

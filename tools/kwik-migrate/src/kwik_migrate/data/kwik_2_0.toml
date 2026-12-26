@@ -3342,6 +3342,19 @@ blocking = false
 note = ""
 
 [[symbol]]
+name = "kwik.security.authenticate_from_payload"
+kind = "function"
+fate = "new"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Awaited; since 2.2, checks the payload of a decoded token again, without its expiry, on a connection that stays open"
+
+[[symbol]]
 name = "kwik.seed.ADMIN_ROLE"
 kind = "attribute"
 fate = "new"

@@ -1639,6 +1639,7 @@ after a request of this client, so the test calls `await session.refresh(x)` bef
 | `kwik.security.ALGORITHM` | attribute | unchanged |  |
 | `kwik.security.SECONDS_PER_MINUTE` | attribute | unchanged |  |
 | `kwik.security._assert_acting_account_active` | function | coroutine | Awaited; takes an AsyncSession. New parameters, passed by keyword: `settings`. |
+| `kwik.security.authenticate_from_payload` | function | new | Awaited; since 2.2, checks the payload of a decoded token again, without its expiry, on a connection that stays open. |
 | `kwik.security.authenticate_from_token` | function | coroutine | Awaited; takes an AsyncSession. |
 | `kwik.security.burn_password_check` | function | unchanged | Sync and blocking; burn_password_check_async is the coroutine. Blocks the calling thread. |
 | `kwik.security.burn_password_check_async` | function | new | Coroutine; burn_password_check in a worker thread. |

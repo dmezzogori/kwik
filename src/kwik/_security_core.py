@@ -234,9 +234,9 @@ def generate_password_reset_token(*, email: str, settings: BaseKwikSettings, pas
 
     Embeds a fingerprint ("pwd") of the user's current hashed password so the
     token stops verifying once the password changes. Its type ("typ") is "reset", so
-    that no other token passes for one, nor it for another.
+    that no other token passes for one, nor it for another. It works for ``PASSWORD_RESET_TOKEN_EXPIRE_MINUTES``.
     """
-    delta = timedelta(hours=48)  # Default 48 hours for password reset token
+    delta = timedelta(minutes=settings.PASSWORD_RESET_TOKEN_EXPIRE_MINUTES)
     now = datetime.now(tz=UTC)
     expires = now + delta
     exp = expires.timestamp()
