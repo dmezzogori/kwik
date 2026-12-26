@@ -30,6 +30,16 @@ Four mistakes passed in silence. An application that has none of them needs no c
 - **`build_api_router(only=...)`** keeps the built-in routes that you name, where `exclude` drops them. A route that a later kwik adds is not served then until you name it. ([Overriding built-in routes](https://davide.mezzogori.com/kwik/writing-endpoints/#overriding-built-in-routes))
 - **`seed_permissions` and `register_first_administrator`** in `kwik.seed`: the permissions of your application in one statement, and the first administrator without the role `admin`, for an application with roles of its own. ([The first administrator](https://davide.mezzogori.com/kwik/authentication/#first-administrator))
 
+- **`AutoCRUD.create_from_values` and `update_from_values`** write values that the server has decided, with the audit columns and the reload of `create` and `update`. ([Values of the server](https://davide.mezzogori.com/kwik/autocrud/#server-values))
+- **`refuse_duplicates = True`** on a class of `AutoCRUD` turns the refusal of a unique constraint into a `DuplicatedEntityError`, as `crud_users`, `crud_roles` and `crud_permissions` have it, and **`refuse_duplicate`** of `kwik.crud` does it for a write of your own. The error has the name of the `constraint` for the application. ([Duplicates](https://davide.mezzogori.com/kwik/autocrud/#duplicates))
+- **`AutoCRUD.not_found_error`** makes the error for an id that no row has, for a class of yours to override. ([Overriding methods](https://davide.mezzogori.com/kwik/autocrud/#overriding))
+- **`bounded_pagination`** in `kwik.dependencies`, with the type `PaginationParameters`: `skip` and `limit` for one route with a bound of its own, which its OpenAPI document shows. `ParsedSortingQuery`, the type of what `Sorting` gives, is exported there too. ([Listing](https://davide.mezzogori.com/kwik/autocrud/#listing))
+- **`Page`** in `kwik.schemas` is the type of what a list endpoint returns, where `Paginated` is the schema of its response. With it mypy no longer reports the list endpoints, so you can take the `# type: ignore[return-value]` off them.
+
+### Changed
+
+- **`sort_query` takes a select of anything**, as of two entities or of an entity and a count. Only its type has changed.
+
 ### Fixed
 
 - **`authenticate_from_token` sees what has become of an account that the session holds.** A second call with the same database session compared the user as the first one had read them, so a user who was deactivated meanwhile passed. It now reads the two columns that it compares again, with one statement for each such user.

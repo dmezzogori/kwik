@@ -487,6 +487,8 @@ def test_dependency_trees_have_rows() -> None:
             calls |= dependency_calls(route.dependant)
     for exported in kwik.dependencies.__all__:
         for target in depends_targets(getattr(kwik.dependencies, exported)):
+            if not inspect.isroutine(target):  # the type of what a dependency gives
+                continue
             calls.add(target)
             calls |= dependency_calls(get_dependant(path="/", call=target))
     for call in calls:

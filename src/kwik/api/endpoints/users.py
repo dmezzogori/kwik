@@ -22,6 +22,7 @@ from kwik.exceptions import AccessDeniedError, DuplicatedEntityError
 from kwik.routers import AuthenticatedRouter
 from kwik.schemas import (
     AdminPasswordReset,
+    Page,
     Paginated,
     PermissionProfile,
     RoleProfile,
@@ -44,7 +45,7 @@ users_router = AuthenticatedRouter(prefix="/users")
     response_model=Paginated[UserProfile],
     dependencies=(has_permission(Permissions.user_read),),
 )
-async def read_users(q: ListQuery, context: UserContext) -> Paginated[UserProfile]:
+async def read_users(q: ListQuery, context: UserContext) -> Page[User]:
     """Retrieve users."""
     total, data = await crud_users.get_multi(context=context, **q)
     return {"total": total, "data": data}

@@ -102,7 +102,7 @@ class ScopedParentCRUD(AutoCRUD[NoUserCtx, Parent, ParentCreate, ParentUpdate, i
         """Return the parent with `entity_id` when it is in scope, else raise as for an unknown id."""
         parent = await super().get_if_exist(entity_id=entity_id, context=context)
         if parent.name != PARENT_NAME:
-            raise self._missing_entity_error(entity_id)
+            raise self.not_found_error(entity_id)
         return parent
 
 

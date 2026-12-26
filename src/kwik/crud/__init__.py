@@ -6,6 +6,7 @@ including automatic CRUD generation and specialized operations for user manageme
 Every operation that touches the database is a coroutine.
 """
 
+from ._duplicates import refuse_duplicate
 from .autocrud import ALL_FIELDS, AllFields, AutoCRUD, NoDatabaseConnectionError, sort_query
 from .context import Context, MaybeUserCtx, NoUserCtx, UserCtx
 from .permissions import crud_permissions
@@ -24,5 +25,6 @@ __all__ = [
     "crud_permissions",
     "crud_roles",
     "crud_users",
+    "refuse_duplicate",
     "sort_query",
 ]

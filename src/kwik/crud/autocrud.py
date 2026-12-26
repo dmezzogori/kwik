@@ -8,6 +8,7 @@ they eager-load) and the database-generated columns are readable without another
 
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 from types import get_original_bases
 from typing import TYPE_CHECKING, Any, ClassVar, TypeVar, get_args, get_origin
 
@@ -34,16 +35,18 @@ from kwik.exceptions import BadRequestError, DuplicatedEntityError, EntityNotFou
 from kwik.logging import logger
 from kwik.models import Base
 
+from ._duplicates import refuse_duplicate
 from ._loading import one_or_none
 from .context import Context, UserCtx
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import AsyncGenerator, Mapping, Sequence
 
     from sqlalchemy import ColumnElement, Select
     from sqlalchemy.sql.base import ExecutableOption
 
     from kwik.dependencies.sorting_query import ParsedSortingQuery
+    from kwik.exceptions import KwikError
 
 __all__ = ["ALL_FIELDS", "AllFields", "AutoCRUD", "NoDatabaseConnectionError", "sort_query"]
 
@@ -89,6 +92,10 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
     # Loader options applied to the read paths (get/get_if_exist/get_multi) and to the reload after
     # create/update, e.g. undeferring column properties the read schema serializes.
     select_options: ClassVar[tuple[ExecutableOption, ...]] = ()
+    # Whether create and update, also those from values, raise `DuplicatedEntityError` where a unique constraint or
+    # unique index of the model refuses the row, as `refuse_duplicate` does. Off, the `IntegrityError` of the database
+    # is raised, and ends the transaction. On, each write sends a savepoint.
+    refuse_duplicates: ClassVar[bool] = False
 
     def __init__(self) -> None:
         """
@@ -179,8 +186,12 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
         msg = f"Invalid {use} field '{field}'"
         raise BadRequestError(msg)
 
-    def _missing_entity_error(self, entity_id: PkType) -> EntityNotFoundError:
-        """Return the error for an entity ID that no row has."""
+    def not_found_error(self, entity_id: PkType) -> KwikError:
+        """
+        Return the error for an entity ID that no row has. `get_if_exist` raises it, and what goes through that.
+
+        Override it for an error or a text of your own.
+        """
         return EntityNotFoundError(detail=f"Entity [{self.model.__tablename__}] with id={entity_id} does not exist")
 
     async def _all(self, statement: Select[ModelType], context: Ctx) -> list[ModelType]:
@@ -304,26 +315,70 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
         """Get record by entity ID or raise `EntityNotFoundError` if it doesn't exist."""
         r = await self.get(entity_id=entity_id, context=context)
         if r is None:
-            raise self._missing_entity_error(entity_id)
+            raise self.not_found_error(entity_id)
         return r
+
+    @asynccontextmanager
+    async def _write(self, context: Ctx) -> AsyncGenerator[None, None]:
+        """Run the block, which writes a row, and flush the session at its end, as `refuse_duplicates` says."""
+        if self.refuse_duplicates:
+            async with refuse_duplicate(context.session, self.model):
+                yield
+            return
+        yield
+        await context.session.flush()
+
+    async def _insert(self, values: Mapping[str, object], context: Ctx) -> ModelType:
+        """Add a row with `values`, which name its creator if the model keeps one, and return it reloaded."""
+        data = dict(values)
+        if context.user is not None and self.record_creator_user_id:
+            data["creator_user_id"] = context.user.id
+
+        async with self._write(context):
+            db_obj = self.model(**data)
+            context.session.add(db_obj)
+
+        return await self._reload(db_obj, context)
+
+    async def _change(self, db_obj: ModelType, values: Mapping[str, object], context: Ctx) -> ModelType:
+        """Set `values` on a row, and who has changed it if the model keeps that, and return it reloaded."""
+        data = dict(values)
+        if context.user is not None and self.record_modifier_user_id:
+            data["last_modifier_user_id"] = context.user.id
+
+        async with self._write(context):
+            for name, value in data.items():
+                setattr(db_obj, name, value)
+            context.session.add(db_obj)
+
+        return await self._reload(db_obj, context)
 
     async def create(self, *, obj_in: CreateSchemaType, context: Ctx) -> ModelType:
         """
         Create new record from schema data, flush it, and return it reloaded with ``select_options``.
 
         A relationship that neither the options nor the mapping load is not loaded on the returned object.
+
+        Raises:
+            DuplicatedEntityError: If the class has ``refuse_duplicates``, and a row with the same unique values exists
+
         """
-        obj_in_data = obj_in.model_dump()
+        return await self._insert(obj_in.model_dump(), context)
 
-        if context.user is not None and self.record_creator_user_id:
-            obj_in_data["creator_user_id"] = context.user.id
+    async def create_from_values(self, *, values: Mapping[str, object], context: Ctx) -> ModelType:
+        """
+        Create new record from values by the names of the model's attributes, and do the rest as `create` does.
 
-        db_obj = self.model(**obj_in_data)
+        For what the server decides, such as a position or a status, together with or without what a client has sent:
+        an override of `create` can put the values together and hand them on. No schema checks them. It does not call
+        `create`, so what an override of that does, such as hashing a password, does not happen here.
 
-        context.session.add(db_obj)
-        await context.session.flush()
+        Raises:
+            TypeError: If the model does not have one of the names
+            DuplicatedEntityError: As `create`
 
-        return await self._reload(db_obj, context)
+        """
+        return await self._insert(values, context)
 
     def _filters_to_try(self, filters: dict[str, str]) -> list[dict[str, str]]:
         """Return the filters to look for a row with, one after the other until one finds it: here `filters` alone."""
@@ -388,24 +443,38 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
         the mapping itself loads. It does the same to the objects in the relationships that the options name: with
         ``selectinload(User.roles)`` alone, the roles come back without their permissions. So name all that you read
         after the update in ``select_options``, or load it again with a select that has the loader option.
+
+        Raises:
+            DuplicatedEntityError: As `create`
+
         """
         db_obj = await self.get_if_exist(entity_id=entity_id, context=context)
-        update_data = obj_in.model_dump(exclude_unset=True)
-
-        if context.user is not None and self.record_modifier_user_id:
-            update_data["last_modifier_user_id"] = context.user.id
-
         # Check the class, not the object: reading an unloaded attribute of the object would load it, which an
         # async session cannot do implicitly. Setting it needs no load.
         mapped_class = type(db_obj)
-        for field in update_data:
-            if hasattr(mapped_class, field):
-                setattr(db_obj, field, update_data[field])
+        data = obj_in.model_dump(exclude_unset=True)
+        return await self._change(
+            db_obj, {name: value for name, value in data.items() if hasattr(mapped_class, name)}, context
+        )
 
-        context.session.add(db_obj)
-        await context.session.flush()
+    async def update_from_values(self, *, entity_id: PkType, values: Mapping[str, object], context: Ctx) -> ModelType:
+        """
+        Update existing record from values by the names of the model's attributes, and do the rest as `update` does.
 
-        return await self._reload(db_obj, context)
+        It is to `update` what `create_from_values` is to `create`. A name that the model does not have is a mistake of
+        the caller here, where `update` passes over a field of the schema that is no column.
+
+        Raises:
+            TypeError: If the model does not have one of the names; nothing is changed then
+            DuplicatedEntityError: As `create`
+
+        """
+        db_obj = await self.get_if_exist(entity_id=entity_id, context=context)
+        unknown = sorted(name for name in values if not hasattr(type(db_obj), name))
+        if unknown:
+            msg = f"{type(db_obj).__name__} has no {', '.join(map(repr, unknown))}"
+            raise TypeError(msg)
+        return await self._change(db_obj, values, context)
 
     async def delete(self, *, entity_id: PkType, context: Ctx) -> ModelType:
         """Delete record by entity ID and return the deleted object."""

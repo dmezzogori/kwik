@@ -118,7 +118,7 @@ docker compose up
 
   ```python
   @router.get("/", response_model=Paginated[UserProfile])
-  async def list_users(q: ListQuery, context: UserContext) -> Paginated[UserProfile]:
+  async def list_users(q: ListQuery, context: UserContext) -> Page[User]:
       total, data = await crud_users.get_multi(context=context, **q)
       return {"total": total, "data": data}
   ```

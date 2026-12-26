@@ -14,13 +14,13 @@ from sqlalchemy import BigInteger, Integer, SmallInteger, inspect
 from sqlalchemy.dialects import postgresql
 
 from kwik.exceptions import BadRequestError
-from kwik.models import Base
 
 if TYPE_CHECKING:
     from sqlalchemy import Select
     from sqlalchemy.types import TypeEngine
 
     from kwik.dependencies.sorting_query import ParsedSortingQuery
+    from kwik.models import Base
 
 
 class AllFields(Enum):
@@ -120,9 +120,7 @@ def _read_as(column_type: TypeEngine, value: str) -> object:
         raise BadRequestError(msg) from None
 
 
-def sort_query[ModelType: Base](
-    *, model: type[ModelType], stmt: Select[ModelType], sort: ParsedSortingQuery
-) -> Select[ModelType]:
+def sort_query[*Selected](*, model: type[Base], stmt: Select[*Selected], sort: ParsedSortingQuery) -> Select[*Selected]:
     """
     Apply sorting parameters to a SQLAlchemy select statement.
 
@@ -132,7 +130,7 @@ def sort_query[ModelType: Base](
 
     Args:
         model: The mapped class whose columns the sort fields name.
-        stmt: The select statement to order.
+        stmt: The select statement to order, of whatever it selects.
         sort: `(field, direction)` pairs, as produced by the sorting query dependency.
 
     Returns:

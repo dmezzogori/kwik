@@ -3,6 +3,7 @@ Models the CRUD tests run against, on kwik's declarative base so that `kwik_sche
 
 `Parent` has a deferred column with a server default, its timestamps and its children; `Child` belongs to a parent.
 `Shelf` maps its `books` with `lazy="joined"`, so every select of shelves joins their books. `Seat` has a composite key.
+`Loan` keeps who has written it, and has two unique columns and a foreign key.
 `Reader` is a user of an application, with a relationship that kwik's own `User` has not: a session that a reader is
 added to takes the bookmarks too.
 """
@@ -12,7 +13,7 @@ from __future__ import annotations
 from sqlalchemy import ForeignKey, SmallInteger, String, Text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
-from kwik.models import Base, TimeStampsMixin, User
+from kwik.models import Base, RecordInfoMixin, TimeStampsMixin, User
 
 # The value the database gives `Parent.notes` when a row is inserted without it.
 DEFAULT_NOTES = "no notes"
@@ -59,6 +60,18 @@ class Book(Base):
     title: Mapped[str] = mapped_column(String(100))
     shelf_id: Mapped[int] = mapped_column(ForeignKey(Shelf.id))
     shelf: Mapped[Shelf] = relationship(back_populates="books")
+
+
+class Loan(RecordInfoMixin, Base):
+    """A loan of a book, with who has written it, two unique numbers and a foreign key."""
+
+    __tablename__ = "kwik_test_loan"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    code: Mapped[str] = mapped_column(String(100), unique=True)
+    receipt: Mapped[str | None] = mapped_column(String(100), unique=True)
+    book_id: Mapped[int | None] = mapped_column(ForeignKey(Book.id))
+    book: Mapped[Book | None] = relationship()
 
 
 class Seat(Base):

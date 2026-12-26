@@ -1474,12 +1474,16 @@ after a request of this client, so the test calls `await session.refresh(x)` bef
 | `kwik.crud.autocrud.AllFields` | class | new | The type of ALL_FIELDS, for an annotation of list_allowed_fields. Bases: `enum.Enum`. Also importable as `kwik.crud.AllFields`. |
 | `kwik.crud.autocrud.AutoCRUD` | class | unchanged | Without list_allowed_fields clients filter and sort lists by no field. Also importable as `kwik.crud.AutoCRUD`. |
 | `kwik.crud.autocrud.AutoCRUD.create` | method | coroutine | Also importable as `kwik.crud.AutoCRUD.create`. |
+| `kwik.crud.autocrud.AutoCRUD.create_from_values` | method | new | Awaited; since 2.2, create from values by the names of the attributes. Also importable as `kwik.crud.AutoCRUD.create_from_values`. |
 | `kwik.crud.autocrud.AutoCRUD.create_if_not_exist` | method | coroutine | Also importable as `kwik.crud.AutoCRUD.create_if_not_exist`. |
 | `kwik.crud.autocrud.AutoCRUD.delete` | method | coroutine | Also importable as `kwik.crud.AutoCRUD.delete`. |
 | `kwik.crud.autocrud.AutoCRUD.get` | method | coroutine | Also importable as `kwik.crud.AutoCRUD.get`. |
 | `kwik.crud.autocrud.AutoCRUD.get_if_exist` | method | coroutine | Also importable as `kwik.crud.AutoCRUD.get_if_exist`. |
 | `kwik.crud.autocrud.AutoCRUD.get_multi` | method | coroutine | Also importable as `kwik.crud.AutoCRUD.get_multi`. |
+| `kwik.crud.autocrud.AutoCRUD.not_found_error` | method | new | Not awaited; since 2.2, the error of get_if_exist, for a class of your own to replace. Also importable as `kwik.crud.AutoCRUD.not_found_error`. |
+| `kwik.crud.autocrud.AutoCRUD.refuse_duplicates` | attribute | new | Since 2.2; True makes a duplicate a DuplicatedEntityError in create and update. Also importable as `kwik.crud.AutoCRUD.refuse_duplicates`. |
 | `kwik.crud.autocrud.AutoCRUD.update` | method | coroutine | Also importable as `kwik.crud.AutoCRUD.update`. |
+| `kwik.crud.autocrud.AutoCRUD.update_from_values` | method | new | Awaited; since 2.2, update from values by the names of the attributes. Also importable as `kwik.crud.AutoCRUD.update_from_values`. |
 | `kwik.crud.autocrud.NoDatabaseConnectionError` | class | unchanged | Bases: `builtins.Exception`. Also importable as `kwik.crud.NoDatabaseConnectionError`. |
 | `kwik.crud.autocrud._sort_query` | function | removed | Deprecated alias of sort_query. Replaced by `kwik.crud.sort_query`. |
 | `kwik.crud.autocrud.sort_query` | function | unchanged | Builds a statement; nothing to await. Also importable as `kwik.crud.sort_query`. |
@@ -1496,6 +1500,7 @@ after a request of this client, so the test calls `await session.refresh(x)` bef
 | `kwik.crud.permissions.CRUDPermission.purge_all_roles` | method | coroutine | Also importable as `kwik.crud.crud_permissions.purge_all_roles`, `kwik.crud.permissions.crud_permissions.purge_all_roles`. |
 | `kwik.crud.permissions.CRUDPermission.update` | method | coroutine | Raises DuplicatedEntityError when another permission has the new name. Also importable as `kwik.crud.crud_permissions.update`, `kwik.crud.permissions.crud_permissions.update`. |
 | `kwik.crud.permissions.crud_permissions` | instance | unchanged | Instance of `kwik.crud.permissions.CRUDPermission`. Also importable as `kwik.crud.crud_permissions`. |
+| `kwik.crud.refuse_duplicate` | function | new | An async context manager; since 2.2, makes the refusal of a unique constraint a DuplicatedEntityError. Used with `async with`. |
 | `kwik.crud.roles.CRUDRole` | class | unchanged | Bases: `kwik.crud.autocrud.AutoCRUD`. |
 | `kwik.crud.roles.CRUDRole.assign_permission` | method | coroutine | Also importable as `kwik.crud.crud_roles.assign_permission`, `kwik.crud.roles.crud_roles.assign_permission`. |
 | `kwik.crud.roles.CRUDRole.assign_user` | method | coroutine | Also importable as `kwik.crud.crud_roles.assign_user`, `kwik.crud.roles.crud_roles.assign_user`. |
@@ -1550,7 +1555,9 @@ after a request of this client, so the test calls `await session.refresh(x)` bef
 | `kwik.dependencies.list_query.ListQuery` | attribute | unchanged | Also importable as `kwik.dependencies.ListQuery`. |
 | `kwik.dependencies.list_query._list_query` | function | coroutine | Same identity; now an async def dependency. |
 | `kwik.dependencies.pagination.Pagination` | attribute | unchanged | Also importable as `kwik.dependencies.Pagination`. |
+| `kwik.dependencies.pagination.PaginationParameters` | class | new | Since 2.2, what Pagination gives an endpoint. Also importable as `kwik.dependencies.PaginationParameters`. |
 | `kwik.dependencies.pagination._parse_pagination_parameters` | function | coroutine | Same identity; now an async def dependency. |
+| `kwik.dependencies.pagination.bounded_pagination` | function | new | Not awaited; since 2.2, a dependency like Pagination with a bound of its own. Also importable as `kwik.dependencies.bounded_pagination`. |
 | `kwik.dependencies.permissions.forbid_privilege_escalation` | function | coroutine | Awaited; takes the CRUD context. New parameters, passed by keyword: `context`. Also importable as `kwik.dependencies.forbid_privilege_escalation`. |
 | `kwik.dependencies.permissions.has_any_permission` | function | new | Not awaited; since 2.2, like has_permission for a user who holds any one of the names. Also importable as `kwik.dependencies.has_any_permission`. |
 | `kwik.dependencies.permissions.has_permission` | function | unchanged | Sync factory; the dependency it returns is async. Also importable as `kwik.dependencies.has_permission`. |
@@ -1560,6 +1567,7 @@ after a request of this client, so the test calls `await session.refresh(x)` bef
 | `kwik.dependencies.session._get_session` | function | retyped | Async generator dependency that yields an AsyncSession; not awaited. |
 | `kwik.dependencies.settings.Settings` | attribute | unchanged | Also importable as `kwik.dependencies.Settings`. |
 | `kwik.dependencies.settings._get_settings` | function | coroutine | Same identity; now an async def dependency. |
+| `kwik.dependencies.sorting_query.ParsedSortingQuery` | attribute | new | Since 2.2 exported; what Sorting gives an endpoint. Also importable as `kwik.dependencies.ParsedSortingQuery`. |
 | `kwik.dependencies.sorting_query.Sorting` | attribute | unchanged | Also importable as `kwik.dependencies.Sorting`. |
 | `kwik.dependencies.sorting_query._parse_sorting_query` | function | coroutine | Same identity; now an async def dependency. |
 | `kwik.dependencies.token.AuthSessions` | attribute | unchanged | The store is an async store; its methods are coroutines. Also importable as `kwik.dependencies.AuthSessions`. |
@@ -1618,6 +1626,7 @@ after a request of this client, so the test calls `await session.refresh(x)` bef
 | `kwik.schemas.mixins.AtLeastOneFieldMixin` | class | unchanged | Bases: `pydantic.main.BaseModel`. |
 | `kwik.schemas.mixins.ORMMixin` | class | unchanged | Bases: `pydantic.main.BaseModel`. Also importable as `kwik.schemas.ORMMixin`. |
 | `kwik.schemas.mixins.RecordInfoMixin` | class | unchanged | Bases: `kwik.schemas.mixins.ORMMixin`. Also importable as `kwik.schemas.RecordInfoMixin`. |
+| `kwik.schemas.pagination.Page` | class | new | Since 2.2, the type of what a list endpoint returns, of which Paginated is the schema. Also importable as `kwik.schemas.Page`. |
 | `kwik.schemas.pagination.Paginated` | class | unchanged | Bases: `pydantic.main.BaseModel`. Also importable as `kwik.schemas.Paginated`. |
 | `kwik.schemas.permission.PermissionDefinition` | class | unchanged | Bases: `kwik.schemas.permission._BaseSchema`. Also importable as `kwik.schemas.PermissionDefinition`. |
 | `kwik.schemas.permission.PermissionProfile` | class | unchanged | Bases: `kwik.schemas.mixins.ORMMixin`, `kwik.schemas.permission._BaseSchema`. Also importable as `kwik.schemas.PermissionProfile`. |

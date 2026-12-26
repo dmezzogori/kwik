@@ -12,6 +12,7 @@ from kwik.dependencies import ListQuery, Settings, UserContext, has_permission
 from kwik.exceptions import DuplicatedEntityError
 from kwik.routers import AuthenticatedRouter
 from kwik.schemas import (
+    Page,
     Paginated,
     PermissionProfile,
     RoleDefinition,
@@ -69,7 +70,7 @@ async def _forbid_changing(role: Role, context: UserContext, settings: Settings)
     response_model=Paginated[RoleProfile],
     dependencies=(has_permission(Permissions.role_read),),
 )
-async def read_roles(q: ListQuery, context: UserContext) -> Paginated[RoleProfile]:
+async def read_roles(q: ListQuery, context: UserContext) -> Page[Role]:
     """Retrieve roles."""
     total, data = await crud_roles.get_multi(context=context, **q)
     return {"total": total, "data": data}

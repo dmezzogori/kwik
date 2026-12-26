@@ -1236,6 +1236,19 @@ blocking = false
 note = ""
 
 [[symbol]]
+name = "kwik.crud.autocrud.AutoCRUD.create_from_values"
+kind = "method"
+fate = "new"
+aliases = ["kwik.crud.AutoCRUD.create_from_values"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Awaited; since 2.2, create from values by the names of the attributes"
+
+[[symbol]]
 name = "kwik.crud.autocrud.AutoCRUD.create_if_not_exist"
 kind = "method"
 fate = "coroutine"
@@ -1301,6 +1314,32 @@ blocking = false
 note = ""
 
 [[symbol]]
+name = "kwik.crud.autocrud.AutoCRUD.not_found_error"
+kind = "method"
+fate = "new"
+aliases = ["kwik.crud.AutoCRUD.not_found_error"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Not awaited; since 2.2, the error of get_if_exist, for a class of your own to replace"
+
+[[symbol]]
+name = "kwik.crud.autocrud.AutoCRUD.refuse_duplicates"
+kind = "attribute"
+fate = "new"
+aliases = ["kwik.crud.AutoCRUD.refuse_duplicates"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Since 2.2; True makes a duplicate a DuplicatedEntityError in create and update"
+
+[[symbol]]
 name = "kwik.crud.autocrud.AutoCRUD.update"
 kind = "method"
 fate = "coroutine"
@@ -1312,6 +1351,19 @@ replacement = ""
 context_manager = false
 blocking = false
 note = ""
+
+[[symbol]]
+name = "kwik.crud.autocrud.AutoCRUD.update_from_values"
+kind = "method"
+fate = "new"
+aliases = ["kwik.crud.AutoCRUD.update_from_values"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Awaited; since 2.2, update from values by the names of the attributes"
 
 [[symbol]]
 name = "kwik.crud.autocrud.NoDatabaseConnectionError"
@@ -1520,6 +1572,19 @@ replacement = ""
 context_manager = false
 blocking = false
 note = ""
+
+[[symbol]]
+name = "kwik.crud.refuse_duplicate"
+kind = "function"
+fate = "new"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = true
+blocking = false
+note = "An async context manager; since 2.2, makes the refusal of a unique constraint a DuplicatedEntityError"
 
 [[symbol]]
 name = "kwik.crud.roles.CRUDRole"
@@ -2224,6 +2289,19 @@ blocking = false
 note = ""
 
 [[symbol]]
+name = "kwik.dependencies.pagination.PaginationParameters"
+kind = "class"
+fate = "new"
+aliases = ["kwik.dependencies.PaginationParameters"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Since 2.2, what Pagination gives an endpoint"
+
+[[symbol]]
 name = "kwik.dependencies.pagination._parse_pagination_parameters"
 kind = "function"
 fate = "coroutine"
@@ -2235,6 +2313,19 @@ replacement = ""
 context_manager = false
 blocking = false
 note = "Same identity; now an async def dependency"
+
+[[symbol]]
+name = "kwik.dependencies.pagination.bounded_pagination"
+kind = "function"
+fate = "new"
+aliases = ["kwik.dependencies.bounded_pagination"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Not awaited; since 2.2, a dependency like Pagination with a bound of its own"
 
 [[symbol]]
 name = "kwik.dependencies.permissions.forbid_privilege_escalation"
@@ -2352,6 +2443,19 @@ replacement = ""
 context_manager = false
 blocking = false
 note = "Same identity; now an async def dependency"
+
+[[symbol]]
+name = "kwik.dependencies.sorting_query.ParsedSortingQuery"
+kind = "attribute"
+fate = "new"
+aliases = ["kwik.dependencies.ParsedSortingQuery"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Since 2.2 exported; what Sorting gives an endpoint"
 
 [[symbol]]
 name = "kwik.dependencies.sorting_query.Sorting"
@@ -3106,6 +3210,19 @@ replacement = ""
 context_manager = false
 blocking = false
 note = ""
+
+[[symbol]]
+name = "kwik.schemas.pagination.Page"
+kind = "class"
+fate = "new"
+aliases = ["kwik.schemas.Page"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Since 2.2, the type of what a list endpoint returns, of which Paginated is the schema"
 
 [[symbol]]
 name = "kwik.schemas.pagination.Paginated"

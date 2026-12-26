@@ -11,7 +11,7 @@ from kwik.crud._names import schema_spelling
 from kwik.dependencies import ListQuery, Settings, UserContext, has_permission
 from kwik.exceptions import AccessDeniedError, DuplicatedEntityError
 from kwik.routers import AuthenticatedRouter
-from kwik.schemas import Paginated, PermissionDefinition, PermissionProfile, PermissionUpdate, RoleProfile
+from kwik.schemas import Page, Paginated, PermissionDefinition, PermissionProfile, PermissionUpdate, RoleProfile
 
 from ._names import without_name
 
@@ -52,7 +52,7 @@ async def _forbid_taking(permission_id: int, context: UserContext, settings: Set
     response_model=Paginated[PermissionProfile],
     dependencies=(has_permission(Permissions.permission_read),),
 )
-async def read_permissions(q: ListQuery, context: UserContext) -> Paginated[PermissionProfile]:
+async def read_permissions(q: ListQuery, context: UserContext) -> Page[Permission]:
     """Retrieve permissions."""
     total, data = await crud_permissions.get_multi(context=context, **q)
     return {"total": total, "data": data}

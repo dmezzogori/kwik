@@ -40,11 +40,17 @@ class BadRequestError(KwikError, ValueError):
 
 
 class DuplicatedEntityError(KwikError):
-    """Exception raised when attempting to create a duplicate entity."""
+    """
+    Exception raised when attempting to create a duplicate entity.
 
-    def __init__(self, detail: str = "Entity already exists") -> None:
-        """Initialize duplicated entity exception with custom detail message."""
+    ``constraint`` is the name of the unique constraint or unique index that refused the row, when the database has
+    said so, for an application with more than one: it is neither in the response nor in the text of the error.
+    """
+
+    def __init__(self, detail: str = "Entity already exists", *, constraint: str | None = None) -> None:
+        """Initialize duplicated entity exception with custom detail message, and the name of the constraint."""
         super().__init__(status_code=status.HTTP_409_CONFLICT, detail=detail)
+        self.constraint = constraint
 
 
 class AccessDeniedError(KwikError):

@@ -62,14 +62,15 @@ Minimal example – a read‑list pattern:
 
 ```python
 from kwik.dependencies import ListQuery, UserContext
-from kwik.schemas import Paginated
+from kwik.schemas import Page, Paginated
 
 from myapp.crud import crud_projects
+from myapp.models import Project
 from myapp.schemas import ProjectProfile
 
 
 @projects_router.get("/", response_model=Paginated[ProjectProfile])
-async def read_projects(q: ListQuery, context: UserContext) -> Paginated[ProjectProfile]:
+async def read_projects(q: ListQuery, context: UserContext) -> Page[Project]:
     total, data = await crud_projects.get_multi(context=context, **q)
     return {"total": total, "data": data}
 ```
@@ -78,7 +79,7 @@ Notes:
 
 - `ListQuery` merges pagination, sorting, and filters into a single dict.
 - `UserContext` carries both the DB session and (when available) the current user.
-- Return simple dicts that match the response schema; FastAPI validates/serializes.
+- Return simple dicts that match the response schema; FastAPI validates/serializes. `Page` is the type of the dict, with the rows as they come from the database, and `Paginated` the schema of the response.
 
 
 ## Async Endpoints {#async}
@@ -105,7 +106,7 @@ async def require_member(user: current_user, context: UserContext) -> None:
 
 These find a missing `await`:
 
-- mypy, with `enable_error_code = ["truthy-bool"]` and `check_untyped_defs = true`: it reports a dropped coroutine as `unused-coroutine` and one in a condition as `truthy-bool`. Kwik ships its types. mypy cannot tell for a value without a type, nor when the coroutine is assigned first and compared with `None` later. It also reports, as `return-value`, that the list endpoints return a dict: put `# type: ignore[return-value]` on those lines. Do not switch the code off, because it also finds a coroutine that is returned without `await`.
+- mypy, with `enable_error_code = ["truthy-bool"]` and `check_untyped_defs = true`: it reports a dropped coroutine as `unused-coroutine` and one in a condition as `truthy-bool`. Kwik ships its types. mypy cannot tell for a value without a type, nor when the coroutine is assigned first and compared with `None` later. Give a list endpoint the return type `Page[Project]`, as [below](#example-projects), and not `Paginated[ProjectProfile]`, which is the schema of the response: mypy would report each of them as `return-value`, a code to keep on, because it also finds a coroutine that is returned without `await`.
 - The [testing plugin](testing.md#missing-awaits), which fails a test that leaves a coroutine without an `await`.
 - The application at startup: it does not start with an endpoint or a dependency that gets a session, a context or the auth session store from Kwik directly and is not `async def`, not even one that only passes on what it gets. The `TypeError` names each of them, but not one that gets one of them through a dependency of your own.
 - Python, with the warning `coroutine '...' was never awaited` on stderr, in production too, once per line of code.
@@ -167,7 +168,7 @@ from myapp.permissions import ProjectPermissions
     response_model=Paginated[ProjectProfile],
     dependencies=(has_permission(ProjectPermissions.project_read),),
 )
-async def read_projects(q: ListQuery, context: UserContext) -> Paginated[ProjectProfile]: ...
+async def read_projects(q: ListQuery, context: UserContext) -> Page[Project]: ...
 ```
 
 Multiple permissions can be checked at once:
@@ -242,13 +243,16 @@ A statement that may fail goes into a savepoint. PostgreSQL refuses everything a
 from sqlalchemy.exc import IntegrityError
 
 
-async def create_unless_taken(project_in: ProjectDefinition, context: UserContext) -> Project:
+async def link_unless_gone(link: ProjectLink, context: UserContext) -> bool:
     try:
         async with context.session.begin_nested():
-            return await crud_projects.create(obj_in=project_in, context=context)
+            context.session.add(link)
     except IntegrityError:
-        raise DuplicatedEntityError from None
+        return False
+    return True
 ```
+
+For a value that has to be unique, `refuse_duplicate` opens the savepoint, and tells a duplicate from every other violation, see [Duplicates](autocrud.md#duplicates).
 
 `await context.session.rollback()` is the other way, but it undoes the whole request so far and expires what the session has loaded, `context.user` included: reading it afterwards raises `MissingGreenlet`, until `await context.session.refresh(context.user)` loads it again.
 
@@ -430,7 +434,7 @@ Below is a complete “Projects” walkthrough you can adapt in your app. It sho
 from kwik.dependencies import ListQuery, UserContext, has_permission
 from kwik.exceptions import DuplicatedEntityError
 from kwik.routers import AuthenticatedRouter
-from kwik.schemas import Paginated
+from kwik.schemas import Page, Paginated
 
 from myapp.crud import crud_projects
 from myapp.models import Project
@@ -445,7 +449,7 @@ projects_router = AuthenticatedRouter(prefix="/projects")
     response_model=Paginated[ProjectProfile],
     dependencies=(has_permission(ProjectPermissions.project_read),),
 )
-async def read_projects(q: ListQuery, context: UserContext) -> Paginated[ProjectProfile]:
+async def read_projects(q: ListQuery, context: UserContext) -> Page[Project]:
     total, data = await crud_projects.get_multi(context=context, **q)
     return {"total": total, "data": data}
 

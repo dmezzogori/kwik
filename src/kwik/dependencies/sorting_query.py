@@ -43,4 +43,4 @@ async def _parse_sorting_query(sorting: str | None = None) -> ParsedSortingQuery
 
 Sorting = Annotated[ParsedSortingQuery, Depends(_parse_sorting_query)]
 
-__all__ = ["Sorting"]
+__all__ = ["ParsedSortingQuery", "Sorting"]

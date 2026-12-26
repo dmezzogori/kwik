@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from .auth import RefreshRequest
 from .mixins import ORMMixin, RecordInfoMixin
-from .pagination import Paginated
+from .pagination import Page, Paginated
 from .permission import PermissionDefinition, PermissionProfile, PermissionUpdate
 from .role import RoleDefinition, RolePermissionAssignment, RoleProfile, RoleUpdate, RoleUserAssignment
 from .token import Token, TokenPayload
@@ -27,6 +27,7 @@ __all__ = [
     "AdminPasswordReset",
     "NewPassword",
     "ORMMixin",
+    "Page",
     "Paginated",
     "PermissionDefinition",
     "PermissionProfile",

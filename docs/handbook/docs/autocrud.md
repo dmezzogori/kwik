@@ -72,12 +72,31 @@ Notes:
 
 ```python
 from kwik.dependencies import ListQuery, UserContext
-from kwik.schemas import Paginated
+from kwik.schemas import Page, Paginated
 
 
 @router.get("/", response_model=Paginated[MyProfile])
-async def read_items(q: ListQuery, context: UserContext):
+async def read_items(q: ListQuery, context: UserContext) -> Page[MyModel]:
     total, data = await crud.get_multi(context=context, **q)
+    return {"total": total, "data": data}
+```
+
+`Paginated` is the schema of the response, and `Page` the type of what the endpoint returns, before it is serialized.
+
+`limit` may be at most the setting `PAGINATION_MAX_LIMIT`, 1000 by default. A route that needs another bound gets a dependency of its own, whose bound the OpenAPI document shows:
+
+```python
+from typing import Annotated
+
+from fastapi import Depends
+from kwik.dependencies import PaginationParameters, bounded_pagination
+
+ExportPage = Annotated[PaginationParameters, Depends(bounded_pagination(max_limit=5000))]
+
+
+@router.get("/export", response_model=Paginated[MyProfile])
+async def export_items(page: ExportPage, context: UserContext) -> Page[MyModel]:
+    total, data = await crud.get_multi(context=context, **page)
     return {"total": total, "data": data}
 ```
 
@@ -105,9 +124,43 @@ All of them are coroutines and take keyword arguments only.
 - `create(obj_in, context)` → Model: Insert a new row; applies `creator_user_id` if available.
 - `create_if_not_exist(obj_in, context, filters: dict[str, str], raise_on_error=False)` → Model: Insert or return existing; raises `DuplicatedEntityError` if `raise_on_error=True` and a match exists. When another transaction creates the user, role or permission at the same time, `crud_users`, `crud_roles` and `crud_permissions` return that one. The names of roles and permissions are stored in lower case and without spaces around them, and the domain of an email in lower case. The three find a row here also by the name or the email as you wrote it, and so does `get_by_name`. `crud_users.get_by_email` compares exactly with the email that is stored.
 - `update(entity_id, obj_in, context)` → Model: Update a row; applies `last_modifier_user_id` if available.
+- `create_from_values(values, context)` and `update_from_values(entity_id, values, context)` → Model: The same from a mapping of attributes to values, [for what the server decides](#server-values).
 - `delete(entity_id, context)` → Model: Delete and return the deleted object.
 
 `create()` and `update()` flush the row and return it read again from the database, so the values that the database made, such as `id` and `creation_time`, can be read at once. None of the methods commits: the [request does](writing-endpoints.md#dependencies).
+
+### Values of the server {#server-values}
+
+A row often has columns that no client may set, such as a position or a status, or its schema has a field that is no column. Put the values together in an override of `create()` and hand them on with `create_from_values()`, which does all that `create()` does after the schema: it applies `creator_user_id`, flushes the row and reads it again.
+
+```python
+class ProductCRUD(AutoCRUD[UserCtx, Product, ProductCreate, ProductUpdate, int]):
+    async def create(self, *, obj_in: ProductCreate, context: UserCtx) -> Product:
+        values = obj_in.model_dump(exclude={"note"}) | {"status": "draft"}
+        return await self.create_from_values(values=values, context=context)
+```
+
+`update_from_values()` is the same for `update()`. No schema checks the values, so do not pass on what a client has sent unchecked. A name that the model does not have raises `TypeError`. The two do not call `create()` and `update()`: `crud_users.create_from_values()` would not hash a password.
+
+### Duplicates {#duplicates}
+
+A check before a write does not see what another request writes at the same time; a unique constraint does. With `refuse_duplicates = True`, the methods that create and update a row raise `DuplicatedEntityError`, a 409, when a unique constraint or unique index of the model refuses it, and the transaction can go on:
+
+```python
+class ProductCRUD(AutoCRUD[UserCtx, Product, ProductCreate, ProductUpdate, int]):
+    refuse_duplicates = True
+```
+
+Every other violation, such as that of a foreign key, stays an `IntegrityError`. Without the switch a duplicate is one too, and ends the transaction. The error has the name of the constraint as `constraint`, for a model with more than one, and does not show it to the client. For a write of your own, put `refuse_duplicate` around it:
+
+```python
+from kwik.crud import refuse_duplicate
+
+async with refuse_duplicate(context.session, Product, constraints={"uq_products_code"}):
+    context.session.add(Product(code=code))
+```
+
+`constraints` says which ones make a duplicate, also one that only a migration has created; without it each one counts that the model declares. The block runs in a savepoint and is flushed at its end, which costs two statements: leave it out of a loop over many rows.
 
 ## Loading Relationships {#select-options}
 
@@ -210,6 +263,14 @@ class OwnProductCRUD(ProductCRUD):
 ```
 
 `get_multi()` does not go through `get()`: a rule for lists needs an override of its own.
+
+For an error of your own when no row has the id, override `not_found_error()`, which is no coroutine. `get_if_exist()` raises what it returns, and so do `update()` and `delete()`:
+
+```python
+class ProductCRUD(AutoCRUD[UserCtx, Product, ProductCreate, ProductUpdate, int]):
+    def not_found_error(self, entity_id: int) -> EntityNotFoundError:
+        return EntityNotFoundError(f"There is no product {entity_id}")
+```
 
 Kwik’s endpoints and dependencies use the instance `crud_users`. To change what they do, replace its class once, when the application is imported:
 
