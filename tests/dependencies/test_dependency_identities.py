@@ -102,11 +102,13 @@ PUBLIC_NAMES = {
     "bounded_pagination",
     "current_token",
     "current_user",
+    "declares_access",
     "forbid_privilege_escalation",
     "get_settings",
     "has_any_permission",
     "has_permission",
     "resolved_user",
+    "signed_in_only",
     "verify_api_key",
 }
 

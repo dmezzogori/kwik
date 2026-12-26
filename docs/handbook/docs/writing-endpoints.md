@@ -208,6 +208,51 @@ async def read_history(project_id: int, context: UserContext) -> list[str]: ...
 
 Both raise `ValueError` where they are declared if they get no name, since such a check would let every signed-in user pass. A route that any signed-in user may call needs neither: the `AuthenticatedRouter` asks for the user already.
 
+### Routes that say who may call them {#declared-access}
+
+A route whose permission was forgotten looks like one that is meant for every signed-in user. So say it where you mean it, with `signed_in_only()`, and where a check of your own decides, with `declares_access(...)`:
+
+```python
+from kwik.dependencies import declares_access, signed_in_only
+
+
+@projects_router.get("/mine", dependencies=(signed_in_only(),))
+async def read_my_projects(context: UserContext) -> list[Project]: ...
+
+
+@projects_router.post("/orders", dependencies=(declares_access(within_budget),))  # a dependency of yours
+async def order(context: UserContext) -> None: ...
+```
+
+`declares_access` runs the check as `Depends` does; Kwik does not look at what it decides. Then have Kwik refuse the rest:
+
+```python
+kwik_app = Kwik(settings=BaseKwikSettings(), api_router=api_router, require_declared_access=True)
+```
+
+The application does not start while a route asks who is calling and says nothing more, and the `TypeError` names the method and the path of each such route. A gate counts wherever it is: on the route, on its router, where you include the router, or below another dependency. On the router it speaks for the routes that you add later too. Kwik’s own routes all say who may call them.
+
+`route_access` gives the same as a list, for a test or for a page that shows who may do what:
+
+```python
+from kwik.routers import route_access
+
+
+def test_only_these_routes_are_public() -> None:
+    public = {(row.method, row.path) for row in route_access(app) if row.requires == "public"}
+    assert public == PUBLIC_ROUTES
+```
+
+| `requires` | The caller |
+|---|---|
+| `"public"` | is not asked by Kwik |
+| `"undeclared"` | is any signed-in user, and the route does not say so |
+| `"signed in"` | is any signed-in user |
+| `"all"`, `"any"` | needs all, or one, of `permissions` |
+| `"own"` | has to pass a check of yours |
+
+A route with gates of several kinds has a row for each, and the caller has to pass them all. Kwik sees only dependencies, and only its own credentials: a route with a credential of yours, and a WebSocket that calls `authenticate_from_token`, are listed as public, unless they have a `declares_access`. Static files, and an application that is mounted inside a middleware, are not listed.
+
 ## Defining New Permissions {#defining-new-permissions}
 
 The names of Kwik’s own permissions are in `kwik.core.enum.Permissions`. A permission is a name, so an application defines its own in an enum of its own:

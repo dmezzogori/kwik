@@ -2,28 +2,36 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Final
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Final, Literal
 
 from fastapi import APIRouter, Depends
 from fastapi.routing import APIRoute, APIWebSocketRoute, iter_route_contexts
 from starlette.routing import Route, WebSocketRoute
 
 from kwik._callables import describe_callable
+from kwik._routes import AccessRule, iter_all_routes, rules_of, with_dependencies
 from kwik.dependencies.api_key import verify_api_key
 from kwik.dependencies.token import _WEBSOCKET_ADVICE, get_token
-from kwik.dependencies.users import _get_current_user
+from kwik.dependencies.users import _get_current_user, _resolve_current_user
 from kwik.logging import logger
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
     from enum import Enum
 
-    from fastapi import params
+    from fastapi import FastAPI, params
+    from fastapi.dependencies.models import Dependant
+    from fastapi.routing import RouteContext
 
 
 # What the two routers put on each of their routes. It needs an HTTP request.
 _AUTHENTICATING = (get_token, _get_current_user, verify_api_key)
+# What asks who is calling, wherever it is declared.
+_ASKING_WHO = (*_AUTHENTICATING, _resolve_current_user)
 
+
+type _Requires = Literal["public", "undeclared", "signed in", "all", "any", "own"]
 
 _HTTP_ADVICE: Final = (
     "Declare it with the decorators of the router, such as get and post, see "
@@ -188,4 +196,73 @@ class ApiKeyRouter(_WarnsAboutRoutes, APIRouter):
         )
 
 
-__all__ = ["ApiKeyRouter", "AuthenticatedRouter"]
+@dataclass(frozen=True)
+class RouteAccess:
+    """
+    What a route asks of its caller, as `route_access` lists it.
+
+    ``requires`` is one of
+
+    - ``"public"``: no dependency of kwik asks who is calling. One of your own may, which kwik cannot know.
+    - ``"undeclared"``: it asks who is calling, and does not say who may call it, so every signed-in user may.
+    - ``"signed in"``: every signed-in user may call it, and it says so with ``signed_in_only``.
+    - ``"all"``: the caller needs each of the ``permissions``, see ``has_permission``.
+    - ``"any"``: the caller needs one of the ``permissions``, see ``has_any_permission``.
+    - ``"own"``: a check of your own decides, see ``declares_access``.
+    """
+
+    method: str
+    """The HTTP method, or ``WEBSOCKET``. ``*`` stands for every method, on a plain route that names none."""
+    path: str
+    requires: _Requires
+    permissions: tuple[str, ...]
+    """The names as the route has written them, for ``"all"`` and ``"any"``."""
+
+
+def route_access(app: FastAPI) -> list[RouteAccess]:
+    """
+    List the routes of an application with what each asks of its caller, in the order in which they are declared.
+
+    A route has a row for each of its methods. Several ``has_permission`` of a route count as one, and where it has
+    gates of other kinds too, each has a row of its own: the caller has to pass all of them.
+
+    The routes of routers and applications that are mounted are in the list, with their whole path. What is mounted
+    without routes, as static files, is not, and neither is an application that is mounted inside an ASGI middleware.
+    """
+    return [
+        RouteAccess(method=method, path=path, requires=requires, permissions=permissions)
+        for path, route in iter_all_routes(app)
+        # What is mounted has no function of its own.
+        if route.endpoint is not None
+        for method in _methods_of(route)
+        for requires, permissions in _requirements_of(getattr(route, "dependant", None))
+    ]
+
+
+def _methods_of(route: RouteContext) -> list[str]:
+    if isinstance(route.original_route, WebSocketRoute | APIWebSocketRoute):
+        return ["WEBSOCKET"]
+    if route.methods is None:
+        return ["*"]
+    # Starlette adds HEAD to each GET.
+    return sorted(route.methods - {"HEAD"} if "GET" in route.methods else route.methods)
+
+
+def _requirements_of(
+    dependant: Dependant | None,
+) -> list[tuple[_Requires, tuple[str, ...]]]:
+    """Return what a route with these dependencies asks of its caller. A plain route of Starlette has none."""
+    if dependant is None:
+        return [("public", ())]
+    # A dict, not a set, for the order.
+    rules = dict.fromkeys(rules_of(dependant))
+    names = dict.fromkeys(name for rule in rules if rule.requires == "all" for name in rule.permissions)
+    needed = [AccessRule("all", tuple(names))] if names else []
+    needed += [rule for kind in ("any", "own") for rule in rules if rule.requires == kind]
+    if needed or rules:
+        return [(rule.requires, rule.permissions) for rule in needed or rules]
+    asks = any(each.call is known for each in with_dependencies(dependant) for known in _ASKING_WHO)
+    return [("undeclared" if asks else "public", ())]
+
+
+__all__ = ["ApiKeyRouter", "AuthenticatedRouter", "RouteAccess", "route_access"]

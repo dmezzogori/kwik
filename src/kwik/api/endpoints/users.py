@@ -17,6 +17,7 @@ from kwik.dependencies import (
     current_user,
     forbid_privilege_escalation,
     has_permission,
+    signed_in_only,
 )
 from kwik.exceptions import AccessDeniedError, DuplicatedEntityError
 from kwik.routers import AuthenticatedRouter
@@ -71,13 +72,13 @@ async def create_user(user_in: UserRegistration, context: UserContext) -> User:
     return await crud_users.create(obj_in=user_in, context=context)
 
 
-@users_router.get("/me", response_model=UserProfile)
+@users_router.get("/me", response_model=UserProfile, dependencies=(signed_in_only(),))
 async def read_user_me(user: current_user) -> User:
     """Get current user."""
     return user
 
 
-@users_router.put("/me", response_model=UserProfile)
+@users_router.put("/me", response_model=UserProfile, dependencies=(signed_in_only(),))
 async def update_myself(user: current_user, user_in: UserSelfUpdate, context: UserContext) -> User:
     """
     Update details of the logged in user.
@@ -100,19 +101,19 @@ async def update_myself(user: current_user, user_in: UserSelfUpdate, context: Us
     return await crud_users.update(entity_id=user.id, obj_in=changes, context=context)
 
 
-@users_router.get("/me/permissions", response_model=list[PermissionProfile])
+@users_router.get("/me/permissions", response_model=list[PermissionProfile], dependencies=(signed_in_only(),))
 async def read_permissions_of_current_user(user: current_user, context: UserContext) -> list[Permission]:
     """Get all effective permissions of the current logged-in user."""
     return await crud_users.get_permissions(user=user, context=context)
 
 
-@users_router.get("/me/roles", response_model=list[RoleProfile])
+@users_router.get("/me/roles", response_model=list[RoleProfile], dependencies=(signed_in_only(),))
 async def read_roles_of_current_user(user: current_user, context: UserContext) -> list[Role]:
     """Get roles of the current logged-in user."""
     return await crud_users.get_roles(user=user, context=context)
 
 
-@users_router.put("/me/password", response_model=UserProfile)
+@users_router.put("/me/password", response_model=UserProfile, dependencies=(signed_in_only(),))
 async def update_my_password(
     user: current_user,
     obj_in: UserPasswordChange,

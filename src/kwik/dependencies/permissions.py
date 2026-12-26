@@ -2,19 +2,23 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from fastapi import Depends
 
 from kwik._access import refuse_beyond
+from kwik._routes import AccessRule, with_rule
 from kwik.crud import Context, crud_users
 from kwik.exceptions import AccessDeniedError
 
 from .session import Session  # noqa: TC001
+from .token import current_token  # noqa: TC001
 from .users import resolved_user  # noqa: TC001
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Callable, Iterable
+
+    from fastapi import params
 
     from kwik.crud import MaybeUserCtx
     from kwik.models import User
@@ -25,8 +29,8 @@ def _refuse_no_permission(gate: str, permissions: tuple[str, ...]) -> None:
     """Raise `ValueError` if a gate is declared without a permission."""
     if not permissions:
         msg = (
-            f"{gate}() needs at least one permission. For a route that any signed-in user may call, declare no such "
-            "dependency: an AuthenticatedRouter asks for the user already"
+            f"{gate}() needs at least one permission. For a route that any signed-in user may call, declare "
+            "signed_in_only() in its place"
         )
         raise ValueError(msg)
 
@@ -54,7 +58,7 @@ def has_permission(*permissions: str) -> Depends:
         if not await crud_users.has_permissions(user=user, permissions=permissions, context=context):
             raise AccessDeniedError
 
-    return Depends(check_permissions)
+    return Depends(with_rule(check_permissions, AccessRule("all", permissions)))
 
 
 def has_any_permission(*permissions: str) -> Depends:
@@ -78,7 +82,47 @@ def has_any_permission(*permissions: str) -> Depends:
                 return
         raise AccessDeniedError
 
-    return Depends(check_permissions)
+    return Depends(with_rule(check_permissions, AccessRule("any", permissions)))
+
+
+async def _check_signed_in(user: resolved_user) -> None:
+    """Refuse a request without a user."""
+
+
+async def _check_token(token: current_token) -> None:
+    """Refuse a request without a token, and take one of an account that is inactive."""
+
+
+with_rule(_check_signed_in, AccessRule("signed in"))
+with_rule(_check_token, AccessRule("signed in"))
+
+
+def signed_in_only() -> params.Depends:
+    """
+    Endpoint dependency that says that every signed-in user may call the route.
+
+    It tells such a route from one whose permission was forgotten, for ``Kwik(require_declared_access=True)`` and
+    ``kwik.routers.route_access``. It asks for the user, with a bearer token or an API key, so it authenticates on a
+    router that does not. On an ``AuthenticatedRouter`` and an ``ApiKeyRouter`` that has happened, and costs nothing
+    more.
+    """
+    return Depends(_check_signed_in)
+
+
+def declares_access(check: Callable[..., Any]) -> params.Depends:
+    """
+    Endpoint dependency that runs ``check``, and says that it decides who may call the route.
+
+    ``check`` is a dependency of your own, as ``Depends`` takes it, which raises for whoever may not. kwik does not look
+    into it: this is for ``Kwik(require_declared_access=True)`` and ``kwik.routers.route_access``. A parameter of
+    the type ``Annotated[Budget, declares_access(within_budget)]`` gets what it returns.
+    """
+
+    # A default, and no annotation: FastAPI could not resolve the name `check` in one.
+    async def declared(result: Any = Depends(check)) -> Any:  # noqa: ANN401, B008 - whatever the check returns
+        return result
+
+    return Depends(with_rule(declared, AccessRule("own")))
 
 
 async def forbid_privilege_escalation(
@@ -103,9 +147,10 @@ async def forbid_privilege_escalation(
     and whoever holds the right to administer access control needs nothing of what only inactive
     roles grant. A refusal writes a line in the log with the ids of the two accounts and the
     missing permissions. ``PRIVILEGE_ESCALATION_GUARD=False`` switches the check off.
-    The permissions are read through ``context``'s session. What the roles of the target grant
-    protects it, and what ``crud_users.get_permissions`` gives: a class that replaces that method can
-    add to it, and not take from it. What the actor holds is asked of ``crud_users.has_permissions``.
+    The permissions are read through ``context``'s session. What ``crud_users.permission_names`` and
+    ``dormant_permission_names`` give for the target protects it. A class that replaces
+    ``get_permissions`` can add to that, and not take from it. What the actor holds is asked of
+    ``crud_users.has_permissions``.
 
     Raises:
         AccessDeniedError: If the actor lacks one of the permissions involved.
@@ -114,4 +159,10 @@ async def forbid_privilege_escalation(
     await refuse_beyond(actor=actor, target=target, permissions=permissions, settings=settings, context=context)
 
 
-__all__ = ["forbid_privilege_escalation", "has_any_permission", "has_permission"]
+__all__ = [
+    "declares_access",
+    "forbid_privilege_escalation",
+    "has_any_permission",
+    "has_permission",
+    "signed_in_only",
+]

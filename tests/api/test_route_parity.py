@@ -61,6 +61,19 @@ ADDED_DEPENDENCIES = {
     ("DELETE", "/roles/{role_id}/users"): ["_get_settings"],
     ("DELETE", "/roles/{role_id}/users/{user_id}"): ["_get_settings"],
 }
+# The routes that say since 2.3 that every signed-in user may call them: with the user, or with the token alone, which a
+# deactivated user can still end a session with.
+OPEN_ROUTES = {
+    ("POST", "/login/logout"): "_check_token",
+    ("POST", "/login/is_impersonating"): "_check_token",
+    ("POST", "/login/stop_impersonating"): "_check_token",
+    ("POST", "/login/test-token"): "_check_signed_in",
+    ("GET", "/users/me"): "_check_signed_in",
+    ("PUT", "/users/me"): "_check_signed_in",
+    ("GET", "/users/me/permissions"): "_check_signed_in",
+    ("GET", "/users/me/roles"): "_check_signed_in",
+    ("PUT", "/users/me/password"): "_check_signed_in",
+}
 # The routes of kwik that are not on an `AuthenticatedRouter`.
 LOGIN_PREFIX = "/login/"
 CHECK_PERMISSIONS = "has_permission.<locals>.check_permissions"
@@ -107,10 +120,18 @@ def route_table(routes: Iterable[BaseRoute]) -> list[dict[str, object]]:
 
 
 def dependencies_of(entry: dict[str, object]) -> list[str]:
-    """Return the dependencies of a route of 1.18 as they are now: an AuthenticatedRouter asks for the account too."""
+    """
+    Return the dependencies of a route of 1.18 as they are now.
+
+    An AuthenticatedRouter asks for the account too, and after that a route without a permission says that it has none.
+    """
+    route = (entry["methods"][0], entry["path"])
+    declared = [OPEN_ROUTES[route]] if route in OPEN_ROUTES else []
+    added = ADDED_DEPENDENCIES.get(route, [])
+    if entry["path"].startswith(LOGIN_PREFIX):
+        return [*declared, *entry["dependencies"], *added]
     first, *others = entry["dependencies"]
-    checks = [] if entry["path"].startswith(LOGIN_PREFIX) else ["_get_current_user"]
-    return [first, *checks, *others, *ADDED_DEPENDENCIES.get((entry["methods"][0], entry["path"]), [])]
+    return [first, "_get_current_user", *declared, *others, *added]
 
 
 def expected_table() -> list[dict[str, object]]:

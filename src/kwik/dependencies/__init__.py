@@ -12,7 +12,13 @@ from .context import NoUserContext, UserContext
 from .filter_query import Filters
 from .list_query import ListQuery
 from .pagination import Pagination, PaginationParameters, bounded_pagination
-from .permissions import forbid_privilege_escalation, has_any_permission, has_permission
+from .permissions import (
+    declares_access,
+    forbid_privilege_escalation,
+    has_any_permission,
+    has_permission,
+    signed_in_only,
+)
 from .session import Session
 from .settings import Settings, get_settings
 from .sorting_query import ParsedSortingQuery, Sorting
@@ -35,10 +41,12 @@ __all__ = [
     "bounded_pagination",
     "current_token",
     "current_user",
+    "declares_access",
     "forbid_privilege_escalation",
     "get_settings",
     "has_any_permission",
     "has_permission",
     "resolved_user",
+    "signed_in_only",
     "verify_api_key",
 ]

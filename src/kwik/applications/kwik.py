@@ -10,7 +10,6 @@ import anyio
 from fastapi import Depends, FastAPI
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.gzip import GZipMiddleware
-from fastapi.routing import iter_route_contexts
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from sqlalchemy.orm.exc import StaleDataError
@@ -19,6 +18,7 @@ from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
 from kwik._callables import describe_callable, is_coroutine_callable, is_sync_function
 from kwik._removed_names import MIGRATION_GUIDE
+from kwik._routes import iter_all_routes, with_dependencies
 from kwik.applications._time_zone import _check_database
 from kwik.auth.store import _check_store, _check_store_factory
 from kwik.core.password_policy import configure_password_policy
@@ -43,19 +43,18 @@ from kwik.exceptions import (
 )
 from kwik.exceptions.handler import _invalid_request_handler
 from kwik.logging import logger
+from kwik.routers import route_access
 from kwik.settings import redacted_settings_dump
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator
+    from collections.abc import AsyncGenerator, Awaitable, Callable
     from contextlib import AbstractAsyncContextManager
 
     from fastapi import APIRouter
     from fastapi.dependencies.models import Dependant
     from fastapi.requests import HTTPConnection
-    from fastapi.routing import RouteContext
     from fastapi.telemetry import TelemetryConfig
     from sqlalchemy.ext.asyncio import AsyncSession
-    from starlette.routing import BaseRoute
 
     from kwik.auth import AuthSessionStore
     from kwik.database import KwikAsyncSession
@@ -106,39 +105,12 @@ def _warn_if_session_tokens_live_longer(app: FastAPI, settings: BaseKwikSettings
     )
 
 
-def _with_dependencies(dependant: Dependant) -> Iterator[Dependant]:
-    """Return `dependant` and, at any depth, the dependencies it needs."""
-    yield dependant
-    for dependency in dependant.dependencies:
-        yield from _with_dependencies(dependency)
-
-
 def _has_to_await(dependant: Dependant) -> bool:
     """Return whether a function gets a session, a context or the store as an argument, not only depends on one."""
     return any(
         dependency.name is not None and any(dependency.call is known for known in _AWAITED_DEPENDENCIES)
         for dependency in dependant.dependencies
     )
-
-
-def _iter_all_routes(app: FastAPI) -> Iterator[RouteContext]:
-    """
-    Return the routes of `app` with those of its routers, and of the routers and applications mounted in it.
-
-    The walk makes FastAPI resolve the included routes, which the first request would do otherwise.
-    """
-    waiting: list[list[BaseRoute]] = [app.routes]
-    # An application may be mounted in itself.
-    seen: set[int] = set()
-    for routes in waiting:
-        if id(routes) in seen:
-            continue
-        seen.add(id(routes))
-        for route in iter_route_contexts(routes):
-            yield route
-            mounted = getattr(route, "routes", None)
-            if isinstance(mounted, list):
-                waiting.append(mounted)
 
 
 def _refuse_sync_functions(app: FastAPI) -> None:
@@ -160,11 +132,11 @@ def _refuse_sync_functions(app: FastAPI) -> None:
     """
     # A dict, not a set, for the order of the routes.
     found: dict[str, None] = {}
-    for route in _iter_all_routes(app):
+    for _, route in iter_all_routes(app):
         dependant: Dependant | None = getattr(route, "dependant", None)
         if dependant is None:
             continue
-        for each in _with_dependencies(dependant):
+        for each in with_dependencies(dependant):
             if _has_to_await(each) and is_sync_function(each.call):
                 found[describe_callable(each.call)] = None
     if found:
@@ -178,9 +150,26 @@ def _refuse_sync_functions(app: FastAPI) -> None:
         raise TypeError(msg)
 
 
+def _refuse_undeclared_access(app: FastAPI) -> None:
+    """Raise `TypeError` for the routes that ask who is calling and do not say who may call them."""
+    # A dict, not a set, for the order of the routes.
+    found = dict.fromkeys(f"{row.method} {row.path}" for row in route_access(app) if row.requires == "undeclared")
+    if found:
+        msg = (
+            "the application cannot start: these routes ask who is calling and do not say who may call them: "
+            f"{', '.join(found)}. Give each the permissions that it needs, with has_permission or has_any_permission, "
+            "or say with signed_in_only() that every signed-in user may call it, or with declares_access() that a "
+            "check of your own decides; see "
+            "https://davide.mezzogori.com/kwik/writing-endpoints/#declared-access"
+        )
+        raise TypeError(msg)
+
+
 def _make_lifespan(
     settings: BaseKwikSettings,
     seed_db: SeedDb | None = None,
+    *,
+    require_declared_access: bool = False,
 ) -> Callable[[FastAPI], AbstractAsyncContextManager[None]]:
     """
     Create a lifespan context manager for FastAPI application.
@@ -188,7 +177,8 @@ def _make_lifespan(
     This function creates and returns an async context manager that handles
     the application startup and shutdown lifecycle. Startup first refuses, with
     a `TypeError`, endpoints and dependencies that get a database session, a
-    context or the auth session store and are not ``async def``. It then creates
+    context or the auth session store and are not ``async def``, and, where it is
+    asked to, routes that do not say who may call them. It then creates
     the async database engine and session factory, storing the factory and the
     settings in the app state, and seeds the database if a seeding coroutine
     function is provided. However the lifespan ends (a failed or cancelled
@@ -201,6 +191,8 @@ def _make_lifespan(
         Application settings containing database configuration and environment details.
     seed_db : Callable[[KwikAsyncSession, BaseKwikSettings], Awaitable[object]]
         Coroutine function to seed the database; what it returns is not used.
+    require_declared_access : bool
+        Whether to refuse a route that asks who is calling and does not say who may call it.
 
     Returns
     -------
@@ -212,6 +204,8 @@ def _make_lifespan(
     @asynccontextmanager
     async def _lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         _refuse_sync_functions(app)
+        if require_declared_access:
+            _refuse_undeclared_access(app)
         engine = create_async_engine(settings)
         try:
             warn_if_pool_exceeds_connections(settings)
@@ -270,6 +264,7 @@ class Kwik:
         auth_session_store: AuthSessionStore | None = None,
         auth_session_store_factory: AuthSessionStoreFactory | None = None,
         telemetry: TelemetryConfig | None = None,
+        require_declared_access: bool = False,
     ) -> None:
         """
         Initialize Kwik application with API router and an optional auth session store.
@@ -291,6 +286,11 @@ class Kwik:
         `telemetry` is passed unchanged to `FastAPI(telemetry=...)`, which configures FastAPI's
         native OpenTelemetry instrumentation (for example `{"tracing": False}`); `None` keeps
         FastAPI's defaults.
+
+        With `require_declared_access` the application does not start while a route asks who is calling
+        and does not say who may call it: the lifespan raises `TypeError` with the method and the path of
+        each. A route says it with `has_permission`, `has_any_permission`, `signed_in_only` or
+        `declares_access`. `kwik.routers.route_access` lists what each route says.
 
         Raises
         ------
@@ -318,6 +318,7 @@ class Kwik:
         self._auth_session_store = auth_session_store
         self._auth_session_store_factory = auth_session_store_factory
         self._telemetry = telemetry
+        self._require_declared_access = require_declared_access
         configure_password_policy(min_length=settings.PASSWORD_MIN_LENGTH)
         self._app = self._init_fastapi_app(api_router=api_router)
 
@@ -351,7 +352,9 @@ class Kwik:
             openapi_url=f"{self.settings.API_V1_STR}/openapi.json" if self.settings.EXPOSE_DOCS else None,
             debug=self.settings.DEBUG,
             redirect_slashes=False,
-            lifespan=_make_lifespan(self.settings, self._seed_db),
+            lifespan=_make_lifespan(
+                self.settings, self._seed_db, require_declared_access=self._require_declared_access
+            ),
             # Commit every route's session before its response is sent.
             dependencies=[Depends(_commit_session, scope="function")],
         )

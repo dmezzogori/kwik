@@ -2367,6 +2367,45 @@ blocking = false
 note = "Not awaited; since 2.2, a dependency like Pagination with a bound of its own"
 
 [[symbol]]
+name = "kwik.dependencies.permissions._check_signed_in"
+kind = "function"
+fate = "new"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Private; since 2.3, the dependency behind signed_in_only"
+
+[[symbol]]
+name = "kwik.dependencies.permissions._check_token"
+kind = "function"
+fate = "new"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Private; since 2.3, the dependency of the login routes that ask only for a token"
+
+[[symbol]]
+name = "kwik.dependencies.permissions.declares_access"
+kind = "function"
+fate = "new"
+aliases = ["kwik.dependencies.declares_access"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Not awaited; since 2.3, a dependency that runs a check of the application and says that it decides who may call the route"
+
+[[symbol]]
 name = "kwik.dependencies.permissions.forbid_privilege_escalation"
 kind = "function"
 fate = "coroutine"
@@ -2417,6 +2456,19 @@ replacement = ""
 context_manager = false
 blocking = false
 note = "Same identity; now an async def dependency"
+
+[[symbol]]
+name = "kwik.dependencies.permissions.signed_in_only"
+kind = "function"
+fate = "new"
+aliases = ["kwik.dependencies.signed_in_only"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Not awaited; since 2.3, a dependency for a route that every signed-in user may call"
 
 [[symbol]]
 name = "kwik.dependencies.session.Session"
@@ -3145,6 +3197,32 @@ replacement = ""
 context_manager = false
 blocking = false
 note = ""
+
+[[symbol]]
+name = "kwik.routers.RouteAccess"
+kind = "class"
+fate = "new"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "What route_access lists: the method, the path, what the route requires and the permissions; since 2.3"
+
+[[symbol]]
+name = "kwik.routers.route_access"
+kind = "function"
+fate = "new"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Not awaited; since 2.3, the routes of an application with what each asks of its caller"
 
 [[symbol]]
 name = "kwik.runner.AsyncRunner"

@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **`permission_names`** of `CRUDUsers`, the class of `crud_users`, says what a user may do. The permissions of a route, the lists of permissions, the escalation guard and every impersonation follow from it. An application whose permissions do not come from roles overrides this one method, where it had to replace `has_permissions` and `get_permissions` with the same rule. `dormant_permission_names` is for what inactive roles would grant. A class that replaces the two old methods works as before. ([Another rule for permissions](https://davide.mezzogori.com/kwik/autocrud/#permission-source))
 - **`CRUDUsers`** can be imported from `kwik.crud`, to derive a class from it that a type checker understands.
+- **`Kwik(require_declared_access=True)`** does not start while a route asks who is calling and does not say who may call it, so a forgotten permission is found at once. `signed_in_only()` in `kwik.dependencies` says that every signed-in user may, and `declares_access(check)` that a check of your own decides. It is off by default. ([Routes that say who may call them](https://davide.mezzogori.com/kwik/writing-endpoints/#declared-access))
+- **`route_access`** in `kwik.routers` lists the routes of an application with what each asks of its caller.
 
 ### Changed
 

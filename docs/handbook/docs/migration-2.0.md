@@ -1559,10 +1559,14 @@ after a request of this client, so the test calls `await session.refresh(x)` bef
 | `kwik.dependencies.pagination.PaginationParameters` | class | new | Since 2.2, what Pagination gives an endpoint. Also importable as `kwik.dependencies.PaginationParameters`. |
 | `kwik.dependencies.pagination._parse_pagination_parameters` | function | coroutine | Same identity; now an async def dependency. |
 | `kwik.dependencies.pagination.bounded_pagination` | function | new | Not awaited; since 2.2, a dependency like Pagination with a bound of its own. Also importable as `kwik.dependencies.bounded_pagination`. |
+| `kwik.dependencies.permissions._check_signed_in` | function | new | Private; since 2.3, the dependency behind signed_in_only. |
+| `kwik.dependencies.permissions._check_token` | function | new | Private; since 2.3, the dependency of the login routes that ask only for a token. |
+| `kwik.dependencies.permissions.declares_access` | function | new | Not awaited; since 2.3, a dependency that runs a check of the application and says that it decides who may call the route. Also importable as `kwik.dependencies.declares_access`. |
 | `kwik.dependencies.permissions.forbid_privilege_escalation` | function | coroutine | Awaited; takes the CRUD context. New parameters, passed by keyword: `context`. Also importable as `kwik.dependencies.forbid_privilege_escalation`. |
 | `kwik.dependencies.permissions.has_any_permission` | function | new | Not awaited; since 2.2, like has_permission for a user who holds any one of the names. Also importable as `kwik.dependencies.has_any_permission`. |
 | `kwik.dependencies.permissions.has_permission` | function | unchanged | Sync factory; the dependency it returns is async. Also importable as `kwik.dependencies.has_permission`. |
 | `kwik.dependencies.permissions.has_permission.<locals>.check_permissions` | function | coroutine | Same identity; now an async def dependency. |
+| `kwik.dependencies.permissions.signed_in_only` | function | new | Not awaited; since 2.3, a dependency for a route that every signed-in user may call. Also importable as `kwik.dependencies.signed_in_only`. |
 | `kwik.dependencies.session.Session` | attribute | retyped | Annotated AsyncSession. Also importable as `kwik.dependencies.Session`. |
 | `kwik.dependencies.session._commit_session` | function | retyped | Async generator dependency; not awaited. |
 | `kwik.dependencies.session._get_session` | function | retyped | Async generator dependency that yields an AsyncSession; not awaited. |
@@ -1619,6 +1623,8 @@ after a request of this client, so the test calls `await session.refresh(x)` bef
 | `kwik.models.user.UserRole` | class | unchanged | The pair of user and role is unique. Bases: `kwik.models.base.Base`, `kwik.models.mixins.RecordInfoMixin`. Also importable as `kwik.models.UserRole`. |
 | `kwik.routers.ApiKeyRouter` | class | unchanged | Bases: `fastapi.routing.APIRouter`. |
 | `kwik.routers.AuthenticatedRouter` | class | unchanged | Bases: `fastapi.routing.APIRouter`. |
+| `kwik.routers.RouteAccess` | class | new | What route_access lists: the method, the path, what the route requires and the permissions; since 2.3. |
+| `kwik.routers.route_access` | function | new | Not awaited; since 2.3, the routes of an application with what each asks of its caller. |
 | `kwik.runner.AsyncRunner` | class | new | Runs coroutine functions from code that is not async, such as tasks of a task queue and scripts; takes a callable that returns the settings. |
 | `kwik.runner.AsyncRunner.run` | method | new | Sync; runs a coroutine function on a new event loop and returns its result; raises RuntimeError where an event loop is running. |
 | `kwik.runner.AsyncRunner.script` | method | new | Sync; runs a coroutine function and exits the process with the status it returns. |

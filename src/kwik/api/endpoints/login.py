@@ -26,7 +26,9 @@ from kwik.dependencies import (
     current_user,
     forbid_privilege_escalation,
     has_permission,
+    signed_in_only,
 )
+from kwik.dependencies.permissions import _check_token
 from kwik.exceptions import AuthenticationFailedError, AuthSessionsNotConfiguredError
 from kwik.exceptions.auth import InvalidBearerTokenError
 from kwik.exceptions.base import AccessDeniedError, TokenValidationError
@@ -43,6 +45,9 @@ if TYPE_CHECKING:
     from kwik.settings import BaseKwikSettings
 
 login_router = APIRouter(prefix="/login", tags=["login"])
+
+# For the routes that go by the token alone: whoever is deactivated can still end a session or an impersonation.
+_TOKEN_ONLY = Depends(_check_token)
 
 
 def _expiry_of(token: TokenPayload) -> datetime | None:
@@ -141,7 +146,7 @@ async def refresh(body: RefreshRequest, settings: Settings, store: AuthSessions,
     return await refresh_session(refresh_token=body.refresh_token, settings=settings, store=store, context=context)
 
 
-@login_router.post("/logout")
+@login_router.post("/logout", dependencies=(_TOKEN_ONLY,))
 async def logout(token: current_token, store: AuthSessions) -> dict:
     """
     Revoke the current session, which invalidates its access and refresh tokens.
@@ -159,7 +164,7 @@ async def logout(token: current_token, store: AuthSessions) -> dict:
     return {"msg": "Session revoked"}
 
 
-@login_router.post("/test-token", response_model=UserProfile)
+@login_router.post("/test-token", response_model=UserProfile, dependencies=(signed_in_only(),))
 async def test_token(user: current_user) -> User:
     """Test access token."""
     return user
@@ -223,12 +228,12 @@ async def impersonate(  # noqa: PLR0913, PLR0917
     return _pair(record, settings)
 
 
-@login_router.post("/is_impersonating", response_model=bool)
+@login_router.post("/is_impersonating", response_model=bool, dependencies=(_TOKEN_ONLY,))
 async def is_impersonating(token: current_token) -> bool:
     return token.kwik_impersonate != ""
 
 
-@login_router.post("/stop_impersonating", response_model=Token)
+@login_router.post("/stop_impersonating", response_model=Token, dependencies=(_TOKEN_ONLY,))
 async def stop_impersonating(
     token: current_token,
     settings: Settings,
