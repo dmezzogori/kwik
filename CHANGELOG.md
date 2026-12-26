@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.3.0] - 2026-12-26
+
+One method says what a user may do, a route can say who may call it, and kwik can send e-mail. An application that works with 2.2.0 needs no change, but look at the two requests that kwik's own routes refuse now.
+
 ### What kwik refuses now
 
 Two mistakes that only somebody with access to the database could undo. An application that replaces `permission_names` or `has_permissions` of `crud_users` gets the second refusal only, since kwik cannot tell who its administrators are. `PRIVILEGE_ESCALATION_GUARD=False` switches both off. ([The last administrator](https://davide.mezzogori.com/kwik/authentication/#last-administrator))
