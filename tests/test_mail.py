@@ -41,6 +41,8 @@ USER, PASSWORD = "library", "a-password-of-the-relay"
 SUBJECT, TEXT, HTML = "Your loan", "It ends tomorrow.", "<p>It ends tomorrow.</p>"
 PDF = b"%PDF-1.7 \x00\xff"
 SHORT = 0.2
+# Only ends a test that would otherwise hang.
+WAIT_LIMIT = 10.0
 END_OF_DATA = b"\r\n.\r\n"
 UNKNOWN_USER = "550 5.1.1 <ada@example.com>: no such user"
 TRY_LATER = "451 4.7.1 <ada@example.com>: try again later"
@@ -202,6 +204,7 @@ class TestEmail:
             "ada@a..b",
             "\x00ada@example.com",
             "<",
+            ":; <ada@example.com>",
             "",
         ],
     )
@@ -218,11 +221,28 @@ class TestEmail:
         with pytest.raises(ValueError, match="recipient"):
             email_to()
 
-    @pytest.mark.parametrize("mime_type", ["pdf", "application/", "/pdf", "text/csv\r\nBcc: x", "text/csv;\nBcc: x"])
+    @pytest.mark.parametrize(
+        "mime_type",
+        ["pdf", "application/", "/pdf", *(f"text/csv;{each}a=b" for each in ("\r\n", "\n", "\x0b", "\x85", "\u2028"))],
+    )
     def test_an_attachment_needs_a_type(self, mime_type: str) -> None:
-        """It has two parts and is one line."""
+        """It has two parts and is one line, also for what counts as the end of one only in Python."""
         with pytest.raises(ValueError, match="mime_type"):
             Attachment(filename="loan.pdf", content=PDF, mime_type=mime_type)
+
+    @pytest.mark.parametrize("name", ["subject", "text", "html"])
+    def test_half_a_character_is_refused(self, name: str) -> None:
+        """A lone surrogate, as in the name of a file that is no UTF-8, cannot be sent. The error does not quote it."""
+        with pytest.raises(ValueError, match=f"^{name} ") as error:
+            Email(**{"to": ADA, "subject": SUBJECT, "text": TEXT, name: f"{TEXT}\udcff"})
+
+        assert type(error.value) is ValueError
+        assert TEXT not in str(error.value)
+
+    def test_half_a_character_in_the_name_of_a_file(self) -> None:
+        """It is refused as well."""
+        with pytest.raises(ValueError, match=r"^filename "):
+            Attachment(filename="\udcff.pdf", content=PDF, mime_type="application/pdf")
 
     def test_its_text_is_not_in_its_repr(self) -> None:
         """It may have a link with which anybody can set a password."""
@@ -309,11 +329,15 @@ class TestSmtpSender:
         assert message.get_body(("plain",)).get_content().strip() == text
         assert [part.get_filename() for part in message.iter_attachments()] == [filename]
 
-    async def test_a_domain_of_another_alphabet(self, relay: Relay) -> None:
-        """It is written as the mail servers know it."""
-        letter = await sent(relay, email_to("ada@bücher.example"))
+    @pytest.mark.parametrize(
+        ("domain", "known"),
+        [("bücher.example", "xn--bcher-kva.example"), ("straße.example", "xn--strae-oqa.example")],
+    )
+    async def test_a_domain_of_another_alphabet(self, relay: Relay, domain: str, known: str) -> None:
+        """It is written as the registries know it: with `ss` for `ß` it would be the domain of somebody else."""
+        letter = await sent(relay, email_to(f"ada@{domain}"))
 
-        assert letter.recipients == ["ada@xn--bcher-kva.example"]
+        assert letter.recipients == [f"ada@{known}"]
 
     @pytest.mark.usefixtures("trusted")
     @pytest.mark.parametrize("security", ["starttls", "tls"])
@@ -385,15 +409,20 @@ class TestSmtpSender:
         """The sender does not wait for ever, and neither does the thread in which it works."""
         silent = asyncio.Event()
 
-        async def say_nothing(_reader: asyncio.StreamReader, _writer: asyncio.StreamWriter) -> None:
+        async def say_nothing(_reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
             await silent.wait()
+            writer.close()
 
         server = await asyncio.start_server(say_nothing, HOST, 0)
         relay.port = server.sockets[0].getsockname()[1]
-        with pytest.raises(MailError) as error:
-            await SmtpSender(settings_for(relay), timeout=SHORT).send(email_to(ADA))
-        silent.set()
-        server.close()
+        try:
+            with pytest.raises(MailError) as error:
+                async with asyncio.timeout(WAIT_LIMIT):
+                    await SmtpSender(settings_for(relay), timeout=SHORT).send(email_to(ADA))
+        finally:
+            # Also for a thread that would wait for ever.
+            silent.set()
+            server.close()
 
         assert error.value.is_transient
 
@@ -411,6 +440,16 @@ class TestSmtpSender:
         assert [letter.recipients for letter in relay.letters] == ([[*others]] if others else [])
         assert "example.com" not in str(error)
         assert reply[:3] in str(error)
+
+    async def test_a_relay_that_hangs_up_at_a_recipient(self, relay: Relay) -> None:
+        """With 421 it takes the message for nobody, those included that it has not been asked about."""
+        relay.refusals[BOB] = "421 4.7.0 too many messages"
+        carol = "carol@example.com"
+
+        error = await refused(relay, email_to(ADA, BOB, carol))
+
+        assert (error.refused, error.is_transient) == ((ADA, BOB, carol), True)
+        assert relay.letters == []
 
     async def test_one_recipient_for_good_and_one_for_now(self, relay: Relay) -> None:
         """Trying again makes sense while one of them may be taken later."""
@@ -508,6 +547,7 @@ class TestMailSettings:
             ({"MAIL_FROM": "library"}, "MAIL_FROM"),
             ({"MAIL_FROM": f"{ADA}, {BOB}"}, "MAIL_FROM"),
             ({"MAIL_SECURITY": "ssl"}, "MAIL_SECURITY"),
+            ({"MAIL_USER": USER, "MAIL_PASSWORD": f"{PASSWORD}é"}, "ASCII"),
         ],
     )
     def test_a_mistake_is_refused(self, changes: dict[str, str], message: str) -> None:

@@ -63,9 +63,9 @@ In production `register_first_administrator` refuses to create the user with the
 
 ### The last administrator {#last-administrator}
 
-Kwik's routes keep somebody who can administer access control: an active user who holds `role_update` and `permission_update` through active roles. They answer `409` and change nothing when a request would leave nobody with both, whether it takes a user or a permission out of a role, deactivates a role, or renames or deletes one of the two permissions. Of two administrators who deactivate each other at the same moment, one is refused. Give the right to somebody else first.
+Kwik's routes keep somebody who can administer access control: an active user who holds `role_update` and `permission_update` through active roles. They answer `409` and change nothing when a request would leave nobody with both, whether it takes a user or a permission out of a role, deactivates a role, or renames or deletes one of the two permissions. Of two administrators who deactivate each other at the same moment, one is refused, unless your database engine uses `REPEATABLE READ`, with which neither request sees the other. Give the right to somebody else first.
 
-Nobody deactivates the account with which they are signed in, not even while another administrator is there: `PUT /users/{id}` answers `403`, also for the account behind an impersonation.
+Nobody deactivates the account with which they are signed in, not even while another administrator is there: `PUT /users/{id}` answers `403`, also for the account behind an impersonation. A route of yours that calls the endpoint function `update_user` refuses it too, so let one with which people close their own account call `crud_users.update` and `kwik.auth.revoke_user_sessions`.
 
 Code of yours that writes to these tables, through `crud_users`, `crud_roles` or a statement, is not looked at. Nor is an application whose class of `crud_users` [has another rule for permissions](autocrud.md#permission-source), or replaces `has_permissions`: Kwik cannot find its administrators with a query, so take care of the last one yourself. `PRIVILEGE_ESCALATION_GUARD=False` switches both rules off.
 

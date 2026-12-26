@@ -178,12 +178,24 @@ class TestWhereItDoesNotApply:
 
         assert (await send("DELETE", "/roles/{role}/users", None)).status_code == HTTPStatus.OK
 
+    @pytest.mark.parametrize("in_place", [False, True])
     @pytest.mark.parametrize("name", ["permission_names", "has_permissions"])
     async def test_with_another_rule_for_permissions(
-        self, send: Callable[..., Awaitable[Response]], name: str, own_rule: Callable[[str], None]
+        self,
+        send: Callable[..., Awaitable[Response]],
+        name: str,
+        own_rule: Callable[[str], None],
+        monkeypatch: pytest.MonkeyPatch,
+        *,
+        in_place: bool,
     ) -> None:
         """Whoever holds the pair by a rule of the application is not in the tables that kwik could look at."""
         own_rule(name)
+        if in_place:
+            # The same function, assigned to the class of kwik.
+            function = vars(type(crud_users))[name]
+            crud_users.__class__ = CRUDUsers
+            monkeypatch.setattr(CRUDUsers, name, function)
 
         assert (await send("DELETE", "/roles/{role}/users", None)).status_code == HTTPStatus.OK
 
@@ -311,3 +323,6 @@ async def test_two_administrators_cannot_deactivate_each_other(concurrent_client
     async with sessions() as session:
         active = select(func.count()).select_from(User).where(User.id.in_([admin_user.id, other.id]), User.is_active)
         assert await session.scalar(active) == 1
+        left = admin_user if await session.scalar(select(User.is_active).where(User.id == admin_user.id)) else other
+    # What was refused has ended no session either.
+    assert (await identity_client.get_as(left, f"{API}/users/me")).status_code == HTTPStatus.OK

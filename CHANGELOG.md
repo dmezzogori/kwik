@@ -12,7 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Two mistakes that only somebody with access to the database could undo. An application that replaces `permission_names` or `has_permissions` of `crud_users` gets the second refusal only, since kwik cannot tell who its administrators are. `PRIVILEGE_ESCALATION_GUARD=False` switches both off. ([The last administrator](https://davide.mezzogori.com/kwik/authentication/#last-administrator))
 
 - **A change that would leave nobody who can administer access control answers 409**, as `NoAdministratorLeftError`, and is not made. That is an active user with `role_update` and `permission_update`. It concerns the routes that deactivate a user or a role, take users or permissions out of a role, and rename or delete a permission.
-- **`PUT /users/{id}` with `"is_active": false` for one's own account answers 403**, also for the account of somebody who impersonates another user.
+- **`PUT /users/{id}` with `"is_active": false` for one's own account answers 403**, also for the account of somebody who impersonates another user. A route of your own that calls the endpoint function `update_user` for the caller's own account gets it too: call `crud_users.update` and `revoke_user_sessions` there.
 
 ### Added
 
@@ -25,6 +25,7 @@ Two mistakes that only somebody with access to the database could undo. An appli
 ### Changed
 
 - **`crud_users.get_permissions` lists each permission once**, and with it `GET /users/me/permissions` and `GET /users/{id}/permissions`. A permission that two roles grant was there twice.
+- **The number of statements** of a few routes is another, if you count them in tests: `PUT /users/{id}` sends one less, and the routes that can take the right to administer access control from somebody up to four more. A permission check still sends one, which now reads the names of all permissions of the user.
 
 ## [2.2.0] - 2026-12-26
 

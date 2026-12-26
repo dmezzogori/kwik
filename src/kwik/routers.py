@@ -31,7 +31,7 @@ _AUTHENTICATING = (get_token, _get_current_user, verify_api_key)
 _ASKING_WHO = (*_AUTHENTICATING, _resolve_current_user)
 
 
-type _Requires = Literal["public", "undeclared", "signed in", "all", "any", "own"]
+type _Requires = Literal["public", "undeclared", "signed_in", "all", "any", "own"]
 
 _HTTP_ADVICE: Final = (
     "Declare it with the decorators of the router, such as get and post, see "
@@ -205,7 +205,7 @@ class RouteAccess:
 
     - ``"public"``: no dependency of kwik asks who is calling. One of your own may, which kwik cannot know.
     - ``"undeclared"``: it asks who is calling, and does not say who may call it, so every signed-in user may.
-    - ``"signed in"``: every signed-in user may call it, and it says so with ``signed_in_only``.
+    - ``"signed_in"``: every signed-in user may call it, and it says so, as with ``signed_in_only``.
     - ``"all"``: the caller needs each of the ``permissions``, see ``has_permission``.
     - ``"any"``: the caller needs one of the ``permissions``, see ``has_any_permission``.
     - ``"own"``: a check of your own decides, see ``declares_access``.
@@ -227,7 +227,10 @@ def route_access(app: FastAPI) -> list[RouteAccess]:
     gates of other kinds too, each has a row of its own: the caller has to pass all of them.
 
     The routes of routers and applications that are mounted are in the list, with their whole path. What is mounted
-    without routes, as static files, is not, and neither is an application that is mounted inside an ASGI middleware.
+    without routes, as static files, is not, and neither are a frontend of FastAPI and an application that is mounted
+    inside an ASGI middleware.
+
+    ``app`` is the FastAPI application: with ``Kwik`` that is ``Kwik(...).app``.
     """
     return [
         RouteAccess(method=method, path=path, requires=requires, permissions=permissions)

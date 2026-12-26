@@ -8,6 +8,7 @@ router, where the router is included, on the application, or below a dependency.
 from __future__ import annotations
 
 import re
+from functools import wraps
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Annotated
 
@@ -18,9 +19,15 @@ from fastapi.responses import PlainTextResponse
 from kwik.api import build_api_router
 from kwik.applications import Kwik
 from kwik.dependencies import (
+    ApiKeyContext,
+    Session,
+    UserContext,
+    current_token,
+    current_user,
     declares_access,
     has_any_permission,
     has_permission,
+    resolved_user,
     signed_in_only,
 )
 from kwik.exceptions import AccessDeniedError
@@ -92,7 +99,7 @@ class TestRouteAccess:
         ("gates", "expected"),
         [
             pytest.param([], [("undeclared", ())], id="nothing"),
-            pytest.param([signed_in_only()], [("signed in", ())], id="signed-in"),
+            pytest.param([signed_in_only()], [("signed_in", ())], id="signed-in"),
             pytest.param([has_permission(READ, WRITE)], [("all", (READ, WRITE))], id="all"),
             pytest.param([has_any_permission(READ, WRITE)], [("any", (READ, WRITE))], id="any"),
             pytest.param([declares_access(within_budget)], [("own", ())], id="own"),
@@ -124,6 +131,30 @@ class TestRouteAccess:
     def test_an_api_key_asks_who_is_calling(self) -> None:
         """A route behind an API key is as undeclared as one behind a token."""
         assert rows_for(guarded_by(router=ApiKeyRouter(prefix=""))) == [("undeclared", ())]
+
+    @pytest.mark.parametrize("credential", [current_user, resolved_user, current_token, UserContext, ApiKeyContext])
+    def test_a_parameter_asks_who_is_calling(self, credential: object) -> None:
+        """A route of a plain router that gets the user, the token or a context is undeclared too."""
+        router = APIRouter()
+
+        async def with_credential(_credential: credential) -> None:
+            """Get what a request without a credential does not have."""
+
+        with_credential.__annotations__["_credential"] = credential
+        router.get(PATH)(with_credential)
+
+        assert rows_for(router) == [("undeclared", ())]
+
+    def test_a_function_that_wraps_a_gate_is_no_gate(self) -> None:
+        """`functools.wraps` copies the attributes of the gate, and the wrapper may not call it."""
+        gate = has_permission(READ).dependency
+
+        @wraps(gate)
+        async def only_sometimes(user: resolved_user, session: Session) -> None:
+            """Forget the gate."""
+
+        assert rows_for(guarded_by(Depends(only_sometimes))) == [("undeclared", ())]
+        assert rows_for(guarded_by(Depends(gate))) == [("all", (READ,))]
 
     def test_a_credential_that_kwik_does_not_know_does_not_count(self) -> None:
         """A route with a credential of the application's own is listed as public, unless it says that it has one."""

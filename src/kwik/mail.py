@@ -20,12 +20,13 @@ from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from email import policy
-from email.errors import MessageError, NonASCIILocalPartDefect, ObsoleteHeaderDefect
+from email.errors import NonASCIILocalPartDefect, ObsoleteHeaderDefect
 from email.headerregistry import Address
 from email.message import EmailMessage
 from email.utils import format_datetime, make_msgid
 from typing import TYPE_CHECKING, Final, Literal, Protocol, Self
 
+import idna
 from pydantic import NonNegativeInt, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings
 
@@ -39,7 +40,8 @@ if TYPE_CHECKING:
 # Every relay takes a message in ASCII.
 _POLICY: Final = policy.SMTP.clone(cte_type="7bit")
 _PORTS: Final = {"starttls": 587, "tls": 465, "none": 25}
-_MIME_TYPE: Final = re.compile(r"[^\s/;]+/[^\s/;]+(;[^\r\n]*)?")
+# Two words and what follows a semicolon, in ASCII that can be printed.
+_MIME_TYPE: Final = re.compile(r"[!-.0-:<-~]+/[!-.0-:<-~]+(;[ -~]*)?")
 # What the parser reports about an address that works all the same, as `Dr. Ada <ada@example.com>`.
 _HARMLESS: Final = (ObsoleteHeaderDefect, NonASCIILocalPartDefect)
 # The first digit of an SMTP code for what the server refuses for good.
@@ -60,13 +62,29 @@ def _address(text: str, what: str) -> Address:
     try:
         header = _POLICY.header_factory("to", text)
         (address,) = header.addresses
-        domain = address.domain if address.domain.isascii() else address.domain.encode("idna").decode()
+        # As `EmailStr` does it. The codec of Python knows only the older rules, by which `ß` is `ss`: another domain.
+        domain = address.domain if address.domain.isascii() else idna.encode(address.domain, uts46=True).decode()
         address = Address(address.display_name, address.username, domain)
-    except (ValueError, IndexError, MessageError) as error:
-        raise ValueError(msg) from error
+    except Exception:  # noqa: BLE001 - what the parser raises for a text that it did not expect is not documented
+        raise ValueError(msg) from None
     if not (address.username and domain) or any(not isinstance(each, _HARMLESS) for each in header.defects):
         raise ValueError(msg)
     return address
+
+
+def _refuse_unsendable(text: str, what: str) -> None:
+    """
+    Look for half a character, such as Python makes of the name of a file that is no UTF-8.
+
+    Raises:
+        ValueError: If there is one. The error does not quote the text, where the one of the codec would have it.
+
+    """
+    try:
+        text.encode()
+    except UnicodeEncodeError:
+        msg = f"{what} has a character that cannot be sent, a lone surrogate"
+        raise ValueError(msg) from None
 
 
 def _one_line(text: str) -> str:
@@ -84,12 +102,14 @@ class Attachment:
 
     def __post_init__(self) -> None:
         """
-        Look at the type.
+        Look at the type and the name.
 
         Raises:
-            ValueError: If it has not two parts, or a line break.
+            ValueError: If the type has not two parts, or a character that is not printable ASCII, or if the name
+                cannot be sent.
 
         """
+        _refuse_unsendable(self.filename, "filename")
         if not _MIME_TYPE.fullmatch(self.mime_type):
             msg = "mime_type is not a type such as application/pdf"
             raise ValueError(msg)
@@ -107,7 +127,8 @@ class Email:
     The texts and the attachments are not in the ``repr``, since a text may have a link that is a secret.
 
     Raises:
-        ValueError: When it is made, without a recipient, or for an address that is not exactly one.
+        ValueError: When it is made, without a recipient, for an address that is not exactly one, or for a text that
+            cannot be sent.
 
     """
 
@@ -119,7 +140,7 @@ class Email:
     reply_to: str | None = None
 
     def __post_init__(self) -> None:
-        """Look at the addresses: what no server could send is refused here, and not after a commit."""
+        """Look at what it is given: what no server could send is refused here, and not after a commit."""
         # An iterator would be at its end after the first look.
         if not isinstance(self.to, str):
             object.__setattr__(self, "to", tuple(self.to))
@@ -131,6 +152,8 @@ class Email:
             _address(each, "to")
         if self.reply_to is not None:
             _address(self.reply_to, "reply_to")
+        for name, text in (("subject", self.subject), ("text", self.text), ("html", self.html or "")):
+            _refuse_unsendable(text, name)
 
     @property
     def recipients(self) -> tuple[str, ...]:
@@ -143,8 +166,9 @@ class MailError(Exception):
     An e-mail was not sent, or not to everybody.
 
     ``is_transient`` says whether trying again later makes sense: the server was not there, or has refused with a code
-    from 400 to 499. ``refused`` has the recipients that the server did not take, as the `Email` has them. When it is
-    not empty, all others have got the message, so try again with ``refused`` alone.
+    from 400 to 499. ``refused`` has the recipients who did not get the message because the server refused one or more,
+    as the `Email` has them. When it is not empty, all others have got it, so try again with ``refused`` alone. When it
+    is empty, nobody has got it.
 
     The text has the code of the server, and neither an address nor what the server has written, which may quote one.
     """
@@ -204,6 +228,10 @@ class MailSettings(BaseSettings):
         if self.MAIL_PASSWORD is not None and self.MAIL_SECURITY == "none":
             msg = 'MAIL_PASSWORD would be sent in the clear with MAIL_SECURITY "none": use "starttls" or "tls"'
             raise ValueError(msg)
+        login = (self.MAIL_USER or "", self.MAIL_PASSWORD.get_secret_value() if self.MAIL_PASSWORD else "")
+        if not all(each.isascii() for each in login):
+            msg = "MAIL_USER and MAIL_PASSWORD can have ASCII characters only: Python cannot send others"
+            raise ValueError(msg)
         return self
 
     model_config = _KWIK_SETTINGS_CONFIG
@@ -239,8 +267,9 @@ class SmtpSender:
     """
     A `MailSender` that hands each e-mail to the server of its settings, over a connection of its own.
 
-    It works in a worker thread, as every blocking call of kwik. ``timeout`` is in seconds, for the connection and for
-    each answer of the server, not for the whole.
+    It works in a worker thread, one of those that all blocking calls share (`kwik.concurrency.run_blocking`).
+    ``timeout`` is in seconds, for the connection to each address of the server and each time that it says nothing, not
+    for the whole.
     """
 
     def __init__(self, settings: MailSettings, *, timeout: float = 10.0) -> None:
@@ -288,16 +317,18 @@ class SmtpSender:
         """
         given = {_address(each, "to").addr_spec: each for each in recipients}
         try:
-            refused = self._transmit(message, list(given))
+            answers = self._transmit(message, list(given))
         except smtplib.SMTPRecipientsRefused as error:
-            refused = error.recipients
+            # Nobody has the message, also when others were not refused: a server that answers 421 to one hangs up.
+            answers, refused = error.recipients, tuple(given.values())
         except OSError as error:  # what `smtplib` raises too
             raise _mail_error(error) from None
+        else:
+            refused = tuple(given[each] for each in answers)
         if refused:
-            codes = sorted({code for code, _ in refused.values()})
+            codes = sorted({code for code, _ in answers.values()})
             msg = f"the mail server refused {len(refused)} of {len(given)} recipients ({', '.join(map(str, codes))})"
-            is_transient = any(code // 100 != _FOR_GOOD for code in codes)
-            raise MailError(msg, is_transient=is_transient, refused=[given[each] for each in refused])
+            raise MailError(msg, is_transient=any(code // 100 != _FOR_GOOD for code in codes), refused=refused)
 
     def _transmit(self, message: EmailMessage, recipients: list[str]) -> dict[str, tuple[int, bytes]]:
         """Send the message over a new connection, and return the recipients that the server has refused."""

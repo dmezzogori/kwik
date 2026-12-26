@@ -247,11 +247,11 @@ def test_only_these_routes_are_public() -> None:
 |---|---|
 | `"public"` | is not asked by Kwik |
 | `"undeclared"` | is any signed-in user, and the route does not say so |
-| `"signed in"` | is any signed-in user |
+| `"signed_in"` | is any signed-in user |
 | `"all"`, `"any"` | needs all, or one, of `permissions` |
 | `"own"` | has to pass a check of yours |
 
-A route with gates of several kinds has a row for each, and the caller has to pass them all. Kwik sees only dependencies, and only its own credentials: a route with a credential of yours, and a WebSocket that calls `authenticate_from_token`, are listed as public, unless they have a `declares_access`. Static files, and an application that is mounted inside a middleware, are not listed.
+A route with gates of several kinds has a row for each, and the caller has to pass them all. Kwik sees only dependencies, and only its own credentials: a route with a credential of yours, and a WebSocket that calls `authenticate_from_token`, are listed as public, unless they have a `declares_access`. Static files, a `frontend` of FastAPI, and an application that is mounted inside a middleware are not listed. A function that wraps a gate is no gate, also with `functools.wraps`: give it to `declares_access`.
 
 ## Defining New Permissions {#defining-new-permissions}
 

@@ -19,7 +19,7 @@ then as the schemas write it. `get_by_email`, and with it the login, compares ex
 from __future__ import annotations
 
 from contextlib import suppress
-from typing import TYPE_CHECKING, ClassVar, NamedTuple
+from typing import TYPE_CHECKING, ClassVar, Final, NamedTuple
 
 from sqlalchemy import and_, column, event, func, inspect, select, table, update
 from sqlalchemy.exc import InvalidRequestError
@@ -443,15 +443,16 @@ class _CRUDUsers(AutoCRUD[MaybeUserCtx, User, UserRegistration, UserProfileUpdat
         """
         Return the names of the permissions that the user would hold again without being given them: of inactive roles.
 
-        The privilege escalation guard lets them protect the account too, since somebody may activate the role. A class
-        whose `permission_names` does not go by the roles overrides this one as well, to return an empty set, when the
-        database still has rows of roles that no longer mean anything.
+        The privilege escalation guard lets them protect the account too, since somebody may activate the role. Unless
+        this method is overridden, it lets everything do so that a role of the user grants, active or not: a class with
+        another `permission_names` may have left it out. Where the roles no longer mean anything and the database still
+        has rows of them, override this one as well, to return an empty set.
         """
         return frozenset(await context.session.scalars(_grants(user).where(Role.is_active.is_(False))))
 
     def _is_kwiks_own(self, name: str) -> bool:
         """Return whether nobody has replaced the method `name`, in a class or on the instance."""
-        return getattr(getattr(self, name), "__func__", None) is getattr(_CRUDUsers, name)
+        return getattr(getattr(self, name), "__func__", None) is _KWIKS_OWN[name]
 
     def _goes_by_roles(self) -> bool:
         """Return whether the roles alone say what a user may do, so that a query can find everybody with a right."""
@@ -464,15 +465,19 @@ class _CRUDUsers(AutoCRUD[MaybeUserCtx, User, UserRegistration, UserProfileUpdat
         For the privilege escalation guard. A class that replaces `get_permissions` instead of `permission_names` can
         add to the first, and not take from them.
 
-        One statement reads all roles, active or not, and no lock is taken. If another transaction switches a role
-        meanwhile, the role counts as it was before or after it. With a statement for each kind, what it grants could
-        be missing from both.
+        No lock is taken, and another transaction may switch a role meanwhile. So one statement reads all roles, active
+        or not, and it comes after a `permission_names` of the application, which may read the active ones: what a role
+        grants is missing from neither. With a statement for each kind it could be missing from both.
         """
-        if self._is_kwiks_own("permission_names") and self._is_kwiks_own("dormant_permission_names"):
-            grants = (await context.session.execute(_grants(user))).all()
-            held, granted = {name for name, is_active in grants if is_active}, {name for name, _ in grants}
-        else:
+        held: set[str] | None = None
+        if not self._is_kwiks_own("permission_names"):
             held = set(await self.permission_names(user=user, context=context))
+        if self._is_kwiks_own("dormant_permission_names"):
+            grants = (await context.session.execute(_grants(user))).all()
+            granted = {name for name, _ in grants}
+            held = {name for name, is_active in grants if is_active} if held is None else held
+        else:
+            held = set(await self.permission_names(user=user, context=context)) if held is None else held
             granted = set(await self.dormant_permission_names(user=user, context=context))
         if not self._is_kwiks_own("get_permissions"):
             held |= {permission.name for permission in await self.get_permissions(user=user, context=context)}
@@ -492,7 +497,8 @@ class _CRUDUsers(AutoCRUD[MaybeUserCtx, User, UserRegistration, UserProfileUpdat
             return True
 
         required = await self._names_meant(set(permissions), context)
-        return required <= await self.permission_names(user=user, context=context)
+        # Any collection will do, though the type asks for a `frozenset`.
+        return required.issubset(await self.permission_names(user=user, context=context))
 
     @staticmethod
     async def _names_meant(names: set[str], context: MaybeUserCtx) -> set[str]:
@@ -547,6 +553,12 @@ class _CRUDUsers(AutoCRUD[MaybeUserCtx, User, UserRegistration, UserProfileUpdat
         )
         return await roles_with_user_count(context.session, stmt)
 
+
+# As they are here: a function that somebody assigns to the class later is not kwik's own.
+_KWIKS_OWN: Final = {
+    name: vars(_CRUDUsers)[name]
+    for name in ("permission_names", "dormant_permission_names", "has_permissions", "get_permissions")
+}
 
 # The public name, since kwik 2.3. The private one stays that of the class: applications import it, and `kwik-migrate`
 # knows its methods by it.

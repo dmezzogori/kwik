@@ -22,21 +22,23 @@ _RULE_ATTRIBUTE: Final = "__kwik_access__"
 class AccessRule:
     """What the check of a gate asks of the caller."""
 
-    requires: Literal["signed in", "all", "any", "own"]
+    requires: Literal["signed_in", "all", "any", "own"]
     permissions: tuple[str, ...] = ()
 
 
 def with_rule[Check: Callable[..., Any]](check: Check, rule: AccessRule) -> Check:
-    """Return `check` with the rule that `rules_of` finds on it."""
-    setattr(check, _RULE_ATTRIBUTE, rule)
+    """Return `check` with the rule that `rules_of` finds on it, and on nothing that has copied its attributes."""
+    # `functools.wraps` copies them, and what it makes may not call the check.
+    setattr(check, _RULE_ATTRIBUTE, (check, rule))
     return check
 
 
 def rules_of(dependant: Dependant) -> list[AccessRule]:
     """Return the rules of the gates among the dependencies of `dependant`, at any depth, in their order."""
-    rules = (getattr(each.call, _RULE_ATTRIBUTE, None) for each in with_dependencies(dependant))
-    # An object may have an answer for every attribute.
-    return [rule for rule in rules if isinstance(rule, AccessRule)]
+    calls = [each.call for each in with_dependencies(dependant)]
+    marks = [(call, getattr(call, _RULE_ATTRIBUTE, None)) for call in calls]
+    # An object may have an answer for every attribute, so look at what it is.
+    return [mark[1] for call, mark in marks if isinstance(mark, tuple) and mark[0] is call]
 
 
 def with_dependencies(dependant: Dependant) -> Iterator[Dependant]:

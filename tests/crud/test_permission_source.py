@@ -8,22 +8,26 @@ An application with a rule of its own replaces this one method. One that has rep
 from __future__ import annotations
 
 from contextlib import nullcontext
+from functools import partial
 from typing import TYPE_CHECKING
 
 import pytest
+from sqlalchemy import select, update
 
 from kwik._access import impersonation_may_go_on
 from kwik.core.enum import Permissions
 from kwik.crud import CRUDUsers, crud_users
 from kwik.dependencies import forbid_privilege_escalation, has_any_permission, has_permission
 from kwik.exceptions import AccessDeniedError
+from kwik.models import Permission, Role
+from kwik.schemas import UserRegistration
 from kwik.testing import Scenario, captured_statements
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Sequence
 
     from kwik.crud import MaybeUserCtx, UserCtx
-    from kwik.models import Permission, User
+    from kwik.models import User
     from kwik.settings import BaseKwikSettings
 
 READ = "shelf_read"
@@ -176,6 +180,99 @@ async def test_a_class_that_replaces_the_list_adds_protection_and_takes_none(
         await forbid_privilege_escalation(actor=regular_user, target=holder, settings=settings, context=admin_context)
 
     assert asked[0] == {READ, WRITE, OLD}
+
+
+@pytest.mark.parametrize("name", ["permission_names", "get_permissions"])
+@pytest.mark.parametrize("where", ["class", "instance"])
+@pytest.mark.usefixtures("holder")
+async def test_a_function_that_is_assigned_protects_as_a_derived_class_does(  # noqa: PLR0913, PLR0917
+    settings: BaseKwikSettings,
+    admin_context: UserCtx,
+    regular_user: User,
+    monkeypatch: pytest.MonkeyPatch,
+    where: str,
+    name: str,
+) -> None:
+    """To the class of kwik itself, or to `crud_users`: what it gives the account counts for the guard."""
+    extra = (await admin_context.session.scalars(select(Permission).where(Permission.name == WRITE))).one()
+
+    async def names(*_self: object, user: User, context: MaybeUserCtx) -> frozenset[str]:  # noqa: ARG001
+        return frozenset({WRITE} if user.id == regular_user.id else ())
+
+    async def rows(*_self: object, user: User, context: MaybeUserCtx) -> list[Permission]:  # noqa: ARG001
+        return [extra] if user.id == regular_user.id else []
+
+    monkeypatch.setattr(
+        CRUDUsers if where == "class" else crud_users, name, {"permission_names": names, "get_permissions": rows}[name]
+    )
+    clerk = await crud_users.create(
+        obj_in=UserRegistration(name="c", surname="c", email="clerk@example.com", password="a-long-password"),
+        context=admin_context,
+    )
+
+    with pytest.raises(AccessDeniedError):
+        await forbid_privilege_escalation(actor=clerk, target=regular_user, settings=settings, context=admin_context)
+    await forbid_privilege_escalation(actor=regular_user, target=clerk, settings=settings, context=admin_context)
+
+
+@pytest.mark.parametrize("kind", [set, list, tuple])
+async def test_the_names_can_come_in_any_collection(
+    admin_context: UserCtx, holder: User, monkeypatch: pytest.MonkeyPatch, kind: type
+) -> None:
+    """A type checker asks for a `frozenset`, and a gate does not answer 500 without one."""
+
+    async def names(*, user: User, context: MaybeUserCtx) -> object:  # noqa: ARG001
+        return kind([READ])
+
+    monkeypatch.setattr(crud_users, "permission_names", names)
+
+    assert await may_pass(has_permission(READ), holder, admin_context)
+    assert not await may_pass(has_permission(WRITE), holder, admin_context)
+
+
+async def test_a_role_that_is_activated_while_the_guard_reads_protects(
+    settings: BaseKwikSettings,
+    admin_context: UserCtx,
+    holder: User,
+    regular_user: User,
+    replace: Callable[[type], None],
+) -> None:
+    """A class that adds to what the roles give reads them first, and the guard those that are inactive after that."""
+
+    class Adding(CRUDUsers):
+        async def permission_names(self, *, user: User, context: MaybeUserCtx) -> frozenset[str]:
+            names = await super().permission_names(user=user, context=context)
+            if user.id == holder.id:
+                # What another request commits at this moment.
+                await context.session.execute(update(Role).where(Role.name == "past").values(is_active=True))
+                return names
+            return names | {READ, WRITE}
+
+    replace(Adding)
+
+    with pytest.raises(AccessDeniedError):
+        await forbid_privilege_escalation(actor=regular_user, target=holder, settings=settings, context=admin_context)
+
+
+async def test_rows_of_active_and_inactive_roles_protect_alike(
+    settings: BaseKwikSettings,
+    admin_context: UserCtx,
+    holder: User,
+    regular_user: User,
+    replace: Callable[[type], None],
+) -> None:
+    """With another rule both are left from before, until the second method says that they mean nothing."""
+    await admin_context.session.execute(update(Role).where(Role.name == "past").values(is_active=True))
+    guard = partial(
+        forbid_privilege_escalation, actor=regular_user, target=holder, settings=settings, context=admin_context
+    )
+
+    replace(granting({}))
+    with pytest.raises(AccessDeniedError):
+        await guard()
+
+    replace(granting({}, dormant=False))
+    await guard()
 
 
 def test_the_private_name_of_the_class_goes_on_working() -> None:

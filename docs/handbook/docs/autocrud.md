@@ -305,7 +305,7 @@ crud_users.__class__ = StaffUsers
 
 To give something besides the roles, add to what `await super().permission_names(user=user, context=context)` returns. Write the names in lower case. The method runs in every request that needs a permission, so keep it to one quick query.
 
-The guard also protects an account by what its inactive roles would grant, which `dormant_permission_names` returns. If your rule has nothing to do with roles, and the database still has some from before, override it too and return an empty `frozenset()`.
+The guard also protects an account by what its roles grant and your method leaves out: an inactive role may be activated again. If your rule has nothing to do with roles, and the database still has some from before, override `dormant_permission_names` too and return an empty `frozenset()`.
 
 The rule must not rest on a field that the routes let people change, as the email: the [migration guide](migration-2.0.md#override-contract) says why. A class that replaces `has_permissions` or `get_permissions` instead, as was the way before Kwik 2.3, works as before. The two have to agree there, and roles go on protecting an account whatever `get_permissions` returns.
 

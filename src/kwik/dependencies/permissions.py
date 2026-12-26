@@ -93,8 +93,8 @@ async def _check_token(token: current_token) -> None:
     """Refuse a request without a token, and take one of an account that is inactive."""
 
 
-with_rule(_check_signed_in, AccessRule("signed in"))
-with_rule(_check_token, AccessRule("signed in"))
+with_rule(_check_signed_in, AccessRule("signed_in"))
+with_rule(_check_token, AccessRule("signed_in"))
 
 
 def signed_in_only() -> params.Depends:
@@ -102,9 +102,8 @@ def signed_in_only() -> params.Depends:
     Endpoint dependency that says that every signed-in user may call the route.
 
     It tells such a route from one whose permission was forgotten, for ``Kwik(require_declared_access=True)`` and
-    ``kwik.routers.route_access``. It asks for the user, with a bearer token or an API key, so it authenticates on a
-    router that does not. On an ``AuthenticatedRouter`` and an ``ApiKeyRouter`` that has happened, and costs nothing
-    more.
+    ``kwik.routers.route_access``. It asks for the user, so on a router that does not authenticate it does, with a
+    bearer token. On an ``AuthenticatedRouter`` and an ``ApiKeyRouter`` that has happened, and costs nothing more.
     """
     return Depends(_check_signed_in)
 

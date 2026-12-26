@@ -34,6 +34,8 @@ dependencies = [
     "greenlet>=3.0",
     "gunicorn>=26.2.1,<28",
     "httptools>=0.8.0,<0.10",
+    # Comes with pydantic[email] too; `kwik.mail` calls it.
+    "idna>=3.0",
     "psycopg[binary]>=3.2,<4",
     "pydantic[email]>=2.0.0,<3.0.0",
     "pyjwt>=2.15.0",
