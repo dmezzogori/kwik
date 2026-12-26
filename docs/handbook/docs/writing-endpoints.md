@@ -642,7 +642,7 @@ Behind a proxy every connection comes from the proxy, which says in `X-Forwarded
 | `KWIK_FORWARDED_ALLOW_IPS` | not set | The proxies that are believed: addresses or networks, separated by commas, as `10.0.0.1,10.1.0.0/16`. `*` believes everybody, so only where nobody but the proxy can connect. |
 | `KWIK_PROXY_HEADERS` | true | Off, nobody is believed: `request.client` is whoever has opened the connection. |
 
-Without the first one it is as before this setting: the server that `kwik` starts goes by the variable `FORWARDED_ALLOW_IPS` of uvicorn and gunicorn, whose default is the host itself, and the application believes the host itself. If you start uvicorn yourself, give it `--forwarded-allow-ips` too.
+Without the first one it is as before this setting: the server that `kwik` starts goes by the variable `FORWARDED_ALLOW_IPS` of uvicorn and gunicorn, whose default is the host itself, and the application believes the host itself. If you start uvicorn yourself, it does not know these settings: give it `--forwarded-allow-ips`, or `--no-proxy-headers`, too.
 
 ### Pages of another origin {#cors}
 
