@@ -4,11 +4,12 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from kwik._access import administers_access, refuse_beyond
+from kwik._access import administers_access, administrator_kept, refuse_beyond
 from kwik.core.enum import Permissions
 from kwik.crud import crud_permissions
 from kwik.crud._names import schema_spelling
 from kwik.dependencies import ListQuery, Settings, UserContext, has_permission
+from kwik.dependencies.settings import _SettingsIfGiven  # noqa: TC001 - FastAPI resolves annotations at runtime
 from kwik.exceptions import AccessDeniedError, DuplicatedEntityError
 from kwik.routers import AuthenticatedRouter
 from kwik.schemas import Page, Paginated, PermissionDefinition, PermissionProfile, PermissionUpdate, RoleProfile
@@ -21,9 +22,9 @@ if TYPE_CHECKING:
 permissions_router = AuthenticatedRouter(prefix="/permissions")
 
 
-async def _forbid_taking(permission_id: int, context: UserContext, settings: Settings) -> None:
+async def _forbid_taking(permission_id: int, context: UserContext, settings: Settings) -> Permission:
     """
-    Refuse to take a permission that the caller lacks away from the roles that have it.
+    Return a permission, or refuse to take it away from the roles that have it when the caller lacks it.
 
     It protects the accounts that hold it from callers who do not. A permission that no role has protects nobody, and
     whoever administers access control could give themselves any.
@@ -35,7 +36,7 @@ async def _forbid_taking(permission_id: int, context: UserContext, settings: Set
     """
     permission = await crud_permissions.get_if_exist(entity_id=permission_id, context=context)
     if await administers_access(context.user, context):
-        return
+        return permission
     if await crud_permissions.get_roles_assigned_to(permission=permission, context=context):
         await refuse_beyond(
             actor=context.user,
@@ -45,6 +46,7 @@ async def _forbid_taking(permission_id: int, context: UserContext, settings: Set
             subject=f"permission {permission.id}",
             detail="Roles have the permission, and you lack it",
         )
+    return permission
 
 
 @permissions_router.get(
@@ -87,7 +89,13 @@ async def read_permission_by_id(permission_id: int, context: UserContext) -> Per
     response_model=PermissionProfile,
     dependencies=(has_permission(Permissions.permission_update),),
 )
-async def update_permission(permission_id: int, permission_in: PermissionUpdate, context: UserContext) -> Permission:
+async def update_permission(
+    permission_id: int,
+    permission_in: PermissionUpdate,
+    context: UserContext,
+    # An application that calls this function without it, as it could before, can take the last administrator.
+    settings: _SettingsIfGiven = None,
+) -> Permission:
     """
     Update a permission.
 
@@ -100,6 +108,7 @@ async def update_permission(permission_id: int, permission_in: PermissionUpdate,
         EntityNotFoundError: If the provided permission does not exist
         AccessDeniedError: If the name changes and the caller lacks `role_update`
         DuplicatedEntityError: If another permission has the name
+        NoAdministratorLeftError: If nobody is left who can administer access control
 
     Permissions required:
         * `permission_update`
@@ -107,11 +116,13 @@ async def update_permission(permission_id: int, permission_in: PermissionUpdate,
 
     """
     permission = await crud_permissions.get_if_exist(entity_id=permission_id, context=context)
-    if permission_in.name == schema_spelling(permission.name):
+    gets_new_name = permission_in.name != schema_spelling(permission.name)
+    if not gets_new_name:
         permission_in = without_name(permission_in)
     elif not await administers_access(context.user, context):
         raise AccessDeniedError(detail="A new name for a permission needs role_update as well as permission_update")
-    return await crud_permissions.update(entity_id=permission_id, obj_in=permission_in, context=context)
+    async with administrator_kept(permission=permission if gets_new_name else None, settings=settings, context=context):
+        return await crud_permissions.update(entity_id=permission_id, obj_in=permission_in, context=context)
 
 
 @permissions_router.get(
@@ -160,13 +171,15 @@ async def purge_all_roles(permission_id: int, context: UserContext, settings: Se
     Raises:
         EntityNotFoundError: If the provided permission does not exist
         AccessDeniedError: If a role has the permission and the caller lacks it
+        NoAdministratorLeftError: If nobody is left who can administer access control
 
     Permissions required:
         * `permission_delete`
 
     """
-    await _forbid_taking(permission_id, context, settings)
-    return await crud_permissions.purge_all_roles(permission_id=permission_id, context=context)
+    permission = await _forbid_taking(permission_id, context, settings)
+    async with administrator_kept(permission=permission, settings=settings, context=context):
+        return await crud_permissions.purge_all_roles(permission_id=permission_id, context=context)
 
 
 @permissions_router.delete(
@@ -181,13 +194,15 @@ async def delete_permission(permission_id: int, context: UserContext, settings: 
     Raises:
         EntityNotFoundError: If the provided permission does not exist
         AccessDeniedError: If a role has the permission and the caller lacks it
+        NoAdministratorLeftError: If nobody is left who can administer access control
 
     Permissions required:
         * `permission_delete`
 
     """
-    await _forbid_taking(permission_id, context, settings)
-    return await crud_permissions.delete(entity_id=permission_id, context=context)
+    permission = await _forbid_taking(permission_id, context, settings)
+    async with administrator_kept(permission=permission, settings=settings, context=context):
+        return await crud_permissions.delete(entity_id=permission_id, context=context)
 
 
 __all__ = ["permissions_router"]

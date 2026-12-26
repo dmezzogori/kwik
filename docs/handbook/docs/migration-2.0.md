@@ -1599,6 +1599,7 @@ after a request of this client, so the test calls `await session.refresh(x)` bef
 | `kwik.exceptions.base.EntityNotFoundError` | class | unchanged | Bases: `kwik.exceptions.base.KwikError`. Also importable as `kwik.exceptions.EntityNotFoundError`. |
 | `kwik.exceptions.base.FileTooLargeError` | class | unchanged | Bases: `kwik.exceptions.base.KwikError`. Also importable as `kwik.exceptions.FileTooLargeError`. |
 | `kwik.exceptions.base.KwikError` | class | unchanged | Bases: `builtins.Exception`. Also importable as `kwik.exceptions.KwikError`. |
+| `kwik.exceptions.base.NoAdministratorLeftError` | class | new | A change that would leave nobody who can administer access control, which kwik's routes refuse with 409; since 2.3. Also importable as `kwik.exceptions.NoAdministratorLeftError`. |
 | `kwik.exceptions.base.TokenValidationError` | class | unchanged | Bases: `kwik.exceptions.base.KwikError`. Also importable as `kwik.exceptions.TokenValidationError`. |
 | `kwik.exceptions.handler.integrity_error_handler` | function | new | Since 2.1. Answers 409 when a foreign key is violated. Also importable as `kwik.exceptions.integrity_error_handler`. |
 | `kwik.exceptions.handler.kwik_exception_handler` | function | unchanged | Also importable as `kwik.exceptions.kwik_exception_handler`. |

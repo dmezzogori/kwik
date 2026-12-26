@@ -453,6 +453,10 @@ class _CRUDUsers(AutoCRUD[MaybeUserCtx, User, UserRegistration, UserProfileUpdat
         """Return whether nobody has replaced the method `name`, in a class or on the instance."""
         return getattr(getattr(self, name), "__func__", None) is getattr(_CRUDUsers, name)
 
+    def _goes_by_roles(self) -> bool:
+        """Return whether the roles alone say what a user may do, so that a query can find everybody with a right."""
+        return self._is_kwiks_own("permission_names") and self._is_kwiks_own("has_permissions")
+
     async def _names_that_protect(self, *, user: User, context: MaybeUserCtx) -> tuple[set[str], set[str]]:
         """
         Return the names of the permissions that the account of the user has, and others that it would have again.

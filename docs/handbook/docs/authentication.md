@@ -61,6 +61,14 @@ async def seed(session: AsyncSession, settings: BaseKwikSettings) -> None:
 
 In production `register_first_administrator` refuses to create the user with the default password, as `seed_admin_user` does.
 
+### The last administrator {#last-administrator}
+
+Kwik's routes keep somebody who can administer access control: an active user who holds `role_update` and `permission_update` through active roles. They answer `409` and change nothing when a request would leave nobody with both, whether it takes a user or a permission out of a role, deactivates a role, or renames or deletes one of the two permissions. Of two administrators who deactivate each other at the same moment, one is refused. Give the right to somebody else first.
+
+Nobody deactivates the account with which they are signed in, not even while another administrator is there: `PUT /users/{id}` answers `403`, also for the account behind an impersonation.
+
+Code of yours that writes to these tables, through `crud_users`, `crud_roles` or a statement, is not looked at. Nor is an application whose class of `crud_users` [has another rule for permissions](autocrud.md#permission-source), or replaces `has_permissions`: Kwik cannot find its administrators with a query, so take care of the last one yourself. `PRIVILEGE_ESCALATION_GUARD=False` switches both rules off.
+
 ## Without a store (default) {#without-a-store}
 
 With no store the access token has no session, is valid until `ACCESS_TOKEN_EXPIRE_MINUTES` (default 10,080, seven days) and cannot be revoked one by one. `POST /login/refresh` and `POST /login/logout` answer `501`.
@@ -450,7 +458,7 @@ The guard compares permissions. A role that grants none is not protected, so let
 
 The `detail` of the answer says which of these rules refused the request, and that an inactive role of the user is the reason when it is, since `GET /users/{id}/roles` does not list those. A warning in the log names the ids of the caller and of the user, role or permission, and the permissions that the caller lacks.
 
-Your own endpoints can apply the rule with `await kwik.dependencies.forbid_privilege_escalation(actor=..., target=..., permissions=..., settings=..., context=...)`. Give the `permissions` by their names as they are in the database: the guard compares them exactly, and refuses one that does not exist. `PRIVILEGE_ESCALATION_GUARD=False` switches it off, there and in kwik's endpoints: each route then asks only for its permissions, and an impersonation only for `impersonification`.
+Your own endpoints can apply the rule with `await kwik.dependencies.forbid_privilege_escalation(actor=..., target=..., permissions=..., settings=..., context=...)`. Give the `permissions` by their names as they are in the database: the guard compares them exactly, and refuses one that does not exist. `PRIVILEGE_ESCALATION_GUARD=False` switches it off, there and in kwik's endpoints, together with the protection of [the last administrator](#last-administrator): each route then asks only for its permissions, and an impersonation only for `impersonification`.
 
 ## API keys {#api-keys}
 

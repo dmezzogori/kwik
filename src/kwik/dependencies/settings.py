@@ -32,4 +32,7 @@ get_settings = _get_settings
 
 Settings = Annotated[BaseKwikSettings, Depends(_get_settings)]
 
+# For an endpoint of kwik that did not have the settings once: an application may call it without them.
+_SettingsIfGiven = Annotated[BaseKwikSettings | None, Depends(_get_settings)]
+
 __all__ = ["Settings", "get_settings"]

@@ -21,6 +21,7 @@ from .base import (
     EntityNotFoundError,
     FileTooLargeError,
     KwikError,
+    NoAdministratorLeftError,
     TokenValidationError,
 )
 from .handler import (
@@ -45,6 +46,7 @@ __all__ = [
     "InvalidBearerTokenError",
     "KwikError",
     "MissingBearerTokenError",
+    "NoAdministratorLeftError",
     "PasswordTooLongError",
     "RefreshTokenReusedError",
     "SessionRevokedError",

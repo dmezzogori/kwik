@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Annotated
 
+from fastapi import Depends
+
+from kwik._access import administrator_kept, refuse_own_deactivation
 from kwik.auth import revoke_user_sessions
 from kwik.core.enum import Permissions
 from kwik.crud import crud_users
@@ -19,6 +22,7 @@ from kwik.dependencies import (
     has_permission,
     signed_in_only,
 )
+from kwik.dependencies.token import get_token
 from kwik.exceptions import AccessDeniedError, DuplicatedEntityError
 from kwik.routers import AuthenticatedRouter
 from kwik.schemas import (
@@ -27,6 +31,7 @@ from kwik.schemas import (
     Paginated,
     PermissionProfile,
     RoleProfile,
+    TokenPayload,
     UserPasswordChange,
     UserProfile,
     UserProfileUpdate,
@@ -39,6 +44,8 @@ if TYPE_CHECKING:
     from kwik.models import Permission, Role, User
 
 users_router = AuthenticatedRouter(prefix="/users")
+
+_TokenIfGiven = Annotated[TokenPayload | None, Depends(get_token)]
 
 
 @users_router.get(
@@ -148,26 +155,35 @@ async def read_user_by_id(user_id: int, context: UserContext) -> User:
     response_model=UserProfile,
     dependencies=(has_permission(Permissions.user_update),),
 )
-async def update_user(
+async def update_user(  # noqa: PLR0913, PLR0917
     user_id: int,
     user_in: UserProfileUpdate,
     context: UserContext,
     settings: Settings,
     # A route of an application that calls this function without it, as it could before, revokes nothing.
     store: AuthSessions = None,
+    # And without this one an impersonator can deactivate their own account.
+    token: _TokenIfGiven = None,
 ) -> User:
     """
     Update a user, and revoke the user's sessions when the update deactivates the account.
 
     Raises:
-        AccessDeniedError: If the user holds permissions the caller lacks.
+        AccessDeniedError: If the user holds permissions the caller lacks, or if the update deactivates the account
+            of the caller, or of who impersonates them.
         DuplicatedEntityError: If another user has the email.
+        NoAdministratorLeftError: If the update deactivates the last user who can administer access control.
 
     """
     target = await crud_users.get_if_exist(entity_id=user_id, context=context)
+    deactivates = user_in.is_active is False
+    if deactivates:
+        impersonator_id = None if token is None else token.kwik_impersonate
+        refuse_own_deactivation(target, settings=settings, context=context, impersonator_id=impersonator_id)
     await forbid_privilege_escalation(actor=context.user, target=target, settings=settings, context=context)
-    updated = await crud_users.update(entity_id=user_id, obj_in=user_in, context=context)
-    if user_in.is_active is False:
+    async with administrator_kept(user=target if deactivates else None, settings=settings, context=context):
+        updated = await crud_users.update(entity_id=user_id, obj_in=user_in, context=context)
+    if deactivates:
         # After the update, which has locked the row: a login at the same time waits for it, or is seen here.
         await revoke_user_sessions(user_id=user_id, store=store)
     return updated

@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### What kwik refuses now
+
+Two mistakes that only somebody with access to the database could undo. An application that replaces `permission_names` or `has_permissions` of `crud_users` gets the second refusal only, since kwik cannot tell who its administrators are. `PRIVILEGE_ESCALATION_GUARD=False` switches both off. ([The last administrator](https://davide.mezzogori.com/kwik/authentication/#last-administrator))
+
+- **A change that would leave nobody who can administer access control answers 409**, as `NoAdministratorLeftError`, and is not made. That is an active user with `role_update` and `permission_update`. It concerns the routes that deactivate a user or a role, take users or permissions out of a role, and rename or delete a permission.
+- **`PUT /users/{id}` with `"is_active": false` for one's own account answers 403**, also for the account of somebody who impersonates another user.
+
 ### Added
 
 - **`permission_names`** of `CRUDUsers`, the class of `crud_users`, says what a user may do. The permissions of a route, the lists of permissions, the escalation guard and every impersonation follow from it. An application whose permissions do not come from roles overrides this one method, where it had to replace `has_permissions` and `get_permissions` with the same rule. `dormant_permission_names` is for what inactive roles would grant. A class that replaces the two old methods works as before. ([Another rule for permissions](https://davide.mezzogori.com/kwik/autocrud/#permission-source))

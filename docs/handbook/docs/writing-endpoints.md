@@ -420,6 +420,7 @@ Common ones:
 
 - `BadRequestError` → 400 Bad Request
 - `DuplicatedEntityError` → 409 Conflict
+- `NoAdministratorLeftError` → 409 Conflict, from [Kwik’s own routes](authentication.md#last-administrator)
 - `AccessDeniedError` → 403 Forbidden
 - `EntityNotFoundError` → 404 Not Found
 - `AuthenticationFailedError` → 401 Unauthorized

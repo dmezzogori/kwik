@@ -4,11 +4,12 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from kwik._access import administers_access, refuse_beyond
+from kwik._access import administers_access, administrator_kept, refuse_beyond
 from kwik.core.enum import Permissions
 from kwik.crud import crud_permissions, crud_roles, crud_users
 from kwik.crud._names import schema_spelling
 from kwik.dependencies import ListQuery, Settings, UserContext, has_permission
+from kwik.dependencies.settings import _SettingsIfGiven  # noqa: TC001 - FastAPI resolves annotations at runtime
 from kwik.exceptions import DuplicatedEntityError
 from kwik.routers import AuthenticatedRouter
 from kwik.schemas import (
@@ -115,6 +116,8 @@ async def update_role(role_id: int, role_in: RoleUpdate, context: UserContext, s
         AccessDeniedError: If the update activates, deactivates or renames a role that grants permissions the
             caller lacks. For the last two `role_update` with `permission_update` is enough.
         DuplicatedEntityError: If another role has the new name.
+        NoAdministratorLeftError: If the update deactivates the role and nobody is left who can administer access
+            control.
 
     """
     role = await crud_roles.get_if_exist(entity_id=role_id, context=context)
@@ -124,7 +127,9 @@ async def update_role(role_id: int, role_in: RoleUpdate, context: UserContext, s
         await _forbid_granting(role, context, settings)
     if role_in.name is not None or (role_in.is_active is False and role.is_active):
         await _forbid_changing(role, context, settings)
-    return await crud_roles.update(entity_id=role_id, obj_in=role_in, context=context)
+    switched_off = role if role_in.is_active is False else None
+    async with administrator_kept(role=switched_off, settings=settings, context=context):
+        return await crud_roles.update(entity_id=role_id, obj_in=role_in, context=context)
 
 
 @roles_router.delete(
@@ -242,12 +247,19 @@ async def assign_permission_to_role(role_id: int, assignment: RolePermissionAssi
         ),
     ),
 )
-async def remove_permission_from_role(role_id: int, permission_id: int, context: UserContext) -> Role:
+async def remove_permission_from_role(
+    role_id: int,
+    permission_id: int,
+    context: UserContext,
+    # An application that calls this function without it, as it could before, can take the last administrator.
+    settings: _SettingsIfGiven = None,
+) -> Role:
     """
     Remove a permission from a role.
 
     Raises:
         EntityNotFoundError: If the provided role or permission does not exist
+        NoAdministratorLeftError: If nobody is left who can administer access control
 
     Permissions required:
         * `role_update`
@@ -256,7 +268,8 @@ async def remove_permission_from_role(role_id: int, permission_id: int, context:
     """
     role = await crud_roles.get_if_exist(entity_id=role_id, context=context)
     permission = await crud_permissions.get_if_exist(entity_id=permission_id, context=context)
-    return await crud_roles.remove_permission(role=role, permission=permission, context=context)
+    async with administrator_kept(permission=permission, settings=settings, context=context):
+        return await crud_roles.remove_permission(role=role, permission=permission, context=context)
 
 
 @roles_router.post(
@@ -310,6 +323,7 @@ async def remove_user_from_role(role_id: int, user_id: int, context: UserContext
     Raises:
         EntityNotFoundError: If the provided role or user does not exist
         AccessDeniedError: If the user is not the caller, and the role grants permissions the caller lacks
+        NoAdministratorLeftError: If nobody is left who can administer access control
 
     Permissions required:
         * `role_update`
@@ -320,7 +334,8 @@ async def remove_user_from_role(role_id: int, user_id: int, context: UserContext
     user = await crud_users.get_if_exist(entity_id=user_id, context=context)
     if user.id != context.user.id:
         await _forbid_changing(role, context, settings)
-    return await crud_roles.remove_user(role=role, user=user, context=context)
+    async with administrator_kept(role=role, settings=settings, context=context):
+        return await crud_roles.remove_user(role=role, user=user, context=context)
 
 
 @roles_router.delete(
@@ -342,6 +357,7 @@ async def remove_all_permissions_from_role(role_id: int, context: UserContext, s
     Raises:
         EntityNotFoundError: If the provided role does not exist
         AccessDeniedError: If the role grants permissions the caller lacks
+        NoAdministratorLeftError: If nobody is left who can administer access control
 
     Permissions required:
         * `role_delete`
@@ -350,7 +366,8 @@ async def remove_all_permissions_from_role(role_id: int, context: UserContext, s
     """
     role = await crud_roles.get_if_exist(entity_id=role_id, context=context)
     await _forbid_changing(role, context, settings)
-    return await crud_roles.remove_all_permissions(role=role, context=context)
+    async with administrator_kept(role=role, settings=settings, context=context):
+        return await crud_roles.remove_all_permissions(role=role, context=context)
 
 
 @roles_router.delete(
@@ -372,6 +389,7 @@ async def remove_all_users_from_role(role_id: int, context: UserContext, setting
     Raises:
         EntityNotFoundError: If the provided role does not exist
         AccessDeniedError: If the role grants permissions the caller lacks
+        NoAdministratorLeftError: If nobody is left who can administer access control
 
     Permissions required:
         * `role_delete`
@@ -380,7 +398,8 @@ async def remove_all_users_from_role(role_id: int, context: UserContext, setting
     """
     role = await crud_roles.get_if_exist(entity_id=role_id, context=context)
     await _forbid_changing(role, context, settings)
-    return await crud_roles.remove_all_users(role=role, context=context)
+    async with administrator_kept(role=role, settings=settings, context=context):
+        return await crud_roles.remove_all_users(role=role, context=context)
 
 
 __all__ = ["roles_router"]

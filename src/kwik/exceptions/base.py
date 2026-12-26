@@ -61,6 +61,18 @@ class AccessDeniedError(KwikError):
         super().__init__(status_code=status.HTTP_403_FORBIDDEN, detail=detail)
 
 
+class NoAdministratorLeftError(KwikError):
+    """
+    Exception raised when a change would leave no active user who can administer access control.
+
+    That is a user who holds ``role_update`` and ``permission_update``. The routes of kwik do not make such a change.
+    """
+
+    def __init__(self, detail: str = "The change would leave nobody who can administer access control") -> None:
+        """Initialize the exception with custom detail message."""
+        super().__init__(status_code=status.HTTP_409_CONFLICT, detail=detail)
+
+
 class EntityNotFoundError(KwikError):
     """Exception raised when requested entity is not found."""
 

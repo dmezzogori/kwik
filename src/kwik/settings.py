@@ -219,7 +219,8 @@ class BaseKwikSettings(ServerSettings, UploadSettings):
     ]
     # Refuse to act on an account, or to change who holds what, beyond the caller's own permissions:
     # impersonation, admin password reset, user update; assigning, activating, deactivating, renaming
-    # and emptying a role; deleting a permission. Off, the routes ask only for their permissions.
+    # and emptying a role; deleting a permission. Refuse too what would leave no administrator, and to
+    # deactivate one's own account. Off, the routes ask only for their permissions.
     PRIVILEGE_ESCALATION_GUARD: bool = True
     # Largest `limit` a list endpoint accepts.
     PAGINATION_MAX_LIMIT: PositiveInt = 1000

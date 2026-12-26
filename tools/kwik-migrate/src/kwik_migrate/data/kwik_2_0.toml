@@ -2887,6 +2887,19 @@ blocking = false
 note = ""
 
 [[symbol]]
+name = "kwik.exceptions.base.NoAdministratorLeftError"
+kind = "class"
+fate = "new"
+aliases = ["kwik.exceptions.NoAdministratorLeftError"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "A change that would leave nobody who can administer access control, which kwik's routes refuse with 409; since 2.3"
+
+[[symbol]]
 name = "kwik.exceptions.base.TokenValidationError"
 kind = "class"
 fate = "unchanged"

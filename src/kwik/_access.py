@@ -7,30 +7,40 @@ of the ``crud_users`` instance, so a class that replaces its methods is honoured
 
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Final
 
+from sqlalchemy import func, select
+
 from kwik.core.enum import Permissions
-from kwik.crud import crud_users
+from kwik.crud import crud_roles, crud_users
 from kwik.crud._names import exact_names
-from kwik.exceptions import AccessDeniedError
+from kwik.exceptions import AccessDeniedError, NoAdministratorLeftError
 from kwik.logging import logger
+from kwik.models import Permission, Role, RolePermission, User, UserRole
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import AsyncGenerator, Iterable
 
-    from kwik.crud import MaybeUserCtx
-    from kwik.models import User
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    from kwik.crud import MaybeUserCtx, UserCtx
     from kwik.settings import BaseKwikSettings
 
 __all__ = [
     "ACCESS_ADMINISTRATION",
     "administers_access",
+    "administrator_kept",
     "impersonation_may_go_on",
     "refuse_beyond",
+    "refuse_own_deactivation",
 ]
 
 # Together the right to administer access control: with both, a caller can give a role any permission.
 ACCESS_ADMINISTRATION: Final = (Permissions.role_update, Permissions.permission_update)
+
+# The key of the advisory lock that one change at a time holds that takes the right from somebody.
+_ADMINISTRATORS_LOCK: Final = int.from_bytes(b"kwikadmn")
 
 # What the guard answers when it refuses.
 BEYOND_CALLER: Final = "The action reaches beyond your own permissions"
@@ -145,3 +155,89 @@ async def impersonation_may_go_on(
     ):
         return False
     return await _refusal(actor=impersonator, target=target, settings=settings, context=context) is None
+
+
+async def _may_take_the_right(
+    user: User | None, role: Role | None, permission: Permission | None, context: UserCtx
+) -> bool:
+    """Return whether somebody may hold the right to administer access control through one of these."""
+    if user is not None:
+        return user.is_active and await administers_access(user, context)
+    if role is not None:
+        granted = await crud_roles.get_permissions_assigned_to(role=role, context=context) if role.is_active else ()
+        return any(each.name in ACCESS_ADMINISTRATION for each in granted)
+    return permission is not None and permission.name in ACCESS_ADMINISTRATION
+
+
+async def _has_administrator(session: AsyncSession) -> bool:
+    """Return whether an active user holds the right to administer access control through active roles."""
+    statement = (
+        select(UserRole.user_id)
+        .join(User, User.id == UserRole.user_id)
+        .join(Role, Role.id == UserRole.role_id)
+        .join(RolePermission, RolePermission.role_id == Role.id)
+        .join(Permission, Permission.id == RolePermission.permission_id)
+        .where(User.is_active.is_(True), Role.is_active.is_(True), Permission.name.in_(ACCESS_ADMINISTRATION))
+        .group_by(UserRole.user_id)
+        .having(func.count(Permission.name.distinct()) == len(ACCESS_ADMINISTRATION))
+        .limit(1)
+    )
+    return await session.scalar(statement) is not None
+
+
+@asynccontextmanager
+async def administrator_kept(
+    *,
+    settings: BaseKwikSettings | None,
+    context: UserCtx,
+    user: User | None = None,
+    role: Role | None = None,
+    permission: Permission | None = None,
+) -> AsyncGenerator[None, None]:
+    """
+    Refuse the change in the block when it leaves nobody who can administer access control.
+
+    Give the `user` that it deactivates, the `role` that it switches off or takes something from, or the `permission`
+    that it renames or takes away; with none of them the block runs as it is. The change is made and looked at in the
+    transaction of the request, which the error rolls back. Two such changes wait for each other until the end of the
+    transaction, so that neither counts on the administrator that the other one takes. A database that lets a
+    transaction see only what was there at its beginning, as with ``REPEATABLE READ``, gives no such certainty.
+
+    Nothing is refused without `settings` or with ``PRIVILEGE_ESCALATION_GUARD=False``; when nobody had the right
+    before; and for a class of ``crud_users`` with a rule of its own, whose administrators no query finds.
+
+    Raises:
+        NoAdministratorLeftError: If there was somebody with the right, and the change leaves nobody.
+
+    """
+    if (
+        settings is None
+        or not settings.PRIVILEGE_ESCALATION_GUARD
+        or not crud_users._goes_by_roles()  # noqa: SLF001
+        or not await _may_take_the_right(user, role, permission, context)
+    ):
+        yield
+        return
+    session = context.session
+    await session.execute(select(func.pg_advisory_xact_lock(_ADMINISTRATORS_LOCK)))
+    had_one = await _has_administrator(session)
+    yield
+    await session.flush()
+    if had_one and not await _has_administrator(session):
+        raise NoAdministratorLeftError
+
+
+def refuse_own_deactivation(
+    user: User, *, settings: BaseKwikSettings, context: UserCtx, impersonator_id: str | None
+) -> None:
+    """
+    Refuse to deactivate the account with which the caller is signed in, their own one under an impersonation too.
+
+    `impersonator_id` is that of the token. ``PRIVILEGE_ESCALATION_GUARD=False`` switches the check off.
+
+    Raises:
+        AccessDeniedError: If the user is the caller or their impersonator.
+
+    """
+    if settings.PRIVILEGE_ESCALATION_GUARD and str(user.id) in {str(context.user.id), impersonator_id}:
+        raise AccessDeniedError(detail="You cannot deactivate your own account")
