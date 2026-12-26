@@ -34,6 +34,8 @@ if TYPE_CHECKING:
     from kwik.mail import MailSender
 
 HOST = "localhost"
+# One of those that the name may have: with port 0 a server gets another port for each.
+ADDRESS = "127.0.0.1"
 FROM = "Library <library@example.com>"
 FROM_ADDRESS = "library@example.com"
 ADA, BOB = "ada@example.com", "bob@example.com"
@@ -148,11 +150,8 @@ def trusted(certificate: tuple[Path, ssl.SSLContext], monkeypatch: pytest.Monkey
 @asynccontextmanager
 async def running_relay(relay: Relay) -> AsyncGenerator[Relay, None]:
     """Let the relay listen around the block."""
-    server = await asyncio.start_server(relay.serve, HOST, 0, ssl=relay.certificate if relay.encrypted else None)
+    server = await asyncio.start_server(relay.serve, ADDRESS, 0, ssl=relay.certificate if relay.encrypted else None)
     relay.port = server.sockets[0].getsockname()[1]
-    # The other address of this host has the same port.
-    for each in server.sockets[1:]:
-        each.close()
     try:
         yield relay
     finally:
@@ -413,7 +412,7 @@ class TestSmtpSender:
             await silent.wait()
             writer.close()
 
-        server = await asyncio.start_server(say_nothing, HOST, 0)
+        server = await asyncio.start_server(say_nothing, ADDRESS, 0)
         relay.port = server.sockets[0].getsockname()[1]
         try:
             with pytest.raises(MailError) as error:
