@@ -320,7 +320,7 @@ Write the names as Kwik stores them, in lower case and without spaces around the
 
 - Pagination: `skip`, `limit`
 - Sorting: `?sorting=id:desc,created_at` → `[('id', 'desc'), ('created_at', 'asc')]`. Anything else, such as `-id` or `id:DESC`, answers 400.
-- Filters: key/value pair, e.g. `?filter_key=name&value=alpha`. One of the two without the other answers 422.
+- Filters: key/value pair, e.g. `?filter_key=name&value=alpha`. One of the two without the other answers 422, so do not give a route with `ListQuery` a parameter `value` or `filter_key` of its own.
 
 
 ## Why `context` matters (CRUD boundary) {#context}

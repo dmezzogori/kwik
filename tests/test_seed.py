@@ -440,13 +440,14 @@ async def test_a_first_administrator_without_a_role(
 ) -> None:
     """For an application with roles of its own: the user is created once, also by several workers at once."""
 
-    async def register() -> int:
+    async def register() -> int | None:
         async with sessions.begin() as session:
-            return (await register_first_administrator(session, settings)).id
+            user = await register_first_administrator(session, settings)
+            return None if user is None else user.id
 
-    ids = await asyncio.gather(*(register() for _ in range(WORKERS)))
+    ids = [user_id for user_id in await asyncio.gather(*(register() for _ in range(WORKERS))) if user_id is not None]
 
-    assert len(set(ids)) == ONE
+    assert len(ids) == ONE
     assert await counted(sessions) == [ONE, 0, 0, 0, 0]
     async with sessions() as session:
         user = await crud_users.get_by_email(
@@ -454,6 +455,25 @@ async def test_a_first_administrator_without_a_role(
         )
         assert user is not None
         assert user.id == ids[0]
+
+
+async def test_no_first_administrator_comes_to_a_database_with_users(
+    sessions: async_sessionmaker[AsyncSession], settings: BaseKwikSettings
+) -> None:
+    """The address of the settings is free, or somebody else's, once the administrator has another one."""
+    async with sessions.begin() as session:
+        admin = await register_first_administrator(session, settings)
+        assert admin is not None
+        admin.email = OTHER_EMAIL
+
+    async with sessions.begin() as session:
+        assert await register_first_administrator(session, settings) is None
+        # Whoever has the address now is a user like any other.
+        await add_user(session, email=settings.FIRST_SUPERUSER, roles={}, is_active=True)
+        assert await register_first_administrator(session, settings) is None
+        # The settings are not needed any more either.
+        production = settings.model_copy(update={"APP_ENV": "production"})
+        assert await register_first_administrator(session, production) is None
 
 
 async def test_a_first_administrator_in_production_needs_a_password_of_their_own(

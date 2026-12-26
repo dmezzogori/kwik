@@ -13,7 +13,7 @@ from types import get_original_bases
 from typing import TYPE_CHECKING, Any, ClassVar, TypeVar, get_args, get_origin
 
 from pydantic import BaseModel
-from sqlalchemy import func, inspect, literal, select
+from sqlalchemy import ColumnElement, func, inspect, literal, select
 from sqlalchemy.exc import NoResultFound
 from sqlalchemy.orm import RelationshipProperty
 
@@ -42,7 +42,7 @@ from .context import Context, UserCtx
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Mapping, Sequence
 
-    from sqlalchemy import ColumnElement, Select
+    from sqlalchemy import Select
     from sqlalchemy.sql.base import ExecutableOption
 
     from kwik.dependencies.sorting_query import ParsedSortingQuery
@@ -141,7 +141,11 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
         """
         attributes = inspect(self.model).all_orm_descriptors
         for name in sorted(allowed):
-            if name not in attributes or isinstance(getattr(attributes[name], "prop", None), RelationshipProperty):
+            if name in attributes:
+                has_value = not isinstance(getattr(attributes[name], "prop", None), RelationshipProperty)
+            else:
+                has_value = isinstance(getattr(self.model, name, None), ColumnElement)
+            if not has_value:
                 msg = (
                     f"{type(self).__name__}.list_allowed_fields names '{name}', which is no column, column property, "
                     f"synonym or hybrid property of {self.model.__name__}: clients cannot filter or sort by it"
@@ -319,7 +323,7 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
         return r
 
     @asynccontextmanager
-    async def _write(self, context: Ctx) -> AsyncGenerator[None, None]:
+    async def _write_row(self, context: Ctx) -> AsyncGenerator[None, None]:
         """Run the block, which writes a row, and flush the session at its end, as `refuse_duplicates` says."""
         if self.refuse_duplicates:
             async with refuse_duplicate(context.session, self.model):
@@ -328,25 +332,25 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
         yield
         await context.session.flush()
 
-    async def _insert(self, values: Mapping[str, object], context: Ctx) -> ModelType:
+    async def _insert_row(self, values: Mapping[str, object], context: Ctx) -> ModelType:
         """Add a row with `values`, which name its creator if the model keeps one, and return it reloaded."""
         data = dict(values)
         if context.user is not None and self.record_creator_user_id:
             data["creator_user_id"] = context.user.id
 
-        async with self._write(context):
+        async with self._write_row(context):
             db_obj = self.model(**data)
             context.session.add(db_obj)
 
         return await self._reload(db_obj, context)
 
-    async def _change(self, db_obj: ModelType, values: Mapping[str, object], context: Ctx) -> ModelType:
+    async def _change_row(self, db_obj: ModelType, values: Mapping[str, object], context: Ctx) -> ModelType:
         """Set `values` on a row, and who has changed it if the model keeps that, and return it reloaded."""
         data = dict(values)
         if context.user is not None and self.record_modifier_user_id:
             data["last_modifier_user_id"] = context.user.id
 
-        async with self._write(context):
+        async with self._write_row(context):
             for name, value in data.items():
                 setattr(db_obj, name, value)
             context.session.add(db_obj)
@@ -363,7 +367,7 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
             DuplicatedEntityError: If the class has ``refuse_duplicates``, and a row with the same unique values exists
 
         """
-        return await self._insert(obj_in.model_dump(), context)
+        return await self._insert_row(obj_in.model_dump(), context)
 
     async def create_from_values(self, *, values: Mapping[str, object], context: Ctx) -> ModelType:
         """
@@ -378,7 +382,7 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
             DuplicatedEntityError: As `create`
 
         """
-        return await self._insert(values, context)
+        return await self._insert_row(values, context)
 
     def _filters_to_try(self, filters: dict[str, str]) -> list[dict[str, str]]:
         """Return the filters to look for a row with, one after the other until one finds it: here `filters` alone."""
@@ -453,7 +457,7 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
         # async session cannot do implicitly. Setting it needs no load.
         mapped_class = type(db_obj)
         data = obj_in.model_dump(exclude_unset=True)
-        return await self._change(
+        return await self._change_row(
             db_obj, {name: value for name, value in data.items() if hasattr(mapped_class, name)}, context
         )
 
@@ -474,7 +478,7 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
         if unknown:
             msg = f"{type(db_obj).__name__} has no {', '.join(map(repr, unknown))}"
             raise TypeError(msg)
-        return await self._change(db_obj, values, context)
+        return await self._change_row(db_obj, values, context)
 
     async def delete(self, *, entity_id: PkType, context: Ctx) -> ModelType:
         """Delete record by entity ID and return the deleted object."""

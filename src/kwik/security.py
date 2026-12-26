@@ -195,7 +195,7 @@ async def authenticate_from_payload(
     payload: schemas.TokenPayload,
     settings: BaseKwikSettings,
     session: AsyncSession,
-    store: AuthSessionStore | None = None,
+    store: AuthSessionStore | None,
 ) -> User:
     """
     Check the payload of a token that was decoded before, against the accounts of now, and return its user.
@@ -204,6 +204,9 @@ async def authenticate_from_payload(
     the connection was opened with, and close the connection when it raises. It is `authenticate_from_token` without
     the token, and refuses for the same reasons but one: ``exp`` is not read, since the connection outlives its access
     token. How long it may last is for the caller to say.
+
+    ``store`` is the application's auth session store, as `authenticate_from_token` takes it. It has no default: with
+    None the session of the payload is not checked, which is right only for an application without sessions.
 
     A payload proves nothing by itself. It has to come from ``decode_token``, or from a place that only the application
     writes to, and never from the client.

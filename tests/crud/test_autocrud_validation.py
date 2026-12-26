@@ -326,6 +326,7 @@ class _Listed(_LocalBase):
 
 
 _Listed.length = column_property(func.length(_Listed.name))
+_Listed.lowered = func.lower(_Listed.name)
 
 
 def _crud_of_listed(*allowed: str) -> AutoCRUD:
@@ -338,8 +339,8 @@ def _crud_of_listed(*allowed: str) -> AutoCRUD:
 
 
 def test_every_attribute_that_a_statement_can_compare_is_allowed() -> None:
-    """Columns, column properties, synonyms and hybrids can be filtered by, and so be named."""
-    _crud_of_listed("id", "name", "length", "label", "shouted")
+    """Columns, column properties, synonyms, hybrids and plain expressions can be filtered by, and so be named."""
+    _crud_of_listed("id", "name", "length", "label", "shouted", "lowered")
 
 
 @pytest.mark.parametrize("wrong", ["nmae", "parent", "metadata"])

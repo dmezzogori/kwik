@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from dataclasses import fields
+from dataclasses import asdict, fields
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from http import HTTPStatus
@@ -587,7 +587,7 @@ async def test_what_a_request_has_written_before_its_session_opens(  # noqa: PLR
             email=regular_user.email, password=OLD_PASSWORD, context=Context(session=db, user=None)
         )
         # As it is after an application has kept it somewhere for its second factor.
-        account = CheckedAccount(*json.loads(json.dumps(await CheckedAccount.of(user, db))))
+        account = CheckedAccount(**json.loads(json.dumps(asdict(await CheckedAccount.of(user, db)))))
         db.add(Role(name=name, is_active=True, creator_user_id=admin_user.id))
         await db.flush()
         if changed:
@@ -603,7 +603,7 @@ async def test_what_a_request_has_written_before_its_session_opens(  # noqa: PLR
         else:
             issued = await opening
             seen = await usable(concurrent_client, regular_user)
-            assert seen == ([] if kind_of_store == ON_REQUEST else [issued.session])
+            assert seen == ([] if kind_of_store == ON_REQUEST else [issued.record])
         await db.commit()
 
     async with sessions() as db:
@@ -626,11 +626,60 @@ async def test_a_checked_session_that_continues_another_keeps_its_age(
         account = await CheckedAccount.of(regular_user, db)
 
         issued = await open_checked_session(
-            account, session=db, settings=settings, store=store, continues=earlier.session
+            account, session=db, settings=settings, store=store, continues=earlier.record
         )
 
-    assert issued.session.created_at == before
-    assert issued.session.expires_at == earlier.session.expires_at
+    assert issued.record.created_at == before
+    assert issued.record.expires_at == earlier.record.expires_at
+
+
+@pytest.mark.usefixtures("kind_of_store")
+async def test_no_checked_session_opens_for_an_inactive_account(
+    concurrent_client: KwikClient,
+    sessions: async_sessionmaker[KwikAsyncSession],
+    settings: BaseKwikSettings,
+    regular_user: User,
+) -> None:
+    """Whoever took the account may not have looked, and the session would work once somebody activates the user."""
+    this_user = update(User).where(User.id == regular_user.id)
+    await write(sessions, this_user.values(is_active=False))
+    async with sessions() as db:
+        account = await CheckedAccount.of(await db.get(User, regular_user.id), db)
+        await db.rollback()
+
+        for active in (False, True):
+            await write(sessions, this_user.values(is_active=active))
+            with pytest.raises(AuthenticationFailedError) as refused:
+                await open_checked_session(
+                    account, session=db, settings=settings, store=store_for(concurrent_client.app, db)
+                )
+            assert (refused.value.reason, refused.value.user_id) == ("inactive", regular_user.id)
+
+    assert await saved(concurrent_client, regular_user) == []
+
+
+async def test_a_checked_session_leaves_no_transaction_open_while_the_store_saves_it(
+    concurrent_client: KwikClient,
+    sessions: async_sessionmaker[KwikAsyncSession],
+    settings: BaseKwikSettings,
+    regular_user: User,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The store may need a connection of its own, and one that the request holds meanwhile could be the last."""
+    await use_store(concurrent_client, sessions, ON_ITS_OWN)
+    open_meanwhile: list[bool] = []
+
+    async with sessions() as db:
+        account = await CheckedAccount.of(regular_user, db)
+
+        async def look() -> None:
+            open_meanwhile.append(db.in_transaction())
+
+        then(monkeypatch, OwnConnectionStore, "create", look)
+        await open_checked_session(account, session=db, settings=settings, store=store_for(concurrent_client.app, db))
+        await db.commit()
+
+    assert open_meanwhile == [False]
 
 
 async def test_the_login_of_the_handbook_opens_a_session(

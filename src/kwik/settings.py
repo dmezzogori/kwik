@@ -307,6 +307,12 @@ class BaseKwikSettings(ServerSettings, UploadSettings):
             return v
         raise ValueError(v)
 
+    @field_validator("BACKEND_CORS_ALLOW_METHODS")
+    @classmethod
+    def write_methods_in_capitals(cls, v: list[str]) -> list[str]:
+        """Take the methods in lower case too, as a browser never sends them."""
+        return [method.upper() for method in v]
+
     @model_validator(mode="before")
     @classmethod
     def choose_database(cls, data: object) -> object:

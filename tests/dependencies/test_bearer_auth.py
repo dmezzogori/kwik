@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING
 import jwt
 import pytest
 from fastapi import APIRouter, Depends
-from sqlalchemy import delete, update
+from sqlalchemy import delete, select, update
 
 from kwik.applications import Kwik
 from kwik.auth import InMemoryAuthSessionStore, issue_session, open_session, revoke_session
@@ -507,7 +507,7 @@ async def test_a_payload_is_checked_after_its_token_has_expired(
     token = create_token(user_id=admin_user.id, settings=settings)
     payload = _payload_of(token, settings).model_copy(update={"exp": 1})
 
-    user = await authenticate_from_payload(payload=payload, settings=settings, session=session)
+    user = await authenticate_from_payload(payload=payload, settings=settings, session=session, store=None)
 
     assert user.id == admin_user.id
 
@@ -520,7 +520,7 @@ async def test_a_payload_is_refused_after_its_session_has_ended(
     payload = _payload_of(issued.token, settings)
     assert await authenticate_from_payload(payload=payload, settings=settings, session=session, store=store)
 
-    await revoke_session(session_id=issued.session.id, store=store)
+    await revoke_session(session_id=issued.record.id, store=store)
 
     with pytest.raises(InvalidBearerTokenError):
         await authenticate_from_payload(payload=payload, settings=settings, session=session, store=store)
@@ -555,15 +555,43 @@ async def test_a_payload_is_checked_against_the_account_of_now(  # noqa: PLR0913
         settings=settings,
     )
     payload = _payload_of(token, settings)
-    assert await authenticate_from_payload(payload=payload, settings=settings, session=session)
+    assert await authenticate_from_payload(payload=payload, settings=settings, session=session, store=None)
     held = await session.get(User, admin_user.id)
 
     # Past the objects of the session, as somebody else writes it.
     await session.execute(update(User.__table__).where(User.__table__.c.id == admin_user.id).values(change))
 
     with pytest.raises(InvalidBearerTokenError):
-        await authenticate_from_payload(payload=payload, settings=settings, session=session)
+        await authenticate_from_payload(payload=payload, settings=settings, session=session, store=None)
     assert held in session
+
+
+@pytest.mark.parametrize("change", [{"is_active": False}, {"hashed_password": OTHER_PASSWORD_HASH}])
+async def test_a_change_that_is_not_flushed_yet_counts_and_is_kept(
+    settings: BaseKwikSettings, session: KwikAsyncSession, admin_user: User, change: dict[str, object]
+) -> None:
+    """What the caller has set on the account that the session holds is written, and not read over."""
+    held = await session.get(User, admin_user.id)
+    token = create_token(user_id=held.id, password_hash=held.hashed_password, settings=settings)
+    ((name, value),) = change.items()
+    setattr(held, name, value)
+
+    with pytest.raises(InvalidBearerTokenError):
+        await authenticate_from_token(token=token.access_token, settings=settings, session=session)
+
+    assert getattr(held, name) == value
+    column = User.__table__.c[name]
+    assert await session.scalar(select(column).where(User.__table__.c.id == admin_user.id)) == value
+
+
+async def test_whoever_checks_a_payload_says_whether_there_are_sessions(
+    settings: BaseKwikSettings, session: KwikAsyncSession, admin_user: User
+) -> None:
+    """Without the store a revoked session would pass, so it cannot be left out by mistake."""
+    payload = _payload_of(create_token(user_id=admin_user.id, settings=settings), settings)
+
+    with pytest.raises(TypeError, match="store"):
+        await authenticate_from_payload(payload=payload, settings=settings, session=session)
 
 
 async def test_a_payload_of_a_user_who_is_gone_is_refused(
@@ -572,13 +600,13 @@ async def test_a_payload_of_a_user_who_is_gone_is_refused(
     """The session holds the user, whose row somebody else has deleted."""
     user = await user_factory()
     payload = _payload_of(create_token(user_id=user.id, settings=settings), settings)
-    held = await authenticate_from_payload(payload=payload, settings=settings, session=session)
+    held = await authenticate_from_payload(payload=payload, settings=settings, session=session, store=None)
     assert held.id == user.id
 
     await session.execute(delete(User.__table__).where(User.__table__.c.id == user.id))
 
     with pytest.raises(AccessDeniedError):
-        await authenticate_from_payload(payload=payload, settings=settings, session=session)
+        await authenticate_from_payload(payload=payload, settings=settings, session=session, store=None)
 
 
 async def test_a_payload_is_refused_when_the_impersonator_loses_the_permission(
@@ -587,12 +615,12 @@ async def test_a_payload_is_refused_when_the_impersonator_loses_the_permission(
     """An impersonation ends with the right to it, also on a connection that is open."""
     token = create_token(user_id=regular_user.id, impersonator_user_id=admin_user.id, settings=settings)
     payload = _payload_of(token, settings)
-    assert await authenticate_from_payload(payload=payload, settings=settings, session=session)
+    assert await authenticate_from_payload(payload=payload, settings=settings, session=session, store=None)
 
     await session.execute(delete(UserRole.__table__).where(UserRole.__table__.c.user_id == admin_user.id))
 
     with pytest.raises(InvalidBearerTokenError):
-        await authenticate_from_payload(payload=payload, settings=settings, session=session)
+        await authenticate_from_payload(payload=payload, settings=settings, session=session, store=None)
 
 
 @pytest.mark.parametrize(("router_class", "tokened"), [(AuthenticatedRouter, True), (ApiKeyRouter, False)])
@@ -607,11 +635,11 @@ async def test_the_dependencies_of_a_router_run_after_its_authentication(
     """They hold for every route of the router, in their order, and only for whoever has signed in."""
     ran: list[str] = []
 
-    async def first(user: resolved_user) -> None:
-        ran.append(f"first for {user.id}")
+    async def first() -> None:
+        ran.append("first")
 
-    async def second() -> None:
-        ran.append("second")
+    async def second(user: resolved_user) -> None:
+        ran.append(f"second for {user.id}")
 
     router = router_class(PROBE_PATH, dependencies=[Depends(first), Depends(second)], tags=["Probes"])
 
@@ -629,7 +657,7 @@ async def test_the_dependencies_of_a_router_run_after_its_authentication(
         assert (await client.get(url)).status_code == HTTPStatus.UNAUTHORIZED
         assert ran == []
         assert (await client.get(url, headers=headers)).status_code == HTTPStatus.OK
-    assert ran == [f"first for {admin_user.id}", "second", "the route"]
+    assert ran == ["first", f"second for {admin_user.id}", "the route"]
     assert [route.tags for route in router.routes] == [["Probes"]]
     assert router_class(PROBE_PATH).tags == [PROBE_PATH.strip("/")]
 

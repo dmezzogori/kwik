@@ -10,8 +10,9 @@ is a coroutine that awaits the store.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING
 
 from kwik._access import impersonation_may_go_on
 from kwik._security_core import decode_token
@@ -29,7 +30,7 @@ from kwik.auth._records import (  # noqa: F401
 from kwik.crud import crud_users
 from kwik.exceptions.auth import InvalidBearerTokenError, RefreshTokenReusedError, SessionRevokedError
 from kwik.exceptions.base import TokenValidationError
-from kwik.schemas import Token  # noqa: TC001 - a named tuple keeps its annotations
+from kwik.schemas import Token  # noqa: TC001 - a dataclass keeps its annotations
 
 if TYPE_CHECKING:
     from kwik.crud import MaybeUserCtx
@@ -50,7 +51,8 @@ __all__ = [
 ]
 
 
-class IssuedSession(NamedTuple):
+@dataclass(frozen=True)
+class IssuedSession:
     """
     An auth session that was just opened or refreshed, and the tokens for the client.
 
@@ -58,7 +60,7 @@ class IssuedSession(NamedTuple):
     of the refresh token, for the age of a cookie.
     """
 
-    session: AuthSession
+    record: AuthSession
     token: Token
 
 
@@ -208,7 +210,7 @@ async def rotate_session(
 
     Raises:
         SessionRevokedError: As ``refresh_session`` does; a ``RefreshTokenReusedError`` if the token was reused. Its
-            ``session`` is the record of the session that was revoked.
+            ``record`` is the record of the session that was revoked.
         InvalidBearerTokenError: As ``refresh_session`` does; nothing is revoked.
 
     """
@@ -223,7 +225,7 @@ async def rotate_session(
     if await _may_not_go_on(record, settings=settings, store=store, context=context, now=now):
         # The session does not go on when the conditions hold again: it is revoked for good.
         await store.revoke(record.id, at=now)
-        raise SessionRevokedError(session=record)
+        raise SessionRevokedError(record=record)
     if payload.jti == record.refresh_token_id:
         # Current generation: rotate through the store's compare-and-set.
         rotated = await store.rotate(
@@ -248,7 +250,7 @@ async def rotate_session(
         # Same successor: the claims are re-minted from the record, so the string is identical.
         return IssuedSession(record, _pair(record, settings))
     await store.revoke(record.id, at=now)
-    raise RefreshTokenReusedError(session=record)
+    raise RefreshTokenReusedError(record=record)
 
 
 async def revoke_session(*, session_id: str, store: AuthSessionStore, now: datetime | None = None) -> None:

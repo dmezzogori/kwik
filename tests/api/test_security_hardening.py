@@ -676,6 +676,7 @@ class TestCorsOrigins:
             ({}, {"Method": "DELETE", "Headers": "x-anything"}, HTTPStatus.OK),
             ({"BACKEND_CORS_ALLOW_METHODS": "GET, POST"}, {"Method": "DELETE"}, HTTPStatus.BAD_REQUEST),
             ({"BACKEND_CORS_ALLOW_METHODS": "GET, POST"}, {"Method": "POST"}, HTTPStatus.OK),
+            ({"BACKEND_CORS_ALLOW_METHODS": "get, post"}, {"Method": "POST"}, HTTPStatus.OK),
             (
                 {"BACKEND_CORS_ALLOW_HEADERS": ["authorization"]},
                 {"Method": "GET", "Headers": "x-anything"},

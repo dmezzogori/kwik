@@ -144,7 +144,7 @@ class ProductCRUD(AutoCRUD[UserCtx, Product, ProductCreate, ProductUpdate, int])
 
 ### Duplicates {#duplicates}
 
-A check before a write does not see what another request writes at the same time; a unique constraint does. With `refuse_duplicates = True`, the methods that create and update a row raise `DuplicatedEntityError`, a 409, when a unique constraint or unique index of the model refuses it, and the transaction can go on:
+A check before a write does not see what another request writes at the same time; a unique constraint does. With `refuse_duplicates = True`, the methods that create and update a row raise `DuplicatedEntityError`, a 409, when a unique constraint or unique index of the model refuses it, or one of the table that the model inherits from, and the transaction can go on:
 
 ```python
 class ProductCRUD(AutoCRUD[UserCtx, Product, ProductCreate, ProductUpdate, int]):

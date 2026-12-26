@@ -43,14 +43,14 @@ class SessionRevokedError(InvalidBearerTokenError):
     ``exc.headers = {**(exc.headers or {}), ...}`` on the caught instance and re-raise it with a bare
     ``raise``, or register an exception handler, or make the store's ``revoke`` commit on its own.
 
-    ``session`` is the record of the session, as it was before it was revoked. It is for the application, and not in
-    the response. It is None when whoever raised the error did not give it.
+    ``record`` is the record of the session, as it was before it was revoked. It is for the application, and not
+    in the response. It is None when whoever raised the error did not give it.
     """
 
-    def __init__(self, detail: str = "Invalid or expired token", *, session: AuthSession | None = None) -> None:
+    def __init__(self, detail: str = "Invalid or expired token", *, record: AuthSession | None = None) -> None:
         """Initialize the exception as an invalid bearer token, with the record of the session that was revoked."""
         super().__init__(detail)
-        self.session = session
+        self.record = record
 
 
 class RefreshTokenReusedError(SessionRevokedError):
@@ -62,10 +62,10 @@ class RefreshTokenReusedError(SessionRevokedError):
     """
 
     def __init__(
-        self, detail: str = "Refresh token reused; session revoked", *, session: AuthSession | None = None
+        self, detail: str = "Refresh token reused; session revoked", *, record: AuthSession | None = None
     ) -> None:
         """Initialize the exception with the record of the session that was revoked."""
-        super().__init__(detail, session=session)
+        super().__init__(detail, record=record)
 
 
 class MissingBearerTokenError(KwikError):

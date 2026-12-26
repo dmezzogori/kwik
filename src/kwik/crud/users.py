@@ -188,13 +188,16 @@ async def _read_again(session: AsyncSession, *user_ids: int) -> None:
     """
     Read again what the check of an account compares, for each of the users that `session` holds.
 
-    `get` gives such a user as they were read before. A user whose row is gone leaves the session.
+    `get` gives such a user as they were read before. A user whose row is gone leaves the session. What the caller has
+    set on the user and not flushed yet is flushed first, since the refresh would drop it, and so counts.
     """
     holder = _session_itself(session)
     for user_id in user_ids:
         held = holder.identity_map.get(identity_key(User, user_id))
         if held is None:
             continue
+        if held in holder.dirty:
+            await holder.flush()
         try:
             await holder.refresh(held, ["is_active", "hashed_password"])
         except InvalidRequestError:  # "Could not refresh instance"

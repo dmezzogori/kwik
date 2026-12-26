@@ -17,7 +17,7 @@ from sqlalchemy.orm import selectinload
 
 from kwik.crud import AutoCRUD, UserCtx, refuse_duplicate
 from kwik.exceptions import DuplicatedEntityError, EntityNotFoundError
-from tests.crud.models_for_tests import Book, Loan, Shelf
+from tests.crud.models_for_tests import Book, Loan, Reader, Shelf
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -27,6 +27,7 @@ if TYPE_CHECKING:
 CODE = "code"
 OTHER_CODE = "another code"
 RECEIPT = "receipt"
+READER_EMAIL = "reader@example.com"
 CODE_CONSTRAINT = "uq_kwik_test_loan_code"
 RECEIPT_CONSTRAINT = "uq_kwik_test_loan_receipt"
 NO_ROW = 0
@@ -165,6 +166,27 @@ async def test_a_class_can_refuse_duplicates(
     assert refused.value.constraint == CODE_CONSTRAINT
     assert CODE_CONSTRAINT not in str(refused.value.http_exc.detail) + str(refused.value)
     assert set(await session.scalars(select(Loan.code))) == {CODE, OTHER_CODE}
+
+
+async def test_a_unique_column_of_the_parent_table_counts_too(admin_context: UserCtx) -> None:
+    """A model of joined inheritance has the columns of two tables."""
+    session = admin_context.session
+    session.add(Reader(name="a", surname="b", email=READER_EMAIL, hashed_password="hash"))
+    await session.flush()
+
+    with pytest.raises(DuplicatedEntityError) as refused:
+        async with refuse_duplicate(session, Reader):
+            session.add(Reader(name="c", surname="d", email=READER_EMAIL, hashed_password="hash"))
+
+    assert refused.value.constraint is not None
+    assert "email" in refused.value.constraint
+
+
+async def test_the_constraints_are_a_collection_of_names(admin_context: UserCtx) -> None:
+    """A single name would be searched for a part of itself."""
+    with pytest.raises(TypeError, match="constraints"):
+        async with refuse_duplicate(admin_context.session, Loan, constraints=CODE_CONSTRAINT):
+            pytest.fail("the block must not run")
 
 
 async def test_another_violation_is_no_duplicate(admin_context: UserCtx) -> None:

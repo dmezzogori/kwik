@@ -9,8 +9,9 @@ until the commit. The login of kwik and `open_checked_session` share the functio
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from functools import partial
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING
 
 from sqlalchemy.exc import IntegrityError
 
@@ -39,12 +40,15 @@ if TYPE_CHECKING:
 __all__ = ["CheckedAccount", "open_checked_session"]
 
 
-class CheckedAccount(NamedTuple):
+@dataclass(frozen=True, kw_only=True)
+class CheckedAccount:
     """
     An account as it was when its password was checked, for `open_checked_session`.
 
-    The three values are plain ones, and the fingerprint does not give the hash away. So an application can keep them
-    between two requests, as while it waits for a second factor, in a place that nobody else can write to.
+    The values are plain ones, and the fingerprint does not give the hash away. So an application can keep them between
+    two requests, as while it waits for a second factor: ``dataclasses.asdict(account)`` gives them, and
+    ``CheckedAccount(**values)`` takes them back. It needs a place that nobody else can write to, and that forgets them
+    after a while, since kwik sets no limit to how old they may be.
     """
 
     user_id: int
@@ -59,7 +63,11 @@ class CheckedAccount(NamedTuple):
         What `user` has not loaded, as a class that replaces ``authenticate`` may leave it, is read through `session`.
         """
         return await _session_itself(session).run_sync(
-            lambda _: cls(user.id, user.is_active, password_fingerprint(user.hashed_password))
+            lambda _: cls(
+                user_id=user.id,
+                is_active=user.is_active,
+                password_fingerprint=password_fingerprint(user.hashed_password),
+            )
         )
 
 
@@ -160,7 +168,7 @@ async def open_checked_session(  # noqa: PLR0913
     now: datetime | None = None,
 ) -> IssuedSession:
     """
-    Open an auth session for an account whose password was checked before, if the account has not changed since.
+    Open an auth session for an account whose password was checked before, if it is active and has not changed since.
 
     For a login of your own, with whatever comes between the check of the password and the session. Call it instead of
     ``open_session``, which compares nothing. `session` is the database session of the request. The row of the user
@@ -168,17 +176,22 @@ async def open_checked_session(  # noqa: PLR0913
     it: commit soon after.
 
     A transaction that `session` has begun before the call goes on, with what you have written in it. A store that
-    locks the row of the user on a connection of its own waits without end if that transaction has written to the user
-    before: commit first. Without such a transaction none is open while the store saves the session.
+    locks the row of the user on a connection of its own waits without end if that transaction holds the row, because
+    it has written to the user or opened another session for them: commit first. Without such a transaction none is
+    open while the store saves the session.
 
     ``continues`` and ``now`` are those of ``open_session``.
 
     Raises:
         AuthenticationFailedError: With the reason ``"changed"``, if the password was replaced, or the user deactivated
-            or deleted. No session is left, and `session` has been rolled back, with all that the request has written
-            in this transaction.
+            or deleted; with ``"inactive"``, if the account was not active when it was checked, whatever it is now. No
+            session is left, and `session` has been rolled back, with all that the request has written in this
+            transaction. The objects that it holds are expired by that; the error has the id of the user.
 
     """
+    if not account.is_active:
+        await session.rollback()
+        raise AuthenticationFailedError(reason="inactive", user_id=account.user_id)
     goes_on = _session_itself(session).in_transaction()
     row = _UserRow(account.user_id, session)
     refusal = AuthenticationFailedError(reason="changed", user_id=account.user_id)

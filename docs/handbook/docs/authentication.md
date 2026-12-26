@@ -48,7 +48,16 @@ async def seed(session: AsyncSession, settings: BaseKwikSettings) -> None:
 
 `seed_permissions`, of `kwik.seed` too, creates the ones that the database lacks in one statement, and gives them to no role.
 
-An application whose administrators have roles of its own, and that does not want the role `admin`, calls `register_first_administrator(session, settings)` in place of `seed_admin_user`. It returns the user with the email `FIRST_SUPERUSER`, and creates the user when there is none, without a role: give the user yours. It refuses the default password in production in the same way.
+An application whose administrators have roles of its own, and that does not want the role `admin`, calls `register_first_administrator` in place of `seed_admin_user`. It creates the user of the settings in a database that has no user, without a role, and returns them so that you can give them yours. As soon as there is any user it does nothing and returns `None`, since only your application can tell who its administrators are:
+
+```python
+async def seed(session: AsyncSession, settings: BaseKwikSettings) -> None:
+    admin = await register_first_administrator(session, settings)
+    if admin is not None:
+        await give_all_rights(admin, session)  # yours
+```
+
+In production it refuses to create the user with the default password, in the same way.
 
 ## Without a store (default) {#without-a-store}
 
@@ -184,15 +193,15 @@ account = await CheckedAccount.of(user, context.session)
 ...  # whatever else the login needs
 issued = await open_checked_session(account, session=context.session, settings=settings, store=store)
 issued.token  # the access and refresh tokens, for the client
-issued.session  # the record that the store has: its id, and expires_at for the age of a cookie
+issued.record  # the record that the store has: its id, and expires_at for the age of a cookie
 ```
 
 Do not call `open_session` there: it compares nothing, so a login that overlaps a change of the password would leave a session open.
 
-- `CheckedAccount` is a named tuple of three plain values: the id of the user, whether they were active, and a fingerprint of the hash. It can wait for a second request, for example in Redis, but not with the client, who must not be able to change it.
-- When the password was replaced meanwhile, or the user deactivated or deleted, `open_checked_session` raises `AuthenticationFailedError` with the reason `"changed"`, leaves no session, and rolls the database session back, with all that the request has written.
+- `CheckedAccount` has plain values: the id of the user, whether they were active, and a fingerprint of the hash. It can wait for a second request, as `dataclasses.asdict(account)`, and `CheckedAccount(**values)` takes the values back. Keep it on the server, for example in Redis, and not with the client, who must not be able to change it. Let it expire there after a few minutes: Kwik does not limit how old it may be.
+- When the password was replaced meanwhile, or the user deactivated or deleted, `open_checked_session` raises `AuthenticationFailedError` with the reason `"changed"`; for an account that was not active to begin with, the reason is `"inactive"`. It leaves no session, and rolls the database session back, with all that the request has written. Reading `user.email` afterwards raises `MissingGreenlet`, as after every rollback: the error has the id of the user.
 - The row of the user stays locked until the commit of the request. A change of the password that comes later waits for it, and then finds the session and revokes it.
-- What the request has begun before the call goes on in the same transaction. If your store locks or updates the row of the user in `create` on a connection of its own, and the request has written to the user before, the store would wait for the request without end: commit first.
+- What the request has begun before the call goes on in the same transaction. If your store locks or updates the row of the user in `create` on a connection of its own, and the request holds that row, because it has written to the user or opened another session for them, the store would wait for the request without end: commit first.
 
 `issue_session` and `rotate_session` give the record too, for a session that needs no such comparison and for a refresh. Without a store there is nothing to compare: give `create_token` the `password_hash=user.hashed_password`, and the token ends with that password.
 
@@ -221,7 +230,7 @@ This locks the row of the user until the commit. If your store locks it too in `
 
 ### Rotation and reuse {#rotation}
 
-Every refresh installs a new refresh token and invalidates the old one. Presenting the previous token again within the grace window (two tabs refreshing at once, a lost response) returns the same successor. Any other reuse of an old token is treated as theft: the whole session, and its impersonation children, is revoked. `refresh_session` and `rotate_session` then raise `RefreshTokenReusedError`, a `SessionRevokedError` whose `session` is the record of the session that was revoked, so a handler of yours can tell a possible theft from a session that has ended otherwise.
+Every refresh installs a new refresh token and invalidates the old one. Presenting the previous token again within the grace window (two tabs refreshing at once, a lost response) returns the same successor. Any other reuse of an old token is treated as theft: the whole session, and its impersonation children, is revoked. `refresh_session` and `rotate_session` then raise `RefreshTokenReusedError`, a `SessionRevokedError` whose `record` is the record of the session that was revoked, so a handler of yours can tell a possible theft from a session that has ended otherwise.
 
 Tokens that carry no session id are refused once a store is configured. You can switch sessions on in a single release; every user signs in once.
 
@@ -473,7 +482,7 @@ payload = decode_token(token=raw_token, settings=settings)
 await authenticate_from_payload(payload=payload, settings=settings, session=session, store=store)
 ```
 
-It raises an error when the connection has to end. Take a database session for each check, rather than one that keeps its connection as long as the client stays. A payload proves nothing by itself: take it from `decode_token`, or from a place that only your application writes to, never from the client. With a store, it has to name its session.
+It raises an error when the connection has to end. Take a database session for each check, rather than one that keeps its connection as long as the client stays. A payload proves nothing by itself: take it from `decode_token`, or from a place that only your application writes to, never from the client. With a store, it has to name its session. `store` has no default here: pass `None` only if your application has no sessions, since a session that was revoked would pass without it.
 
 To check only the session of a payload, import `require_active_session` from `kwik.auth` and call `await require_active_session(payload=payload, store=store)`. It returns the `AuthSession`, or `None` when `store` is `None`. With a store it raises `InvalidBearerTokenError` when the token has no session id or is not an access token, or when the session is missing, revoked or expired. `open_session`, `refresh_session` and `revoke_session` are the same coroutine functions the login routes call. Outside a `Kwik` app, commit after a `SessionRevokedError` yourself if your store revokes through a session you control (see [Revocation must be durable](#store)).
 

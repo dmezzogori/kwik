@@ -299,8 +299,8 @@ async def test_refresh_previous_after_grace_revokes_session(
             refresh_token=first.refresh_token, settings=settings, store=store, context=CONTEXT, now=late
         )
     assert reused.value.detail == "Refresh token reused; session revoked"
-    assert reused.value.session is not None
-    assert reused.value.session.id == sid
+    assert reused.value.record is not None
+    assert reused.value.record.id == sid
     assert (await _record(store, sid)).revoked_at == late
     with _plain_refusal():  # the successor is dead too
         await refresh_session(
@@ -335,15 +335,15 @@ async def test_an_issued_and_a_rotated_session_come_with_their_record(
 ) -> None:
     """The record is the one that the store has, and the tokens are those of the functions without it."""
     issued = await issue_session(user_id=USER_ID, settings=settings, store=store, now=now)
-    assert issued.session == await _record(store, _sid(issued.token, settings))
+    assert issued.record == await _record(store, _sid(issued.token, settings))
 
     later = now + ONE_SECOND
     rotated = await rotate_session(
         refresh_token=issued.token.refresh_token, settings=settings, store=store, context=CONTEXT, now=later
     )
 
-    assert rotated.session == await _record(store, issued.session.id)
-    assert rotated.session.rotated_at == later
+    assert rotated.record == await _record(store, issued.record.id)
+    assert rotated.record.rotated_at == later
     again = await refresh_session(
         refresh_token=issued.token.refresh_token, settings=settings, store=store, context=CONTEXT, now=later
     )
@@ -354,11 +354,11 @@ async def test_what_the_error_of_a_revoked_session_knows_stays_in_the_applicatio
     settings: BaseKwikSettings, store: InMemoryAuthSessionStore, now: datetime
 ) -> None:
     """The record is on the error, and neither in its text nor in the response."""
-    record = (await issue_session(user_id=USER_ID, settings=settings, store=store, now=now)).session
+    record = (await issue_session(user_id=USER_ID, settings=settings, store=store, now=now)).record
 
     for error in (SessionRevokedError, RefreshTokenReusedError):
-        with_record, without = error(session=record), error()
-        assert (with_record.session, without.session) == (record, None)
+        with_record, without = error(record=record), error()
+        assert (with_record.record, without.record) == (record, None)
         assert str(with_record) == str(without) == without.detail
         assert vars(with_record.http_exc) == vars(without.http_exc)
 

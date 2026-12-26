@@ -1663,7 +1663,7 @@ after a request of this client, so the test calls `await session.refresh(x)` bef
 | `kwik.security.verify_password` | function | unchanged | Sync and blocking; check_password is the coroutine. Blocks the calling thread. |
 | `kwik.security.verify_password_reset_token` | function | coroutine | Awaited; takes an async context. |
 | `kwik.seed.ADMIN_ROLE` | attribute | new | The name of the role that the first administrator gets. |
-| `kwik.seed.register_first_administrator` | function | new | Awaited; since 2.2, the user of seed_admin_user without the role admin. |
+| `kwik.seed.register_first_administrator` | function | new | Awaited; since 2.2, creates the first user of an empty database, without a role; None when there is a user. |
 | `kwik.seed.seed_admin_user` | function | new | Coroutine; creates the built-in permissions and the first administrator where they are missing, and is what Kwik(seed_db=...) takes. |
 | `kwik.seed.seed_permissions` | function | new | Awaited; since 2.2, creates the permissions of an application that are missing, in one statement. |
 | `kwik.settings.BaseKwikSettings` | class | unchanged | Bases: `kwik.settings.ServerSettings`, `kwik.settings.UploadSettings`. |

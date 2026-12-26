@@ -10,7 +10,7 @@ from __future__ import annotations
 from contextlib import asynccontextmanager, suppress
 from typing import TYPE_CHECKING
 
-from sqlalchemy import UniqueConstraint, inspect
+from sqlalchemy import Index, UniqueConstraint, inspect
 from sqlalchemy.exc import IntegrityError, InvalidRequestError
 
 from kwik.exceptions import DuplicatedEntityError
@@ -26,10 +26,17 @@ __all__ = ["refuse_duplicate"]
 
 
 def _unique_names(model: type[Base]) -> set[str]:
-    """Return the names of the unique constraints and unique indexes of `model`'s table, without its primary key."""
-    table = model.__table__
-    constraints = {constraint.name for constraint in table.constraints if isinstance(constraint, UniqueConstraint)}
-    return constraints | {index.name for index in table.indexes if index.unique}
+    """
+    Return the names of the unique constraints and unique indexes of `model`'s table, without its primary key.
+
+    With joined inheritance these are the tables of the classes that it derives from, too.
+    """
+    return {
+        unique.name
+        for table in inspect(model).tables
+        for unique in (*table.constraints, *table.indexes)
+        if isinstance(unique, UniqueConstraint) or (isinstance(unique, Index) and unique.unique)
+    }
 
 
 @asynccontextmanager
@@ -53,8 +60,12 @@ async def refuse_duplicate(
     Raises:
         DuplicatedEntityError: If a row with the same unique values exists. Its ``constraint`` is the name of the
             constraint. A note, which the traceback shows, names the model too, and no value of the row.
+        TypeError: If `constraints` is a single name, and not a collection of them.
 
     """
+    if isinstance(constraints, str):
+        msg = f"constraints takes a collection of names, as {{{constraints!r}}}"
+        raise TypeError(msg)
     # `begin_nested` flushes too: what was pending before the block is not part of it.
     await session.flush()
     expired_before = {inspect(held) for held in session.identity_map.values() if inspect(held).expired}

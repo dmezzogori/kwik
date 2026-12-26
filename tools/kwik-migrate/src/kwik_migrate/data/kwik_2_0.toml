@@ -3495,7 +3495,7 @@ added_params = []
 replacement = ""
 context_manager = false
 blocking = false
-note = "Awaited; since 2.2, the user of seed_admin_user without the role admin"
+note = "Awaited; since 2.2, creates the first user of an empty database, without a role; None when there is a user"
 
 [[symbol]]
 name = "kwik.seed.seed_admin_user"

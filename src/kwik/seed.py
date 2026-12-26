@@ -189,17 +189,18 @@ async def seed_permissions(names: Iterable[str], *, context: UserCtx) -> None:
         await context.session.execute(insert(Permission).values(rows).on_conflict_do_nothing(index_elements=["name"]))
 
 
-async def register_first_administrator(session: AsyncSession, settings: BaseKwikSettings) -> User:
+async def register_first_administrator(session: AsyncSession, settings: BaseKwikSettings) -> User | None:
     """
-    Return the user with the email ``FIRST_SUPERUSER`` of the settings, and create the user when there is none.
+    Create the first user of an empty database, and return them; None when the database has a user already.
 
-    For an application whose administrators have roles of its own. The user gets the password
-    ``FIRST_SUPERUSER_PASSWORD``, and no role and no permission: give it what it needs. An existing user is returned
-    as it is, also an inactive one. Unlike `seed_admin_user`, which looks for anybody who can administer access control
-    first, it goes by the email alone.
+    For an application whose administrators have roles of its own. The user gets the email ``FIRST_SUPERUSER`` and the
+    password ``FIRST_SUPERUSER_PASSWORD`` of the settings, and no role and no permission: give them what they need, in
+    the same transaction. Unlike `seed_admin_user`, it cannot know who administers the application. So it does nothing
+    as soon as there is anybody, also when nobody has that email: the administrator may have changed theirs, and
+    whoever has it now is a user like any other.
 
     It can run at every start and in several processes at the same time, which wait for each other in the database until
-    the end of the transaction. Nothing is committed.
+    the end of the transaction: one of them gets the user. Nothing is committed.
 
     Raises:
         ValueError: If the user has to be created in production and the settings have kwik's default password, or if the
@@ -207,9 +208,9 @@ async def register_first_administrator(session: AsyncSession, settings: BaseKwik
 
     """
     await session.execute(select(func.pg_advisory_xact_lock(_SEED_LOCK)))
-    user = await crud_users.get_by_email(email=settings.FIRST_SUPERUSER, context=Context(session=session, user=None))
-    if user is not None:
-        return user
+    if await session.scalar(select(User.id).limit(1)) is not None:
+        logger.info("No first administrator created: the database has users.")
+        return None
     user = await _register_first_administrator(session, settings)
     has_default_password = _has_default_password(settings)
     logger.log(
