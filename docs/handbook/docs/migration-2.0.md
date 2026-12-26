@@ -1439,6 +1439,9 @@ after a request of this client, so the test calls `await session.refresh(x)` bef
 | `kwik.applications.kwik.Kwik` | class | retyped | seed_db is a coroutine function taking an AsyncSession, and a plain function raises TypeError at construction; the lifespan creates an async engine and session factory. New parameters, passed by keyword: `auth_session_store_factory`. Also importable as `kwik.Kwik`, `kwik.applications.Kwik`. |
 | `kwik.applications.run.run` | function | unchanged | Also importable as `kwik.applications.run`, `kwik.run`. |
 | `kwik.applications.uvicorn.KwikUvicornWorker` | class | unchanged | Bases: `uvicorn_worker._workers.UvicornWorker`. |
+| `kwik.auth.checked.CheckedAccount` | class | new | An account as it was when its password was checked, for open_checked_session; since 2.2. Also importable as `kwik.auth.CheckedAccount`. |
+| `kwik.auth.checked.CheckedAccount.of` | method | new | Awaited; since 2.2. Also importable as `kwik.auth.CheckedAccount.of`. |
+| `kwik.auth.checked.open_checked_session` | function | new | Awaited; since 2.2, opens the session of a login of your own if the account has not changed since its password was checked. Also importable as `kwik.auth.open_checked_session`. |
 | `kwik.auth.memory.InMemoryAuthSessionStore` | class | unchanged | Implements the async protocol; its methods are coroutines. Also importable as `kwik.auth.InMemoryAuthSessionStore`. |
 | `kwik.auth.memory.InMemoryAuthSessionStore.create` | method | coroutine | Also importable as `kwik.auth.InMemoryAuthSessionStore.create`. |
 | `kwik.auth.memory.InMemoryAuthSessionStore.get` | method | coroutine | Also importable as `kwik.auth.InMemoryAuthSessionStore.get`. |
@@ -1446,11 +1449,14 @@ after a request of this client, so the test calls `await session.refresh(x)` bef
 | `kwik.auth.memory.InMemoryAuthSessionStore.revoke_user` | method | coroutine | Also importable as `kwik.auth.InMemoryAuthSessionStore.revoke_user`. |
 | `kwik.auth.memory.InMemoryAuthSessionStore.rotate` | method | coroutine | Also importable as `kwik.auth.InMemoryAuthSessionStore.rotate`. |
 | `kwik.auth.memory.InMemoryAuthSessionStore.update` | method | coroutine | Also importable as `kwik.auth.InMemoryAuthSessionStore.update`. |
+| `kwik.auth.service.IssuedSession` | class | new | The record of a session with its tokens; since 2.2. Also importable as `kwik.auth.IssuedSession`. |
+| `kwik.auth.service.issue_session` | function | new | Awaited; since 2.2, open_session that returns the record too. Also importable as `kwik.auth.issue_session`. |
 | `kwik.auth.service.open_session` | function | coroutine | Awaited; the store is an async store. New parameters, passed by keyword: `continues`. Also importable as `kwik.auth.open_session`. |
 | `kwik.auth.service.refresh_session` | function | coroutine | Awaited; the store is an async store. New parameters, passed by keyword: `context`. Also importable as `kwik.auth.refresh_session`. |
 | `kwik.auth.service.require_active_session` | function | coroutine | Awaited; the store is an async store. Also importable as `kwik.auth.require_active_session`. |
 | `kwik.auth.service.revoke_session` | function | coroutine | Awaited; the store is an async store. Also importable as `kwik.auth.revoke_session`. |
 | `kwik.auth.service.revoke_user_sessions` | function | coroutine | Awaited; the store is an async store. Also importable as `kwik.auth.revoke_user_sessions`. |
+| `kwik.auth.service.rotate_session` | function | new | Awaited; since 2.2, refresh_session that returns the record too. Also importable as `kwik.auth.rotate_session`. |
 | `kwik.auth.store.AuthSession` | class | unchanged | Also importable as `kwik.auth.AuthSession`. |
 | `kwik.auth.store.AuthSessionStore` | class | unchanged | Every method is a coroutine; the protocol table lists them. Also importable as `kwik.auth.AuthSessionStore`. |
 | `kwik.auth.store.store_for` | function | new | The app's store instance, else one its auth_session_store_factory builds for a database session; None without either. Also importable as `kwik.auth.store_for`. |
@@ -1572,6 +1578,7 @@ after a request of this client, so the test calls `await session.refresh(x)` bef
 | `kwik.exceptions.auth.AuthSessionsNotConfiguredError` | class | unchanged | Bases: `kwik.exceptions.base.KwikError`. Also importable as `kwik.exceptions.AuthSessionsNotConfiguredError`. |
 | `kwik.exceptions.auth.InvalidBearerTokenError` | class | unchanged | Bases: `kwik.exceptions.base.KwikError`. Also importable as `kwik.exceptions.InvalidBearerTokenError`. |
 | `kwik.exceptions.auth.MissingBearerTokenError` | class | unchanged | Bases: `kwik.exceptions.base.KwikError`. Also importable as `kwik.exceptions.MissingBearerTokenError`. |
+| `kwik.exceptions.auth.RefreshTokenReusedError` | class | new | Since 2.2, a SessionRevokedError for a refresh token that is presented again. Bases: `kwik.exceptions.auth.SessionRevokedError`. Also importable as `kwik.exceptions.RefreshTokenReusedError`. |
 | `kwik.exceptions.auth.SessionRevokedError` | class | unchanged | Bases: `kwik.exceptions.auth.InvalidBearerTokenError`. Also importable as `kwik.exceptions.SessionRevokedError`. |
 | `kwik.exceptions.base.AccessDeniedError` | class | unchanged | Bases: `kwik.exceptions.base.KwikError`. Also importable as `kwik.exceptions.AccessDeniedError`. |
 | `kwik.exceptions.base.BadRequestError` | class | new | Answers 400 with its text; raise it in place of a ValueError for the client. Bases: `kwik.exceptions.base.KwikError`, `builtins.ValueError`. Also importable as `kwik.exceptions.BadRequestError`. |

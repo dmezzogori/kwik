@@ -9,18 +9,33 @@ function is a coroutine.
 
 from __future__ import annotations
 
+from .checked import CheckedAccount, open_checked_session
 from .memory import InMemoryAuthSessionStore
-from .service import open_session, refresh_session, require_active_session, revoke_session, revoke_user_sessions
+from .service import (
+    IssuedSession,
+    issue_session,
+    open_session,
+    refresh_session,
+    require_active_session,
+    revoke_session,
+    revoke_user_sessions,
+    rotate_session,
+)
 from .store import AuthSession, AuthSessionStore, store_for
 
 __all__ = [
     "AuthSession",
     "AuthSessionStore",
+    "CheckedAccount",
     "InMemoryAuthSessionStore",
+    "IssuedSession",
+    "issue_session",
+    "open_checked_session",
     "open_session",
     "refresh_session",
     "require_active_session",
     "revoke_session",
     "revoke_user_sessions",
+    "rotate_session",
     "store_for",
 ]

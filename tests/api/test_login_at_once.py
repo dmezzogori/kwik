@@ -8,8 +8,9 @@ account, wherever the store of the application saves its sessions, and whichever
 from __future__ import annotations
 
 import asyncio
+import json
 from dataclasses import fields
-from datetime import datetime  # noqa: TC003 - SQLAlchemy reads the annotations of a model
+from datetime import UTC, datetime, timedelta
 from functools import partial
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Annotated
@@ -25,19 +26,28 @@ from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
 
 import kwik.api.endpoints.login as login_endpoints
 import kwik.api.endpoints.users as users_endpoints
+import kwik.auth.checked as checked_module
 import kwik.crud.users as users_module
 from kwik.api.api import build_api_router
 from kwik.applications import Kwik
-from kwik.auth import AuthSession, InMemoryAuthSessionStore, open_session, store_for
-from kwik.crud import crud_users
+from kwik.auth import (
+    AuthSession,
+    CheckedAccount,
+    InMemoryAuthSessionStore,
+    issue_session,
+    open_checked_session,
+    store_for,
+)
+from kwik.crud import Context, crud_users
 from kwik.database import KwikAsyncSession
 from kwik.dependencies import AuthSessions, NoUserContext, Settings  # noqa: TC001 - as above
 from kwik.exceptions import AuthenticationFailedError
-from kwik.models import User, UserRole
+from kwik.models import Role, User, UserRole
 from kwik.schemas import Token
 from kwik.security import hash_password, verify_password
 from kwik.testing import IdentityAwareTestClient
 from kwik.testing.query_counting import captured_statements
+from tests.shared import marker_name
 from tests.support import WAIT_LIMIT, until_one_waits
 
 if TYPE_CHECKING:
@@ -238,16 +248,10 @@ async def checked_login(
     context: NoUserContext,
     store: AuthSessions,
 ) -> Token:
-    """Do all of it here, as the handbook says."""
+    """Check the password and open the session in two steps, as the handbook says."""
     user = await crud_users.authenticate(email=form_data.username, password=form_data.password, context=context)
-    unchanged = (
-        select(User.id)
-        .where(User.id == user.id, User.is_active, User.hashed_password == user.hashed_password)
-        .with_for_update(key_share=True)
-    )
-    if await context.session.scalar(unchanged) is None:
-        raise AuthenticationFailedError
-    return await open_session(user_id=user.id, settings=settings, store=store)
+    account = await CheckedAccount.of(user, context.session)
+    return (await open_checked_session(account, session=context.session, settings=settings, store=store)).token
 
 
 @pytest.fixture(scope="session")
@@ -508,7 +512,7 @@ async def test_a_user_who_is_deleted_just_before_the_session_is_saved(
 ) -> None:
     """The store may refuse the session, whose row refers to the user. The answer is that to a wrong password."""
     this_user = delete(User).where(User.id == regular_user.id)
-    then(monkeypatch, login_endpoints, "_commit_own_transaction", lambda: write(sessions, this_user))
+    then(monkeypatch, checked_module, "_commit_own_transaction", lambda: write(sessions, this_user))
 
     assert (await log_in()).status_code == HTTPStatus.UNAUTHORIZED
     assert await usable(concurrent_client, regular_user) == []
@@ -563,6 +567,70 @@ async def test_a_store_that_fails_when_a_login_is_refused(  # noqa: PLR0913, PLR
     (line,) = [message for message in loguru_messages if "could not be revoked" in message]
     assert left.id in line
     assert "ConnectionError" in line
+
+
+@pytest.mark.parametrize("changed", [False, True])
+async def test_what_a_request_has_written_before_its_session_opens(  # noqa: PLR0913, PLR0917
+    concurrent_client: KwikClient,
+    sessions: async_sessionmaker[KwikAsyncSession],
+    kind_of_store: str,
+    settings: BaseKwikSettings,
+    admin_user: User,
+    regular_user: User,
+    *,
+    changed: bool,
+) -> None:
+    """It is in one transaction with the session, unless the store has its own: the two last together, or neither."""
+    name = marker_name()
+    async with sessions() as db:
+        user = await crud_users.authenticate(
+            email=regular_user.email, password=OLD_PASSWORD, context=Context(session=db, user=None)
+        )
+        # As it is after an application has kept it somewhere for its second factor.
+        account = CheckedAccount(*json.loads(json.dumps(await CheckedAccount.of(user, db))))
+        db.add(Role(name=name, is_active=True, creator_user_id=admin_user.id))
+        await db.flush()
+        if changed:
+            await write(sessions, update(User).where(User.id == regular_user.id).values(hashed_password="another"))
+
+        opening = open_checked_session(
+            account, session=db, settings=settings, store=store_for(concurrent_client.app, db)
+        )
+        if changed:
+            with pytest.raises(AuthenticationFailedError) as refused:
+                await opening
+            assert (refused.value.reason, refused.value.user_id) == ("changed", regular_user.id)
+        else:
+            issued = await opening
+            seen = await usable(concurrent_client, regular_user)
+            assert seen == ([] if kind_of_store == ON_REQUEST else [issued.session])
+        await db.commit()
+
+    async with sessions() as db:
+        assert await db.scalar(select(func.count()).where(Role.name == name)) == (0 if changed else 1)
+    assert len(await usable(concurrent_client, regular_user)) == (0 if changed else 1)
+
+
+@pytest.mark.usefixtures("kind_of_store")
+async def test_a_checked_session_that_continues_another_keeps_its_age(
+    concurrent_client: KwikClient,
+    sessions: async_sessionmaker[KwikAsyncSession],
+    settings: BaseKwikSettings,
+    regular_user: User,
+) -> None:
+    """`continues` and `now` mean what they mean for `open_session`."""
+    before = datetime.now(UTC).replace(microsecond=0) - timedelta(days=1)
+    async with sessions.begin() as db:
+        store = store_for(concurrent_client.app, db)
+        earlier = await issue_session(user_id=regular_user.id, settings=settings, store=store, now=before)
+        account = await CheckedAccount.of(regular_user, db)
+
+        issued = await open_checked_session(
+            account, session=db, settings=settings, store=store, continues=earlier.session
+        )
+
+    assert issued.session.created_at == before
+    assert issued.session.expires_at == earlier.session.expires_at
 
 
 async def test_the_login_of_the_handbook_opens_a_session(

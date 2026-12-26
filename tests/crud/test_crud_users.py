@@ -312,6 +312,33 @@ class TestUserCRUD:
             await crud_users.authenticate(email="inactive-auth@example.com", password="wrong", context=no_user_context)
         assert refused.value.detail == wrong_password.value.detail
 
+    async def test_a_failed_login_tells_the_application_why(
+        self, no_user_context: NoUserCtx, user_factory: UserFactory
+    ) -> None:
+        """The error has the reason and the account, and its text and response are the same for every reason."""
+        password = "rightpassword123"
+        active = await user_factory(email="active@example.com", password=password)
+        inactive = await user_factory(email="inactive@example.com", password=password, is_active=False)
+        errors = []
+        for email, given in [
+            (UNKNOWN_EMAIL, password),
+            (active.email, UNKNOWN_PASSWORD),
+            (inactive.email, UNKNOWN_PASSWORD),
+            (inactive.email, password),
+        ]:
+            with pytest.raises(AuthenticationFailedError) as refused:
+                await crud_users.authenticate(email=email, password=given, context=no_user_context)
+            errors.append(refused.value)
+
+        assert [(error.reason, error.user_id) for error in errors] == [
+            ("unknown", None),
+            ("password", active.id),
+            ("password", inactive.id),
+            ("inactive", inactive.id),
+        ]
+        assert {str(error) for error in errors} == {"Incorrect credentials"}
+        assert all(vars(error.http_exc) == vars(errors[0].http_exc) for error in errors)
+
     async def test_change_password_with_valid_old_password(
         self, no_user_context: NoUserCtx, user_factory: UserFactory
     ) -> None:

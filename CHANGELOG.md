@@ -19,6 +19,10 @@ Four mistakes passed in silence. An application that has none of them needs no c
 ### Added
 
 - **`has_any_permission`** in `kwik.dependencies`: a route for whoever has at least one of several permissions. ([Requiring permissions](https://davide.mezzogori.com/kwik/writing-endpoints/#permissions))
+- **`open_checked_session` and `CheckedAccount`** in `kwik.auth`, for a login of your own that has something to do between the password and the session, such as a second factor. They compare the account again and lock it as `POST /login/access-token` does, and take the place of the `SELECT ... FOR KEY SHARE` that the handbook had here. A login with that statement goes on working. ([A login route of your own](https://davide.mezzogori.com/kwik/authentication/#own-login))
+- **`issue_session` and `rotate_session`** in `kwik.auth` do what `open_session` and `refresh_session` do, and return an `IssuedSession`: the record of the session and its tokens. So nobody has to decode a new token to learn the id of its session.
+- **`RefreshTokenReusedError`**, a `SessionRevokedError` for a refresh token that is presented again, which may be a theft. Every `SessionRevokedError` of kwik has the record of the session that was revoked, as `session`. The answers to the client are as they were.
+- **`AuthenticationFailedError` has a `reason` and a `user_id`** for the application, which the client never gets. ([Why a login failed](https://davide.mezzogori.com/kwik/authentication/#failed-login))
 
 ## [2.1.1] - 2026-12-26
 

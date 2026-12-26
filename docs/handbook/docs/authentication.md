@@ -169,27 +169,44 @@ async def login_with_cookie(
     return pair.model_copy(update={"refresh_token": None})
 ```
 
-`build_api_router` then excludes `("POST", "/login/access-token")` as well. A route that calls `crud_users.authenticate` and `open_session` itself compares the account between the two, and locks its row until the commit:
+`build_api_router` then excludes `("POST", "/login/access-token")` as well.
+
+A login that has something to do between the password and the session, such as a second factor, calls the two halves itself: `crud_users.authenticate` checks the password, and `open_checked_session` opens the session if the account has not changed since.
 
 ```python
-from kwik.auth import open_session
+from kwik.auth import CheckedAccount, open_checked_session
 from kwik.crud import crud_users
-from kwik.exceptions import AuthenticationFailedError
-from kwik.models import User
-from sqlalchemy import select
 
 user = await crud_users.authenticate(email=email, password=password, context=context)
-unchanged = (
-    select(User.id)
-    .where(User.id == user.id, User.is_active, User.hashed_password == user.hashed_password)
-    .with_for_update(key_share=True)
-)
-if await context.session.scalar(unchanged) is None:
-    raise AuthenticationFailedError
-pair = await open_session(user_id=user.id, settings=settings, store=store)
+account = await CheckedAccount.of(user, context.session)
+...  # whatever else the login needs
+issued = await open_checked_session(account, session=context.session, settings=settings, store=store)
+issued.token  # the access and refresh tokens, for the client
+issued.session  # the record that the store has: its id, and expires_at for the age of a cookie
 ```
 
-A change of the password that comes later waits for the commit, and then finds the session and revokes it. If your sessions read from a replica, this statement has to go to the primary database. If your store locks or updates the row of the user in `create` on a connection of its own, it would wait for this request without end: there, open the session first, compare afterwards, and revoke the session when the comparison fails. Without a store there is nothing to compare: give `create_token` the `password_hash=user.hashed_password`, and the token ends with that password.
+Do not call `open_session` there: it compares nothing, so a login that overlaps a change of the password would leave a session open.
+
+- `CheckedAccount` is a named tuple of three plain values: the id of the user, whether they were active, and a fingerprint of the hash. It can wait for a second request, for example in Redis, but not with the client, who must not be able to change it.
+- When the password was replaced meanwhile, or the user deactivated or deleted, `open_checked_session` raises `AuthenticationFailedError` with the reason `"changed"`, leaves no session, and rolls the database session back, with all that the request has written.
+- The row of the user stays locked until the commit of the request. A change of the password that comes later waits for it, and then finds the session and revokes it.
+- What the request has begun before the call goes on in the same transaction. If your store locks or updates the row of the user in `create` on a connection of its own, and the request has written to the user before, the store would wait for the request without end: commit first.
+
+`issue_session` and `rotate_session` give the record too, for a session that needs no such comparison and for a refresh. Without a store there is nothing to compare: give `create_token` the `password_hash=user.hashed_password`, and the token ends with that password.
+
+#### Why a login failed {#failed-login}
+
+The client gets the same answer for every login that fails. For a log, or for a limit per account, the `AuthenticationFailedError` of `crud_users.authenticate` and of `open_checked_session` tells the application more: `reason` is `"unknown"`, `"password"`, `"inactive"` or `"changed"`, and `user_id` is the account, or `None` for an email that nobody has. Neither is in the response or in the text of the error; leave them out of what you send. A class of yours that replaces `authenticate` and raises the error without them gives `None` for both.
+
+```python
+try:
+    user = await crud_users.authenticate(email=email, password=password, context=context)
+except AuthenticationFailedError as error:
+    logger.warning("Login refused: {} for user {}", error.reason, error.user_id)
+    raise
+```
+
+#### A class that replaces `authenticate` {#replaced-authenticate}
 
 A class that [replaces `authenticate`](autocrud.md#overriding) may write to the user there, for example the time of the login or a new hash of the password. What the method only sets on the user, `POST /login/access-token` commits before it opens the session, and it stays when the login fails afterwards. Once the method has sent a statement of its own, its transaction goes on until the commit of the request, with the settings and locks that it has. The login compares the hash of the user that the method returns with the one in the database, so a hash that is written past the object, as with `update(User.__table__)`, counts as a change. Then the login calls the method once more, which finds the new hash; at a second change it answers `401`. Write a new hash only over the one that was checked, so that it does not replace a password that was changed meanwhile:
 
@@ -202,7 +219,7 @@ This locks the row of the user until the commit. If your store locks it too in `
 
 ### Rotation and reuse {#rotation}
 
-Every refresh installs a new refresh token and invalidates the old one. Presenting the previous token again within the grace window (two tabs refreshing at once, a lost response) returns the same successor. Any other reuse of an old token is treated as theft: the whole session, and its impersonation children, is revoked.
+Every refresh installs a new refresh token and invalidates the old one. Presenting the previous token again within the grace window (two tabs refreshing at once, a lost response) returns the same successor. Any other reuse of an old token is treated as theft: the whole session, and its impersonation children, is revoked. `refresh_session` and `rotate_session` then raise `RefreshTokenReusedError`, a `SessionRevokedError` whose `session` is the record of the session that was revoked, so a handler of yours can tell a possible theft from a session that has ended otherwise.
 
 Tokens that carry no session id are refused once a store is configured. You can switch sessions on in a single release; every user signs in once.
 

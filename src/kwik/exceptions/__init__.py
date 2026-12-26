@@ -11,6 +11,7 @@ from .auth import (
     AuthSessionsNotConfiguredError,
     InvalidBearerTokenError,
     MissingBearerTokenError,
+    RefreshTokenReusedError,
     SessionRevokedError,
 )
 from .base import (
@@ -43,6 +44,7 @@ __all__ = [
     "InvalidBearerTokenError",
     "KwikError",
     "MissingBearerTokenError",
+    "RefreshTokenReusedError",
     "SessionRevokedError",
     "UserNotFoundError",
     "integrity_error_handler",

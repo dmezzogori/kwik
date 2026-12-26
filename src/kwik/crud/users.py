@@ -125,29 +125,6 @@ async def _hold_account(user: User, session: AsyncSession, *, changes_email: boo
     return _Account(was_deactivated=user.is_active and not rows[0].is_active, hashed_password=rows[0].hashed_password)
 
 
-class _CheckedAccount(NamedTuple):
-    """An account as it was when a password was checked for it."""
-
-    id: int
-    is_active: bool
-    hashed_password: str
-
-    @classmethod
-    async def of(cls, user: User, session: AsyncSession) -> _CheckedAccount:
-        """Return what `user` has loaded; what it has not, which a replaced `authenticate` may leave, is read."""
-        return await _session_itself(session).run_sync(lambda _: cls(user.id, user.is_active, user.hashed_password))
-
-    async def is_still(self, now: Row | None) -> bool:
-        """
-        Return whether the row, as `_UserRow` has read it, has the same password and was not deactivated.
-
-        A coroutine because it is one of the checks for `_save_session` of the login, and another one asks the store.
-        """
-        if now is None or now.hashed_password != self.hashed_password:
-            return False
-        return now.is_active or not self.is_active
-
-
 class _UserRow:
     """
     The row of a user, which is read and locked where a flush would write it, but without a flush.
@@ -286,17 +263,24 @@ class _CRUDUsers(AutoCRUD[MaybeUserCtx, User, UserRegistration, UserProfileUpdat
         The password check takes long, and no database connection is held meanwhile when the session is in no
         transaction at the call, as in the login route. A transaction that the caller has begun may hold work that is
         not committed, so it stays open, and keeps its connection.
+
+        Raises:
+            AuthenticationFailedError: For each of these. Its ``reason`` and ``user_id`` tell the application, and not
+                the client, which it was.
+
         """
         async with _connection_given_back(context.session):
             user = await self.get_by_email(email=email, context=context)
 
         if user is None:
             await burn_password_check_async(password)
-            raise AuthenticationFailedError
+            raise AuthenticationFailedError(reason="unknown")
 
         # Check the password is correct and the account is active
-        if not await check_password(password, user.hashed_password) or not user.is_active:
-            raise AuthenticationFailedError
+        if not await check_password(password, user.hashed_password):
+            raise AuthenticationFailedError(reason="password", user_id=user.id)
+        if not user.is_active:
+            raise AuthenticationFailedError(reason="inactive", user_id=user.id)
 
         return user
 
@@ -329,7 +313,7 @@ class _CRUDUsers(AutoCRUD[MaybeUserCtx, User, UserRegistration, UserProfileUpdat
             context.session.add(user_db)
         now = await _hold_account(user_db, context.session)
         if now.was_deactivated or now.hashed_password != checked:
-            raise AuthenticationFailedError
+            raise AuthenticationFailedError(reason="changed", user_id=user_id)
 
         return await self._write_password(user_db, hashed_password, context)
 

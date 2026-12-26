@@ -4,18 +4,19 @@ from __future__ import annotations
 
 from contextlib import suppress
 from datetime import UTC, datetime
+from functools import partial
 from typing import TYPE_CHECKING, Annotated
 
 from fastapi import APIRouter, Body, Depends
 from fastapi.security import OAuth2PasswordRequestForm  # noqa: TC002
-from sqlalchemy.exc import IntegrityError
 
-from kwik.auth import refresh_session, revoke_session, revoke_user_sessions
+from kwik.auth import CheckedAccount, refresh_session, revoke_session, revoke_user_sessions
 from kwik.auth._records import _new_record, _pair
+from kwik.auth.checked import _is_still, _is_unchanged, _save_session
 from kwik.core.enum import Permissions
 from kwik.crud import crud_users
-from kwik.crud.users import _CheckedAccount, _UserRow
-from kwik.database import _commit_own_transaction, _holds_connection, _session_itself
+from kwik.crud.users import _UserRow
+from kwik.database import _holds_connection, _session_itself
 from kwik.dependencies import (
     AuthSessions,
     NoUserContext,
@@ -29,18 +30,14 @@ from kwik.dependencies import (
 from kwik.exceptions import AuthenticationFailedError, AuthSessionsNotConfiguredError
 from kwik.exceptions.auth import InvalidBearerTokenError
 from kwik.exceptions.base import AccessDeniedError, TokenValidationError
-from kwik.logging import logger
 from kwik.schemas import NewPassword, RefreshRequest, Token, UserProfile
 from kwik.security import _assert_acting_account_active, create_token, verify_password_reset_token
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
-
     from sqlalchemy import Row
     from sqlalchemy.ext.asyncio import AsyncSession
 
-    from kwik.auth import AuthSession, AuthSessionStore
-    from kwik.exceptions.base import KwikError
+    from kwik.auth import AuthSessionStore
     from kwik.models import User
     from kwik.schemas import TokenPayload
     from kwik.settings import BaseKwikSettings
@@ -57,77 +54,15 @@ class _AccountChangedError(AuthenticationFailedError):
     """The account is not as it was when its password was checked. The password may be right all the same."""
 
 
-async def _remove(record: AuthSession, *, session: AsyncSession, store: AuthSessionStore) -> None:
-    """
-    Undo what the store has saved for a request that is refused. Nobody has got the tokens of this session.
-
-    The rollback removes a session that was saved in the transaction of the request, and releases the row of the user,
-    which the store may lock. What is left then is revoked, in a transaction of its own.
-    """
-    await session.rollback()
-    try:
-        if await store.get(record.id) is not None:
-            await revoke_session(session_id=record.id, store=store)
-        if _session_itself(session).in_transaction():
-            await _commit_own_transaction(session)
-    except Exception as error:  # noqa: BLE001 - the request is refused for its own reason
-        await session.rollback()
-        logger.error(
-            "The auth session {} of a request that was refused could not be revoked: {}. Nobody has got its tokens",
-            record.id,
-            type(error).__name__,
-        )
-
-
-async def _save_session(  # noqa: PLR0913
-    record: AuthSession,
-    *,
-    row: _UserRow,
-    may_open: Callable[[Row | None], Awaitable[bool]],
-    refusal: KwikError,
-    session: AsyncSession,
-    store: AuthSessionStore,
-) -> None:
-    """
-    Let the store save the session, and undo it and raise `refusal` when `may_open` says no to what `row` has then.
-
-    `row` is the user whose password, or own session, lets the request open this one. Whoever changes that password
-    revokes the sessions that there are, and does not see one that is opened meanwhile. So `may_open` is asked after the
-    store has the session, with the row locked until the commit of the request: a change that was first is seen here,
-    and one that comes later waits, and then finds the session and revokes it.
-
-    Nothing is locked while the store saves the session, since it may lock the row on a connection of its own.
-    """
-    try:
-        await store.create(record)
-    except IntegrityError:
-        # The session refers to a user who may have been deleted just now.
-        await session.rollback()
-        is_right = await may_open(await row.read())
-        await session.rollback()
-        if is_right:
-            raise
-        raise refusal from None
-    try:
-        is_right = await may_open(await row.lock())
-    except Exception:
-        await _remove(record, session=session, store=store)
-        raise
-    if not is_right:
-        await _remove(record, session=session, store=store)
-        raise refusal
-
-
 async def _open_session_after_check(
     user: User, *, had_begun: bool, settings: BaseKwikSettings, session: AsyncSession, store: AuthSessionStore
 ) -> Token:
     """
     Open a session for `user`, whose password was checked, which takes long.
 
-    The first comparison is there to open none for what has changed meanwhile. Its transaction is committed before the
-    store saves the session, with what a replaced `authenticate` has set on the user: so the store has no lock and no
-    held connection in front of it. But a transaction that `had_begun` before the check goes on until the commit of the
-    request, and so does one in which the method has sent something, since a setting or a lock may have to last.
+    The transaction of the first comparison is committed before the store saves the session, with what a replaced
+    `authenticate` has set on the user. But a transaction that `had_begun` before the check goes on until the commit of
+    the request, and so does one in which the method has sent something, since a setting or a lock may have to last.
 
     Raises:
         AuthenticationFailedError: If the account is no longer as `user` has it. It is an `_AccountChangedError` when
@@ -135,23 +70,20 @@ async def _open_session_after_check(
 
     """
     goes_on = had_begun or _holds_connection(session)
-    account = await _CheckedAccount.of(user, session)
-    row = _UserRow(account.id, session)
-    # What a replaced `authenticate` has set on the user is no change by somebody else.
-    await session.flush()
-    now = await row.read()
-    if not goes_on:
-        await _commit_own_transaction(session)
-    if not await account.is_still(now):
+    account = await CheckedAccount.of(user, session)
+    row = _UserRow(account.user_id, session)
+    if not await _is_unchanged(account, row=row, goes_on=goes_on, session=session):
         if user in session:
             # The next check reads it again.
             session.expire(user)
-        raise _AccountChangedError
+        raise _AccountChangedError(reason="changed", user_id=account.user_id)
 
-    record = _new_record(user_id=account.id, settings=settings)
+    record = _new_record(user_id=account.user_id, settings=settings)
     # A refusal rolls back, which takes with it what the caller has begun: nothing goes on after that.
-    refusal = AuthenticationFailedError() if had_begun else _AccountChangedError()
-    await _save_session(record, row=row, may_open=account.is_still, refusal=refusal, session=session, store=store)
+    kind = AuthenticationFailedError if had_begun else _AccountChangedError
+    refusal = kind(reason="changed", user_id=account.user_id)
+    may_open = partial(_is_still, account)
+    await _save_session(record, row=row, may_open=may_open, refusal=refusal, session=session, store=store)
     return _pair(record, settings)
 
 
@@ -340,13 +272,13 @@ async def stop_impersonating(
     parent = await store.get(child.parent_session_id) if child is not None and child.parent_session_id else None
     if child is None or parent is None or not parent.is_active(now=now):
         raise InvalidBearerTokenError
-    account = await _CheckedAccount.of(impersonator, context.session)
+    account = await CheckedAccount.of(impersonator, context.session)
 
-    record = _new_record(user_id=account.id, settings=settings, continues=parent, now=now)
+    record = _new_record(user_id=account.user_id, settings=settings, continues=parent, now=now)
     await _save_session(
         record,
-        row=_UserRow(account.id, context.session),
-        may_open=account.is_still,
+        row=_UserRow(account.user_id, context.session),
+        may_open=partial(_is_still, account),
         refusal=InvalidBearerTokenError(),
         session=context.session,
         store=store,

@@ -780,6 +780,45 @@ blocking = false
 note = ""
 
 [[symbol]]
+name = "kwik.auth.checked.CheckedAccount"
+kind = "class"
+fate = "new"
+aliases = ["kwik.auth.CheckedAccount"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "An account as it was when its password was checked, for open_checked_session; since 2.2"
+
+[[symbol]]
+name = "kwik.auth.checked.CheckedAccount.of"
+kind = "method"
+fate = "new"
+aliases = ["kwik.auth.CheckedAccount.of"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Awaited; since 2.2"
+
+[[symbol]]
+name = "kwik.auth.checked.open_checked_session"
+kind = "function"
+fate = "new"
+aliases = ["kwik.auth.open_checked_session"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Awaited; since 2.2, opens the session of a login of your own if the account has not changed since its password was checked"
+
+[[symbol]]
 name = "kwik.auth.memory.InMemoryAuthSessionStore"
 kind = "class"
 fate = "unchanged"
@@ -871,6 +910,32 @@ blocking = false
 note = ""
 
 [[symbol]]
+name = "kwik.auth.service.IssuedSession"
+kind = "class"
+fate = "new"
+aliases = ["kwik.auth.IssuedSession"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "The record of a session with its tokens; since 2.2"
+
+[[symbol]]
+name = "kwik.auth.service.issue_session"
+kind = "function"
+fate = "new"
+aliases = ["kwik.auth.issue_session"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Awaited; since 2.2, open_session that returns the record too"
+
+[[symbol]]
 name = "kwik.auth.service.open_session"
 kind = "function"
 fate = "coroutine"
@@ -935,6 +1000,19 @@ replacement = ""
 context_manager = false
 blocking = false
 note = "Awaited; the store is an async store"
+
+[[symbol]]
+name = "kwik.auth.service.rotate_session"
+kind = "function"
+fate = "new"
+aliases = ["kwik.auth.rotate_session"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Awaited; since 2.2, refresh_session that returns the record too"
 
 [[symbol]]
 name = "kwik.auth.store.AuthSession"
@@ -2508,6 +2586,19 @@ replacement = ""
 context_manager = false
 blocking = false
 note = ""
+
+[[symbol]]
+name = "kwik.exceptions.auth.RefreshTokenReusedError"
+kind = "class"
+fate = "new"
+aliases = ["kwik.exceptions.RefreshTokenReusedError"]
+instance_of = ""
+bases = ["kwik.exceptions.auth.SessionRevokedError"]
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Since 2.2, a SessionRevokedError for a refresh token that is presented again"
 
 [[symbol]]
 name = "kwik.exceptions.auth.SessionRevokedError"

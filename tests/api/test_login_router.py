@@ -165,6 +165,15 @@ class TestLoginRouter:
 
         assert refused.status_code == wrong.status_code == HTTPStatus.UNAUTHORIZED
         assert refused.json() == wrong.json()
+        unknown = await client.post(
+            "/api/v1/login/access-token", data={"username": "nobody-login@example.com", "password": password}
+        )
+        assert (unknown.status_code, unknown.json()) == (wrong.status_code, wrong.json())
+        headers = [
+            {name: value for name, value in response.headers.items() if name != "date"}
+            for response in (refused, wrong, unknown)
+        ]
+        assert headers[0] == headers[1] == headers[2]
 
     async def test_test_token_valid_token(
         self, identity_aware_client: IdentityAwareTestClient, admin_user: User, settings: BaseKwikSettings

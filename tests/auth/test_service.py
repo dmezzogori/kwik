@@ -16,16 +16,19 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from kwik.auth import (
     AuthSession,
     InMemoryAuthSessionStore,
+    issue_session,
     open_session,
     refresh_session,
     require_active_session,
     revoke_session,
+    rotate_session,
 )
 from kwik.crud import Context, crud_users
 from kwik.exceptions import (
     AuthSessionsNotConfiguredError,
     InvalidBearerTokenError,
     MissingBearerTokenError,
+    RefreshTokenReusedError,
     SessionRevokedError,
     kwik_exception_handler,
 )
@@ -291,11 +294,13 @@ async def test_refresh_previous_after_grace_revokes_session(
     )
     sid = _sid(second, settings)
     late = now + ONE_SECOND + _grace(settings) + ONE_SECOND
-    with pytest.raises(SessionRevokedError) as reused:
+    with pytest.raises(RefreshTokenReusedError) as reused:
         await refresh_session(
             refresh_token=first.refresh_token, settings=settings, store=store, context=CONTEXT, now=late
         )
     assert reused.value.detail == "Refresh token reused; session revoked"
+    assert reused.value.session is not None
+    assert reused.value.session.id == sid
     assert (await _record(store, sid)).revoked_at == late
     with _plain_refusal():  # the successor is dead too
         await refresh_session(
@@ -323,6 +328,39 @@ async def test_refresh_unknown_generation_revokes_session(
         await refresh_session(
             refresh_token=current.refresh_token, settings=settings, store=store, context=CONTEXT, now=now
         )
+
+
+async def test_an_issued_and_a_rotated_session_come_with_their_record(
+    settings: BaseKwikSettings, store: InMemoryAuthSessionStore, now: datetime
+) -> None:
+    """The record is the one that the store has, and the tokens are those of the functions without it."""
+    issued = await issue_session(user_id=USER_ID, settings=settings, store=store, now=now)
+    assert issued.session == await _record(store, _sid(issued.token, settings))
+
+    later = now + ONE_SECOND
+    rotated = await rotate_session(
+        refresh_token=issued.token.refresh_token, settings=settings, store=store, context=CONTEXT, now=later
+    )
+
+    assert rotated.session == await _record(store, issued.session.id)
+    assert rotated.session.rotated_at == later
+    again = await refresh_session(
+        refresh_token=issued.token.refresh_token, settings=settings, store=store, context=CONTEXT, now=later
+    )
+    assert again.refresh_token == rotated.token.refresh_token
+
+
+async def test_what_the_error_of_a_revoked_session_knows_stays_in_the_application(
+    settings: BaseKwikSettings, store: InMemoryAuthSessionStore, now: datetime
+) -> None:
+    """The record is on the error, and neither in its text nor in the response."""
+    record = (await issue_session(user_id=USER_ID, settings=settings, store=store, now=now)).session
+
+    for error in (SessionRevokedError, RefreshTokenReusedError):
+        with_record, without = error(session=record), error()
+        assert (with_record.session, without.session) == (record, None)
+        assert str(with_record) == str(without) == without.detail
+        assert vars(with_record.http_exc) == vars(without.http_exc)
 
 
 async def test_refresh_without_the_account_revokes_the_session(

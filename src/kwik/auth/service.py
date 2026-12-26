@@ -11,7 +11,7 @@ is a coroutine that awaits the store.
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 from kwik._access import impersonation_may_go_on
 from kwik._security_core import decode_token
@@ -27,23 +27,68 @@ from kwik.auth._records import (  # noqa: F401
     _whole_seconds,
 )
 from kwik.crud import crud_users
-from kwik.exceptions.auth import InvalidBearerTokenError, SessionRevokedError
+from kwik.exceptions.auth import InvalidBearerTokenError, RefreshTokenReusedError, SessionRevokedError
 from kwik.exceptions.base import TokenValidationError
+from kwik.schemas import Token  # noqa: TC001 - a named tuple keeps its annotations
 
 if TYPE_CHECKING:
     from kwik.crud import MaybeUserCtx
-    from kwik.schemas import Token, TokenPayload
+    from kwik.schemas import TokenPayload
     from kwik.settings import BaseKwikSettings
 
     from .store import AuthSessionStore
 
 __all__ = [
+    "IssuedSession",
+    "issue_session",
     "open_session",
     "refresh_session",
     "require_active_session",
     "revoke_session",
     "revoke_user_sessions",
+    "rotate_session",
 ]
+
+
+class IssuedSession(NamedTuple):
+    """
+    An auth session that was just opened or refreshed, and the tokens for the client.
+
+    The record is for the application: its ``id`` for a row that belongs to the session, its ``expires_at``, the expiry
+    of the refresh token, for the age of a cookie.
+    """
+
+    session: AuthSession
+    token: Token
+
+
+async def issue_session(  # noqa: PLR0913
+    *,
+    user_id: int,
+    settings: BaseKwikSettings,
+    store: AuthSessionStore,
+    impersonator_user_id: int | None = None,
+    parent_session_id: str | None = None,
+    continues: AuthSession | None = None,
+    now: datetime | None = None,
+) -> IssuedSession:
+    """
+    Do what ``open_session`` does, and return the record of the session with its tokens.
+
+    Raises:
+        ValueError: If ``impersonator_user_id`` is given without ``parent_session_id``.
+
+    """
+    record = _new_record(
+        user_id=user_id,
+        settings=settings,
+        impersonator_user_id=impersonator_user_id,
+        parent_session_id=parent_session_id,
+        continues=continues,
+        now=now,
+    )
+    await store.create(record)
+    return IssuedSession(record, _pair(record, settings))
 
 
 async def open_session(  # noqa: PLR0913
@@ -65,6 +110,8 @@ async def open_session(  # noqa: PLR0913
     whichever route opens the session: kwik refuses each request with a token of the session
     otherwise.
 
+    It does not look at the account. A login, which has checked a password before, calls ``open_checked_session``.
+
     ``continues`` is a session of the user that this one goes on from, instead of a login: it
     takes over the ``created_at``, by which a store limits the age of a session, and expires no
     later than that one does now. The other session stays as it is.
@@ -73,16 +120,16 @@ async def open_session(  # noqa: PLR0913
         ValueError: If ``impersonator_user_id`` is given without ``parent_session_id``.
 
     """
-    record = _new_record(
+    issued = await issue_session(
         user_id=user_id,
         settings=settings,
+        store=store,
         impersonator_user_id=impersonator_user_id,
         parent_session_id=parent_session_id,
         continues=continues,
         now=now,
     )
-    await store.create(record)
-    return _pair(record, settings)
+    return issued.token
 
 
 async def _may_not_go_on(
@@ -135,13 +182,34 @@ async def refresh_session(
     impersonate, and whom the privilege escalation guard, when it is on, still lets act on the user.
 
     Raises:
-        SessionRevokedError: After revoking the session, if the token was reused, if the user is
-            inactive or gone, or if it is an impersonation session that may not go on or whose
-            parent session is unknown, revoked or expired. Under a ``Kwik`` app the request's
-            database session is committed before it propagates, so a revocation the store wrote
-            through that session is kept.
+        SessionRevokedError: After revoking the session, if the token was reused (a
+            ``RefreshTokenReusedError``), if the user is inactive or gone, or if it is an
+            impersonation session that may not go on or whose parent session is unknown, revoked or
+            expired. Under a ``Kwik`` app the request's database session is committed before it
+            propagates, so a revocation the store wrote through that session is kept.
         InvalidBearerTokenError: If the token is invalid, expired or not a refresh token, or if
             the session is unknown, revoked or expired; nothing is revoked.
+
+    """
+    issued = await rotate_session(refresh_token=refresh_token, settings=settings, store=store, context=context, now=now)
+    return issued.token
+
+
+async def rotate_session(
+    *,
+    refresh_token: str,
+    settings: BaseKwikSettings,
+    store: AuthSessionStore,
+    context: MaybeUserCtx,
+    now: datetime | None = None,
+) -> IssuedSession:
+    """
+    Do what ``refresh_session`` does, and return the record of the session with its new tokens.
+
+    Raises:
+        SessionRevokedError: As ``refresh_session`` does; a ``RefreshTokenReusedError`` if the token was reused. Its
+            ``session`` is the record of the session that was revoked.
+        InvalidBearerTokenError: As ``refresh_session`` does; nothing is revoked.
 
     """
     now = now or datetime.now(UTC)
@@ -155,7 +223,7 @@ async def refresh_session(
     if await _may_not_go_on(record, settings=settings, store=store, context=context, now=now):
         # The session does not go on when the conditions hold again: it is revoked for good.
         await store.revoke(record.id, at=now)
-        raise SessionRevokedError
+        raise SessionRevokedError(session=record)
     if payload.jti == record.refresh_token_id:
         # Current generation: rotate through the store's compare-and-set.
         rotated = await store.rotate(
@@ -166,7 +234,7 @@ async def refresh_session(
             rotated_at=now,
         )
         if rotated is not None:
-            return _pair(rotated, settings)
+            return IssuedSession(rotated, _pair(rotated, settings))
         # Another request rotated first: re-read and fall through to the grace check.
         record = await store.get(record.id)
         if record is None or not record.is_active(now=now):
@@ -178,9 +246,9 @@ async def refresh_session(
         and now - record.rotated_at <= grace
     ):
         # Same successor: the claims are re-minted from the record, so the string is identical.
-        return _pair(record, settings)
+        return IssuedSession(record, _pair(record, settings))
     await store.revoke(record.id, at=now)
-    raise SessionRevokedError(detail="Refresh token reused; session revoked")
+    raise RefreshTokenReusedError(session=record)
 
 
 async def revoke_session(*, session_id: str, store: AuthSessionStore, now: datetime | None = None) -> None:

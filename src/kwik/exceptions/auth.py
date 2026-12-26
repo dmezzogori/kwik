@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 from fastapi import status
 
 from .base import KwikError
+
+if TYPE_CHECKING:
+    from kwik.auth import AuthSession
 
 
 class InvalidBearerTokenError(KwikError):
@@ -37,7 +42,30 @@ class SessionRevokedError(InvalidBearerTokenError):
     then rolled back and the revocation is lost. To add headers, set
     ``exc.headers = {**(exc.headers or {}), ...}`` on the caught instance and re-raise it with a bare
     ``raise``, or register an exception handler, or make the store's ``revoke`` commit on its own.
+
+    ``session`` is the record of the session, as it was before it was revoked. It is for the application, and not in
+    the response. It is None when whoever raised the error did not give it.
     """
+
+    def __init__(self, detail: str = "Invalid or expired token", *, session: AuthSession | None = None) -> None:
+        """Initialize the exception as an invalid bearer token, with the record of the session that was revoked."""
+        super().__init__(detail)
+        self.session = session
+
+
+class RefreshTokenReusedError(SessionRevokedError):
+    """
+    Exception raised when a refresh token is presented again that a later one has replaced.
+
+    Somebody else may have it, so ``refresh_session`` has revoked the session. Everything that ``SessionRevokedError``
+    says holds for it.
+    """
+
+    def __init__(
+        self, detail: str = "Refresh token reused; session revoked", *, session: AuthSession | None = None
+    ) -> None:
+        """Initialize the exception with the record of the session that was revoked."""
+        super().__init__(detail, session=session)
 
 
 class MissingBearerTokenError(KwikError):
