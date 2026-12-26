@@ -140,6 +140,12 @@ class ServerSettings(BaseSettings):
     # Always off in production and with several workers.
     HOTRELOAD: bool = True
     LOG_LEVEL: LOG_LEVELS = "INFO"
+    # The proxies whose X-Forwarded-For and X-Forwarded-Proto are believed: addresses or networks, separated by commas,
+    # or `*` for everybody. Without it the server goes by its own variable FORWARDED_ALLOW_IPS, whose default is this
+    # host, and the application believes this host.
+    FORWARDED_ALLOW_IPS: str | None = None
+    # Off, nobody is believed: the client of a request is whoever has opened the connection.
+    PROXY_HEADERS: bool = True
 
     @field_validator("LOG_LEVEL", mode="before")
     @classmethod
@@ -202,6 +208,15 @@ class BaseKwikSettings(ServerSettings, UploadSettings):
     PASSWORD_RESET_TOKEN_EXPIRE_MINUTES: PositiveInt = 2880  # 48 hours
     # A JSON list or a comma-separated string; NoDecode hands the raw value to the validator.
     BACKEND_CORS_ORIGINS: Annotated[list[AnyHttpUrl], NoDecode] = []
+    # What a page of these origins may send, and which headers of the response it can read besides the usual ones: by
+    # default those that kwik sends. Written as the origins are.
+    BACKEND_CORS_ALLOW_METHODS: Annotated[list[str], NoDecode] = ["*"]
+    BACKEND_CORS_ALLOW_HEADERS: Annotated[list[str], NoDecode] = ["*"]
+    BACKEND_CORS_EXPOSE_HEADERS: Annotated[list[str], NoDecode] = [
+        "content-disposition",
+        "retry-after",
+        "www-authenticate",
+    ]
     # Refuse to act on an account, or to change who holds what, beyond the caller's own permissions:
     # impersonation, admin password reset, user update; assigning, activating, deactivating, renaming
     # and emptying a role; deleting a permission. Off, the routes ask only for their permissions.
@@ -274,10 +289,16 @@ class BaseKwikSettings(ServerSettings, UploadSettings):
         for name, value in super().__repr_args__():
             yield name, value if name is None else shown.get(name, REDACTED)
 
-    @field_validator("BACKEND_CORS_ORIGINS", mode="before")
+    @field_validator(
+        "BACKEND_CORS_ORIGINS",
+        "BACKEND_CORS_ALLOW_METHODS",
+        "BACKEND_CORS_ALLOW_HEADERS",
+        "BACKEND_CORS_EXPOSE_HEADERS",
+        mode="before",
+    )
     @classmethod
     def assemble_cors_origins(cls, v: str | list[str]) -> list[str] | str:
-        """Parse CORS origins from a JSON list or a comma-separated string, or return a list as-is."""
+        """Parse a CORS setting from a JSON list or a comma-separated string, or return a list as-is."""
         if isinstance(v, str):
             if v.strip().startswith("["):
                 return json.loads(v)

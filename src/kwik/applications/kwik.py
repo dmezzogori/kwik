@@ -359,7 +359,9 @@ class Kwik:
         app.state.auth_session_store = self._auth_session_store
         app.state.auth_session_store_factory = self._auth_session_store_factory
 
-        app.add_middleware(ProxyHeadersMiddleware)
+        if self.settings.PROXY_HEADERS:
+            trusted = self.settings.FORWARDED_ALLOW_IPS
+            app.add_middleware(ProxyHeadersMiddleware, **({} if trusted is None else {"trusted_hosts": trusted}))
         app.add_middleware(GZipMiddleware)
 
         if self.settings.BACKEND_CORS_ORIGINS:
@@ -368,9 +370,9 @@ class Kwik:
                 # str(AnyHttpUrl) ends in "/", which no browser Origin header does.
                 allow_origins=tuple(str(origin).rstrip("/") for origin in self.settings.BACKEND_CORS_ORIGINS),
                 allow_credentials=True,
-                allow_methods=["*"],
-                allow_headers=["*"],
-                expose_headers=["content-disposition"],
+                allow_methods=self.settings.BACKEND_CORS_ALLOW_METHODS,
+                allow_headers=self.settings.BACKEND_CORS_ALLOW_HEADERS,
+                expose_headers=self.settings.BACKEND_CORS_EXPOSE_HEADERS,
             )
 
         app.include_router(api_router, prefix=self.settings.API_V1_STR)

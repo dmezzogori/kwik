@@ -233,6 +233,17 @@ async def handler(settings: Settings) -> None:  # access env‑driven config saf
     ...
 ```
 
+For a settings class of your own, give the type checker that class, with the function behind `Settings`:
+
+```python
+from typing import Annotated
+
+from fastapi import Depends
+from kwik.dependencies import get_settings
+
+AppSettings = Annotated[MySettings, Depends(get_settings)]
+```
+
 ### Session
 
 Provides a per‑request SQLAlchemy `AsyncSession` with automatic commit/close (`src/kwik/dependencies/session.py`). The commit happens after the endpoint returns and before the response is sent, so a client that acts on the response at once reads the committed write; if the endpoint raises, nothing is committed. Writes made later, while a streaming body is generated or in a background task, are committed when the session closes. Prefer using `UserContext`/`NoUserContext` instead of `Session` directly in handlers.
@@ -584,6 +595,53 @@ app = kwik_app.app
 That’s it — you now have a fully authenticated, permission‑aware, typed endpoint that plays nicely with Kwik’s patterns. `uvicorn myapp.main:app --reload` starts it, and so does `kwik myapp.main:kwik_app`.
 
 The tables, the permissions and a first user come from a script like `first_run.py` on the [home page](index.md). It imports `myapp.main`, so that the models are known, and creates the names in `ProjectPermissions`.
+
+
+### What starts and stops with the application {#lifespan}
+
+What each worker process needs besides, such as a client or a task of its own, goes into the lifespan of a router. It runs inside that of Kwik: it starts when the database is ready and the `seed_db` has run, and it stops before Kwik gives the database connections back.
+
+```python
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
+
+from fastapi import APIRouter, FastAPI
+
+
+@asynccontextmanager
+async def rates_client(app: FastAPI) -> AsyncGenerator[None, None]:
+    async with RatesClient() as client:  # yours
+        app.state.rates = client
+        yield
+
+
+rates_router = APIRouter(lifespan=rates_client)
+api_router.include_router(rates_router)
+```
+
+An error at the start ends the start of the application. For listeners and instrumentation of the database engine there is [`on_engine_created`](database.md#on-engine-created).
+
+### Behind a proxy {#proxy}
+
+Behind a proxy every connection comes from the proxy, which says in `X-Forwarded-For` and `X-Forwarded-Proto` who the client is. Kwik believes these headers only from a proxy that it trusts, since any client can send them:
+
+| Setting | Default | Meaning |
+|---------|---------|---------|
+| `KWIK_FORWARDED_ALLOW_IPS` | not set | The proxies that are believed: addresses or networks, separated by commas, as `10.0.0.1,10.1.0.0/16`. `*` believes everybody, so only where nobody but the proxy can connect. |
+| `KWIK_PROXY_HEADERS` | true | Off, nobody is believed: `request.client` is whoever has opened the connection. |
+
+Without the first one it is as before this setting: the server that `kwik` starts goes by the variable `FORWARDED_ALLOW_IPS` of uvicorn and gunicorn, whose default is the host itself, and the application believes the host itself. If you start uvicorn yourself, give it `--forwarded-allow-ips` too.
+
+### Pages of another origin {#cors}
+
+A page that is served from another origin can call the application when `KWIK_BACKEND_CORS_ORIGINS` names the origin. Each of these settings is a list, separated by commas or in JSON:
+
+| Setting | Default | Meaning |
+|---------|---------|---------|
+| `KWIK_BACKEND_CORS_ORIGINS` | none | The origins, as `https://app.example.com`. |
+| `KWIK_BACKEND_CORS_ALLOW_METHODS` | `*` | The methods that a page may use. |
+| `KWIK_BACKEND_CORS_ALLOW_HEADERS` | `*` | The headers that a page may send. |
+| `KWIK_BACKEND_CORS_EXPOSE_HEADERS` | `content-disposition,retry-after,www-authenticate` | The headers of a response that a page can read, besides those that every page can. A list of yours takes the place of these three. |
 
 
 ## Streaming Responses {#streaming}

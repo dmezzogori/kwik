@@ -12,6 +12,7 @@ from pydantic_settings import SettingsConfigDict
 
 from kwik.api.api import api_router
 from kwik.applications import Kwik
+from kwik.applications.gunicorn import KwikGunicornApplication
 from kwik.applications.run import run
 from kwik.settings import BaseKwikSettings, ServerSettings
 
@@ -135,3 +136,36 @@ def test_the_log_level_reaches_uvicorn(level: LOG_LEVELS, expected: str) -> None
     given = uvicorn_run.call_args.kwargs["log_level"]
     assert given == expected
     assert given in uvicorn.config.LOG_LEVELS
+
+
+PROXIES = "10.0.0.1,10.1.0.0/16"
+
+
+@pytest.mark.usefixtures("production_env")
+@pytest.mark.parametrize(
+    ("setting", "expected"),
+    [({}, None), ({"FORWARDED_ALLOW_IPS": PROXIES}, PROXIES), ({"PROXY_HEADERS": False}, "")],
+)
+def test_the_trusted_proxies_reach_gunicorn(setting: dict[str, object], expected: str | None) -> None:
+    """Without the setting gunicorn goes by its own variable; an empty list trusts nobody, so no header is read."""
+    with patch("kwik.applications.run.KwikGunicornApplication") as application:
+        run(MODULE, settings=ServerSettings(**setting))
+
+    options = application.call_args.args[1]
+    assert options["forwarded_allow_ips"] == expected
+    gunicorn = KwikGunicornApplication(MODULE, options)
+    if expected is not None:
+        assert gunicorn.cfg.forwarded_allow_ips == [one for one in expected.split(",") if one]
+
+
+@pytest.mark.parametrize(
+    ("setting", "headers", "allowed"),
+    [({}, True, None), ({"FORWARDED_ALLOW_IPS": PROXIES}, True, PROXIES), ({"PROXY_HEADERS": False}, False, None)],
+)
+def test_the_trusted_proxies_reach_uvicorn(setting: dict[str, object], *, headers: bool, allowed: str | None) -> None:
+    """The same in development."""
+    with patch("kwik.applications.run.uvicorn.run") as uvicorn_run:
+        run(MODULE, settings=ServerSettings(APP_ENV="development", **setting))
+
+    given = uvicorn_run.call_args.kwargs
+    assert (given["proxy_headers"], given["forwarded_allow_ips"]) == (headers, allowed)

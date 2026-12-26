@@ -13,6 +13,7 @@ import sqlite3
 import sys
 import threading
 import time
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from functools import partial, wraps
 from http import HTTPStatus
@@ -20,8 +21,9 @@ from typing import TYPE_CHECKING, Annotated, Any
 from unittest.mock import AsyncMock, MagicMock
 
 import anyio
+import httpx2
 import pytest
-from fastapi import APIRouter, Depends, FastAPI, WebSocket
+from fastapi import APIRouter, Depends, FastAPI, Request, WebSocket
 from fastapi.middleware.gzip import GZipMiddleware
 from pydantic import SecretStr
 from sqlalchemy import create_engine as sqlalchemy_create_engine
@@ -246,6 +248,58 @@ class TestKwikApplicationCreation:
         assert app.exception_handlers[OperationalError] is operational_error_handler
         assert app.exception_handlers[IntegrityError] is integrity_error_handler
         assert app.exception_handlers[StaleDataError] is stale_data_error_handler
+
+
+@pytest.mark.parametrize(
+    ("setting", "peer", "seen"),
+    [
+        ({}, "127.0.0.1", "203.0.113.7"),
+        ({}, "10.0.0.1", "10.0.0.1"),
+        ({"FORWARDED_ALLOW_IPS": "10.0.0.1"}, "10.0.0.1", "203.0.113.7"),
+        ({"FORWARDED_ALLOW_IPS": "10.0.0.1"}, "127.0.0.1", "127.0.0.1"),
+        ({"PROXY_HEADERS": False}, "127.0.0.1", "127.0.0.1"),
+    ],
+)
+async def test_the_address_of_the_client_comes_from_a_trusted_proxy(
+    settings: BaseKwikSettings, setting: dict[str, object], peer: str, seen: str
+) -> None:
+    """The application believes the proxies of the settings, and those of this host without the setting."""
+    router = APIRouter()
+
+    @router.get("/client")
+    async def client_of(request: Request) -> str:
+        return request.client.host
+
+    app = Kwik(settings=BaseKwikSettings.model_validate(settings.model_dump() | setting), api_router=router).app
+    transport = httpx2.ASGITransport(app=app, client=(peer, 1234))
+    async with running(app), httpx2.AsyncClient(transport=transport, base_url="http://app") as client:
+        response = await client.get(f"{settings.API_V1_STR}/client", headers={"X-Forwarded-For": "203.0.113.7"})
+
+    assert response.json() == seen
+
+
+async def test_the_lifespan_of_a_router_runs_inside_that_of_kwik(settings: BaseKwikSettings) -> None:
+    """What an application starts and stops itself has the database, and what the seed has written."""
+    ran: list[tuple[str, bool]] = []
+
+    async def seed(session: AsyncSession, _: BaseKwikSettings) -> None:
+        ran.append(("seed", session.bind is not None))
+
+    @asynccontextmanager
+    async def own(app: FastAPI) -> AsyncGenerator[None, None]:
+        ran.append(("start", hasattr(app.state, "SessionLocal")))
+        yield
+        ran.append(("stop", hasattr(app.state, "SessionLocal")))
+
+    inner, outer = APIRouter(lifespan=own), APIRouter()
+    outer.include_router(inner)
+    app = Kwik(settings=settings, api_router=outer, seed_db=seed).app
+
+    async with running(app):
+        ran.append(("serve", True))
+
+    assert ran == [("seed", True), ("start", True), ("serve", True), ("stop", True)]
+    assert not hasattr(app.state, "SessionLocal")
 
 
 async def async_store_factory(*_: object) -> AuthSessionStore:

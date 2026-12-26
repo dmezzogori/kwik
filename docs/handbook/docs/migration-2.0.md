@@ -1566,7 +1566,7 @@ after a request of this client, so the test calls `await session.refresh(x)` bef
 | `kwik.dependencies.session._commit_session` | function | retyped | Async generator dependency; not awaited. |
 | `kwik.dependencies.session._get_session` | function | retyped | Async generator dependency that yields an AsyncSession; not awaited. |
 | `kwik.dependencies.settings.Settings` | attribute | unchanged | Also importable as `kwik.dependencies.Settings`. |
-| `kwik.dependencies.settings._get_settings` | function | coroutine | Same identity; now an async def dependency. |
+| `kwik.dependencies.settings._get_settings` | function | coroutine | Same identity; now an async def dependency. Also importable as `kwik.dependencies.get_settings`, `kwik.dependencies.settings.get_settings`. |
 | `kwik.dependencies.sorting_query.ParsedSortingQuery` | attribute | new | Since 2.2 exported; what Sorting gives an endpoint. Also importable as `kwik.dependencies.ParsedSortingQuery`. |
 | `kwik.dependencies.sorting_query.Sorting` | attribute | unchanged | Also importable as `kwik.dependencies.Sorting`. |
 | `kwik.dependencies.sorting_query._parse_sorting_query` | function | coroutine | Same identity; now an async def dependency. |

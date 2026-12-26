@@ -33,6 +33,8 @@ SERVER_FIELDS = (
     "BACKEND_GRACEFUL_TIMEOUT",
     "HOTRELOAD",
     "LOG_LEVEL",
+    "FORWARDED_ALLOW_IPS",
+    "PROXY_HEADERS",
 )
 UPLOAD_FIELDS = ("UPLOADS_DIR", "UPLOADS_MAX_BYTES")
 TEST_SECRET_KEY = "a-test-secret-key-of-at-least-32-bytes-long"

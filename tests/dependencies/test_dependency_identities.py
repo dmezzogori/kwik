@@ -103,6 +103,7 @@ PUBLIC_NAMES = {
     "current_token",
     "current_user",
     "forbid_privilege_escalation",
+    "get_settings",
     "has_any_permission",
     "has_permission",
     "resolved_user",

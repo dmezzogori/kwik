@@ -670,6 +670,58 @@ class TestCorsOrigins:
         assert allowed.headers["access-control-allow-origin"] == ALLOWED_ORIGIN
         assert refused.status_code == HTTPStatus.BAD_REQUEST
 
+    @pytest.mark.parametrize(
+        ("setting", "asked", "expected"),
+        [
+            ({}, {"Method": "DELETE", "Headers": "x-anything"}, HTTPStatus.OK),
+            ({"BACKEND_CORS_ALLOW_METHODS": "GET, POST"}, {"Method": "DELETE"}, HTTPStatus.BAD_REQUEST),
+            ({"BACKEND_CORS_ALLOW_METHODS": "GET, POST"}, {"Method": "POST"}, HTTPStatus.OK),
+            (
+                {"BACKEND_CORS_ALLOW_HEADERS": ["authorization"]},
+                {"Method": "GET", "Headers": "x-anything"},
+                HTTPStatus.BAD_REQUEST,
+            ),
+            (
+                {"BACKEND_CORS_ALLOW_HEADERS": ["authorization"]},
+                {"Method": "GET", "Headers": "authorization"},
+                HTTPStatus.OK,
+            ),
+        ],
+    )
+    async def test_what_a_page_of_another_origin_may_send(
+        self, settings: BaseKwikSettings, setting: dict[str, object], asked: dict[str, str], expected: HTTPStatus
+    ) -> None:
+        """Everything, unless the settings name the methods and headers."""
+        app_settings = BaseKwikSettings.model_validate(
+            {**settings.model_dump(), "BACKEND_CORS_ORIGINS": ALLOWED_ORIGIN, **setting}
+        )
+        headers = {f"Access-Control-Request-{name}": value for name, value in asked.items()}
+
+        async with KwikClient(Kwik(settings=app_settings, api_router=api_router).app) as cors_client:
+            answer = await cors_client.options(LOGIN_URL, headers={"Origin": ALLOWED_ORIGIN, **headers})
+
+        assert answer.status_code == expected
+
+    @pytest.mark.parametrize(
+        ("setting", "exposed"),
+        [
+            ({}, {"content-disposition", "retry-after", "www-authenticate"}),
+            ({"BACKEND_CORS_EXPOSE_HEADERS": '["x-total"]'}, {"x-total"}),
+        ],
+    )
+    async def test_what_a_page_of_another_origin_may_read(
+        self, settings: BaseKwikSettings, setting: dict[str, object], exposed: set[str]
+    ) -> None:
+        """The headers that kwik itself sends, unless the settings name others."""
+        app_settings = BaseKwikSettings.model_validate(
+            {**settings.model_dump(), "BACKEND_CORS_ORIGINS": ALLOWED_ORIGIN, **setting}
+        )
+
+        async with KwikClient(Kwik(settings=app_settings, api_router=api_router).app) as cors_client:
+            answer = await cors_client.get("/nowhere", headers={"Origin": ALLOWED_ORIGIN})
+
+        assert set(answer.headers["access-control-expose-headers"].split(", ")) == exposed
+
     @pytest.mark.parametrize("value", [f"{ALLOWED_ORIGIN},{OTHER_ORIGIN}", f'["{ALLOWED_ORIGIN}", "{OTHER_ORIGIN}"]'])
     def test_origins_load_from_the_environment(self, monkeypatch: pytest.MonkeyPatch, value: str) -> None:
         """Both the comma-separated and the JSON form of KWIK_BACKEND_CORS_ORIGINS load."""

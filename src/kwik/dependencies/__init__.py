@@ -14,7 +14,7 @@ from .list_query import ListQuery
 from .pagination import Pagination, PaginationParameters, bounded_pagination
 from .permissions import forbid_privilege_escalation, has_any_permission, has_permission
 from .session import Session
-from .settings import Settings
+from .settings import Settings, get_settings
 from .sorting_query import ParsedSortingQuery, Sorting
 from .token import AuthSessions, current_token
 from .users import current_user, resolved_user
@@ -36,6 +36,7 @@ __all__ = [
     "current_token",
     "current_user",
     "forbid_privilege_escalation",
+    "get_settings",
     "has_any_permission",
     "has_permission",
     "resolved_user",

@@ -36,8 +36,13 @@ Four mistakes passed in silence. An application that has none of them needs no c
 - **`bounded_pagination`** in `kwik.dependencies`, with the type `PaginationParameters`: `skip` and `limit` for one route with a bound of its own, which its OpenAPI document shows. `ParsedSortingQuery`, the type of what `Sorting` gives, is exported there too. ([Listing](https://davide.mezzogori.com/kwik/autocrud/#listing))
 - **`Page`** in `kwik.schemas` is the type of what a list endpoint returns, where `Paginated` is the schema of its response. With it mypy no longer reports the list endpoints, so you can take the `# type: ignore[return-value]` off them.
 
+- **`BACKEND_CORS_ALLOW_METHODS`, `BACKEND_CORS_ALLOW_HEADERS` and `BACKEND_CORS_EXPOSE_HEADERS`**, settings for what a page of another origin may send and read. ([Pages of another origin](https://davide.mezzogori.com/kwik/writing-endpoints/#cors))
+- **`FORWARDED_ALLOW_IPS` and `PROXY_HEADERS`**, settings for the proxies that are believed about the address of a client. The server and the application go by the same ones now. Without them everything is as before. ([Behind a proxy](https://davide.mezzogori.com/kwik/writing-endpoints/#proxy))
+- **`get_settings`** in `kwik.dependencies`, the function behind `Settings`, to annotate a settings class of your own. ([Settings](https://davide.mezzogori.com/kwik/writing-endpoints/#dependencies))
+
 ### Changed
 
+- **A page of another origin can read `Retry-After` and `WWW-Authenticate`**, which kwik sends with some of its answers, and not only `Content-Disposition`.
 - **`sort_query` takes a select of anything**, as of two entities or of an entity and a count. Only its type has changed.
 
 ### Fixed
