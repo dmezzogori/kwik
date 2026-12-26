@@ -26,6 +26,10 @@ Four mistakes passed in silence. An application that has none of them needs no c
 - **`authenticate_from_payload`** in `kwik.security` checks the payload of a token again on a connection that stays open, as a stream or a WebSocket: the session, the account, its password and the impersonation, but not the expiry of the token. ([Connections that stay open](https://davide.mezzogori.com/kwik/authentication/#open-connections))
 - **`PASSWORD_RESET_TOKEN_EXPIRE_MINUTES`**, a setting for how long the token of `generate_password_reset_token` works. The default is the 48 hours of before.
 
+- **`AuthenticatedRouter` and `ApiKeyRouter` take `dependencies` and `tags`.** The dependencies run after the authentication, for every route of the router. If you append to `router.dependencies`, look at the routes above that line: the dependency does not run for them. ([The router](https://davide.mezzogori.com/kwik/writing-endpoints/#router))
+- **`build_api_router(only=...)`** keeps the built-in routes that you name, where `exclude` drops them. A route that a later kwik adds is not served then until you name it. ([Overriding built-in routes](https://davide.mezzogori.com/kwik/writing-endpoints/#overriding-built-in-routes))
+- **`seed_permissions` and `register_first_administrator`** in `kwik.seed`: the permissions of your application in one statement, and the first administrator without the role `admin`, for an application with roles of its own. ([The first administrator](https://davide.mezzogori.com/kwik/authentication/#first-administrator))
+
 ### Fixed
 
 - **`authenticate_from_token` sees what has become of an account that the session holds.** A second call with the same database session compared the user as the first one had read them, so a user who was deactivated meanwhile passed. It now reads the two columns that it compares again, with one statement for each such user.

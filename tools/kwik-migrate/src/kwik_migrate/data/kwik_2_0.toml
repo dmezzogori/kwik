@@ -3368,6 +3368,19 @@ blocking = false
 note = "The name of the role that the first administrator gets"
 
 [[symbol]]
+name = "kwik.seed.register_first_administrator"
+kind = "function"
+fate = "new"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Awaited; since 2.2, the user of seed_admin_user without the role admin"
+
+[[symbol]]
 name = "kwik.seed.seed_admin_user"
 kind = "function"
 fate = "new"
@@ -3587,6 +3600,19 @@ replacement = ""
 context_manager = false
 blocking = false
 note = "Awaited; takes an async context"
+
+[[symbol]]
+name = "kwik.seed.seed_permissions"
+kind = "function"
+fate = "new"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Awaited; since 2.2, creates the permissions of an application that are missing, in one statement"
 
 [[symbol]]
 name = "kwik.settings.BaseKwikSettings"

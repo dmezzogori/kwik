@@ -15,7 +15,8 @@ from kwik.dependencies.users import _get_current_user
 from kwik.logging import logger
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Sequence
+    from enum import Enum
 
     from fastapi import params
 
@@ -131,16 +132,26 @@ class AuthenticatedRouter(_WarnsAboutRoutes, APIRouter):
 
     ``route``, ``websocket_route`` and the methods behind them, which come from Starlette, declare
     routes for which no dependency runs: anybody can call them. Each logs a warning.
+
+    Args:
+        prefix: URL prefix for all routes on this router.
+        dependencies: What else runs for every route, after the authentication and in this order, such as
+            ``has_permission("posts:read")``. Give it here: FastAPI copies the dependencies of a router when a route is
+            declared, so one that is added to ``router.dependencies`` later does not run for the routes above it.
+        tags: The OpenAPI tags of the routes. Without them the prefix is the tag.
+
     """
 
-    def __init__(self, prefix: str) -> None:
+    def __init__(
+        self, prefix: str, *, dependencies: Sequence[params.Depends] = (), tags: list[str | Enum] | None = None
+    ) -> None:
         """Initialize router with mandatory user authentication."""
         super().__init__(
             prefix=prefix,
-            tags=[prefix.strip("/")],
+            tags=[prefix.strip("/")] if tags is None else tags,
             # The second needs no result of the first. That one stays so that an override of it, such as one that
             # refuses more tokens, still runs on each route; it does not take the place of the second.
-            dependencies=[Depends(get_token), Depends(_get_current_user)],
+            dependencies=[Depends(get_token), Depends(_get_current_user), *dependencies],
         )
 
 
@@ -161,15 +172,19 @@ class ApiKeyRouter(_WarnsAboutRoutes, APIRouter):
 
     Args:
         prefix: URL prefix for all routes on this router.
+        dependencies: What else runs for every route, after the authentication, as for ``AuthenticatedRouter``.
+        tags: The OpenAPI tags of the routes. Without them the prefix is the tag.
 
     """
 
-    def __init__(self, prefix: str) -> None:
+    def __init__(
+        self, prefix: str, *, dependencies: Sequence[params.Depends] = (), tags: list[str | Enum] | None = None
+    ) -> None:
         """Initialize router with mandatory API key authentication."""
         super().__init__(
             prefix=prefix,
-            tags=[prefix.strip("/")],
-            dependencies=[Depends(verify_api_key)],
+            tags=[prefix.strip("/")] if tags is None else tags,
+            dependencies=[Depends(verify_api_key), *dependencies],
         )
 
 

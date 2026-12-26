@@ -43,11 +43,12 @@ The permissions of your application are yours to create, for example in a seed o
 ```python
 async def seed(session: AsyncSession, settings: BaseKwikSettings) -> None:
     admin = await seed_admin_user(session, settings)
-    context = Context(session=session, user=admin)
-    for name in ProjectPermissions:
-        permission = PermissionDefinition(name=name)
-        await crud_permissions.create_if_not_exist(obj_in=permission, filters={"name": name}, context=context)
+    await seed_permissions(ProjectPermissions, context=Context(session=session, user=admin))
 ```
+
+`seed_permissions`, of `kwik.seed` too, creates the ones that the database lacks in one statement, and gives them to no role.
+
+An application whose administrators have roles of its own, and that does not want the role `admin`, calls `register_first_administrator(session, settings)` in place of `seed_admin_user`. It returns the user with the email `FIRST_SUPERUSER`, and creates the user when there is none, without a role: give the user yours. It refuses the default password in production in the same way.
 
 ## Without a store (default) {#without-a-store}
 

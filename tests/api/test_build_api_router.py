@@ -85,3 +85,37 @@ def test_result_is_a_fresh_router() -> None:
     second = build_api_router()
     assert first is not second
     assert len(users_router.routes) == before
+
+
+def test_only_the_named_routes_are_built() -> None:
+    """What an upgrade of kwik adds is not served by an application that names what it wants."""
+    built = build_api_router(only={(RESET[0].lower(), RESET[1]), STRIP})
+
+    assert set(_pairs(built)) == {RESET, STRIP}
+    assert _pairs(build_api_router(only=())) == []
+
+
+def test_a_named_route_that_kwik_has_not_raises() -> None:
+    """A route that an upgrade has renamed fails at import, and is not silently missing."""
+    with pytest.raises(ValueError, match="nope"):
+        build_api_router(only={RESET, ("PUT", "/users/{user_id}/nope")})
+
+
+def test_half_of_a_named_route_raises(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A route serves all of its methods, so one that was not asked for would be served too."""
+    multi = APIRouter()
+    multi.add_api_route("/multi", _noop, methods=["GET", "POST"])
+    monkeypatch.setattr("kwik.api.api._BUILT_IN_ROUTERS", (multi,))
+    with pytest.raises(ValueError, match="POST"):
+        build_api_router(only={("GET", "/multi")})
+
+    assert _pairs(build_api_router(only={("GET", "/multi"), ("POST", "/multi")})) == [
+        ("GET", "/multi"),
+        ("POST", "/multi"),
+    ]
+
+
+def test_only_and_exclude_together_raise() -> None:
+    """The two say the same from both sides."""
+    with pytest.raises(ValueError, match="not both"):
+        build_api_router(only={RESET}, exclude={STRIP})

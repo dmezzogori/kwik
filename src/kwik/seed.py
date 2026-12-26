@@ -23,21 +23,27 @@ from kwik.core.enum import Permissions
 from kwik.crud import Context, crud_roles, crud_users
 from kwik.logging import logger
 from kwik.models import Permission, Role, RolePermission, User
-from kwik.schemas import RoleDefinition, RoleUpdate, UserRegistration
+from kwik.schemas import PermissionDefinition, RoleDefinition, RoleUpdate, UserRegistration
 from kwik.settings import BaseKwikSettings, _plain
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
+
     from sqlalchemy import ColumnElement
     from sqlalchemy.ext.asyncio import AsyncSession
 
     from kwik.crud import UserCtx
 
-__all__ = ["ADMIN_ROLE", "seed_admin_user"]
+__all__ = ["ADMIN_ROLE", "register_first_administrator", "seed_admin_user", "seed_permissions"]
 
 ADMIN_ROLE = "admin"
 
 # The key of the advisory lock that one seed at a time holds, in PostgreSQL per database.
 _SEED_LOCK = int.from_bytes(b"kwikseed")
+_CHANGE_IT = (
+    " It has the default password of kwik, which anybody can look up: change it if others can reach the application. "
+    "APP_ENV=production refuses to create an administrator with that password, but leaves this one as it is."
+)
 _DEFAULT_PASSWORD = BaseKwikSettings.model_fields["FIRST_SUPERUSER_PASSWORD"].default
 
 
@@ -162,13 +168,57 @@ async def _register_first_administrator(session: AsyncSession, settings: BaseKwi
     return await crud_users.create(obj_in=registration, context=Context(session=session, user=None))
 
 
-async def _create_missing_permissions(context: UserCtx) -> None:
-    """Create the built-in permissions that the database lacks, in one statement, as the context's user."""
-    existing = set(await context.session.scalars(select(Permission.name)))
-    missing = [permission.value for permission in Permissions if permission.value not in existing]
-    if missing:
-        rows = [{"name": name, "creator_user_id": context.user.id} for name in missing]
+async def seed_permissions(names: Iterable[str], *, context: UserCtx) -> None:
+    """
+    Create the permissions that the database lacks, in one statement, as the context's user.
+
+    For the permissions of an application, at each start: with nothing to create it only reads. The names are written
+    as the schemas write them, in lower case and without spaces around them. Several processes can do it at the same
+    time. No role gets a permission by it, and nothing is committed.
+
+    Raises:
+        ValidationError: If a name is empty.
+
+    """
+    wanted = dict.fromkeys(PermissionDefinition(name=name).name for name in names)
+    if not wanted:
+        return
+    existing = set(await context.session.scalars(select(Permission.name).where(Permission.name.in_(wanted))))
+    rows = [{"name": name, "creator_user_id": context.user.id} for name in wanted if name not in existing]
+    if rows:
         await context.session.execute(insert(Permission).values(rows).on_conflict_do_nothing(index_elements=["name"]))
+
+
+async def register_first_administrator(session: AsyncSession, settings: BaseKwikSettings) -> User:
+    """
+    Return the user with the email ``FIRST_SUPERUSER`` of the settings, and create the user when there is none.
+
+    For an application whose administrators have roles of its own. The user gets the password
+    ``FIRST_SUPERUSER_PASSWORD``, and no role and no permission: give it what it needs. An existing user is returned
+    as it is, also an inactive one. Unlike `seed_admin_user`, which looks for anybody who can administer access control
+    first, it goes by the email alone.
+
+    It can run at every start and in several processes at the same time, which wait for each other in the database until
+    the end of the transaction. Nothing is committed.
+
+    Raises:
+        ValueError: If the user has to be created in production and the settings have kwik's default password, or if the
+            email or the password of the settings cannot be used.
+
+    """
+    await session.execute(select(func.pg_advisory_xact_lock(_SEED_LOCK)))
+    user = await crud_users.get_by_email(email=settings.FIRST_SUPERUSER, context=Context(session=session, user=None))
+    if user is not None:
+        return user
+    user = await _register_first_administrator(session, settings)
+    has_default_password = _has_default_password(settings)
+    logger.log(
+        "WARNING" if has_default_password else "INFO",
+        "Created the first administrator, user {}, without a role.{}",
+        user.id,
+        _CHANGE_IT if has_default_password else "",
+    )
+    return user
 
 
 async def seed_admin_user(session: AsyncSession, settings: BaseKwikSettings) -> User:
@@ -207,13 +257,13 @@ async def seed_admin_user(session: AsyncSession, settings: BaseKwikSettings) -> 
     found = await _find_admin(session, settings)
     if found is not None:
         admin, reason = found
-        await _create_missing_permissions(Context(session=session, user=admin))
+        await seed_permissions(Permissions, context=Context(session=session, user=admin))
         await _log_found_admin(session, admin, reason)
         return await load_user(session, admin.id)
 
     admin = await _register_first_administrator(session, settings)
     context = Context(session=session, user=admin)
-    await _create_missing_permissions(context)
+    await seed_permissions(Permissions, context=context)
     role = await add_admin_role(context)
     # Nobody has the role, so its activation gives no other user a permission.
     was_active = role.is_active
@@ -227,10 +277,6 @@ async def seed_admin_user(session: AsyncSession, settings: BaseKwikSettings) -> 
         admin.id,
         ADMIN_ROLE,
         "" if was_active else ", which was inactive and is active now",
-        " It has the default password of kwik, which anybody can look up: change it if others can reach the "
-        "application. APP_ENV=production refuses to create an administrator with that password, but leaves this one as "
-        "it is."
-        if has_default_password
-        else "",
+        _CHANGE_IT if has_default_password else "",
     )
     return await load_user(session, admin.id)

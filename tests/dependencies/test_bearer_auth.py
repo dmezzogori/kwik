@@ -11,13 +11,17 @@ from typing import TYPE_CHECKING
 
 import jwt
 import pytest
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends
 from sqlalchemy import delete, update
 
 from kwik.applications import Kwik
 from kwik.auth import InMemoryAuthSessionStore, issue_session, open_session, revoke_session
 from kwik.core.enum import Permissions
-from kwik.dependencies import current_token, current_user  # noqa: TC001 - FastAPI resolves annotations at runtime
+from kwik.dependencies import (  # noqa: TC001 - FastAPI resolves annotations at runtime
+    current_token,
+    current_user,
+    resolved_user,
+)
 from kwik.dependencies.permissions import has_permission
 from kwik.dependencies.token import _get_auth_session_store
 from kwik.exceptions import AccessDeniedError
@@ -475,6 +479,22 @@ async def test_authenticate_from_token_refuses_inactive(
     assert excinfo.value.detail == INACTIVE_DETAIL
 
 
+async def _add_api_key(session: KwikAsyncSession, user: User) -> str:
+    """Add an API key of ``user`` to ``session`` and return its plaintext."""
+    plaintext = KEY_PREFIX + secrets.token_urlsafe(KEY_BYTES)
+    session.add(
+        ApiKey(
+            user_id=user.id,
+            name="A key",
+            prefix=KEY_PREFIX,
+            key_hash=hashlib.sha256(plaintext.encode()).hexdigest(),
+            key_suffix=plaintext[-SUFFIX_LENGTH:],
+        )
+    )
+    await session.flush()
+    return plaintext
+
+
 def _payload_of(token: Token, settings: BaseKwikSettings) -> TokenPayload:
     """Return the payload of an access token, as a stream keeps it that was opened with the token."""
     return decode_token(token=token.access_token, settings=settings)
@@ -575,20 +595,50 @@ async def test_a_payload_is_refused_when_the_impersonator_loses_the_permission(
         await authenticate_from_payload(payload=payload, settings=settings, session=session)
 
 
+@pytest.mark.parametrize(("router_class", "tokened"), [(AuthenticatedRouter, True), (ApiKeyRouter, False)])
+async def test_the_dependencies_of_a_router_run_after_its_authentication(
+    settings: BaseKwikSettings,
+    session: KwikAsyncSession,
+    admin_user: User,
+    router_class: type[AuthenticatedRouter | ApiKeyRouter],
+    *,
+    tokened: bool,
+) -> None:
+    """They hold for every route of the router, in their order, and only for whoever has signed in."""
+    ran: list[str] = []
+
+    async def first(user: resolved_user) -> None:
+        ran.append(f"first for {user.id}")
+
+    async def second() -> None:
+        ran.append("second")
+
+    router = router_class(PROBE_PATH, dependencies=[Depends(first), Depends(second)], tags=["Probes"])
+
+    @router.get("")
+    async def probe() -> None:
+        ran.append("the route")
+
+    kwik = Kwik(settings=settings, api_router=router)
+    if tokened:
+        headers = _bearer(create_token(user_id=admin_user.id, settings=settings).access_token)
+    else:
+        headers = {"X-API-Key": await _add_api_key(session, admin_user)}
+    async with _client(kwik, session) as client:
+        url = f"{settings.API_V1_STR}{PROBE_PATH}"
+        assert (await client.get(url)).status_code == HTTPStatus.UNAUTHORIZED
+        assert ran == []
+        assert (await client.get(url, headers=headers)).status_code == HTTPStatus.OK
+    assert ran == [f"first for {admin_user.id}", "second", "the route"]
+    assert [route.tags for route in router.routes] == [["Probes"]]
+    assert router_class(PROBE_PATH).tags == [PROBE_PATH.strip("/")]
+
+
 async def test_api_key_owner_rule_unchanged(
     session_client: KwikClient, settings: BaseKwikSettings, session: KwikAsyncSession, admin_user: User
 ) -> None:
     """The API-key path keeps its own inactive-owner answer."""
-    plaintext = KEY_PREFIX + secrets.token_urlsafe(KEY_BYTES)
-    session.add(
-        ApiKey(
-            user_id=admin_user.id,
-            name="Inactive owner key",
-            prefix=KEY_PREFIX,
-            key_hash=hashlib.sha256(plaintext.encode()).hexdigest(),
-            key_suffix=plaintext[-SUFFIX_LENGTH:],
-        )
-    )
+    plaintext = await _add_api_key(session, admin_user)
     await _deactivate(session, admin_user)
 
     response = await session_client.get(f"{settings.API_V1_STR}{KEYED_PATH}", headers={"X-API-Key": plaintext})

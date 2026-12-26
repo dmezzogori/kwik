@@ -23,9 +23,10 @@ from kwik.core.enum import Permissions
 from kwik.crud import Context, crud_permissions, crud_roles, crud_users
 from kwik.models import Permission, Role, RolePermission, User, UserRole
 from kwik.schemas import PermissionDefinition, RoleDefinition, RoleUpdate, UserPasswordChange, UserRegistration
-from kwik.seed import ADMIN_ROLE, seed_admin_user
+from kwik.seed import ADMIN_ROLE, register_first_administrator, seed_admin_user, seed_permissions
 from kwik.settings import BaseKwikSettings
 from kwik.testing import KwikClient, fixtures, seed
+from kwik.testing.query_counting import captured_statements
 from tests.support import running, until_one_waits
 
 if TYPE_CHECKING:
@@ -410,6 +411,65 @@ async def test_the_error_for_a_password_that_is_too_long_does_not_quote_it(
     text_of_error = "".join(traceback.format_exception(raised.value))
     assert LONG_PASSWORD[:QUOTED] not in text_of_error
     assert LONG_PASSWORD[-QUOTED:] not in text_of_error
+
+
+async def test_an_application_seeds_permissions_of_its_own(
+    sessions: async_sessionmaker[AsyncSession], settings: BaseKwikSettings
+) -> None:
+    """The names are written as the schemas write them, each once, and a second run writes nothing."""
+    names = (" Posts:Read ", "posts:read", "posts:write", Permissions.role_update)
+    async with sessions.begin() as session:
+        admin = await seed_admin_user(session, settings)
+        context = Context(session=session, user=admin)
+        await seed_permissions(names, context=context)
+
+        with captured_statements(session.get_bind()) as statements:
+            await seed_permissions(names, context=context)
+            await seed_permissions((), context=context)
+
+        added = (await session.scalars(select(Permission).where(Permission.name.not_in(BUILT_IN)))).all()
+        assert {(permission.name, permission.creator_user_id) for permission in added} == {
+            ("posts:read", admin.id),
+            ("posts:write", admin.id),
+        }
+    assert [statement for statement in statements if not statement.startswith("SELECT")] == []
+
+
+async def test_a_first_administrator_without_a_role(
+    sessions: async_sessionmaker[AsyncSession], settings: BaseKwikSettings
+) -> None:
+    """For an application with roles of its own: the user is created once, also by several workers at once."""
+
+    async def register() -> int:
+        async with sessions.begin() as session:
+            return (await register_first_administrator(session, settings)).id
+
+    ids = await asyncio.gather(*(register() for _ in range(WORKERS)))
+
+    assert len(set(ids)) == ONE
+    assert await counted(sessions) == [ONE, 0, 0, 0, 0]
+    async with sessions() as session:
+        user = await crud_users.get_by_email(
+            email=settings.FIRST_SUPERUSER, context=Context(session=session, user=None)
+        )
+        assert user is not None
+        assert user.id == ids[0]
+
+
+async def test_a_first_administrator_in_production_needs_a_password_of_their_own(
+    sessions: async_sessionmaker[AsyncSession], settings: BaseKwikSettings
+) -> None:
+    """The refusal is that of `seed_admin_user`."""
+    production = settings.model_copy(
+        update={
+            "APP_ENV": "production",
+            "FIRST_SUPERUSER_PASSWORD": BaseKwikSettings.model_fields["FIRST_SUPERUSER_PASSWORD"].default,
+        }
+    )
+    async with sessions() as session:
+        with pytest.raises(ValueError, match="in production with the default password"):
+            await register_first_administrator(session, production)
+    assert await counted(sessions) == [0] * len(SEEDED)
 
 
 def test_the_old_import_paths_give_the_same_function() -> None:

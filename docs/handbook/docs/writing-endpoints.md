@@ -37,6 +37,16 @@ from kwik.routers import AuthenticatedRouter
 projects_router = AuthenticatedRouter(prefix="/projects")
 ```
 
+What every route of the router needs besides, such as a permission, goes into `dependencies`. They run after the authentication, in the order given:
+
+```python
+projects_router = AuthenticatedRouter(
+    prefix="/projects", dependencies=[has_permission(ProjectPermissions.project_read)], tags=["Projects"]
+)
+```
+
+Do not append to `projects_router.dependencies` for that: FastAPI copies the list when a route is declared, so a dependency that is added below a route does not run for it. Without `tags` the prefix is the tag in the OpenAPI document. `ApiKeyRouter` takes the same arguments.
+
 Under the hood, this attaches dependencies to all routes that check the token and its account. If the token is missing or invalid, or the account inactive, requests are rejected before hitting your handler.
 
 The router is for HTTP routes, as `ApiKeyRouter` is: a WebSocket route belongs on a plain `APIRouter` and authenticates with `authenticate_from_token`, see [WebSocket Routes](#websockets).
@@ -201,7 +211,7 @@ class ProjectPermissions(PermissionNamesBase):
     project_delete = "project_delete"
 ```
 
-Ensure your seeds/migrations create these permissions so roles can grant them. A script for the first ones is described in [Wire It Into the API](#wiring).
+The database needs a row for each of them, so that roles can grant them: `await seed_permissions(ProjectPermissions, context=context)`, of `kwik.seed`, creates those that are missing, see [the first administrator](authentication.md#first-administrator). A script for the first ones is described in [Wire It Into the API](#wiring).
 
 
 ## Kwik Dependencies (what to inject and when) {#dependencies}
@@ -667,6 +677,16 @@ also be withdrawn by excluding it without declaring a replacement.
 that renames or moves a route fails at import time instead of silently bringing back the
 unguarded original. It also raises when a pair would drop a route that serves other
 methods too.
+
+An application that needs only a few of kwik's routes names those, with `only` in place of
+`exclude`:
+
+```python
+build_api_router(only={("GET", "/users/me"), ("POST", "/login/test-token")})
+```
+
+Then a route that a later kwik adds is not served until you name it, where a list of
+exclusions would let it through.
 
 The override can add its rule and leave the rest to kwik's endpoint function, which is a
 coroutine function like your own:
