@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.1.1] - 2026-12-26
+
 Corrections only: an application that works with 2.1.0 should need no change. If yours replaces `crud_users.has_permissions`, read the first entry.
 
 ### Security
