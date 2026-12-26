@@ -3056,6 +3056,97 @@ blocking = false
 note = ""
 
 [[symbol]]
+name = "kwik.mail.Attachment"
+kind = "class"
+fate = "new"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "A file that goes with an e-mail; since 2.3"
+
+[[symbol]]
+name = "kwik.mail.Email"
+kind = "class"
+fate = "new"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "What to send, and to whom; since 2.3"
+
+[[symbol]]
+name = "kwik.mail.MailError"
+kind = "class"
+fate = "new"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "An e-mail that was not sent, or not to everybody; since 2.3"
+
+[[symbol]]
+name = "kwik.mail.MailSender"
+kind = "class"
+fate = "new"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "The protocol of what sends an e-mail; since 2.3"
+
+[[symbol]]
+name = "kwik.mail.MailSettings"
+kind = "class"
+fate = "new"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "How to reach the mail server; since 2.3"
+
+[[symbol]]
+name = "kwik.mail.MemorySender"
+kind = "class"
+fate = "new"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "A sender for tests, which keeps the e-mails; since 2.3"
+
+[[symbol]]
+name = "kwik.mail.SmtpSender"
+kind = "class"
+fate = "new"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "A sender over SMTP; since 2.3"
+
+[[symbol]]
 name = "kwik.models.api_key.ApiKey"
 kind = "class"
 fate = "unchanged"

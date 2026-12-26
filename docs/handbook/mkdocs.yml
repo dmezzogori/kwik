@@ -31,6 +31,7 @@ nav:
     - AutoCRUD: autocrud.md
     - Database: database.md
     - Authentication: authentication.md
+    - Mail: mail.md
   - Testing:
       - Overview: testing.md
       - Fixtures: testing-fixtures.md

@@ -226,6 +226,7 @@ That's it! You now have a complete REST API with:
 - **Automatic audit trails** - Who created a row and who changed it last, and when
 - **Input validation** - Pydantic schemas for what an endpoint takes and returns
 - **Role-based permissions** - Each route names the permissions that it requires
+- **[E-mail](mail.md)** - Text, HTML and attachments over SMTP, after the commit
 
 ### Listing Queries
 

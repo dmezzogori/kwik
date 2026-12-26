@@ -20,6 +20,7 @@ Two mistakes that only somebody with access to the database could undo. An appli
 - **`CRUDUsers`** can be imported from `kwik.crud`, to derive a class from it that a type checker understands.
 - **`Kwik(require_declared_access=True)`** does not start while a route asks who is calling and does not say who may call it, so a forgotten permission is found at once. `signed_in_only()` in `kwik.dependencies` says that every signed-in user may, and `declares_access(check)` that a check of your own decides. It is off by default. ([Routes that say who may call them](https://davide.mezzogori.com/kwik/writing-endpoints/#declared-access))
 - **`route_access`** in `kwik.routers` lists the routes of an application with what each asks of its caller.
+- **`kwik.mail`** sends e-mail over SMTP, with no new dependency: `Email` with text, HTML and attachments, `SmtpSender` with the server of the `MailSettings`, `MemorySender` for tests, and a `MailError` that says whether trying again makes sense and who did not get the message. Kwik sends nothing by itself. ([Mail](https://davide.mezzogori.com/kwik/mail/))
 
 ### Changed
 

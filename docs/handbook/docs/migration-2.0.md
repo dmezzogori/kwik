@@ -1612,6 +1612,13 @@ after a request of this client, so the test calls `await session.refresh(x)` bef
 | `kwik.exceptions.users.PasswordTooLongError` | class | unchanged | Bases: `kwik.exceptions.base.KwikError`. Also importable as `kwik.exceptions.PasswordTooLongError`. |
 | `kwik.exceptions.users.UserNotFoundError` | class | unchanged | Bases: `kwik.exceptions.base.KwikError`. Also importable as `kwik.exceptions.UserNotFoundError`. |
 | `kwik.logging.configure_logging` | function | unchanged |  |
+| `kwik.mail.Attachment` | class | new | A file that goes with an e-mail; since 2.3. |
+| `kwik.mail.Email` | class | new | What to send, and to whom; since 2.3. |
+| `kwik.mail.MailError` | class | new | An e-mail that was not sent, or not to everybody; since 2.3. |
+| `kwik.mail.MailSender` | class | new | The protocol of what sends an e-mail; since 2.3. |
+| `kwik.mail.MailSettings` | class | new | How to reach the mail server; since 2.3. |
+| `kwik.mail.MemorySender` | class | new | A sender for tests, which keeps the e-mails; since 2.3. |
+| `kwik.mail.SmtpSender` | class | new | A sender over SMTP; since 2.3. |
 | `kwik.models.api_key.ApiKey` | class | unchanged | prefix is kwik_ by default, and created_at has a time zone. Bases: `kwik.models.base.Base`. Also importable as `kwik.models.ApiKey`. |
 | `kwik.models.base.Base` | class | unchanged | Adds awaitable_attrs for async sessions. Bases: `sqlalchemy.ext.asyncio.session.AsyncAttrs`, `sqlalchemy.orm.decl_api.DeclarativeBase`. Also importable as `kwik.models.Base`. |
 | `kwik.models.mixins.RecordInfoMixin` | class | unchanged | Bases: `kwik.models.mixins.TimeStampsMixin`, `kwik.models.mixins.UserMixin`. Also importable as `kwik.models.RecordInfoMixin`. |

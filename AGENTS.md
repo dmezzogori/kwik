@@ -30,6 +30,7 @@ src/kwik/
 ├── concurrency.py # run_blocking: blocking calls in a worker thread
 ├── database.py    # Engines, sessions and after_commit
 ├── logging.py     # Logging configuration
+├── mail.py        # E-mail over SMTP
 ├── routers.py     # API route class definitions
 ├── runner.py      # AsyncRunner: tasks and scripts
 ├── security.py    # Security utilities and authentication
