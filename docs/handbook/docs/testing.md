@@ -211,6 +211,17 @@ assert project.creator.id == admin_user.id
 
 A row that the request deleted leaves the session; of its object only the primary key can be read.
 
+After a write that `session` does not know of, such as a statement in SQL or a write through another session, do the same yourself:
+
+```python
+from kwik.testing import refresh_held_objects
+
+await session.execute(text("UPDATE projects SET archived = true"))
+await refresh_held_objects(session)
+```
+
+It writes what is pending first, and then reads each object again that the session holds, with one statement for each class.
+
 ## Concurrency {#concurrency}
 
 `concurrent_client` replaces `client` and `session` for a test whose requests run at the same time, or that depends on a commit being real. It works on a clone of the test database, which is dropped after the test. Each request has a connection of its own from a pool, as in production:
@@ -273,6 +284,23 @@ async def test_listing_users(session, admin_context):
 ```
 
 Around a request it counts the statements of the application. It leaves out those with which the client reads the objects of the test again. In place of the session it takes an `AsyncEngine`.
+
+`captured_statements` gives the statements themselves, for a test that wants an exact number or looks at their text:
+
+```python
+from kwik.testing import captured_statements
+
+
+async def test_listing_users(session, admin_context):
+    with captured_statements(session) as statements:
+        await crud_users.get_multi(context=admin_context)
+
+    assert len(statements) == 2
+```
+
+## Code that runs in a request {#in-application}
+
+`is_in_application()` is true in the code of the application while a request runs it, and in a task that a request has left behind, and false in the code of the test. A stand-in of yours that both can call, as for a service that writes to the database, can tell by it who has called. While a request runs, the connection is [the request's](#session-rules): keep what such a stand-in has to write until the request is over.
 
 ## Tips and best practices
 

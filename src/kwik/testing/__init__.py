@@ -4,7 +4,9 @@ Testing utilities for kwik applications, for which kwik is installed as `kwik[te
 - `Scenario`: builds users, roles and permissions for a test.
 - `KwikClient`: the client that the `client` fixture yields; the type to annotate it with.
 - `IdentityAwareTestClient`: sends requests as different users.
-- `assert_max_queries`: limits the statements a block may send.
+- `assert_max_queries`: limits the statements a block may send, and `captured_statements` lists them.
+- `refresh_held_objects`: reads the objects of a session again, after a write that it does not know of.
+- `is_in_application`: tells code that a request runs from the code of a test.
 - `is_refresh`: tells a statement that refreshes the objects a test holds from one of the application.
 - `user_factory`, `role_factory`, `permission_factory`: factory fixtures; the others are in the plugin
   `kwik.testing.fixtures`, whose docstring states what an application may override.
@@ -27,9 +29,10 @@ from __future__ import annotations
 
 try:
     from .client import IdentityAwareTestClient, KwikClient
+    from .connection_guard import is_in_application
     from .fixtures import permission_factory, role_factory, user_factory
-    from .query_counting import assert_max_queries
-    from .refresh import is_refresh
+    from .query_counting import assert_max_queries, captured_statements
+    from .refresh import is_refresh, refresh_held_objects
     from .scenario import Scenario, ScenarioResult
 except ModuleNotFoundError as error:
     # Python imports this package before any module in it, the plugin `kwik.testing.fixtures` too.
@@ -44,8 +47,11 @@ __all__ = [
     "Scenario",
     "ScenarioResult",
     "assert_max_queries",
+    "captured_statements",
+    "is_in_application",
     "is_refresh",
     "permission_factory",
+    "refresh_held_objects",
     "role_factory",
     "user_factory",
 ]

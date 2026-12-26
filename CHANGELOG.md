@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+Some of what kwik did for itself, applications can call now. Everything new is there to be asked for, but look at the four mistakes that kwik refuses now.
+
 ### What kwik refuses now
 
 Four mistakes passed in silence. An application that has none of them needs no change.
@@ -25,20 +27,19 @@ Four mistakes passed in silence. An application that has none of them needs no c
 - **`AuthenticationFailedError` has a `reason` and a `user_id`** for the application, which the client never gets. ([Why a login failed](https://davide.mezzogori.com/kwik/authentication/#failed-login))
 - **`authenticate_from_payload`** in `kwik.security` checks the payload of a token again on a connection that stays open, as a stream or a WebSocket: the session, the account, its password and the impersonation, but not the expiry of the token. ([Connections that stay open](https://davide.mezzogori.com/kwik/authentication/#open-connections))
 - **`PASSWORD_RESET_TOKEN_EXPIRE_MINUTES`**, a setting for how long the token of `generate_password_reset_token` works. The default is the 48 hours of before.
-
 - **`AuthenticatedRouter` and `ApiKeyRouter` take `dependencies` and `tags`.** The dependencies run after the authentication, for every route of the router. If you append to `router.dependencies`, look at the routes above that line: the dependency does not run for them. ([The router](https://davide.mezzogori.com/kwik/writing-endpoints/#router))
 - **`build_api_router(only=...)`** keeps the built-in routes that you name, where `exclude` drops them. A route that a later kwik adds is not served then until you name it. ([Overriding built-in routes](https://davide.mezzogori.com/kwik/writing-endpoints/#overriding-built-in-routes))
 - **`seed_permissions` and `register_first_administrator`** in `kwik.seed`: the permissions of your application in one statement, and the first administrator without the role `admin`, for an application with roles of its own. ([The first administrator](https://davide.mezzogori.com/kwik/authentication/#first-administrator))
-
 - **`AutoCRUD.create_from_values` and `update_from_values`** write values that the server has decided, with the audit columns and the reload of `create` and `update`. ([Values of the server](https://davide.mezzogori.com/kwik/autocrud/#server-values))
 - **`refuse_duplicates = True`** on a class of `AutoCRUD` turns the refusal of a unique constraint into a `DuplicatedEntityError`, as `crud_users`, `crud_roles` and `crud_permissions` have it, and **`refuse_duplicate`** of `kwik.crud` does it for a write of your own. The error has the name of the `constraint` for the application. ([Duplicates](https://davide.mezzogori.com/kwik/autocrud/#duplicates))
 - **`AutoCRUD.not_found_error`** makes the error for an id that no row has, for a class of yours to override. ([Overriding methods](https://davide.mezzogori.com/kwik/autocrud/#overriding))
 - **`bounded_pagination`** in `kwik.dependencies`, with the type `PaginationParameters`: `skip` and `limit` for one route with a bound of its own, which its OpenAPI document shows. `ParsedSortingQuery`, the type of what `Sorting` gives, is exported there too. ([Listing](https://davide.mezzogori.com/kwik/autocrud/#listing))
 - **`Page`** in `kwik.schemas` is the type of what a list endpoint returns, where `Paginated` is the schema of its response. With it mypy no longer reports the list endpoints, so you can take the `# type: ignore[return-value]` off them.
-
 - **`BACKEND_CORS_ALLOW_METHODS`, `BACKEND_CORS_ALLOW_HEADERS` and `BACKEND_CORS_EXPOSE_HEADERS`**, settings for what a page of another origin may send and read. ([Pages of another origin](https://davide.mezzogori.com/kwik/writing-endpoints/#cors))
 - **`FORWARDED_ALLOW_IPS` and `PROXY_HEADERS`**, settings for the proxies that are believed about the address of a client. The server and the application go by the same ones now. Without them everything is as before. ([Behind a proxy](https://davide.mezzogori.com/kwik/writing-endpoints/#proxy))
 - **`get_settings`** in `kwik.dependencies`, the function behind `Settings`, to annotate a settings class of your own. ([Settings](https://davide.mezzogori.com/kwik/writing-endpoints/#dependencies))
+- **`refresh_held_objects`, `captured_statements` and `is_in_application`** of `kwik.testing` are documented and stay as they are now. `captured_statements` takes a session and an async engine too. ([After a request](https://davide.mezzogori.com/kwik/testing/#refresh), [Counting queries](https://davide.mezzogori.com/kwik/testing/#counting-queries), [Code that runs in a request](https://davide.mezzogori.com/kwik/testing/#in-application))
+- **`TokenValidationError` and `PasswordTooLongError`** can be imported from `kwik.exceptions`, as the others.
 
 ### Changed
 
@@ -48,6 +49,10 @@ Four mistakes passed in silence. An application that has none of them needs no c
 ### Fixed
 
 - **`authenticate_from_token` sees what has become of an account that the session holds.** A second call with the same database session compared the user as the first one had read them, so a user who was deactivated meanwhile passed. It now reads the two columns that it compares again, with one statement for each such user.
+
+### Documentation
+
+- The handbook has sections for [what starts and stops with the application](https://davide.mezzogori.com/kwik/writing-endpoints/#lifespan), which the lifespan of a router does already, and a [configuration of ty](https://davide.mezzogori.com/kwik/writing-endpoints/#async) that reports a missing `await` and little else.
 
 ## [2.1.1] - 2026-12-26
 

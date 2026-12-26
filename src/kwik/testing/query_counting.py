@@ -5,7 +5,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from typing import TYPE_CHECKING
 
-from sqlalchemy import event
+from sqlalchemy import Connection, Engine, event
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from kwik.testing.refresh import is_refresh
@@ -13,19 +13,37 @@ from kwik.testing.refresh import is_refresh
 if TYPE_CHECKING:
     from collections.abc import Generator
 
-    from sqlalchemy.engine import Connection, Engine, ExecutionContext
+    from sqlalchemy.engine import ExecutionContext
     from sqlalchemy.ext.asyncio import AsyncSession
 
 _TRANSACTION_CONTROL_PREFIXES = ("SAVEPOINT", "RELEASE SAVEPOINT", "ROLLBACK TO SAVEPOINT")
 
 
-@contextmanager
-def captured_statements(bind: Connection | Engine) -> Generator[list[str], None, None]:
-    """
-    Yield the live list of the statements sent to `bind` while the block runs.
+def _bind_of(target: AsyncSession | AsyncEngine | Connection | Engine) -> Connection | Engine:
+    """Return what SQLAlchemy sends the events of the statements of `target` to."""
+    if isinstance(target, AsyncEngine):
+        return target.sync_engine
+    return target if isinstance(target, (Connection, Engine)) else target.get_bind()
 
-    Those that are no queries of the application are left out: SAVEPOINT control, and the refresh statements.
+
+@contextmanager
+def captured_statements(
+    target: AsyncSession | AsyncEngine | Connection | Engine,
+) -> Generator[list[str], None, None]:
     """
+    Yield the live list of the statements sent to `target` while the block runs, in their order.
+
+    For a session these are the statements sent to its bind, as for `assert_max_queries`; for an engine those of all
+    its connections. The ones that are no queries of the application are left out: SAVEPOINT control, and the statements
+    with which the client refreshes the objects a test holds.
+
+    Example:
+        with captured_statements(session) as statements:
+            await crud_resources.get_multi(context=context)
+        assert len(statements) == 2
+
+    """
+    bind = _bind_of(target)
     statements: list[str] = []
 
     def _capture(
@@ -75,8 +93,7 @@ def assert_max_queries(target: AsyncSession | AsyncEngine, max_queries: int) -> 
             await crud_resources.get_multi(context=context)
 
     """
-    bind = target.sync_engine if isinstance(target, AsyncEngine) else target.get_bind()
-    with captured_statements(bind) as statements:
+    with captured_statements(target) as statements:
         yield statements
 
     if len(statements) > max_queries:

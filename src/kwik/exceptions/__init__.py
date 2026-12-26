@@ -21,6 +21,7 @@ from .base import (
     EntityNotFoundError,
     FileTooLargeError,
     KwikError,
+    TokenValidationError,
 )
 from .handler import (
     integrity_error_handler,
@@ -30,7 +31,7 @@ from .handler import (
     stale_data_error_handler,
     value_error_handler,
 )
-from .users import AuthenticationFailedError, InactiveUserError, UserNotFoundError
+from .users import AuthenticationFailedError, InactiveUserError, PasswordTooLongError, UserNotFoundError
 
 __all__ = [
     "AccessDeniedError",
@@ -44,8 +45,10 @@ __all__ = [
     "InvalidBearerTokenError",
     "KwikError",
     "MissingBearerTokenError",
+    "PasswordTooLongError",
     "RefreshTokenReusedError",
     "SessionRevokedError",
+    "TokenValidationError",
     "UserNotFoundError",
     "integrity_error_handler",
     "kwik_exception_handler",

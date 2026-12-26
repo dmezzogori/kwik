@@ -1594,7 +1594,7 @@ after a request of this client, so the test calls `await session.refresh(x)` bef
 | `kwik.exceptions.base.EntityNotFoundError` | class | unchanged | Bases: `kwik.exceptions.base.KwikError`. Also importable as `kwik.exceptions.EntityNotFoundError`. |
 | `kwik.exceptions.base.FileTooLargeError` | class | unchanged | Bases: `kwik.exceptions.base.KwikError`. Also importable as `kwik.exceptions.FileTooLargeError`. |
 | `kwik.exceptions.base.KwikError` | class | unchanged | Bases: `builtins.Exception`. Also importable as `kwik.exceptions.KwikError`. |
-| `kwik.exceptions.base.TokenValidationError` | class | unchanged | Bases: `kwik.exceptions.base.KwikError`. |
+| `kwik.exceptions.base.TokenValidationError` | class | unchanged | Bases: `kwik.exceptions.base.KwikError`. Also importable as `kwik.exceptions.TokenValidationError`. |
 | `kwik.exceptions.handler.integrity_error_handler` | function | new | Since 2.1. Answers 409 when a foreign key is violated. Also importable as `kwik.exceptions.integrity_error_handler`. |
 | `kwik.exceptions.handler.kwik_exception_handler` | function | unchanged | Also importable as `kwik.exceptions.kwik_exception_handler`. |
 | `kwik.exceptions.handler.operational_error_handler` | function | new | Since 2.1. Answers 503 with Retry-After when PostgreSQL refuses the connection or cannot be reached. Also importable as `kwik.exceptions.operational_error_handler`. |
@@ -1603,7 +1603,7 @@ after a request of this client, so the test calls `await session.refresh(x)` bef
 | `kwik.exceptions.handler.value_error_handler` | function | unchanged | Logs a warning for each ValueError it answers; kwik 3 will answer them with 500. Also importable as `kwik.exceptions.value_error_handler`. |
 | `kwik.exceptions.users.AuthenticationFailedError` | class | unchanged | Bases: `kwik.exceptions.base.KwikError`. Also importable as `kwik.exceptions.AuthenticationFailedError`. |
 | `kwik.exceptions.users.InactiveUserError` | class | unchanged | Bases: `kwik.exceptions.base.KwikError`. Also importable as `kwik.exceptions.InactiveUserError`. |
-| `kwik.exceptions.users.PasswordTooLongError` | class | unchanged | Bases: `kwik.exceptions.base.KwikError`. |
+| `kwik.exceptions.users.PasswordTooLongError` | class | unchanged | Bases: `kwik.exceptions.base.KwikError`. Also importable as `kwik.exceptions.PasswordTooLongError`. |
 | `kwik.exceptions.users.UserNotFoundError` | class | unchanged | Bases: `kwik.exceptions.base.KwikError`. Also importable as `kwik.exceptions.UserNotFoundError`. |
 | `kwik.logging.configure_logging` | function | unchanged |  |
 | `kwik.models.api_key.ApiKey` | class | unchanged | prefix is kwik_ by default, and created_at has a time zone. Bases: `kwik.models.base.Base`. Also importable as `kwik.models.ApiKey`. |
@@ -1672,6 +1672,7 @@ after a request of this client, so the test calls `await session.refresh(x)` bef
 | `kwik.settings.redacted_settings_dump` | function | unchanged |  |
 | `kwik.testing` | module | unchanged |  |
 | `kwik.testing.KwikClient` | class | new | The async client that the client fixture yields, bound to the test's session. Bases: `httpx2.AsyncClient`. |
+| `kwik.testing.captured_statements` | function | new | A context manager; documented since 2.2, gives the list of the statements that a block sends. |
 | `kwik.testing.client.IdentityAwareTestClient` | class | retyped | Wraps the async client the client fixture yields; the password-form login fallback is removed, tokens come from token_for. Also importable as `kwik.testing.IdentityAwareTestClient`. |
 | `kwik.testing.client.IdentityAwareTestClient._get_auth_token` | method | removed | The private name that token_for had before 1.14. Replaced by `kwik.testing.client.IdentityAwareTestClient.token_for`. Also importable as `kwik.testing.IdentityAwareTestClient._get_auth_token`. |
 | `kwik.testing.client.IdentityAwareTestClient.clear_token_cache` | method | unchanged | Also importable as `kwik.testing.IdentityAwareTestClient.clear_token_cache`. |
@@ -1719,8 +1720,10 @@ after a request of this client, so the test calls `await session.refresh(x)` bef
 | `kwik.testing.fixtures.worker_client.client` | fixture | removed | The fixture stays in the fixtures package. Replaced by `kwik.testing.fixtures.client`. |
 | `kwik.testing.fixtures.worker_client.kwik_allowed_thread_prefixes` | fixture | removed | The fixture stays in the fixtures package. Replaced by `kwik.testing.fixtures.kwik_allowed_thread_prefixes`. |
 | `kwik.testing.fixtures.worker_client.kwik_app` | fixture | removed | The fixture stays in the fixtures package. Replaced by `kwik.testing.fixtures.kwik_app`. |
+| `kwik.testing.is_in_application` | function | new | Not awaited; documented since 2.2, whether a request runs the code. |
 | `kwik.testing.is_refresh` | function | new | True for a statement with which the client reads the objects a test holds again; for a before_cursor_execute listener. |
 | `kwik.testing.query_counting.assert_max_queries` | function | retyped | Takes an AsyncSession or an AsyncEngine as its first parameter, renamed from session to target. Also importable as `kwik.testing.assert_max_queries`. |
+| `kwik.testing.refresh_held_objects` | function | new | Awaited; documented since 2.2, reads the objects of a session again. |
 | `kwik.testing.scenario.Scenario` | class | unchanged | Also importable as `kwik.testing.Scenario`. |
 | `kwik.testing.scenario.Scenario.build` | method | coroutine | Also importable as `kwik.testing.Scenario.build`. |
 | `kwik.testing.scenario.ScenarioResult` | class | unchanged | Also importable as `kwik.testing.ScenarioResult`. |

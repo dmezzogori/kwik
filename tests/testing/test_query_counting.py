@@ -8,15 +8,18 @@ from typing import TYPE_CHECKING
 import pytest
 from sqlalchemy import event, select, text
 
+import kwik.testing
 from kwik.models import User
-from kwik.testing import assert_max_queries
+from kwik.testing import assert_max_queries, captured_statements
+from kwik.testing.connection_guard import is_in_application
 from kwik.testing.refresh import refresh_held_objects
 from tests.testing.role_app import ROLES_PATH
 
 if TYPE_CHECKING:
-    from collections.abc import Generator
+    from collections.abc import Callable, Generator
 
-    from sqlalchemy.ext.asyncio import AsyncEngine
+    from sqlalchemy import Connection
+    from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
     from kwik.applications import Kwik
     from kwik.database import KwikAsyncSession
@@ -160,3 +163,34 @@ def _all_statements(session: KwikAsyncSession) -> Generator[list[str], None, Non
 
 def _starting_with(statements: list[str], prefix: str) -> list[str]:
     return [statement for statement in statements if statement.startswith(prefix)]
+
+
+@pytest.mark.parametrize("target_of", [lambda session: session, lambda session: session.get_bind()])
+async def test_the_statements_of_a_block_in_their_order(
+    session: KwikAsyncSession, target_of: Callable[[KwikAsyncSession], AsyncSession | Connection]
+) -> None:
+    """A session is as good as its connection, and the list ends with the block."""
+    with captured_statements(target_of(session)) as statements:
+        await session.execute(text("SELECT 1"))
+        async with session.begin_nested():
+            await session.execute(text("SELECT 2"))
+    await session.execute(text("SELECT 3"))
+
+    assert statements == ["SELECT 1", "SELECT 2"]
+
+
+async def test_the_statements_of_an_engine(engine: AsyncEngine) -> None:
+    """Those of all its connections, for an async engine and for the one behind it."""
+    for target in (engine, engine.sync_engine):
+        with captured_statements(target) as statements:
+            async with engine.connect() as connection:
+                await connection.execute(text("SELECT 1"))
+
+        assert statements == ["SELECT 1"]
+
+
+def test_the_helpers_for_the_objects_and_the_code_of_a_test_are_exported() -> None:
+    """Tests of applications use them, so they are where the handbook says."""
+    assert kwik.testing.refresh_held_objects is refresh_held_objects
+    assert kwik.testing.is_in_application is is_in_application
+    assert not is_in_application()

@@ -2799,7 +2799,7 @@ note = ""
 name = "kwik.exceptions.base.TokenValidationError"
 kind = "class"
 fate = "unchanged"
-aliases = []
+aliases = ["kwik.exceptions.TokenValidationError"]
 instance_of = ""
 bases = ["kwik.exceptions.base.KwikError"]
 added_params = []
@@ -2916,7 +2916,7 @@ note = ""
 name = "kwik.exceptions.users.PasswordTooLongError"
 kind = "class"
 fate = "unchanged"
-aliases = []
+aliases = ["kwik.exceptions.PasswordTooLongError"]
 instance_of = ""
 bases = ["kwik.exceptions.base.KwikError"]
 added_params = []
@@ -3810,6 +3810,19 @@ blocking = false
 note = "The async client that the client fixture yields, bound to the test's session"
 
 [[symbol]]
+name = "kwik.testing.captured_statements"
+kind = "function"
+fate = "new"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "A context manager; documented since 2.2, gives the list of the statements that a block sends"
+
+[[symbol]]
 name = "kwik.testing.client.IdentityAwareTestClient"
 kind = "class"
 fate = "retyped"
@@ -4421,6 +4434,19 @@ blocking = false
 note = "The fixture stays in the fixtures package"
 
 [[symbol]]
+name = "kwik.testing.is_in_application"
+kind = "function"
+fate = "new"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Not awaited; documented since 2.2, whether a request runs the code"
+
+[[symbol]]
 name = "kwik.testing.is_refresh"
 kind = "function"
 fate = "new"
@@ -4445,6 +4471,19 @@ replacement = ""
 context_manager = false
 blocking = false
 note = "Takes an AsyncSession or an AsyncEngine as its first parameter, renamed from session to target"
+
+[[symbol]]
+name = "kwik.testing.refresh_held_objects"
+kind = "function"
+fate = "new"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Awaited; documented since 2.2, reads the objects of a session again"
 
 [[symbol]]
 name = "kwik.testing.scenario.Scenario"

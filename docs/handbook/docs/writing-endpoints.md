@@ -107,6 +107,18 @@ async def require_member(user: current_user, context: UserContext) -> None:
 These find a missing `await`:
 
 - mypy, with `enable_error_code = ["truthy-bool"]` and `check_untyped_defs = true`: it reports a dropped coroutine as `unused-coroutine` and one in a condition as `truthy-bool`. Kwik ships its types. mypy cannot tell for a value without a type, nor when the coroutine is assigned first and compared with `None` later. Give a list endpoint the return type `Page[Project]`, as [below](#example-projects), and not `Paginated[ProjectProfile]`, which is the schema of the response: mypy would report each of them as `return-value`, a code to keep on, because it also finds a coroutine that is returned without `await`.
+- ty, which can do it as a check of its own that reports nothing else, for a project whose types are not all right yet. With this file, `ty check --config-file ty-await.toml src` fails on a coroutine that is dropped, tested in a condition or returned as the result:
+
+  ```toml
+  # ty-await.toml, for ty 1.5
+  [rules]
+  all = "ignore"
+  unused-coroutine = "error"
+  redundant-condition = "error"
+  invalid-explicit-return = "error"  # also reports other results of a wrong type
+  ```
+
+  mypy has no such switch. `mypy src | grep -E "\[(unused-coroutine|truthy-bool|return-value)\]$"` shows the same three.
 - The [testing plugin](testing.md#missing-awaits), which fails a test that leaves a coroutine without an `await`.
 - The application at startup: it does not start with an endpoint or a dependency that gets a session, a context or the auth session store from Kwik directly and is not `async def`, not even one that only passes on what it gets. The `TypeError` names each of them, but not one that gets one of them through a dependency of your own.
 - Python, with the warning `coroutine '...' was never awaited` on stderr, in production too, once per line of code.
