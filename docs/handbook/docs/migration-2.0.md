@@ -1546,6 +1546,7 @@ after a request of this client, so the test calls `await session.refresh(x)` bef
 | `kwik.dependencies.pagination.Pagination` | attribute | unchanged | Also importable as `kwik.dependencies.Pagination`. |
 | `kwik.dependencies.pagination._parse_pagination_parameters` | function | coroutine | Same identity; now an async def dependency. |
 | `kwik.dependencies.permissions.forbid_privilege_escalation` | function | coroutine | Awaited; takes the CRUD context. New parameters, passed by keyword: `context`. Also importable as `kwik.dependencies.forbid_privilege_escalation`. |
+| `kwik.dependencies.permissions.has_any_permission` | function | new | Not awaited; since 2.2, like has_permission for a user who holds any one of the names. Also importable as `kwik.dependencies.has_any_permission`. |
 | `kwik.dependencies.permissions.has_permission` | function | unchanged | Sync factory; the dependency it returns is async. Also importable as `kwik.dependencies.has_permission`. |
 | `kwik.dependencies.permissions.has_permission.<locals>.check_permissions` | function | coroutine | Same identity; now an async def dependency. |
 | `kwik.dependencies.session.Session` | attribute | retyped | Annotated AsyncSession. Also importable as `kwik.dependencies.Session`. |

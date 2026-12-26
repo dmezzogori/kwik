@@ -46,8 +46,8 @@ def listed_coroutines() -> list[tuple[str, str]]:
     """
     Return (module under the package, qualified name) of every coroutine function the table lists in `MODULES`.
 
-    A function new in 2.0 counts too: those modules add only coroutines. Without the tool there is no table and the
-    list is empty.
+    A new function counts too, unless its note says that it is not awaited. Without the tool there is no table and
+    the list is empty.
     """
     if not TOOL_ROOT.is_dir():
         return []
@@ -60,6 +60,7 @@ def listed_coroutines() -> list[tuple[str, str]]:
         if symbol["name"].startswith(f"{PACKAGE}.{module}.")
         and symbol["kind"] == "function"
         and symbol["fate"] in {"coroutine", "new"}
+        and not symbol["note"].startswith("Not awaited")
     ]
 
 
@@ -94,6 +95,7 @@ PUBLIC_NAMES = {
     "current_token",
     "current_user",
     "forbid_privilege_escalation",
+    "has_any_permission",
     "has_permission",
     "resolved_user",
     "verify_api_key",

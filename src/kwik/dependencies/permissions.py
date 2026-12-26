@@ -21,6 +21,16 @@ if TYPE_CHECKING:
     from kwik.settings import BaseKwikSettings
 
 
+def _refuse_no_permission(gate: str, permissions: tuple[str, ...]) -> None:
+    """Raise `ValueError` if a gate is declared without a permission."""
+    if not permissions:
+        msg = (
+            f"{gate}() needs at least one permission. For a route that any signed-in user may call, declare no such "
+            "dependency: an AuthenticatedRouter asks for the user already"
+        )
+        raise ValueError(msg)
+
+
 def has_permission(*permissions: str) -> Depends:
     """
     Endpoint dependency to check if the current user has the required permissions.
@@ -34,13 +44,39 @@ def has_permission(*permissions: str) -> Depends:
 
     Raises:
         AccessDeniedError: if the user does not have the required permissions.
+        ValueError: At the call itself, if it names no permission: such a check would let every signed-in user pass.
 
     """
+    _refuse_no_permission("has_permission", permissions)
 
     async def check_permissions(user: resolved_user, session: Session) -> None:
         context = Context(session=session, user=user)
         if not await crud_users.has_permissions(user=user, permissions=permissions, context=context):
             raise AccessDeniedError
+
+    return Depends(check_permissions)
+
+
+def has_any_permission(*permissions: str) -> Depends:
+    """
+    Endpoint dependency to check if the current user has at least one of the permissions.
+
+    Everything else is as with ``has_permission``. A class that replaces ``has_permissions`` of ``crud_users`` is asked
+    for one name after the other, until the user has one.
+
+    Raises:
+        AccessDeniedError: if the user has none of the permissions.
+        ValueError: At the call itself, if it names no permission.
+
+    """
+    _refuse_no_permission("has_any_permission", permissions)
+
+    async def check_permissions(user: resolved_user, session: Session) -> None:
+        context = Context(session=session, user=user)
+        for permission in permissions:
+            if await crud_users.has_permissions(user=user, permissions=(permission,), context=context):
+                return
+        raise AccessDeniedError
 
     return Depends(check_permissions)
 
@@ -78,4 +114,4 @@ async def forbid_privilege_escalation(
     await refuse_beyond(actor=actor, target=target, permissions=permissions, settings=settings, context=context)
 
 
-__all__ = ["forbid_privilege_escalation", "has_permission"]
+__all__ = ["forbid_privilege_escalation", "has_any_permission", "has_permission"]

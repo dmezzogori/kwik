@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### What kwik refuses now
+
+Four mistakes passed in silence. An application that has none of them needs no change.
+
+- **`has_permission()` without a name raises `ValueError`** where it is declared, so at import. It let every signed-in user pass, as with `has_permission(*names)` when `names` turned out empty. For a route that any signed-in user may call, leave the dependency out: an `AuthenticatedRouter` asks for the user already.
+- **A `sorting` that cannot be read answers 400**, as `Invalid sorting '-name'`. `-name` sorted in ascending order, and `name:DESC` was read as two fields. Write `name:desc`; spaces around a field and a comma too many are passed over, as before.
+- **`filter_key` without `value`, or `value` without `filter_key`, answers 422**, as for every query parameter that is missing. The client believed that it had filtered, and got the whole list. An empty `value` counts as given, as before.
+- **A name in `list_allowed_fields` that the model does not have, or that is a relationship, raises `ValueError`** when the CRUD object is made, so at import. It was an error 500 for the first client that filtered by it.
+
+### Added
+
+- **`has_any_permission`** in `kwik.dependencies`: a route for whoever has at least one of several permissions. ([Requiring permissions](https://davide.mezzogori.com/kwik/writing-endpoints/#permissions))
+
 ## [2.1.1] - 2026-12-26
 
 Corrections only: an application that works with 2.1.0 should need no change. If yours replaces `crud_users.has_permissions`, read the first entry.

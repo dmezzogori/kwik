@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import secrets
+from contextlib import nullcontext
 from http import HTTPStatus
 from typing import TYPE_CHECKING
 
@@ -24,6 +25,7 @@ from kwik.dependencies import (
     current_token,
     current_user,
     forbid_privilege_escalation,
+    has_any_permission,
     has_permission,
     resolved_user,
 )
@@ -31,6 +33,7 @@ from kwik.dependencies.api_key import _verify_api_key
 from kwik.exceptions import AccessDeniedError, KwikError, kwik_exception_handler
 from kwik.models import ApiKey
 from kwik.security import create_token, decode_token
+from kwik.testing import Scenario
 from kwik.testing.client import KwikClient
 from kwik.testing.fixtures import bind_app_sessions
 
@@ -391,6 +394,44 @@ async def test_replaced_crud_users_class_is_honoured_by_has_permission(
 
     assert response.status_code == HTTPStatus.FORBIDDEN
     assert replaced_crud_users.asked == [(REQUIRED,)]
+
+
+@pytest.mark.parametrize("gate", [has_permission, has_any_permission])
+def test_a_gate_without_a_permission_is_refused_where_it_is_declared(gate: Callable[..., object]) -> None:
+    """An empty gate would let every signed-in user pass, as with the names of a tuple that turned out empty."""
+    nothing: tuple[str, ...] = ()
+
+    with pytest.raises(ValueError, match="at least one permission"):
+        gate(*nothing)
+
+
+@pytest.mark.parametrize(
+    ("held", "passes"), [(("a:read",), True), (("b:read",), True), (("a:read", "b:read"), True), (("c:read",), False)]
+)
+async def test_any_of_several_permissions_is_enough(
+    session: KwikAsyncSession, admin_user: User, held: tuple[str, ...], *, passes: bool
+) -> None:
+    """`has_any_permission` lets the holder of one of its names pass, and nobody else."""
+    scenario = (
+        Scenario()
+        .with_role("reader", permissions=list(held))
+        .with_user(name="reader", email="reader@example.com", roles=["reader"])
+    )
+    reader = (await scenario.build(session=session, admin_user=admin_user)).users["reader"]
+    check = has_any_permission("a:read", "b:read").dependency
+
+    with nullcontext() if passes else pytest.raises(AccessDeniedError):
+        await check(reader, session)
+
+
+async def test_any_of_several_permissions_is_asked_of_the_replaced_class(
+    session: KwikAsyncSession, admin_user: User, replaced_crud_users: type[_ReplacedCRUDUsers]
+) -> None:
+    """`has_any_permission` asks the replaced `has_permissions` for one name after the other."""
+    with pytest.raises(AccessDeniedError):
+        await has_any_permission("a:read", "b:read").dependency(admin_user, session)
+
+    assert replaced_crud_users.asked == [("a:read",), ("b:read",)]
 
 
 async def test_replaced_crud_users_class_is_honoured_by_the_escalation_guard(

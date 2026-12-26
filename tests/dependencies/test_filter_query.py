@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import pytest
+from fastapi.exceptions import RequestValidationError
 
 from kwik.dependencies.filter_query import _filters
 
@@ -14,16 +15,6 @@ class TestFilters:
         """Test that both filter_key and value provided returns correct dict."""
         result = await _filters(filter_key="name", value="john")
         assert result == {"name": "john"}
-
-    async def test_filters_filter_key_none_value_provided(self) -> None:
-        """Test that None filter_key with value returns empty dict."""
-        result = await _filters(filter_key=None, value="john")
-        assert result == {}
-
-    async def test_filters_filter_key_provided_value_none(self) -> None:
-        """Test that filter_key with None value returns empty dict."""
-        result = await _filters(filter_key="name", value=None)
-        assert result == {}
 
     async def test_filters_both_parameters_none(self) -> None:
         """Test that both None parameters return empty dict."""
@@ -71,24 +62,23 @@ class TestFilters:
         assert result == expected
 
     @pytest.mark.parametrize(
-        ("filter_key", "value", "expected"),
+        ("filter_key", "value", "missing"),
         [
-            (None, "any_value", {}),
-            ("any_key", None, {}),
-            (None, None, {}),
-            (None, "", {}),
-            ("", None, {}),
+            (None, "any_value", "filter_key"),
+            (None, "", "filter_key"),
+            ("any_key", None, "value"),
+            ("", None, "value"),
         ],
     )
-    async def test_filters_none_parameter_combinations(
-        self,
-        filter_key: str | None,
-        value: str | None,
-        expected: dict[str, str],
+    async def test_half_a_pair_is_refused_as_a_missing_parameter(
+        self, filter_key: str | None, value: str | None, missing: str
     ) -> None:
-        """Test various combinations where at least one parameter is None."""
-        result = await _filters(filter_key=filter_key, value=value)
-        assert result == expected
+        """Whoever sends one of the two believes to filter, and got every row."""
+        with pytest.raises(RequestValidationError) as caught:
+            await _filters(filter_key=filter_key, value=value)
+
+        (error,) = caught.value.errors()
+        assert (error["type"], error["loc"]) == ("missing", ("query", missing))
 
     async def test_filters_special_characters_in_values(self) -> None:
         """Test filter_key and value with special characters."""

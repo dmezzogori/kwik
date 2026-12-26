@@ -2172,6 +2172,19 @@ blocking = false
 note = "Awaited; takes the CRUD context"
 
 [[symbol]]
+name = "kwik.dependencies.permissions.has_any_permission"
+kind = "function"
+fate = "new"
+aliases = ["kwik.dependencies.has_any_permission"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Not awaited; since 2.2, like has_permission for a user who holds any one of the names"
+
+[[symbol]]
 name = "kwik.dependencies.permissions.has_permission"
 kind = "function"
 fate = "unchanged"

@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, ClassVar
 from unittest.mock import Mock, patch
 
 import pytest
 from pydantic import BaseModel
-from sqlalchemy import Column, Integer, String, select
-from sqlalchemy.orm import DeclarativeBase
+from sqlalchemy import Column, ForeignKey, Integer, String, func, select
+from sqlalchemy.ext.hybrid import hybrid_property
+from sqlalchemy.orm import DeclarativeBase, Mapped, column_property, mapped_column, relationship, synonym
 
 import kwik.crud
 from kwik.crud import Context
@@ -305,3 +306,63 @@ def test_a_model_with_audit_fields_needs_a_user_through_a_base_class() -> None:
 
     with pytest.raises(ValueError, match="Use UserCtx as the first generic parameter"):
         TestCRUD()
+
+
+class _Listed(_LocalBase):
+    """A model with every kind of attribute that a list can be filtered by, and a relationship."""
+
+    __tablename__ = "kwik_test_listed"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(String(50))
+    label = synonym("name")
+    parent_id: Mapped[int | None] = mapped_column(ForeignKey("kwik_test_listed.id"))
+    parent: Mapped[_Listed | None] = relationship(remote_side="_Listed.id")
+
+    @hybrid_property
+    def shouted(self) -> str:
+        """Return the name in capitals."""
+        return self.name.upper()
+
+
+_Listed.length = column_property(func.length(_Listed.name))
+
+
+def _crud_of_listed(*allowed: str) -> AutoCRUD:
+    """Return a CRUD object for `_Listed` whose lists allow these fields."""
+
+    class ListedCRUD(AutoCRUD[NoUserCtx, _Listed, _CreateSchema, _UpdateSchema, int]):
+        list_allowed_fields: ClassVar[set[str]] = set(allowed)
+
+    return ListedCRUD()
+
+
+def test_every_attribute_that_a_statement_can_compare_is_allowed() -> None:
+    """Columns, column properties, synonyms and hybrids can be filtered by, and so be named."""
+    _crud_of_listed("id", "name", "length", "label", "shouted")
+
+
+@pytest.mark.parametrize("wrong", ["nmae", "parent", "metadata"])
+def test_an_allowed_field_that_the_model_cannot_be_filtered_by_is_refused(wrong: str) -> None:
+    """The mistake shows when the CRUD object is made, and not as an error 500 of the first client that uses it."""
+    with pytest.raises(ValueError, match=rf"ListedCRUD.*'{wrong}'.*_Listed"):
+        _crud_of_listed("name", wrong)
+
+
+def test_the_check_of_the_allowed_fields_needs_no_other_model() -> None:
+    """A CRUD object is made at import, when a model that a relationship names may not be imported yet."""
+
+    class LonelyBase(DeclarativeBase):
+        pass
+
+    class Lonely(LonelyBase):
+        __tablename__ = "kwik_test_lonely"
+
+        id: Mapped[int] = mapped_column(primary_key=True)
+        friend_id: Mapped[int] = mapped_column(ForeignKey("kwik_test_friend.id"))
+        friend = relationship("NotImportedYet")
+
+    class LonelyCRUD(AutoCRUD[NoUserCtx, Lonely, _CreateSchema, _UpdateSchema, int]):
+        list_allowed_fields: ClassVar[set[str]] = {"id", "friend_id"}
+
+    LonelyCRUD()

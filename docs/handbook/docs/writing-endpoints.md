@@ -170,6 +170,21 @@ Multiple permissions can be checked at once:
 async def archive_project(project_id: int, context: UserContext) -> None: ...
 ```
 
+The user needs all of them. Where one of several is enough, use `has_any_permission`:
+
+```python
+from kwik.dependencies import has_any_permission
+
+
+@projects_router.get(
+    "/{project_id}/history",
+    dependencies=(has_any_permission(ProjectPermissions.project_read, ProjectPermissions.project_update),),
+)
+async def read_history(project_id: int, context: UserContext) -> list[str]: ...
+```
+
+Both raise `ValueError` where they are declared if they get no name, since such a check would let every signed-in user pass. A route that any signed-in user may call needs neither: the `AuthenticatedRouter` asks for the user already.
+
 ## Defining New Permissions {#defining-new-permissions}
 
 The names of Kwik’s own permissions are in `kwik.core.enum.Permissions`. A permission is a name, so an application defines its own in an enum of its own:
@@ -267,8 +282,8 @@ Write the names as Kwik stores them, in lower case and without spaces around the
 `ListQuery` combines pagination, sorting, and filters into a single input dict (`src/kwik/dependencies/list_query.py`).
 
 - Pagination: `skip`, `limit`
-- Sorting: `?sorting=id:desc,created_at` → `[('id', 'desc'), ('created_at', 'asc')]`
-- Filters: key/value pair, e.g. `?filter_key=name&value=alpha`
+- Sorting: `?sorting=id:desc,created_at` → `[('id', 'desc'), ('created_at', 'asc')]`. Anything else, such as `-id` or `id:DESC`, answers 400.
+- Filters: key/value pair, e.g. `?filter_key=name&value=alpha`. One of the two without the other answers 422.
 
 
 ## Why `context` matters (CRUD boundary) {#context}

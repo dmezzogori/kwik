@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, TypeVar, get_args, get_origin
 from pydantic import BaseModel
 from sqlalchemy import func, inspect, literal, select
 from sqlalchemy.exc import NoResultFound
+from sqlalchemy.orm import RelationshipProperty
 
 from kwik._removed_names import removed_names
 
@@ -108,6 +109,7 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
             self._list_allowed_fields = {name for name in model_columns.keys() if not _is_sensitive_column(name)}  # noqa: SIM118
         else:
             self._list_allowed_fields = set(self.list_allowed_fields or ())
+            self._refuse_unknown_fields(self._list_allowed_fields)
 
         # Validate consistency: if model has audit fields, Context must be UserCtx
         if (self.record_creator_user_id or self.record_modifier_user_id) and ctx_type is not UserCtx:
@@ -118,6 +120,26 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
                 f"to ensure user information is available for audit trail functionality."
             )
             raise ValueError(msg)
+
+    def _refuse_unknown_fields(self, allowed: set[str]) -> None:
+        """
+        Refuse a name in `list_allowed_fields` that the model has no value for in a statement.
+
+        A relationship is not one. The mappers are not configured here, since a model that a relationship names may be
+        in a module that is imported later.
+
+        Raises:
+            ValueError: If there is such a name.
+
+        """
+        attributes = inspect(self.model).all_orm_descriptors
+        for name in sorted(allowed):
+            if name not in attributes or isinstance(getattr(attributes[name], "prop", None), RelationshipProperty):
+                msg = (
+                    f"{type(self).__name__}.list_allowed_fields names '{name}', which is no column, column property, "
+                    f"synonym or hybrid property of {self.model.__name__}: clients cannot filter or sort by it"
+                )
+                raise ValueError(msg)
 
     def _reload_statement(self, primary_key: Sequence[object]) -> Select[ModelType]:
         """

@@ -181,6 +181,7 @@ class TestUsersRouter:
             ("filter_key=shoe_size&value=1", "Invalid filter field 'shoe_size'"),
             ("filter_key=id&value=abc", "Invalid filter value 'abc': expected int"),
             ("sorting=shoe_size", "Invalid sort field 'shoe_size'"),
+            ("sorting=-name", "Invalid sorting '-name'"),
         ],
     )
     async def test_mistakes_in_a_list_query_are_those_of_the_client(
@@ -196,6 +197,25 @@ class TestUsersRouter:
 
         assert (response.status_code, response.json()) == (HTTPStatus.BAD_REQUEST, {"detail": detail})
         assert loguru_messages == []
+
+    @pytest.mark.parametrize(("query", "missing"), [("filter_key=name", "value"), ("value=x", "filter_key")])
+    async def test_half_a_filter_is_a_missing_parameter(
+        self, identity_aware_client: IdentityAwareTestClient, admin_user: User, query: str, missing: str
+    ) -> None:
+        """The answer is the one for any query parameter that is missing, and not the whole list."""
+        response = await identity_aware_client.get_as(admin_user, f"/api/v1/users/?{query}")
+
+        assert response.status_code == HTTPStatus.UNPROCESSABLE_ENTITY
+        (error,) = response.json()["detail"]
+        assert (error["type"], error["loc"]) == ("missing", ["query", missing])
+
+    async def test_a_filter_by_an_empty_value_is_a_filter(
+        self, identity_aware_client: IdentityAwareTestClient, admin_user: User
+    ) -> None:
+        """An empty value is given all the same: no user has an empty name."""
+        response = await identity_aware_client.get_as(admin_user, "/api/v1/users/?filter_key=name&value=")
+
+        assert (response.status_code, response.json()) == (HTTPStatus.OK, {"total": 0, "data": []})
 
     async def test_list_users_without_permission(
         self, identity_aware_client: IdentityAwareTestClient, regular_user: User
