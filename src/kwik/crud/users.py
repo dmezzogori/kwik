@@ -446,7 +446,8 @@ class _CRUDUsers(AutoCRUD[MaybeUserCtx, User, UserRegistration, UserProfileUpdat
         The privilege escalation guard lets them protect the account too, since somebody may activate the role. Unless
         this method is overridden, it lets everything do so that a role of the user grants, active or not: a class with
         another `permission_names` may have left it out. Where the roles no longer mean anything and the database still
-        has rows of them, override this one as well, to return an empty set.
+        has rows of them, override this one as well, to return an empty set. Do not add to what `super()` returns here:
+        the guard would read active and inactive roles one after the other, and miss one that is switched in between.
         """
         return frozenset(await context.session.scalars(_grants(user).where(Role.is_active.is_(False))))
 

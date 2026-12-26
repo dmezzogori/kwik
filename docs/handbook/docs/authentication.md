@@ -67,7 +67,7 @@ Kwik's routes keep somebody who can administer access control: an active user wh
 
 Nobody deactivates the account with which they are signed in, not even while another administrator is there: `PUT /users/{id}` answers `403`, also for the account behind an impersonation. A route of yours that calls the endpoint function `update_user` refuses it too, so let one with which people close their own account call `crud_users.update` and `kwik.auth.revoke_user_sessions`.
 
-Code of yours that writes to these tables, through `crud_users`, `crud_roles` or a statement, is not looked at. Nor is an application whose class of `crud_users` [has another rule for permissions](autocrud.md#permission-source), or replaces `has_permissions`: Kwik cannot find its administrators with a query, so take care of the last one yourself. `PRIVILEGE_ESCALATION_GUARD=False` switches both rules off.
+Code of yours that writes to these tables, through `crud_users`, `crud_roles` or a statement, is not looked at. Nor is an application whose class of `crud_users` [has another rule for permissions](autocrud.md#permission-source), or replaces `has_permissions`, if only to wrap it, as a tracer does: Kwik cannot find its administrators with a query, so take care of the last one yourself. `PRIVILEGE_ESCALATION_GUARD=False` switches both rules off.
 
 ## Without a store (default) {#without-a-store}
 
