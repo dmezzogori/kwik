@@ -726,6 +726,8 @@ async def export_projects(context: UserContext) -> StreamingResponse:
 
 The commit of the request happens before the first line is sent. A body that writes calls `await context.session.commit()` itself for what it has to keep: a client that leaves ends the generator at any point. The session keeps its database connection from the first statement of the body until the stream ends or the body commits.
 
+With an event stream (`text/event-stream`) and with JSON lines (`application/jsonl` or `application/x-ndjson`) Kwik sends `X-Accel-Buffering: no`, so that nginx passes each line on at once. Other streams, such as the one above, nginx may take faster than the client reads, and the request gives its connection back sooner. A header that the route has set stays.
+
 
 ## WebSocket Routes {#websockets}
 

@@ -22,6 +22,7 @@ from kwik._callables import describe_callable, is_coroutine_callable, is_sync_fu
 from kwik._proxy import ProxyCountMiddleware, UnknownProxyMiddleware
 from kwik._removed_names import MIGRATION_GUIDE
 from kwik._routes import _iter_routes, iter_all_routes, with_dependencies
+from kwik._streams import StreamHintMiddleware
 from kwik.api.endpoints.password_reset import password_reset_router
 from kwik.applications._time_zone import _check_database
 from kwik.auth import PasswordResetLimiters
@@ -448,7 +449,9 @@ class Kwik:
                 app.add_middleware(UnknownProxyMiddleware, trusted=known)
             else:
                 app.add_middleware(ProxyCountMiddleware, count=self.settings.PROXY_COUNT, trusted=trusted)
-        app.add_middleware(GZipMiddleware)
+        app.add_middleware(StreamHintMiddleware)
+        if self.settings.RESPONSE_COMPRESSION:
+            app.add_middleware(GZipMiddleware)
 
         if self.settings.BACKEND_CORS_ORIGINS:
             app.add_middleware(

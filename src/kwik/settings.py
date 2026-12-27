@@ -196,6 +196,8 @@ class BaseKwikSettings(ServerSettings, UploadSettings):
     # Framework core settings (APP_ENV, BACKEND_HOST and BACKEND_PORT come from ServerSettings)
     API_V1_STR: str = "/api/v1"
     PROTOCOL: str = "http"
+    # Off, a proxy in front has to compress the responses. Kwik does it on the processor of the worker.
+    RESPONSE_COMPRESSION: bool = True
 
     # Security settings
     # Required in production, at least SECRET_KEY_MIN_BYTES bytes; generated per process otherwise.

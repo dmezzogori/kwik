@@ -12,11 +12,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A limit on guessing passwords.** With `Kwik(login_limiter=InMemoryLoginLimiter())` the routes that check a password make a client wait after five wrong ones in a row for one account: 30 seconds, then twice as long after each further one, up to 15 minutes. `SqlLoginLimiter` counts in a table of the application that all workers share. `limited_attempt` puts the same limit around a login or a code of your own, and `LoginLimiter` is the protocol for a rule of your own. It is off by default, and needs a proxy that kwik knows. ([The login limit](https://davide.mezzogori.com/kwik/authentication/#login-limit))
 - **The link for a forgotten password.** `Kwik(send_password_reset=...)` takes a coroutine function that sends the link, and adds `POST /login/request-password-reset`, which answers the same for every email and has limits of its own, and `POST /login/check-reset-token` for the page behind the link. ([A forgotten password](https://davide.mezzogori.com/kwik/authentication/#reset-link))
 - **`KWIK_PROXY_COUNT`**, the number of proxies in front, for when their addresses are not known. The client is then the entry of `X-Forwarded-For` that the outermost proxy has added, and what a client has invented is not believed. ([Behind a proxy](https://davide.mezzogori.com/kwik/writing-endpoints/#proxy))
+- **`KWIK_RESPONSE_COMPRESSION=false`** leaves the compression of the responses to a proxy. Kwik's own runs in Python, on the processor of the worker.
 - **`TooManyRequestsError`** in `kwik.exceptions`: `429` with `Retry-After`.
 
 ### Changed
 
 - **Kwik warns once about a proxy that it does not know**, when each of the first 20 requests of a private address comes with `X-Forwarded-For`: every client seems to have that address, which matters for a limit. The line names the setting. It also warns at the start when there is a limit and `KWIK_FORWARDED_ALLOW_IPS=*` lets every client choose its address.
+
+- **JSON lines are sent with `X-Accel-Buffering: no`**, as event streams were already, so that nginx passes each line on at once.
 
 ### Upgrading
 

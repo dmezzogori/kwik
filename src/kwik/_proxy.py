@@ -16,7 +16,7 @@ from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 from kwik.logging import logger
 
 if TYPE_CHECKING:
-    from collections.abc import Container
+    from collections.abc import Callable
 
     from starlette.types import ASGIApp, Receive, Scope, Send
 
@@ -63,9 +63,9 @@ def _is_private(host: str) -> bool:
     return address is not None and any(address in network for network in _PRIVATE_NETWORKS)
 
 
-def _addresses_in(trusted: str) -> Container[str]:
+def _addresses_in(trusted: str) -> Callable[[str], bool]:
     """Return what tells whether an address is among `trusted`, which is read as uvicorn reads it."""
-    return ProxyHeadersMiddleware(cast("Any", None), trusted_hosts=trusted).trusted_hosts
+    return ProxyHeadersMiddleware(cast("Any", None), trusted_hosts=trusted).trusted_hosts.__contains__
 
 
 def _client_in(entry: str) -> str | None:
@@ -115,7 +115,7 @@ class ProxyCountMiddleware:
         """Return whether the headers of a connection from `peer` are believed."""
         host = peer[0] if peer else ""
         if self.trusted is not None:
-            return host in self.trusted
+            return self.trusted(host)
         return not host or _is_private(host)
 
     def _rewrite(self, scope: Scope) -> None:
@@ -185,7 +185,7 @@ class UnknownProxyMiddleware:
             return
         if host in self._seen:
             requests, with_header = self._seen[host]
-        elif len(self._seen) < _WATCHED_PEERS and _is_private(host) and host not in self.trusted:
+        elif len(self._seen) < _WATCHED_PEERS and _is_private(host) and not self.trusted(host):
             requests = with_header = 0
         else:
             return
