@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - **A limit on guessing passwords.** With `Kwik(login_limiter=InMemoryLoginLimiter())` the routes that check a password make a client wait after five wrong ones in a row for one account: 30 seconds, then twice as long after each further one, up to 15 minutes. `SqlLoginLimiter` counts in a table of the application that all workers share. `limited_attempt` puts the same limit around a login or a code of your own, and `LoginLimiter` is the protocol for a rule of your own. It is off by default, and needs a proxy that kwik knows. ([The login limit](https://davide.mezzogori.com/kwik/authentication/#login-limit))
+- **The link for a forgotten password.** `Kwik(send_password_reset=...)` takes a coroutine function that sends the link, and adds `POST /login/request-password-reset`, which answers the same for every email and has limits of its own, and `POST /login/check-reset-token` for the page behind the link. ([A forgotten password](https://davide.mezzogori.com/kwik/authentication/#reset-link))
 - **`TooManyRequestsError`** in `kwik.exceptions`: `429` with `Retry-After`.
 
 If a login route of yours calls the endpoint function `login_access_token`, give it the `request` too: without it nothing is limited there. The same goes for `update_my_password`, `update_password` and `update_myself`.

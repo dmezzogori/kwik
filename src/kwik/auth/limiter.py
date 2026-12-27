@@ -40,8 +40,10 @@ _MAX_DOUBLINGS: Final = 30
 # How much of a hash is in the log: enough to tell two accounts apart.
 _LOGGED_CHARACTERS: Final = 8
 
-# The purpose of a password, as against a code or a mail.
+# The purposes of kwik's own attempts: a password, a request for a link, and the mail with the link.
 _LOGIN: Final = "login"
+_RESET_REQUEST: Final = "password-reset"
+_RESET_MAIL: Final = "password-reset-mail"
 
 _now = time.monotonic
 
@@ -140,6 +142,11 @@ def _limiter_of(request: HTTPConnection | None) -> LoginLimiter | None:
     return None if request is None else getattr(request.app.state, "login_limiter", None)
 
 
+def _address_of(request: HTTPConnection) -> str | None:
+    """Return the address of the client, as the server and the middlewares for proxies have it."""
+    return None if request.client is None else request.client.host
+
+
 @asynccontextmanager
 async def _limited(
     request: HTTPConnection | None, *, username: str, purpose: str = _LOGIN, wrong: tuple[type[Exception], ...]
@@ -149,8 +156,7 @@ async def _limited(
     if request is None or limiter is None:
         yield
         return
-    address = None if request.client is None else request.client.host
-    attempt = LoginAttempt(username=username, address=address, request=request, purpose=purpose)
+    attempt = LoginAttempt(username=username, address=_address_of(request), request=request, purpose=purpose)
     seconds = await limiter.admit(attempt)
     if seconds is not None:
         raise TooManyRequestsError(seconds, "Too many attempts")
@@ -238,13 +244,15 @@ class _CountingLimiter:
         """Do nothing: the attempt was counted when it was admitted."""
 
     def _note_missing_address(self, attempt: LoginAttempt) -> None:
-        """Log once that there are logins without an address, as behind a unix socket."""
-        if self._has_missed_an_address or attempt.address is not None or attempt.purpose != _LOGIN:
+        """Log once that clients have no address, as behind a unix socket, where kwik counts by the address."""
+        counts_by_address = attempt.purpose in {_LOGIN, _RESET_REQUEST}
+        if self._has_missed_an_address or attempt.address is not None or not counts_by_address:
             return
         self._has_missed_an_address = True
         logger.warning(
-            "The login limit gets no address of the client, so it counts for the account alone, and anybody can make "
-            "somebody else wait. See https://davide.mezzogori.com/kwik/authentication/#login-limit"
+            "A limiter gets no address of the client for the purpose {}, so it counts all clients as one, and anybody "
+            "can make somebody else wait. See https://davide.mezzogori.com/kwik/authentication/#login-limit",
+            attempt.purpose,
         )
 
     def _note_wait(self, attempt: LoginAttempt, key: str, count: int) -> None:

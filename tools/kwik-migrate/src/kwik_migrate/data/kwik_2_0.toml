@@ -77,6 +77,32 @@ blocking = false
 note = "The limiter of Kwik(login_limiter=...), or None; may be assigned; since 2.4"
 
 [[symbol]]
+name = "app.state.password_reset_limiters"
+kind = "attribute"
+fate = "new"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "The limits on asking for a link, or None without send_password_reset; may be assigned; since 2.4"
+
+[[symbol]]
+name = "app.state.send_password_reset"
+kind = "attribute"
+fate = "new"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "The function of Kwik(send_password_reset=...), or None; may be assigned where one was passed; since 2.4"
+
+[[symbol]]
 name = "app.state.settings"
 kind = "attribute"
 fate = "unchanged"
@@ -231,6 +257,19 @@ replacement = ""
 context_manager = false
 blocking = false
 note = ""
+
+[[symbol]]
+name = "kwik.api.endpoints.password_reset.password_reset_router"
+kind = "instance"
+fate = "new"
+aliases = []
+instance_of = "fastapi.routing.APIRouter"
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "The routes for a forgotten password, which Kwik(send_password_reset=...) adds; since 2.4"
 
 [[symbol]]
 name = "kwik.api.endpoints.permissions.create_permission"
@@ -973,6 +1012,32 @@ replacement = ""
 context_manager = false
 blocking = false
 note = ""
+
+[[symbol]]
+name = "kwik.auth.password_reset.PasswordReset"
+kind = "class"
+fate = "new"
+aliases = ["kwik.auth.PasswordReset"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "What send_password_reset gets: the user, the token of the link and when it ends; since 2.4"
+
+[[symbol]]
+name = "kwik.auth.password_reset.PasswordResetLimiters"
+kind = "class"
+fate = "new"
+aliases = ["kwik.auth.PasswordResetLimiters"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "The two limits on asking for a link; since 2.4"
 
 [[symbol]]
 name = "kwik.auth.service.IssuedSession"
@@ -3485,6 +3550,19 @@ blocking = false
 note = "Gives the coroutine that run drives a KwikAsyncSession, committed when the block completes unless commit is false"
 
 [[symbol]]
+name = "kwik.schemas.auth.PasswordResetRequest"
+kind = "class"
+fate = "new"
+aliases = ["kwik.schemas.PasswordResetRequest"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "The body of POST /login/request-password-reset; since 2.4"
+
+[[symbol]]
 name = "kwik.schemas.auth.RefreshRequest"
 kind = "class"
 fate = "unchanged"
@@ -3496,6 +3574,19 @@ replacement = ""
 context_manager = false
 blocking = false
 note = ""
+
+[[symbol]]
+name = "kwik.schemas.auth.ResetTokenCheck"
+kind = "class"
+fate = "new"
+aliases = ["kwik.schemas.ResetTokenCheck"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "The body of POST /login/check-reset-token; since 2.4"
 
 [[symbol]]
 name = "kwik.schemas.mixins.AtLeastOneFieldMixin"

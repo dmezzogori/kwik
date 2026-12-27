@@ -55,11 +55,11 @@ def iter_all_routes(app: FastAPI) -> Iterator[tuple[str, RouteContext]]:
     Each comes with its path, which begins with the paths of the mounts around it.
     The walk makes FastAPI resolve the included routes, which the first request would do otherwise.
     """
-    yield from _iter_routes(app.routes, prefix="", around=())
+    yield from _iter_routes(app.routes)
 
 
 def _iter_routes(
-    routes: Sequence[BaseRoute], *, prefix: str, around: tuple[Sequence[BaseRoute], ...]
+    routes: Sequence[BaseRoute], *, prefix: str = "", around: tuple[Sequence[BaseRoute], ...] = ()
 ) -> Iterator[tuple[str, RouteContext]]:
     # An application may be mounted in itself.
     if any(routes is each for each in around):

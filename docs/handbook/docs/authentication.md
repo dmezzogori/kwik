@@ -344,8 +344,63 @@ class WithCeiling(InMemoryLoginLimiter):
 ```
 
 - `admit` returns `None` to let the attempt go on, or the seconds to wait. Every number is a wait, also zero. Count the attempt there, before the password is checked: many attempts at the same moment would otherwise all be admitted.
-- `succeeded` and `failed` come after the check. Neither comes when the check has ended with another error, as one of the database, or when the client has left.
+- `succeeded` and `failed` come after the check. `succeeded` also comes when somebody has set a new password with a [link](#reset-link), so that it works at once. Neither comes when the check has ended with another error, as one of the database, or when the client has left.
 - `attempt.counted` has the purpose, the network of the client and the account as Kwik counts them. `attempt.username`, `attempt.address` and `attempt.request` are as they came; the address is `None` behind a unix socket.
+
+## A forgotten password {#reset-link}
+
+Give `Kwik` a coroutine function that sends a link, and it has the route that somebody who has forgotten the password asks:
+
+```python
+from email.utils import formataddr
+
+from kwik.auth import PasswordReset
+from kwik.mail import Email, SmtpSender
+
+
+async def send_reset_link(reset: PasswordReset) -> None:
+    link = f"https://app.example.com/reset?token={reset.token}"
+    to = formataddr((reset.user.name, reset.user.email))
+    text = f"Set a new password until {reset.expires_at:%d.%m. %H:%M} UTC: {link}"
+    await SmtpSender(reset.settings).send(Email(to=to, subject="Your password", text=text))
+
+
+kwik_app = Kwik(settings=settings, api_router=api_router, send_password_reset=send_reset_link)
+```
+
+The text, the language and the address of the page are yours, and so is the way to send it. `PasswordReset` has the `user`, the `token`, the time when it ends as `expires_at`, the `settings` and the `request`.
+
+| Route | Body | Answer |
+|---|---|---|
+| `POST /login/request-password-reset` | `{"email": "..."}` | `200` with the same text, whether the account exists or not |
+| `POST /login/check-reset-token` | `{"token": "..."}` | `{"valid": true}` or `false`, so that your page can say that a link is dead before somebody types a password |
+| `POST /login/reset-password` | `{"token": "...", "password": "..."}` | Sets the password. This one is there without the function too. |
+
+- The function runs after the answer has been sent, so that the time does not tell whether there is an account. An error in it is logged with the id of the user, and the client learns nothing. In a test with `client` or `concurrent_client` the function has ended when the request returns.
+- An account that is not active gets no link. The email is looked up as the login does it.
+- The link works for 48 hours, or for as long as `KWIK_PASSWORD_RESET_TOKEN_EXPIRE_MINUTES` says, and until the password changes.
+- A route of yours at one of the two new paths stays in the place of Kwik's.
+
+### The limits on asking {#reset-limits}
+
+Without a limit anybody could fill the mailbox of somebody else. There are always two:
+
+- **An account gets three mails**, then one after 5 minutes, which doubles up to an hour. The answer stays `200`: the person has a link already, and it still works.
+- **An address may ask ten times**, for whatever account, then once in 6 minutes. After that it gets `429` with `Retry-After`. Set up the [proxy](writing-endpoints.md#proxy) first, or all clients count as one.
+
+Each worker counts for itself. To count elsewhere, or with other numbers, pass two [limiters](#login-limit):
+
+```python
+from kwik.auth import PasswordResetLimiters, SqlLoginLimiter
+
+limiters = PasswordResetLimiters(
+    address=SqlLoginLimiter(LoginLimit, failures=10, wait=360, longest_wait=360),
+    account=SqlLoginLimiter(LoginLimit, failures=3, wait=300, longest_wait=3600),
+)
+kwik_app = Kwik(..., send_password_reset=send_reset_link, password_reset_limiters=limiters)
+```
+
+They can share the table of the login limit, since an attempt has another `purpose`: `"password-reset"` with the address and no account, and `"password-reset-mail"` with the id of the user and no address.
 
 ## The store contract {#store}
 

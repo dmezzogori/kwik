@@ -6,7 +6,7 @@ it, an in-memory store, and the service that opens, refreshes and revokes sessio
 application owns the session table; kwik adds none. Every store method and every service
 function is a coroutine.
 
-A login limiter slows down the guessing of passwords.
+A login limiter slows down the guessing of passwords, and two of them the requests for a link to a new one.
 """
 
 from __future__ import annotations
@@ -14,6 +14,7 @@ from __future__ import annotations
 from .checked import CheckedAccount, open_checked_session
 from .limiter import InMemoryLoginLimiter, LoginAttempt, LoginLimiter, limited_attempt
 from .memory import InMemoryAuthSessionStore
+from .password_reset import PasswordReset, PasswordResetLimiters
 from .service import (
     IssuedSession,
     issue_session,
@@ -37,6 +38,8 @@ __all__ = [
     "LoginAttempt",
     "LoginLimitColumns",
     "LoginLimiter",
+    "PasswordReset",
+    "PasswordResetLimiters",
     "SqlLoginLimiter",
     "issue_session",
     "limited_attempt",

@@ -228,6 +228,20 @@ async def burn_password_check_async(plain_password: str) -> None:
     await _run_password_function(burn_password_check, plain_password)
 
 
+def _make_password_reset_token(*, email: str, settings: BaseKwikSettings, password_hash: str) -> tuple[str, datetime]:
+    """Return the token that `generate_password_reset_token` makes, and the time until which it works."""
+    now = datetime.now(tz=UTC)
+    expires = now + timedelta(minutes=settings.PASSWORD_RESET_TOKEN_EXPIRE_MINUTES)
+    claims = {
+        "typ": "reset",
+        "exp": expires.timestamp(),
+        "nbf": now,
+        "sub": email,
+        "pwd": password_fingerprint(password_hash),
+    }
+    return jwt.encode(claims, _signing_key(settings), algorithm=ALGORITHM), expires
+
+
 def generate_password_reset_token(*, email: str, settings: BaseKwikSettings, password_hash: str) -> str:
     """
     Generate a self-invalidating JWT password reset token.
@@ -236,13 +250,5 @@ def generate_password_reset_token(*, email: str, settings: BaseKwikSettings, pas
     token stops verifying once the password changes. Its type ("typ") is "reset", so
     that no other token passes for one, nor it for another. It works for ``PASSWORD_RESET_TOKEN_EXPIRE_MINUTES``.
     """
-    delta = timedelta(minutes=settings.PASSWORD_RESET_TOKEN_EXPIRE_MINUTES)
-    now = datetime.now(tz=UTC)
-    expires = now + delta
-    exp = expires.timestamp()
-    fingerprint = password_fingerprint(password_hash)
-    return jwt.encode(
-        {"typ": "reset", "exp": exp, "nbf": now, "sub": email, "pwd": fingerprint},
-        _signing_key(settings),
-        algorithm=ALGORITHM,
-    )
+    token, _ = _make_password_reset_token(email=email, settings=settings, password_hash=password_hash)
+    return token

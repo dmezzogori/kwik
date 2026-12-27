@@ -11,9 +11,10 @@ from fastapi import APIRouter, Body, Depends, Request
 from fastapi.security import OAuth2PasswordRequestForm  # noqa: TC002
 
 from kwik.api.endpoints._password import limited_password
-from kwik.auth import CheckedAccount, refresh_session, revoke_session, revoke_user_sessions
+from kwik.auth import CheckedAccount, LoginAttempt, refresh_session, revoke_session, revoke_user_sessions
 from kwik.auth._records import _new_record, _pair
 from kwik.auth.checked import _is_still, _is_unchanged, _save_session
+from kwik.auth.limiter import _address_of, _limiter_of
 from kwik.core.enum import Permissions
 from kwik.crud import crud_users
 from kwik.crud.users import _UserRow
@@ -99,7 +100,8 @@ async def login_access_token(
     settings: Settings,
     context: NoUserContext,
     store: AuthSessions,
-    # A route of an application that calls this function without it, as it could before, limits nothing.
+    # With it the login limiter of the application counts, and may raise a `TooManyRequestsError`. A route of an
+    # application that calls this function without it, as it could before, limits nothing.
     request: Request = None,  # type: ignore[assignment]
 ) -> Token:
     """
@@ -111,7 +113,6 @@ async def login_access_token(
     Raises:
         AuthenticationFailedError: If the provided credentials are incorrect, or, with a store, if the password was
             changed or the user deactivated or deleted while they were checked
-        TooManyRequestsError: If the login limiter of the application says to wait
 
     """
     session = context.session
@@ -302,12 +303,14 @@ async def stop_impersonating(
 
 
 @login_router.post("/reset-password")
-async def reset_password(
+async def reset_password(  # noqa: PLR0913, PLR0917
     token: Annotated[str, Body()],
     password: Annotated[NewPassword, Body()],
     settings: Settings,
     context: NoUserContext,
     store: AuthSessions,
+    # Without it, as at the login, the count of the login limiter stays as it is.
+    request: Request = None,  # type: ignore[assignment]
 ) -> dict:
     """
     Reset password using a self-service reset token (no authentication required).
@@ -317,6 +320,10 @@ async def reset_password(
     email = await verify_password_reset_token(token=token, settings=settings, context=context)
     if not email:
         raise TokenValidationError
+    if (limiter := _limiter_of(request)) is not None:
+        # So that the new password works at once. It comes before the reset takes a connection, since a limiter may need
+        # one too.
+        await limiter.succeeded(LoginAttempt(username=email, address=_address_of(request), request=request))
 
     user = await crud_users.reset_password(email=email, password=password, context=context)
     await revoke_user_sessions(user_id=user.id, store=store)

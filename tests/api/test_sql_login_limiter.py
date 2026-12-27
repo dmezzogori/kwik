@@ -159,9 +159,13 @@ class TestSharedCount:
         assert await admitted(bench, 2) == [None, about(WAIT)]
 
     @pytest.mark.parametrize("level", ["READ COMMITTED", "REPEATABLE READ", "SERIALIZABLE"])
-    async def test_a_hundred_attempts_at_the_same_moment(self, concurrent_bench: SqlBench, level: str) -> None:
+    async def test_a_hundred_attempts_at_the_same_moment(
+        self, concurrent_bench: SqlBench, level: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         """Five are admitted, whatever isolation the database has by default."""
         attempts = 100
+        # On a busy machine they wait longer for the 30 connections than a request is to wait.
+        monkeypatch.setattr(sql_limiter, "_CONNECTION_SECONDS", WAIT_LIMIT)
         engine = concurrent_bench.sessions.kw["bind"].execution_options(isolation_level=level)
         concurrent_bench.login_limiter = SqlLoginLimiter(LimitRow, session_factory=async_sessionmaker(engine))
         answers = await asyncio.gather(*(admitted(concurrent_bench) for _ in range(attempts)))

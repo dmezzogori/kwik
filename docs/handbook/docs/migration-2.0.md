@@ -1383,6 +1383,8 @@ after a request of this client, so the test calls `await session.refresh(x)` bef
 | `app.state.auth_session_store` | attribute | unchanged |  |
 | `app.state.auth_session_store_factory` | attribute | new | Builds the store when auth_session_store is None: called with the request or WebSocket (None outside both), its AsyncSession and the settings. |
 | `app.state.login_limiter` | attribute | new | The limiter of Kwik(login_limiter=...), or None; may be assigned; since 2.4. |
+| `app.state.password_reset_limiters` | attribute | new | The limits on asking for a link, or None without send_password_reset; may be assigned; since 2.4. |
+| `app.state.send_password_reset` | attribute | new | The function of Kwik(send_password_reset=...), or None; may be assigned where one was passed; since 2.4. |
 | `app.state.settings` | attribute | unchanged |  |
 | `kwik.api.api.api_router` | instance | unchanged | Instance of `fastapi.routing.APIRouter`. Also importable as `kwik.api.api_router`, `kwik.api_router`. |
 | `kwik.api.api.build_api_router` | function | unchanged | Also importable as `kwik.api.build_api_router`. |
@@ -1395,6 +1397,7 @@ after a request of this client, so the test calls `await session.refresh(x)` bef
 | `kwik.api.endpoints.login.reset_password` | function | coroutine |  |
 | `kwik.api.endpoints.login.stop_impersonating` | function | coroutine |  |
 | `kwik.api.endpoints.login.test_token` | function | coroutine |  |
+| `kwik.api.endpoints.password_reset.password_reset_router` | instance | new | The routes for a forgotten password, which Kwik(send_password_reset=...) adds; since 2.4. Instance of `fastapi.routing.APIRouter`. |
 | `kwik.api.endpoints.permissions.create_permission` | function | coroutine |  |
 | `kwik.api.endpoints.permissions.delete_permission` | function | coroutine | New parameters, passed by keyword: `settings`. |
 | `kwik.api.endpoints.permissions.permissions_router` | instance | unchanged | Instance of `kwik.routers.AuthenticatedRouter`. Also importable as `kwik.api.endpoints.permissions_router`. |
@@ -1452,6 +1455,8 @@ after a request of this client, so the test calls `await session.refresh(x)` bef
 | `kwik.auth.memory.InMemoryAuthSessionStore.revoke_user` | method | coroutine | Also importable as `kwik.auth.InMemoryAuthSessionStore.revoke_user`. |
 | `kwik.auth.memory.InMemoryAuthSessionStore.rotate` | method | coroutine | Also importable as `kwik.auth.InMemoryAuthSessionStore.rotate`. |
 | `kwik.auth.memory.InMemoryAuthSessionStore.update` | method | coroutine | Also importable as `kwik.auth.InMemoryAuthSessionStore.update`. |
+| `kwik.auth.password_reset.PasswordReset` | class | new | What send_password_reset gets: the user, the token of the link and when it ends; since 2.4. Also importable as `kwik.auth.PasswordReset`. |
+| `kwik.auth.password_reset.PasswordResetLimiters` | class | new | The two limits on asking for a link; since 2.4. Also importable as `kwik.auth.PasswordResetLimiters`. |
 | `kwik.auth.service.IssuedSession` | class | new | The record of a session with its tokens; since 2.2. Also importable as `kwik.auth.IssuedSession`. |
 | `kwik.auth.service.issue_session` | function | new | Awaited; since 2.2, open_session that returns the record too. Also importable as `kwik.auth.issue_session`. |
 | `kwik.auth.service.open_session` | function | coroutine | Awaited; the store is an async store. New parameters, passed by keyword: `continues`. Also importable as `kwik.auth.open_session`. |
@@ -1645,7 +1650,9 @@ after a request of this client, so the test calls `await session.refresh(x)` bef
 | `kwik.runner.AsyncRunner.run` | method | new | Sync; runs a coroutine function on a new event loop and returns its result; raises RuntimeError where an event loop is running. |
 | `kwik.runner.AsyncRunner.script` | method | new | Sync; runs a coroutine function and exits the process with the status it returns. |
 | `kwik.runner.AsyncRunner.transaction` | method | new | Gives the coroutine that run drives a KwikAsyncSession, committed when the block completes unless commit is false. Used with `async with`. |
+| `kwik.schemas.auth.PasswordResetRequest` | class | new | The body of POST /login/request-password-reset; since 2.4. Also importable as `kwik.schemas.PasswordResetRequest`. |
 | `kwik.schemas.auth.RefreshRequest` | class | unchanged | Bases: `pydantic.main.BaseModel`. Also importable as `kwik.schemas.RefreshRequest`. |
+| `kwik.schemas.auth.ResetTokenCheck` | class | new | The body of POST /login/check-reset-token; since 2.4. Also importable as `kwik.schemas.ResetTokenCheck`. |
 | `kwik.schemas.mixins.AtLeastOneFieldMixin` | class | unchanged | Bases: `pydantic.main.BaseModel`. |
 | `kwik.schemas.mixins.ORMMixin` | class | unchanged | Bases: `pydantic.main.BaseModel`. Also importable as `kwik.schemas.ORMMixin`. |
 | `kwik.schemas.mixins.RecordInfoMixin` | class | unchanged | Bases: `kwik.schemas.mixins.ORMMixin`. Also importable as `kwik.schemas.RecordInfoMixin`. |

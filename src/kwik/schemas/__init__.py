@@ -7,7 +7,7 @@ and API schema definitions across the kwik web framework.
 
 from __future__ import annotations
 
-from .auth import RefreshRequest
+from .auth import PasswordResetRequest, RefreshRequest, ResetTokenCheck
 from .mixins import ORMMixin, RecordInfoMixin
 from .pagination import Page, Paginated
 from .permission import PermissionDefinition, PermissionProfile, PermissionUpdate
@@ -29,11 +29,13 @@ __all__ = [
     "ORMMixin",
     "Page",
     "Paginated",
+    "PasswordResetRequest",
     "PermissionDefinition",
     "PermissionProfile",
     "PermissionUpdate",
     "RecordInfoMixin",
     "RefreshRequest",
+    "ResetTokenCheck",
     "RoleDefinition",
     "RolePermissionAssignment",
     "RoleProfile",

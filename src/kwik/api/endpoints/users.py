@@ -97,7 +97,8 @@ async def update_myself(
     user: current_user,
     user_in: UserSelfUpdate,
     context: UserContext,
-    # Routes of an application that call this function, or the two for a password, without it limit nothing.
+    # With it the login limiter of the application counts, and may raise a `TooManyRequestsError`. Routes of an
+    # application that call this function, or the two for a password, without it limit nothing.
     request: Request = None,  # type: ignore[assignment]
 ) -> User:
     """
@@ -107,7 +108,6 @@ async def update_myself(
         AccessDeniedError: If the email changes and ``current_password`` is missing or wrong, or if the password was
             changed or the user deactivated while it was checked.
         DuplicatedEntityError: If another user has the email.
-        TooManyRequestsError: If the login limiter of the application says to wait.
 
     """
     if user_in.email is not None and user_in.email != user.email:
@@ -158,11 +158,6 @@ async def update_my_password(  # noqa: PLR0913, PLR0917
     The session of the request goes on. Without an auth session store there is none, and the
     token of the request ends with the old password like every other token of the user: log in
     again with the new password.
-
-    Raises:
-        AuthenticationFailedError: If the old password is wrong.
-        TooManyRequestsError: If the login limiter of the application says to wait.
-
     """
     async with _limited_change(request, username=user.email, password=obj_in.old_password):
         updated = await crud_users.change_password(user_id=user.id, obj_in=obj_in, context=context)
@@ -262,15 +257,7 @@ async def update_password(  # noqa: PLR0913, PLR0917
     store: AuthSessions,
     request: Request = None,  # type: ignore[assignment]
 ) -> User:
-    """
-    Update user's password (admin operation) and revoke the user's sessions.
-
-    Raises:
-        AuthenticationFailedError: If the old password is wrong.
-        TooManyRequestsError: If the login limiter of the application says to wait.
-        UserNotFoundError: If there is no such user.
-
-    """
+    """Update user's password (admin operation) and revoke the user's sessions."""
     # Only the limiter needs to know whose password it is.
     target = None if _limiter_of(request) is None else await crud_users.get(entity_id=user_id, context=context)
     async with (

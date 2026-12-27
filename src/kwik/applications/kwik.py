@@ -7,9 +7,10 @@ from pprint import pformat
 from typing import TYPE_CHECKING
 
 import anyio
-from fastapi import Depends, FastAPI
+from fastapi import APIRouter, Depends, FastAPI
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.gzip import GZipMiddleware
+from fastapi.routing import APIRoute
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from sqlalchemy.orm.exc import StaleDataError
@@ -18,8 +19,10 @@ from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
 from kwik._callables import describe_callable, is_coroutine_callable, is_sync_function
 from kwik._removed_names import MIGRATION_GUIDE
-from kwik._routes import iter_all_routes, with_dependencies
+from kwik._routes import _iter_routes, iter_all_routes, with_dependencies
+from kwik.api.endpoints.password_reset import password_reset_router
 from kwik.applications._time_zone import _check_database
+from kwik.auth import PasswordResetLimiters
 from kwik.auth.limiter import _check_limiter
 from kwik.auth.store import _check_store, _check_store_factory
 from kwik.core.password_policy import configure_password_policy
@@ -51,17 +54,17 @@ if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Awaitable, Callable
     from contextlib import AbstractAsyncContextManager
 
-    from fastapi import APIRouter
     from fastapi.dependencies.models import Dependant
     from fastapi.requests import HTTPConnection
     from fastapi.telemetry import TelemetryConfig
     from sqlalchemy.ext.asyncio import AsyncSession
 
-    from kwik.auth import AuthSessionStore, LoginLimiter
+    from kwik.auth import AuthSessionStore, LoginLimiter, PasswordReset
     from kwik.database import KwikAsyncSession
     from kwik.settings import BaseKwikSettings
 
     type SeedDb = Callable[[KwikAsyncSession, BaseKwikSettings], Awaitable[object]]
+    type SendPasswordReset = Callable[[PasswordReset], Awaitable[object]]
     type AuthSessionStoreFactory = Callable[[HTTPConnection | None, AsyncSession, BaseKwikSettings], AuthSessionStore]
 
 # What the lifespan puts on the application's state, and removes when it ends.
@@ -240,6 +243,22 @@ def _make_lifespan(
     return _lifespan
 
 
+def _missing_routes(router: APIRouter, own: APIRouter) -> APIRouter:
+    """
+    Return the routes of `router` for which `own` has none with the same method and path.
+
+    The first one is served in any case, but the OpenAPI document would describe the last one.
+    """
+    served = {(method, path) for path, route in _iter_routes(own.routes) for method in route.methods or ()}
+    missing = APIRouter()
+    missing.routes.extend(
+        route
+        for route in router.routes
+        if isinstance(route, APIRoute) and not {(method, route.path) for method in route.methods or ()} & served
+    )
+    return missing
+
+
 class Kwik:
     """
     Kwik Application is a thin and opinionated wrapper around FastAPI.
@@ -265,6 +284,8 @@ class Kwik:
         auth_session_store: AuthSessionStore | None = None,
         auth_session_store_factory: AuthSessionStoreFactory | None = None,
         login_limiter: LoginLimiter | None = None,
+        send_password_reset: SendPasswordReset | None = None,
+        password_reset_limiters: PasswordResetLimiters | None = None,
         telemetry: TelemetryConfig | None = None,
         require_declared_access: bool = False,
     ) -> None:
@@ -289,6 +310,12 @@ class Kwik:
         login of your own with `kwik.auth.limited_attempt`. `kwik.auth.InMemoryLoginLimiter` is one.
         Without it nothing is limited. It is held in `app.state.login_limiter`, as the store is.
 
+        `send_password_reset` is a coroutine function that sends somebody a link for a new password. With
+        it the application has `POST /login/request-password-reset`, which calls the function after the
+        answer, and `POST /login/check-reset-token`; a route of the `api_router` at the same path stays in
+        their place. `password_reset_limiters` replaces the two limits on asking for a link. Both are
+        held in `app.state` under their names.
+
         `telemetry` is passed unchanged to `FastAPI(telemetry=...)`, which configures FastAPI's
         native OpenTelemetry instrumentation (for example `{"tracing": False}`); `None` keeps
         FastAPI's defaults.
@@ -304,10 +331,12 @@ class Kwik:
             When `seed_db` is neither a coroutine function nor an object with an async `__call__`,
             `auth_session_store` is a class, lacks a method or has one that is no coroutine function,
             `auth_session_store_factory` is a coroutine function, a generator function or an async
-            generator function, none of which returns the store, or `login_limiter` is a class, lacks
-            a method or has one that is no coroutine function.
+            generator function, none of which returns the store, `login_limiter` is a class, lacks a
+            method or has one that is no coroutine function, or `send_password_reset` is no coroutine
+            function.
         ValueError
-            When both `auth_session_store` and `auth_session_store_factory` are given.
+            When both `auth_session_store` and `auth_session_store_factory` are given, or
+            `password_reset_limiters` without `send_password_reset`.
 
         """
         if seed_db is not None and not is_coroutine_callable(seed_db):
@@ -322,11 +351,20 @@ class Kwik:
             raise ValueError(msg)
         if login_limiter is not None:
             _check_limiter(login_limiter, "login_limiter")
+        if send_password_reset is not None and not is_coroutine_callable(send_password_reset):
+            name = describe_callable(send_password_reset)
+            msg = f"send_password_reset must be a coroutine function (async def), and {name} is not"
+            raise TypeError(msg)
+        if password_reset_limiters is not None and send_password_reset is None:
+            msg = "password_reset_limiters needs send_password_reset: without it nobody can ask for a link"
+            raise ValueError(msg)
         self.settings = settings
         self._seed_db = seed_db
         self._auth_session_store = auth_session_store
         self._auth_session_store_factory = auth_session_store_factory
         self._login_limiter = login_limiter
+        self._send_password_reset = send_password_reset
+        self._password_reset_limiters = password_reset_limiters
         self._telemetry = telemetry
         self._require_declared_access = require_declared_access
         configure_password_policy(min_length=settings.PASSWORD_MIN_LENGTH)
@@ -350,9 +388,9 @@ class Kwik:
         Initialize the FastAPI application.
 
         Set the lifespan and the app-wide commit of every route's session.
-        Hold the auth session store, its factory and the login limiter on the app state.
+        Hold the auth session store, its factory, and what limits logins and resets on the app state.
         Add the middlewares, CORS only when origins are configured.
-        Register the api_router.
+        Register the api_router, and the routes for a forgotten password where the application sends a link.
         Register the handlers of `KwikError`, of `ValueError` and of the errors of the database that have an answer.
         """
         app = FastAPI(
@@ -372,6 +410,10 @@ class Kwik:
         app.state.auth_session_store = self._auth_session_store
         app.state.auth_session_store_factory = self._auth_session_store_factory
         app.state.login_limiter = self._login_limiter
+        app.state.send_password_reset = self._send_password_reset
+        app.state.password_reset_limiters = self._password_reset_limiters
+        if self._send_password_reset is not None and self._password_reset_limiters is None:
+            app.state.password_reset_limiters = PasswordResetLimiters()
 
         if self.settings.PROXY_HEADERS:
             trusted = self.settings.FORWARDED_ALLOW_IPS
@@ -390,6 +432,8 @@ class Kwik:
             )
 
         app.include_router(api_router, prefix=self.settings.API_V1_STR)
+        if self._send_password_reset is not None:
+            app.include_router(_missing_routes(password_reset_router, api_router), prefix=self.settings.API_V1_STR)
 
         app.exception_handler(KwikError)(kwik_exception_handler)
         app.exception_handler(ValueError)(value_error_handler)

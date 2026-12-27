@@ -81,7 +81,7 @@ async def create_order(order_in: OrderDefinition, context: UserContext, mail: Ma
 
 The response waits until the server has taken the message, and an error is only logged: the client is not told. While the server does not answer, each such request waits for the `timeout` of the sender, and holds one of the 40 threads that all blocking calls share. Where a message must not get lost, save what is to be sent in the same transaction, and let a [task](database.md#tasks-and-scripts) send it.
 
-A route that sends mail for anybody who asks, as one for a forgotten password, needs a limit of yours: Kwik has none. `generate_password_reset_token` of `kwik.security` makes the token for the link, and `POST /login/reset-password` takes it.
+A route that sends mail for anybody who asks needs a limit. For a forgotten password Kwik has the route and the limit, and you write the mail: see [A forgotten password](authentication.md#reset-link).
 
 ## When it fails {#errors}
 
