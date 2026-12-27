@@ -170,7 +170,7 @@ Checking a password takes long. If the password is changed meanwhile, the change
 ```python
 from typing import Annotated
 
-from fastapi import Depends, Response
+from fastapi import Depends, Request, Response
 from fastapi.security import OAuth2PasswordRequestForm
 from kwik.api.endpoints.login import login_access_token
 from kwik.dependencies import AuthSessions, NoUserContext, Settings
@@ -179,26 +179,28 @@ from kwik.schemas import Token
 
 @api_router.post("/login/access-token", response_model=Token)
 async def login_with_cookie(
+    request: Request,
     response: Response,
     form_data: Annotated[OAuth2PasswordRequestForm, Depends()],
     settings: Settings,
     context: NoUserContext,
     store: AuthSessions,
 ) -> Token:
-    pair = await login_access_token(form_data, settings, context, store)
+    pair = await login_access_token(form_data, settings, context, store, request)
     response.set_cookie("refresh_token", pair.refresh_token, httponly=True, secure=True, samesite="strict")
     return pair.model_copy(update={"refresh_token": None})
 ```
 
-`build_api_router` then excludes `("POST", "/login/access-token")` as well.
+`build_api_router` then excludes `("POST", "/login/access-token")` as well. Without the `request` the login works too, but a [login limit](#login-limit) does not count it.
 
-A login that has something to do between the password and the session, such as a second factor, calls the two halves itself: `crud_users.authenticate` checks the password, and `open_checked_session` opens the session if the account has not changed since.
+A login that has something to do between the password and the session, such as a second factor, calls the two halves itself: `crud_users.authenticate` checks the password, and `open_checked_session` opens the session if the account has not changed since. `limited_attempt` puts the [login limit](#login-limit) around the first, if there is one.
 
 ```python
-from kwik.auth import CheckedAccount, open_checked_session
+from kwik.auth import CheckedAccount, limited_attempt, open_checked_session
 from kwik.crud import crud_users
 
-user = await crud_users.authenticate(email=email, password=password, context=context)
+async with limited_attempt(request, username=email):
+    user = await crud_users.authenticate(email=email, password=password, context=context)
 account = await CheckedAccount.of(user, context.session)
 ...  # whatever else the login needs
 issued = await open_checked_session(account, session=context.session, settings=settings, store=store)
@@ -217,7 +219,7 @@ Do not call `open_session` there: it compares nothing, so a login that overlaps 
 
 #### Why a login failed {#failed-login}
 
-The client gets the same answer for every login that fails. For a log, or for a limit per account, the `AuthenticationFailedError` of `crud_users.authenticate` and of `open_checked_session` tells the application more: `reason` is `"unknown"`, `"password"`, `"inactive"` or `"changed"`, and `user_id` is the account, or `None` for an email that nobody has. Neither is in the response or in the text of the error; leave them out of what you send. A class of yours that replaces `authenticate` and raises the error without them gives `None` for both.
+The client gets the same answer for every login that fails. For a log, the `AuthenticationFailedError` of `crud_users.authenticate` and of `open_checked_session` tells the application more: `reason` is `"unknown"`, `"password"`, `"inactive"` or `"changed"`, and `user_id` is the account, or `None` for an email that nobody has. Neither is in the response or in the text of the error; leave them out of what you send. A class of yours that replaces `authenticate` and raises the error without them gives `None` for both.
 
 ```python
 try:
@@ -243,6 +245,83 @@ This locks the row of the user until the commit. If your store locks it too in `
 Every refresh installs a new refresh token and invalidates the old one. Presenting the previous token again within the grace window (two tabs refreshing at once, a lost response) returns the same successor. Any other reuse of an old token is treated as theft: the whole session, and its impersonation children, is revoked. `refresh_session` and `rotate_session` then raise `RefreshTokenReusedError`, a `SessionRevokedError` whose `record` is the record of the session that was revoked, so a handler of yours can tell a possible theft from a session that has ended otherwise.
 
 Tokens that carry no session id are refused once a store is configured. You can switch sessions on in a single release; every user signs in once.
+
+## The login limit {#login-limit}
+
+Kwik checks as many passwords as a client sends, unless you give it a limiter:
+
+```python
+from kwik.applications import Kwik
+from kwik.auth import InMemoryLoginLimiter
+
+kwik_app = Kwik(settings=settings, api_router=api_router, login_limiter=InMemoryLoginLimiter())
+```
+
+Five wrong passwords in a row for one account from one address are free. Then the next attempt has to wait 30 seconds, and each further failure doubles the wait, up to 15 minutes. During the wait every attempt answers `429` with the seconds in `Retry-After`, also one with the right password, and no password is checked. A right password after the wait clears the count. A count that nobody adds to is forgotten after an hour, and after a day once it has reached five.
+
+The numbers are arguments: `InMemoryLoginLimiter(failures=5, wait=30, longest_wait=900)`.
+
+!!! warning "Set up the proxy first"
+    The limit goes by the address of the client. Behind a proxy that Kwik does not know, every client has the address of the proxy, and five wrong passwords of anybody make the owner of the account wait. See [Behind a proxy](writing-endpoints.md#proxy).
+
+It counts wherever a route of Kwik checks a password: `POST /login/access-token`, `PUT /users/me/password`, `PUT /users/{id}/password`, and `PUT /users/me` when the email changes. The last three are for a stolen token, with which somebody could guess the password behind it. An email that nobody has is counted like one that somebody has, so the answers do not tell which accounts exist. The account is the email in lower case, and an IPv6 client is counted by its /64 network. A password that is too long for bcrypt cannot be right, and does not count.
+
+What the limit does not do:
+
+- **It stops one address.** Somebody with many addresses has five guesses from each. Against that only a ceiling for the account helps, over all addresses, with which anybody can lock its owner out. A [rule of your own](#own-limiter) can have one.
+- **In memory each worker counts for itself**, and a restart clears the count, or a flood of requests for 50,000 other names that all have to wait.
+- **Whoever shares an address with a person can keep that person out**, as in an office.
+- **It finds the limiter on the application of the request**, so an application that you mount inside another one needs its own.
+
+### A check of your own {#limited-attempt}
+
+`limited_attempt` puts the same limit around a password, or a code, that you check yourself:
+
+```python
+from kwik.auth import limited_attempt
+from kwik.exceptions import AuthenticationFailedError
+
+
+@api_router.post("/login/second-factor")
+async def second_factor(form: CodeForm, request: Request, context: NoUserContext) -> Token:
+    account = await waiting_account(form.login_id)
+    async with limited_attempt(request, username=str(account.user_id), purpose="second-factor"):
+        if not await is_right_code(account, form.code):
+            raise AuthenticationFailedError
+    ...
+```
+
+- During a wait it raises `TooManyRequestsError`, which answers `429`, and the block does not run.
+- An `AuthenticationFailedError` in the block is a failure, and a block that ends without an error a success. Any other error is neither: the attempt stays counted, so that nobody gets a guess for free.
+- `username` is what identifies the account. If you look it up by something else than what was typed, give that.
+- With a `purpose` of its own a code is counted apart from the password, so a right password does not clear the count of the codes.
+- Without a limiter, the block just runs.
+
+### A rule of your own {#own-limiter}
+
+A limiter is an object with three methods, all of them coroutines, as `LoginLimiter` in `kwik.auth` declares them. This one admits a hundred attempts in a row for one account, wherever they come from, and leaves the rest to Kwik's:
+
+```python
+from kwik.auth import InMemoryLoginLimiter, LoginAttempt
+
+
+class WithCeiling(InMemoryLoginLimiter):
+    async def admit(self, attempt: LoginAttempt) -> float | None:
+        seconds = await super().admit(attempt)
+        _, _, account = attempt.counted
+        if seconds is None and await add_attempt(account) > 100:  # returns the count, with this one
+            return 3600
+        return seconds
+
+    async def succeeded(self, attempt: LoginAttempt) -> None:
+        await super().succeeded(attempt)
+        _, _, account = attempt.counted
+        await clear_attempts(account)
+```
+
+- `admit` returns `None` to let the attempt go on, or the seconds to wait. Every number is a wait, also zero. Count the attempt there, before the password is checked: many attempts at the same moment would otherwise all be admitted.
+- `succeeded` and `failed` come after the check. Neither comes when the check has ended with another error, as one of the database, or when the client has left.
+- `attempt.counted` has the purpose, the network of the client and the account as Kwik counts them. `attempt.username`, `attempt.address` and `attempt.request` are as they came; the address is `None` behind a unix socket.
 
 ## The store contract {#store}
 

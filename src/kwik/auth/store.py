@@ -115,15 +115,15 @@ def _check_store_factory(factory: Callable[..., object]) -> None:
         raise _factory_error(factory, _ASYNC_GENERATOR)
 
 
-def _store_problem(candidate: object) -> str | None:
+def _protocol_problem(candidate: object, *, protocol: type, methods: tuple[str, ...], kind: str) -> str | None:
     """
-    Describe what keeps `candidate` from being a store, or return None when nothing does.
+    Describe what keeps `candidate` from being a `kind` with the `methods` of `protocol`, or return None.
 
     A class needs to be called first, and every method must be a coroutine function: a sync one would fail only when its
     result is awaited, at the first login. The wrapper that a decorator makes of a coroutine function with
     ``functools.wraps`` counts as one.
 
-    A method that a store only inherits from ``AuthSessionStore`` is missing too: that one does nothing. One that the
+    A method that the candidate only inherits from the protocol is missing too: that one does nothing. One that the
     object itself has, in place of the inherited one, counts.
     """
     if inspect.isclass(candidate):
@@ -131,21 +131,33 @@ def _store_problem(candidate: object) -> str | None:
     name = describe_callable(type(candidate))
     missing = [
         method
-        for method in _STORE_METHODS
+        for method in methods
         if not callable(getattr(candidate, method, None))
-        or getattr(getattr(candidate, method), "__func__", None) is getattr(AuthSessionStore, method)
+        or getattr(getattr(candidate, method), "__func__", None) is getattr(protocol, method)
     ]
     if missing:
-        return f"{name}, which lacks the store methods {', '.join(missing)}"
+        return f"{name}, which lacks the {kind} methods {', '.join(missing)}"
     sync = [
         method
-        for method in _STORE_METHODS
+        for method in methods
         if not is_coroutine_callable(found := getattr(candidate, method))
         and not is_coroutine_callable(inspect.unwrap(found))
     ]
     if sync:
         return f"{name}, whose methods {', '.join(sync)} are not coroutine functions"
     return None
+
+
+def _refuse(argument: str, *, kind: str, problem: str | None) -> None:
+    """Raise `TypeError` for an `argument` that is to be a `kind` and has a `problem`."""
+    if problem is not None:
+        msg = f"{argument} must be a {kind} whose methods are coroutine functions (async def), not {problem}"
+        raise TypeError(msg)
+
+
+def _store_problem(candidate: object) -> str | None:
+    """Describe what keeps `candidate` from being a store, or return None when nothing does."""
+    return _protocol_problem(candidate, protocol=AuthSessionStore, methods=_STORE_METHODS, kind="store")
 
 
 def _check_store(store: object) -> None:
@@ -156,10 +168,7 @@ def _check_store(store: object) -> None:
         TypeError: If it is a class, lacks a method of ``AuthSessionStore``, or has one that is no coroutine function.
 
     """
-    problem = _store_problem(store)
-    if problem is not None:
-        msg = f"auth_session_store must be a store whose methods are coroutine functions (async def), not {problem}"
-        raise TypeError(msg)
+    _refuse("auth_session_store", kind="store", problem=_store_problem(store))
 
 
 def _describe_result(result: object, problem: str) -> str:

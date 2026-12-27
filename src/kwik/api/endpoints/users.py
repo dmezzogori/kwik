@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
+from functools import partial
 from typing import TYPE_CHECKING, Annotated
 
-from fastapi import Depends
+from fastapi import Depends, Request
 
 from kwik._access import administrator_kept, refuse_own_deactivation
+from kwik.api.endpoints._password import limited_password
 from kwik.auth import revoke_user_sessions
+from kwik.auth.limiter import _limiter_of
 from kwik.core.enum import Permissions
 from kwik.crud import crud_users
 from kwik.crud.users import _hold_account
@@ -46,6 +50,9 @@ if TYPE_CHECKING:
 users_router = AuthenticatedRouter(prefix="/users")
 
 _TokenIfGiven = Annotated[TokenPayload | None, Depends(get_token)]
+
+# The login limiter around a change of the password that asks for the old one.
+_limited_change = partial(limited_password, methods=("change_password", "authenticate"))
 
 
 @users_router.get(
@@ -86,7 +93,13 @@ async def read_user_me(user: current_user) -> User:
 
 
 @users_router.put("/me", response_model=UserProfile, dependencies=(signed_in_only(),))
-async def update_myself(user: current_user, user_in: UserSelfUpdate, context: UserContext) -> User:
+async def update_myself(
+    user: current_user,
+    user_in: UserSelfUpdate,
+    context: UserContext,
+    # Routes of an application that call this function, or the two for a password, without it limit nothing.
+    request: Request = None,  # type: ignore[assignment]
+) -> User:
     """
     Update details of the logged in user.
 
@@ -94,13 +107,23 @@ async def update_myself(user: current_user, user_in: UserSelfUpdate, context: Us
         AccessDeniedError: If the email changes and ``current_password`` is missing or wrong, or if the password was
             changed or the user deactivated while it was checked.
         DuplicatedEntityError: If another user has the email.
+        TooManyRequestsError: If the login limiter of the application says to wait.
 
     """
     if user_in.email is not None and user_in.email != user.email:
         checked = user.hashed_password
         refusal = AccessDeniedError(detail="Changing the email requires the current password")
-        if user_in.current_password is None or not await check_password(user_in.current_password, checked):
+        if user_in.current_password is None:
             raise refusal
+        async with limited_password(
+            request,
+            username=user.email,
+            password=user_in.current_password,
+            methods=(),
+            wrong=(AccessDeniedError,),
+        ):
+            if not await check_password(user_in.current_password, checked):
+                raise refusal
         now = await _hold_account(user, context.session, changes_email=True)
         if now.was_deactivated or now.hashed_password != checked:
             raise refusal
@@ -121,12 +144,13 @@ async def read_roles_of_current_user(user: current_user, context: UserContext) -
 
 
 @users_router.put("/me/password", response_model=UserProfile, dependencies=(signed_in_only(),))
-async def update_my_password(
+async def update_my_password(  # noqa: PLR0913, PLR0917
     user: current_user,
     obj_in: UserPasswordChange,
     context: UserContext,
     token: current_token,
     store: AuthSessions,
+    request: Request = None,  # type: ignore[assignment]
 ) -> User:
     """
     Update current user's password and revoke their other sessions.
@@ -134,8 +158,14 @@ async def update_my_password(
     The session of the request goes on. Without an auth session store there is none, and the
     token of the request ends with the old password like every other token of the user: log in
     again with the new password.
+
+    Raises:
+        AuthenticationFailedError: If the old password is wrong.
+        TooManyRequestsError: If the login limiter of the application says to wait.
+
     """
-    updated = await crud_users.change_password(user_id=user.id, obj_in=obj_in, context=context)
+    async with _limited_change(request, username=user.email, password=obj_in.old_password):
+        updated = await crud_users.change_password(user_id=user.id, obj_in=obj_in, context=context)
     await revoke_user_sessions(user_id=updated.id, store=store, except_session_id=token.sid)
     return updated
 
@@ -224,15 +254,31 @@ async def read_user_roles(user_id: int, context: UserContext) -> list[Role]:
     response_model=UserProfile,
     dependencies=(has_permission(Permissions.user_update),),
 )
-async def update_password(
+async def update_password(  # noqa: PLR0913, PLR0917
     user_id: int,
     obj_in: UserPasswordChange,
     context: UserContext,
     token: current_token,
     store: AuthSessions,
+    request: Request = None,  # type: ignore[assignment]
 ) -> User:
-    """Update user's password (admin operation) and revoke the user's sessions."""
-    updated = await crud_users.change_password(user_id=user_id, obj_in=obj_in, context=context)
+    """
+    Update user's password (admin operation) and revoke the user's sessions.
+
+    Raises:
+        AuthenticationFailedError: If the old password is wrong.
+        TooManyRequestsError: If the login limiter of the application says to wait.
+        UserNotFoundError: If there is no such user.
+
+    """
+    # Only the limiter needs to know whose password it is.
+    target = None if _limiter_of(request) is None else await crud_users.get(entity_id=user_id, context=context)
+    async with (
+        nullcontext()
+        if target is None
+        else _limited_change(request, username=target.email, password=obj_in.old_password)
+    ):
+        updated = await crud_users.change_password(user_id=user_id, obj_in=obj_in, context=context)
     await revoke_user_sessions(user_id=updated.id, store=store, except_session_id=token.sid)
     return updated
 

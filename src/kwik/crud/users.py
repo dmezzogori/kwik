@@ -558,7 +558,14 @@ class _CRUDUsers(AutoCRUD[MaybeUserCtx, User, UserRegistration, UserProfileUpdat
 # As they are here: a function that somebody assigns to the class later is not kwik's own.
 _KWIKS_OWN: Final = {
     name: vars(_CRUDUsers)[name]
-    for name in ("permission_names", "dormant_permission_names", "has_permissions", "get_permissions")
+    for name in (
+        "permission_names",
+        "dormant_permission_names",
+        "has_permissions",
+        "get_permissions",
+        "authenticate",
+        "change_password",
+    )
 }
 
 # The public name, since kwik 2.3. The private one stays that of the class: applications import it, and `kwik-migrate`

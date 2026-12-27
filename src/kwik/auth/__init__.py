@@ -12,7 +12,7 @@ A login limiter slows down the guessing of passwords.
 from __future__ import annotations
 
 from .checked import CheckedAccount, open_checked_session
-from .limiter import InMemoryLoginLimiter, LoginAttempt, LoginLimiter
+from .limiter import InMemoryLoginLimiter, LoginAttempt, LoginLimiter, limited_attempt
 from .memory import InMemoryAuthSessionStore
 from .service import (
     IssuedSession,
@@ -36,6 +36,7 @@ __all__ = [
     "LoginAttempt",
     "LoginLimiter",
     "issue_session",
+    "limited_attempt",
     "open_checked_session",
     "open_session",
     "refresh_session",

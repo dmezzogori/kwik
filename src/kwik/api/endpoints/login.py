@@ -7,9 +7,10 @@ from datetime import UTC, datetime
 from functools import partial
 from typing import TYPE_CHECKING, Annotated
 
-from fastapi import APIRouter, Body, Depends
+from fastapi import APIRouter, Body, Depends, Request
 from fastapi.security import OAuth2PasswordRequestForm  # noqa: TC002
 
+from kwik.api.endpoints._password import limited_password
 from kwik.auth import CheckedAccount, refresh_session, revoke_session, revoke_user_sessions
 from kwik.auth._records import _new_record, _pair
 from kwik.auth.checked import _is_still, _is_unchanged, _save_session
@@ -98,6 +99,8 @@ async def login_access_token(
     settings: Settings,
     context: NoUserContext,
     store: AuthSessions,
+    # A route of an application that calls this function without it, as it could before, limits nothing.
+    request: Request = None,  # type: ignore[assignment]
 ) -> Token:
     """
     OAuth2 compatible token login, get an access token for future requests.
@@ -108,6 +111,7 @@ async def login_access_token(
     Raises:
         AuthenticationFailedError: If the provided credentials are incorrect, or, with a store, if the password was
             changed or the user deactivated or deleted while they were checked
+        TooManyRequestsError: If the login limiter of the application says to wait
 
     """
     session = context.session
@@ -123,9 +127,12 @@ async def login_access_token(
 
     # A replaced `authenticate` may write a new hash of the same password at each login, so the password is checked once
     # more, and not a third time. A wrong one gets no second check: that error goes to the client.
-    with suppress(_AccountChangedError):
+    async with limited_password(
+        request, username=form_data.username, password=form_data.password, methods=("authenticate",)
+    ):
+        with suppress(_AccountChangedError):
+            return await log_in()
         return await log_in()
-    return await log_in()
 
 
 @login_router.post("/refresh", response_model=Token)

@@ -74,8 +74,9 @@ database at the same time. The others wait in line.
   connection back, and the objects stay loaded.
 - The login and `POST /login/reset-password` hold no connection while they check or hash the
   password, which takes about 0.2 seconds of a processor. These have worker threads of their
-  own, one for each processor. Kwik does not limit how often a client may try, so do that in
-  front of the application.
+  own, one for each processor. A [login limit](authentication.md#login-limit) keeps one client
+  from having many passwords checked for an account. How many requests a client may send at all,
+  Kwik does not limit: do that in front of the application.
 - The methods of `crud_users` that check or hash a password do the same, if the session is in
   no transaction when you call them: they commit the transaction in which they read the user. A
   transaction that has begun stays open, with its connection, because it may hold work of

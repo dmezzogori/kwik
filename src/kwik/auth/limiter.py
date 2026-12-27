@@ -6,16 +6,21 @@ import hmac
 import json
 import secrets
 import time
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from ipaddress import IPv6Address, IPv6Network, ip_address
 from typing import TYPE_CHECKING, Final, Protocol
 
+from kwik.auth.store import _protocol_problem, _refuse
+from kwik.exceptions import AuthenticationFailedError, TooManyRequestsError
 from kwik.logging import logger
 
 if TYPE_CHECKING:
+    from collections.abc import AsyncGenerator
+
     from fastapi.requests import HTTPConnection
 
-__all__ = ["InMemoryLoginLimiter", "LoginAttempt", "LoginLimiter"]
+__all__ = ["InMemoryLoginLimiter", "LoginAttempt", "LoginLimiter", "limited_attempt"]
 
 _SECONDS_PER_HOUR: Final = 3600
 
@@ -112,6 +117,73 @@ class LoginLimiter(Protocol):
 
     async def failed(self, attempt: LoginAttempt) -> None:
         """Learn that the password was wrong."""
+
+
+# The methods a limiter must have: those the protocol declares.
+_LIMITER_METHODS = ("admit", "succeeded", "failed")
+
+
+def _check_limiter(limiter: object, argument: str) -> None:
+    """
+    Refuse an object that cannot serve as a limiter, naming the `argument` that got it.
+
+    Raises:
+        TypeError: If it is a class, lacks a method of ``LoginLimiter``, or has one that is no coroutine function.
+
+    """
+    problem = _protocol_problem(limiter, protocol=LoginLimiter, methods=_LIMITER_METHODS, kind="limiter")
+    _refuse(argument, kind="limiter", problem=problem)
+
+
+def _limiter_of(request: HTTPConnection | None) -> LoginLimiter | None:
+    """Return the login limiter of the application that serves `request`, or None when there is none."""
+    return None if request is None else getattr(request.app.state, "login_limiter", None)
+
+
+@asynccontextmanager
+async def _limited(
+    request: HTTPConnection | None, *, username: str, purpose: str = _LOGIN, wrong: tuple[type[Exception], ...]
+) -> AsyncGenerator[None, None]:
+    """Do what `limited_attempt` does, where the errors `wrong` are those of a wrong password."""
+    limiter = _limiter_of(request)
+    if request is None or limiter is None:
+        yield
+        return
+    address = None if request.client is None else request.client.host
+    attempt = LoginAttempt(username=username, address=address, request=request, purpose=purpose)
+    seconds = await limiter.admit(attempt)
+    if seconds is not None:
+        raise TooManyRequestsError(seconds, "Too many attempts")
+    try:
+        yield
+    except wrong:
+        await limiter.failed(attempt)
+        raise
+    await limiter.succeeded(attempt)
+
+
+@asynccontextmanager
+async def limited_attempt(
+    request: HTTPConnection | None, *, username: str, purpose: str = _LOGIN
+) -> AsyncGenerator[None, None]:
+    """
+    Put the login limiter of the application around the check of a password, in a login of your own.
+
+    ``async with limited_attempt(request, username=...):`` runs its block only when the limiter admits the attempt. An
+    ``AuthenticationFailedError`` in it counts as a failure, and an end without an error as a success. After any other
+    error the limiter learns neither: kwik's own have counted the attempt all the same.
+
+    ``username`` is what identifies the account, and the address is that of the client of the request. Attempts with
+    another ``purpose`` are counted apart, as those for the code of a second factor. Without a limiter, or without a
+    request, the block just runs. The limiter is that of the application of the request, so an application that is
+    mounted inside another one has its own.
+
+    Raises:
+        TooManyRequestsError: If the limiter says to wait: 429, with the seconds in ``Retry-After``.
+
+    """
+    async with _limited(request, username=username, purpose=purpose, wrong=(AuthenticationFailedError,)):
+        yield
 
 
 @dataclass(frozen=True)

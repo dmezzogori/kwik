@@ -20,6 +20,7 @@ from kwik._callables import describe_callable, is_coroutine_callable, is_sync_fu
 from kwik._removed_names import MIGRATION_GUIDE
 from kwik._routes import iter_all_routes, with_dependencies
 from kwik.applications._time_zone import _check_database
+from kwik.auth.limiter import _check_limiter
 from kwik.auth.store import _check_store, _check_store_factory
 from kwik.core.password_policy import configure_password_policy
 from kwik.database import (
@@ -56,7 +57,7 @@ if TYPE_CHECKING:
     from fastapi.telemetry import TelemetryConfig
     from sqlalchemy.ext.asyncio import AsyncSession
 
-    from kwik.auth import AuthSessionStore
+    from kwik.auth import AuthSessionStore, LoginLimiter
     from kwik.database import KwikAsyncSession
     from kwik.settings import BaseKwikSettings
 
@@ -263,6 +264,7 @@ class Kwik:
         seed_db: SeedDb | None = None,
         auth_session_store: AuthSessionStore | None = None,
         auth_session_store_factory: AuthSessionStoreFactory | None = None,
+        login_limiter: LoginLimiter | None = None,
         telemetry: TelemetryConfig | None = None,
         require_declared_access: bool = False,
     ) -> None:
@@ -283,6 +285,10 @@ class Kwik:
         `app.state.auth_session_store` and `app.state.auth_session_store_factory`, readable before
         start-up; either may be assigned there after construction, and the lifespan leaves both alone.
 
+        `login_limiter` slows down the guessing of passwords at the routes that check one, and at a
+        login of your own with `kwik.auth.limited_attempt`. `kwik.auth.InMemoryLoginLimiter` is one.
+        Without it nothing is limited. It is held in `app.state.login_limiter`, as the store is.
+
         `telemetry` is passed unchanged to `FastAPI(telemetry=...)`, which configures FastAPI's
         native OpenTelemetry instrumentation (for example `{"tracing": False}`); `None` keeps
         FastAPI's defaults.
@@ -297,8 +303,9 @@ class Kwik:
         TypeError
             When `seed_db` is neither a coroutine function nor an object with an async `__call__`,
             `auth_session_store` is a class, lacks a method or has one that is no coroutine function,
-            or `auth_session_store_factory` is a coroutine function, a generator function or an async
-            generator function, none of which returns the store.
+            `auth_session_store_factory` is a coroutine function, a generator function or an async
+            generator function, none of which returns the store, or `login_limiter` is a class, lacks
+            a method or has one that is no coroutine function.
         ValueError
             When both `auth_session_store` and `auth_session_store_factory` are given.
 
@@ -313,10 +320,13 @@ class Kwik:
         if auth_session_store is not None and auth_session_store_factory is not None:
             msg = "pass auth_session_store or auth_session_store_factory, not both"
             raise ValueError(msg)
+        if login_limiter is not None:
+            _check_limiter(login_limiter, "login_limiter")
         self.settings = settings
         self._seed_db = seed_db
         self._auth_session_store = auth_session_store
         self._auth_session_store_factory = auth_session_store_factory
+        self._login_limiter = login_limiter
         self._telemetry = telemetry
         self._require_declared_access = require_declared_access
         configure_password_policy(min_length=settings.PASSWORD_MIN_LENGTH)
@@ -340,7 +350,7 @@ class Kwik:
         Initialize the FastAPI application.
 
         Set the lifespan and the app-wide commit of every route's session.
-        Hold the auth session store and its factory on the app state.
+        Hold the auth session store, its factory and the login limiter on the app state.
         Add the middlewares, CORS only when origins are configured.
         Register the api_router.
         Register the handlers of `KwikError`, of `ValueError` and of the errors of the database that have an answer.
@@ -361,6 +371,7 @@ class Kwik:
         # Set here rather than in the lifespan so they are readable before startup.
         app.state.auth_session_store = self._auth_session_store
         app.state.auth_session_store_factory = self._auth_session_store_factory
+        app.state.login_limiter = self._login_limiter
 
         if self.settings.PROXY_HEADERS:
             trusted = self.settings.FORWARDED_ALLOW_IPS

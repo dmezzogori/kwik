@@ -2,17 +2,20 @@
 
 from __future__ import annotations
 
+import re
 from http import HTTPStatus
 from typing import TYPE_CHECKING
 
 import pytest
+from fastapi import APIRouter
 
-from kwik.auth import InMemoryLoginLimiter, LoginAttempt, limiter
-from kwik.auth.limiter import _Rule
+from kwik.applications import Kwik
+from kwik.auth import InMemoryLoginLimiter, LoginAttempt, LoginLimiter, limiter
+from kwik.auth.limiter import _LIMITER_METHODS, _Rule
 from kwik.exceptions import TooManyRequestsError
 
 if TYPE_CHECKING:
-    from kwik.auth import LoginLimiter
+    from kwik.settings import BaseKwikSettings
 
 EMAIL = "ada@example.com"
 OTHER_EMAIL = "grace@example.com"
@@ -316,3 +319,54 @@ class TestTooManyRequestsError:
     def test_the_text_can_be_another(self) -> None:
         """As every error of kwik."""
         assert str(TooManyRequestsError(1, "Too many attempts")) == "Too many attempts"
+
+
+class WithoutFailed:
+    """A limiter that lacks a method."""
+
+    async def admit(self, attempt: LoginAttempt) -> None:
+        """Admit everybody."""
+
+    async def succeeded(self, attempt: LoginAttempt) -> None:
+        """Do nothing."""
+
+
+class SyncLimiter(InMemoryLoginLimiter):
+    """A limiter whose answer cannot be awaited."""
+
+    def admit(self, attempt: LoginAttempt) -> None:  # type: ignore[override]
+        """Admit everybody."""
+
+
+class OnlyAProtocol(LoginLimiter):
+    """A limiter that has written no method."""
+
+
+class TestArgument:
+    """The limiter that an application passes to kwik."""
+
+    def test_it_is_on_the_state(self, settings: BaseKwikSettings) -> None:
+        """An application reads it there, and may replace it."""
+        login_limiter = InMemoryLoginLimiter()
+        limited = Kwik(settings=settings, api_router=APIRouter(), login_limiter=login_limiter).app
+        assert limited.state.login_limiter is login_limiter
+        assert Kwik(settings=settings, api_router=APIRouter()).app.state.login_limiter is None
+
+    @pytest.mark.parametrize(
+        ("login_limiter", "problem"),
+        [
+            (InMemoryLoginLimiter, "the class kwik.auth.limiter.InMemoryLoginLimiter itself"),
+            (WithoutFailed(), f"{__name__}.WithoutFailed, which lacks the limiter methods failed"),
+            (OnlyAProtocol(), f"{__name__}.OnlyAProtocol, which lacks the limiter methods admit, succeeded, failed"),
+            (SyncLimiter(), f"{__name__}.SyncLimiter, whose methods admit are not coroutine functions"),
+        ],
+    )
+    def test_what_is_no_limiter(self, settings: BaseKwikSettings, login_limiter: object, problem: str) -> None:
+        """It is refused at once, and not at the first login."""
+        message = f"login_limiter must be a limiter whose methods are coroutine functions (async def), not {problem}"
+        with pytest.raises(TypeError, match=f"^{re.escape(message)}$"):
+            Kwik(settings=settings, api_router=APIRouter(), login_limiter=login_limiter)  # type: ignore[arg-type]
+
+    def test_the_required_methods_are_those_of_the_protocol(self) -> None:
+        """A method that is added to one has to be added to the other."""
+        assert {name for name in vars(LoginLimiter) if not name.startswith("_")} == set(_LIMITER_METHODS)

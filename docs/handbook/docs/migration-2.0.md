@@ -1382,6 +1382,7 @@ after a request of this client, so the test calls `await session.refresh(x)` bef
 | `app.state.SessionLocal` | attribute | retyped | An async_sessionmaker of AsyncSession. |
 | `app.state.auth_session_store` | attribute | unchanged |  |
 | `app.state.auth_session_store_factory` | attribute | new | Builds the store when auth_session_store is None: called with the request or WebSocket (None outside both), its AsyncSession and the settings. |
+| `app.state.login_limiter` | attribute | new | The limiter of Kwik(login_limiter=...), or None; may be assigned; since 2.4. |
 | `app.state.settings` | attribute | unchanged |  |
 | `kwik.api.api.api_router` | instance | unchanged | Instance of `fastapi.routing.APIRouter`. Also importable as `kwik.api.api_router`, `kwik.api_router`. |
 | `kwik.api.api.build_api_router` | function | unchanged | Also importable as `kwik.api.build_api_router`. |
@@ -1443,6 +1444,7 @@ after a request of this client, so the test calls `await session.refresh(x)` bef
 | `kwik.auth.limiter.InMemoryLoginLimiter` | class | new | Counts wrong passwords in the memory of a worker; since 2.4. Also importable as `kwik.auth.InMemoryLoginLimiter`. |
 | `kwik.auth.limiter.LoginAttempt` | class | new | What a limiter is asked about: who, from where, and for what; since 2.4. Also importable as `kwik.auth.LoginAttempt`. |
 | `kwik.auth.limiter.LoginLimiter` | class | new | The protocol of a login limiter: every method is a coroutine; since 2.4. Also importable as `kwik.auth.LoginLimiter`. |
+| `kwik.auth.limiter.limited_attempt` | function | new | An async context manager; since 2.4, puts the login limiter around a check of your own. Used with `async with`. Also importable as `kwik.auth.limited_attempt`. |
 | `kwik.auth.memory.InMemoryAuthSessionStore` | class | unchanged | Implements the async protocol; its methods are coroutines. Also importable as `kwik.auth.InMemoryAuthSessionStore`. |
 | `kwik.auth.memory.InMemoryAuthSessionStore.create` | method | coroutine | Also importable as `kwik.auth.InMemoryAuthSessionStore.create`. |
 | `kwik.auth.memory.InMemoryAuthSessionStore.get` | method | coroutine | Also importable as `kwik.auth.InMemoryAuthSessionStore.get`. |

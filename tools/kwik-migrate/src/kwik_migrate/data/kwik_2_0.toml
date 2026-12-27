@@ -64,6 +64,19 @@ blocking = false
 note = "Builds the store when auth_session_store is None: called with the request or WebSocket (None outside both), its AsyncSession and the settings"
 
 [[symbol]]
+name = "app.state.login_limiter"
+kind = "attribute"
+fate = "new"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "The limiter of Kwik(login_limiter=...), or None; may be assigned; since 2.4"
+
+[[symbol]]
 name = "app.state.settings"
 kind = "attribute"
 fate = "unchanged"
@@ -856,6 +869,19 @@ replacement = ""
 context_manager = false
 blocking = false
 note = "The protocol of a login limiter: every method is a coroutine; since 2.4"
+
+[[symbol]]
+name = "kwik.auth.limiter.limited_attempt"
+kind = "function"
+fate = "new"
+aliases = ["kwik.auth.limited_attempt"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = true
+blocking = false
+note = "An async context manager; since 2.4, puts the login limiter around a check of your own"
 
 [[symbol]]
 name = "kwik.auth.memory.InMemoryAuthSessionStore"
