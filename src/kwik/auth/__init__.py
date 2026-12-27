@@ -6,12 +6,15 @@ it, an in-memory store, and the service that opens, refreshes and revokes sessio
 application owns the session table; kwik adds none. Every store method and every service
 function is a coroutine.
 
+Cookie sessions are for people outside ``users``, on a table of the application.
+
 A login limiter slows down the guessing of passwords, and two of them the requests for a link to a new one.
 """
 
 from __future__ import annotations
 
 from .checked import CheckedAccount, open_checked_session
+from .cookie_sessions import CookieSessionColumns, CookieSessions
 from .limiter import InMemoryLoginLimiter, LoginAttempt, LoginLimiter, limited_attempt
 from .memory import InMemoryAuthSessionStore
 from .password_reset import PasswordReset, PasswordResetLimiters
@@ -33,6 +36,8 @@ __all__ = [
     "AuthSession",
     "AuthSessionStore",
     "CheckedAccount",
+    "CookieSessionColumns",
+    "CookieSessions",
     "InMemoryAuthSessionStore",
     "InMemoryLoginLimiter",
     "IssuedSession",

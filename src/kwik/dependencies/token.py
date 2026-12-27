@@ -52,8 +52,8 @@ async def _http_request(connection: HTTPConnection) -> HTTPConnection:
     """
     if isinstance(connection, WebSocket):
         msg = (
-            f"WebSocket {connection.url.path} cannot be authenticated: the bearer and API key dependencies of kwik, "
-            f"and the routers that use them, need an HTTP request. {_WEBSOCKET_ADVICE}"
+            f"WebSocket {connection.url.path} cannot be authenticated: the bearer, API key and cookie session "
+            f"dependencies of kwik, and the routers that use them, need an HTTP request. {_WEBSOCKET_ADVICE}"
         )
         raise TypeError(msg)
     return connection

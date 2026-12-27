@@ -43,7 +43,7 @@ from kwik.auth.limiter import (
 from kwik.database import async_session_scope
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator
+    from collections.abc import AsyncGenerator, Iterable
     from datetime import timedelta
 
     from sqlalchemy import ColumnElement, CursorResult, Table
@@ -92,17 +92,17 @@ class LoginLimitColumns:
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
 
 
-def _mapper_of(model: object) -> Mapper:
+def _mapper_of(model: object, mixin: type, columns: Iterable[str]) -> Mapper:
     """
-    Return the mapper of a model that has the columns of `LoginLimitColumns`.
+    Return the mapper of a model that has the `columns` of `mixin`.
 
     Raises:
         TypeError: If it is no mapped class, or lacks one of the columns.
 
     """
     mapper = inspect(model, raiseerr=False) if isinstance(model, type) else None
-    if not isinstance(mapper, Mapper) or any(name not in mapper.columns for name in _COLUMNS):
-        msg = f"model must be a mapped class with the columns of LoginLimitColumns, and {model!r} is not"
+    if not isinstance(mapper, Mapper) or any(name not in mapper.columns for name in columns):
+        msg = f"model must be a mapped class with the columns of {mixin.__name__}, and {model!r} is not"
         raise TypeError(msg)
     return mapper
 
@@ -146,7 +146,7 @@ class SqlLoginLimiter(_CountingLimiter):
         super().__init__(failures=failures, wait=wait, longest_wait=longest_wait)
         self._session_factory = session_factory
         self._next_portion_at = 0.0
-        self._make_statements(_mapper_of(model))
+        self._make_statements(_mapper_of(model, LoginLimitColumns, _COLUMNS))
         # What a session needs to find the database of the table, where it has more than one.
         self._bind_arguments = {"clause": self._count}
 

@@ -4,14 +4,19 @@ A module of an application, for a type checker: each line that ends in "missed" 
 It is no Python file, so that the check of kwik's own sources does not find what is wrong in it.
 """
 
-from fastapi import APIRouter
-from sqlalchemy import select
+from datetime import timedelta
+from typing import Annotated, assert_type
 
+from fastapi import APIRouter, Depends, Request, Response
+from sqlalchemy import select
+from sqlalchemy.orm import Mapped
+
+from kwik.auth import CookieSessionColumns, CookieSessions
 from kwik.crud import crud_users, sort_query
 from kwik.dependencies import Session, Settings, UserContext
 from kwik.security import authenticate_from_token, check_password
 from kwik.exceptions import AccessDeniedError
-from kwik.models import User
+from kwik.models import Base, User
 
 router = APIRouter()
 
@@ -32,3 +37,30 @@ async def close_account(password: str, token: str, context: UserContext, session
     left = await session.scalars(sort_query(model=User, stmt=select(User), sort=[("name", "asc")]))
     users: list[User] = list(left)
     return len(users)
+
+
+class MemberSession(CookieSessionColumns, Base):
+    """The session of somebody who is no user."""
+
+    __tablename__ = "member_sessions"
+
+    member_id: Mapped[int]
+
+
+member_sessions = CookieSessions(MemberSession, cookie="__Host-member", idle=timedelta(days=14))
+
+
+@router.post("/leave")
+async def leave(
+    row: Annotated[MemberSession, Depends(member_sessions.current)],
+    request: Request,
+    response: Response,
+    session: Session,
+    settings: Settings,
+) -> int:
+    """End all sessions of the member, with the types of the application's own table."""
+    member_sessions.close_all(session, MemberSession.member_id == row.member_id)  # missed
+    member_sessions.current(request, session, settings)  # missed
+    assert_type(await member_sessions.current(request, session, settings), MemberSession)
+    ended = await member_sessions.close(request, response, session)
+    return 0 if ended is None else ended.member_id

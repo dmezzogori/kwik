@@ -884,6 +884,32 @@ blocking = false
 note = "Awaited; since 2.2, opens the session of a login of your own if the account has not changed since its password was checked"
 
 [[symbol]]
+name = "kwik.auth.cookie_sessions.CookieSessionColumns"
+kind = "class"
+fate = "new"
+aliases = ["kwik.auth.CookieSessionColumns"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "The columns of the table of CookieSessions, for a model of the application; since 2.5"
+
+[[symbol]]
+name = "kwik.auth.cookie_sessions.CookieSessions"
+kind = "class"
+fate = "new"
+aliases = ["kwik.auth.CookieSessions"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Sessions in a cookie for people outside users: open, current, close, close_all and delete_ended; since 2.5"
+
+[[symbol]]
 name = "kwik.auth.limiter.InMemoryLoginLimiter"
 kind = "class"
 fate = "new"

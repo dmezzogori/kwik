@@ -5,6 +5,8 @@ description: Bearer tokens, optional auth sessions with refresh and revocation, 
 
 Kwik authenticates requests with a bearer token. By default the token is a self-contained JWT. If you give the application an auth session store, every token belongs to a session that can be refreshed and revoked.
 
+This page is about the people in `users`. For others who sign in, as the customers of a shop, there are [cookie sessions](cookie-sessions.md).
+
 ## Bearer tokens {#bearer-tokens}
 
 Clients send the token in the `Authorization` header:

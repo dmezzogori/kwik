@@ -1445,6 +1445,8 @@ after a request of this client, so the test calls `await session.refresh(x)` bef
 | `kwik.auth.checked.CheckedAccount` | class | new | An account as it was when its password was checked, for open_checked_session; since 2.2. Also importable as `kwik.auth.CheckedAccount`. |
 | `kwik.auth.checked.CheckedAccount.of` | method | new | Awaited; since 2.2. Also importable as `kwik.auth.CheckedAccount.of`. |
 | `kwik.auth.checked.open_checked_session` | function | new | Awaited; since 2.2, opens the session of a login of your own if the account has not changed since its password was checked. Also importable as `kwik.auth.open_checked_session`. |
+| `kwik.auth.cookie_sessions.CookieSessionColumns` | class | new | The columns of the table of CookieSessions, for a model of the application; since 2.5. Also importable as `kwik.auth.CookieSessionColumns`. |
+| `kwik.auth.cookie_sessions.CookieSessions` | class | new | Sessions in a cookie for people outside users: open, current, close, close_all and delete_ended; since 2.5. Also importable as `kwik.auth.CookieSessions`. |
 | `kwik.auth.limiter.InMemoryLoginLimiter` | class | new | Counts wrong passwords in the memory of a worker; since 2.4. Also importable as `kwik.auth.InMemoryLoginLimiter`. |
 | `kwik.auth.limiter.LoginAttempt` | class | new | What a limiter is asked about: who, from where, and for what; since 2.4. Also importable as `kwik.auth.LoginAttempt`. |
 | `kwik.auth.limiter.LoginLimiter` | class | new | The protocol of a login limiter: every method is a coroutine; since 2.4. Also importable as `kwik.auth.LoginLimiter`. |
