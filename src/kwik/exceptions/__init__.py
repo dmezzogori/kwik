@@ -11,6 +11,8 @@ from .auth import (
     AuthSessionsNotConfiguredError,
     InvalidBearerTokenError,
     MissingBearerTokenError,
+    NotSignedInError,
+    OtherOriginError,
     RefreshTokenReusedError,
     SessionRevokedError,
 )
@@ -48,6 +50,8 @@ __all__ = [
     "KwikError",
     "MissingBearerTokenError",
     "NoAdministratorLeftError",
+    "NotSignedInError",
+    "OtherOriginError",
     "PasswordTooLongError",
     "RefreshTokenReusedError",
     "SessionRevokedError",

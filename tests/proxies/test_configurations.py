@@ -69,7 +69,7 @@ router = APIRouter()
 
 @router.get("/seen")
 async def seen(request: Request) -> list[str]:
-    return [request.client.host, request.url.scheme, request.url.hostname]
+    return [request.client.host, request.url.scheme, request.headers["host"]]
 
 
 @router.websocket("/echo")
@@ -285,6 +285,12 @@ async def test_the_client_and_the_scheme(client: httpx2.AsyncClient) -> None:
     assert (await client.get("/seen")).json() == [CLIENT, "https", PUBLIC_NAME]
 
 
+async def test_the_port_of_the_public_name(client: httpx2.AsyncClient) -> None:
+    """The application gets it too: a page says it in ``Origin``, with which kwik compares the host."""
+    name = f"{PUBLIC_NAME}:8443"
+    assert (await client.get("/seen", headers={"Host": name})).json() == [CLIENT, "https", name]
+
+
 async def test_what_the_client_has_invented(client: httpx2.AsyncClient) -> None:
     """Its headers do not make it somebody else, however many it sends."""
     headers = [
@@ -363,6 +369,7 @@ async def test_two_proxies_in_a_row(tmp_path: Path, certificate: tuple[Path, Pat
             async with client_for("https", https) as client:
                 await until_it_serves(client)
                 assert (await client.get("/seen", headers=headers)).json() == [CLIENT, "https", PUBLIC_NAME]
+                await test_the_port_of_the_public_name(client)
                 await test_a_websocket(client)
                 await test_the_first_line_of_a_stream(client, "application/jsonl")
                 await test_an_upload(client)

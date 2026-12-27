@@ -25,6 +25,7 @@ from contextlib import (
     contextmanager,
     nullcontext,
 )
+from http.cookiejar import DefaultCookiePolicy
 from typing import TYPE_CHECKING, Any
 
 import anyio
@@ -103,6 +104,8 @@ class KwikClient(httpx2.AsyncClient):
 
     The client of ``concurrent_client`` is bound to no session. It takes no such steps, and its requests may overlap.
 
+    The client keeps cookies and sends them back, also those that are `Secure`, although it speaks http.
+
     A response is complete when the test gets it, also from ``stream``, so a stream that never ends would hang the test.
     For a WebSocket use ``starlette.testclient.TestClient(client.app)``: the application has the same sessions there,
     but none of the steps above are taken.
@@ -148,6 +151,9 @@ class KwikClient(httpx2.AsyncClient):
         headers = httpx2.Headers({"user-agent": USER_AGENT})
         headers.update(kwargs.pop("headers", None) or {})
         super().__init__(headers=headers, **kwargs)
+        # A browser sends a `Secure` cookie over https only, and to `localhost`. The client speaks http, and a test is
+        # to see the cookies as they are in production.
+        self.cookies.jar.set_policy(DefaultCookiePolicy(secure_protocols=("http", "https", "ws", "wss")))
 
     @property
     def app(self) -> ASGIApp:

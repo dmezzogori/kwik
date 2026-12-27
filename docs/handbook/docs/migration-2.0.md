@@ -1603,6 +1603,8 @@ after a request of this client, so the test calls `await session.refresh(x)` bef
 | `kwik.exceptions.auth.AuthSessionsNotConfiguredError` | class | unchanged | Bases: `kwik.exceptions.base.KwikError`. Also importable as `kwik.exceptions.AuthSessionsNotConfiguredError`. |
 | `kwik.exceptions.auth.InvalidBearerTokenError` | class | unchanged | Bases: `kwik.exceptions.base.KwikError`. Also importable as `kwik.exceptions.InvalidBearerTokenError`. |
 | `kwik.exceptions.auth.MissingBearerTokenError` | class | unchanged | Bases: `kwik.exceptions.base.KwikError`. Also importable as `kwik.exceptions.MissingBearerTokenError`. |
+| `kwik.exceptions.auth.NotSignedInError` | class | new | A request without a cookie session that works: 401 without a challenge; since 2.5. Also importable as `kwik.exceptions.NotSignedInError`. |
+| `kwik.exceptions.auth.OtherOriginError` | class | new | A page of another origin has caused a request in which a cookie counts: 403; since 2.5. Also importable as `kwik.exceptions.OtherOriginError`. |
 | `kwik.exceptions.auth.RefreshTokenReusedError` | class | new | Since 2.2, a SessionRevokedError for a refresh token that is presented again. Bases: `kwik.exceptions.auth.SessionRevokedError`. Also importable as `kwik.exceptions.RefreshTokenReusedError`. |
 | `kwik.exceptions.auth.SessionRevokedError` | class | unchanged | Bases: `kwik.exceptions.auth.InvalidBearerTokenError`. Also importable as `kwik.exceptions.SessionRevokedError`. |
 | `kwik.exceptions.base.AccessDeniedError` | class | unchanged | Bases: `kwik.exceptions.base.KwikError`. Also importable as `kwik.exceptions.AccessDeniedError`. |

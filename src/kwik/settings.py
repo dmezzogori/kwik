@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import re
 import secrets
+from http.cookies import CookieError, SimpleCookie
 from typing import TYPE_CHECKING, Annotated, Final, Literal, Self
 from urllib.parse import quote
 
@@ -120,6 +121,19 @@ _KWIK_SETTINGS_CONFIG: Final = SettingsConfigDict(
 )
 
 
+# A browser keeps a cookie with one of these in front of its name only if it is `Secure`, among other things.
+_COOKIE_PREFIX: Final = re.compile(r"__(?:Host|Secure|Http)-", re.IGNORECASE)
+
+
+def _check_cookie_name(name: str) -> None:
+    """Raise `ValueError` for a name that a cookie cannot have, with its prefix or without."""
+    try:
+        SimpleCookie({_COOKIE_PREFIX.sub("", name, count=1): ""})
+    except CookieError:
+        msg = f"a cookie cannot have the name {name!r}"
+        raise ValueError(msg) from None
+
+
 class ServerSettings(BaseSettings):
     """
     Settings that `kwik.run` needs to start the server.
@@ -211,6 +225,10 @@ class BaseKwikSettings(ServerSettings, UploadSettings):
     REFRESH_REUSE_GRACE_SECONDS: NonNegativeInt = 30
     # How long the token of `kwik.security.generate_password_reset_token` works: say the same in the mail with the link.
     PASSWORD_RESET_TOKEN_EXPIRE_MINUTES: PositiveInt = 2880  # 48 hours
+    # The name of a cookie for the refresh token, which is then in no body any more. Without a name it is in the body.
+    REFRESH_TOKEN_COOKIE: str | None = None
+    # Off, the cookies of kwik go over plain http too, and lose a prefix as `__Host-`: for a development without https.
+    COOKIE_SECURE: bool = True
     # A JSON list or a comma-separated string; NoDecode hands the raw value to the validator.
     BACKEND_CORS_ORIGINS: Annotated[list[AnyHttpUrl], NoDecode] = []
     # What a page of these origins may send, and which headers of the response it can read besides the usual ones: by
@@ -312,6 +330,18 @@ class BaseKwikSettings(ServerSettings, UploadSettings):
         if isinstance(v, list):
             return v
         raise ValueError(v)
+
+    @field_validator("REFRESH_TOKEN_COOKIE")
+    @classmethod
+    def check_refresh_token_cookie(cls, v: str | None) -> str | None:
+        """Refuse a name that makes no cookie, and take an empty one for none."""
+        if not v:
+            return None
+        if v.lower().startswith("__host-"):
+            msg = "a browser takes a cookie with __Host- only for the path /, and this one has the path of the login"
+            raise ValueError(msg)
+        _check_cookie_name(v)
+        return v
 
     @field_validator("BACKEND_CORS_ALLOW_METHODS")
     @classmethod

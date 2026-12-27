@@ -2939,6 +2939,32 @@ blocking = false
 note = ""
 
 [[symbol]]
+name = "kwik.exceptions.auth.NotSignedInError"
+kind = "class"
+fate = "new"
+aliases = ["kwik.exceptions.NotSignedInError"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "A request without a cookie session that works: 401 without a challenge; since 2.5"
+
+[[symbol]]
+name = "kwik.exceptions.auth.OtherOriginError"
+kind = "class"
+fate = "new"
+aliases = ["kwik.exceptions.OtherOriginError"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "A page of another origin has caused a request in which a cookie counts: 403; since 2.5"
+
+[[symbol]]
 name = "kwik.exceptions.auth.RefreshTokenReusedError"
 kind = "class"
 fate = "new"

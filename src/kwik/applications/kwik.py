@@ -138,6 +138,15 @@ def _warn_if_clients_choose_their_address(app: FastAPI, settings: BaseKwikSettin
         )
 
 
+def _warn_if_cookies_go_over_http(settings: BaseKwikSettings) -> None:
+    """Warn when a production application lets browsers send the cookies of kwik over plain http."""
+    if settings.APP_ENV == "production" and not settings.COOKIE_SECURE:
+        logger.warning(
+            "With KWIK_COOKIE_SECURE=false a browser sends the cookies of kwik over plain http too, where anybody on "
+            "the way can read them. It is for a development without https: take it out in production."
+        )
+
+
 def _has_to_await(dependant: Dependant) -> bool:
     """Return whether a function gets a session, a context or the store as an argument, not only depends on one."""
     return any(
@@ -253,6 +262,7 @@ def _make_lifespan(
             _warn_if_overrides_in_production(app, settings)
             _warn_if_session_tokens_live_longer(app, settings)
             _warn_if_clients_choose_their_address(app, settings)
+            _warn_if_cookies_go_over_http(settings)
             logger.debug("Kwik application lifespan started.")
             logger.opt(lazy=True).debug(
                 "Initializing Kwik application with settings: {}",

@@ -1144,6 +1144,26 @@ class TestLifespanEngine:
         warning = f"exceeds POSTGRES_MAX_CONNECTIONS={TOO_FEW_CONNECTIONS}"
         assert len([message for message in loguru_messages if warning in message]) == 1
 
+    @pytest.mark.parametrize(
+        ("environment", "is_secure", "lines"),
+        [("production", False, 1), ("production", True, 0), ("development", False, 0)],
+    )
+    async def test_startup_warns_when_cookies_go_over_http(
+        self,
+        settings: BaseKwikSettings,
+        loguru_messages: list[str],
+        environment: str,
+        is_secure: bool,  # noqa: FBT001 - a parameter of the table
+        lines: int,
+    ) -> None:
+        """In production only: a browser may need it for the development without https."""
+        changed = settings.model_copy(update={"APP_ENV": environment, "COOKIE_SECURE": is_secure})
+
+        async with running(Kwik(settings=changed, api_router=api_router).app):
+            pass
+
+        assert len([message for message in loguru_messages if "KWIK_COOKIE_SECURE" in message]) == lines
+
     async def test_state_is_set_for_the_seed_and_removed_at_shutdown(self, settings: BaseKwikSettings) -> None:
         """The settings and the session factory are on the state when the seed runs, and gone after the shutdown."""
         seen: list[tuple[object, object]] = []

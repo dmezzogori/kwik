@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **The test client of kwik sends `Secure` cookies back**, although it speaks http, so that a test sees the cookies as they are in production.
+- **The nginx configuration in the handbook hands on `Host` with its port**, `$http_host` in place of `$host`. Kwik compares it with the `Origin` of a page where a cookie counts. It matters only if your public address has a port. ([Behind a proxy](https://davide.mezzogori.com/kwik/proxy/#nginx))
+
 ## [2.4.0] - 2026-12-27
 
 An application can slow down the guessing of passwords and send a link for a forgotten one, and kwik can count the proxies in front of it. An application that works with 2.3.0 needs no change: the limit and the link are there to be asked for. Look at the two points under "Changed", which every application gets.

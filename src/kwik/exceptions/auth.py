@@ -86,3 +86,27 @@ class AuthSessionsNotConfiguredError(KwikError):
     def __init__(self, detail: str = "Auth sessions are not configured") -> None:
         """Initialize the not-configured exception with a 501 status."""
         super().__init__(status_code=status.HTTP_501_NOT_IMPLEMENTED, detail=detail)
+
+
+class NotSignedInError(KwikError):
+    """
+    Exception raised when a request has no cookie session that works, see `kwik.auth.CookieSessions`.
+
+    The response has no ``WWW-Authenticate`` header, since there is no other header with which a client could sign in.
+    """
+
+    def __init__(self, detail: str = "Not signed in") -> None:
+        """Initialize the not-signed-in exception with a 401 status."""
+        super().__init__(status_code=status.HTTP_401_UNAUTHORIZED, detail=detail)
+
+
+class OtherOriginError(KwikError):
+    """
+    Exception raised when a page of another origin has caused a request in which a cookie counts.
+
+    A page of an origin in ``BACKEND_CORS_ORIGINS`` may do so.
+    """
+
+    def __init__(self, detail: str = "Request from another origin refused") -> None:
+        """Initialize the other-origin exception with a 403 status."""
+        super().__init__(status_code=status.HTTP_403_FORBIDDEN, detail=detail)
