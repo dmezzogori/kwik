@@ -1460,6 +1460,8 @@ after a request of this client, so the test calls `await session.refresh(x)` bef
 | `kwik.auth.service.revoke_session` | function | coroutine | Awaited; the store is an async store. Also importable as `kwik.auth.revoke_session`. |
 | `kwik.auth.service.revoke_user_sessions` | function | coroutine | Awaited; the store is an async store. Also importable as `kwik.auth.revoke_user_sessions`. |
 | `kwik.auth.service.rotate_session` | function | new | Awaited; since 2.2, refresh_session that returns the record too. Also importable as `kwik.auth.rotate_session`. |
+| `kwik.auth.sql_limiter.LoginLimitColumns` | class | new | The columns of the table of SqlLoginLimiter, for a model of the application; since 2.4. Also importable as `kwik.auth.LoginLimitColumns`. |
+| `kwik.auth.sql_limiter.SqlLoginLimiter` | class | new | Counts wrong passwords in a table that all workers share; since 2.4. Also importable as `kwik.auth.SqlLoginLimiter`. |
 | `kwik.auth.store.AuthSession` | class | unchanged | Also importable as `kwik.auth.AuthSession`. |
 | `kwik.auth.store.AuthSessionStore` | class | unchanged | Every method is a coroutine; the protocol table lists them. Also importable as `kwik.auth.AuthSessionStore`. |
 | `kwik.auth.store.store_for` | function | new | The app's store instance, else one its auth_session_store_factory builds for a database session; None without either. Also importable as `kwik.auth.store_for`. |

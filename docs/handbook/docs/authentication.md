@@ -269,9 +269,33 @@ It counts wherever a route of Kwik checks a password: `POST /login/access-token`
 What the limit does not do:
 
 - **It stops one address.** Somebody with many addresses has five guesses from each. Against that only a ceiling for the account helps, over all addresses, with which anybody can lock its owner out. A [rule of your own](#own-limiter) can have one.
-- **In memory each worker counts for itself**, and a restart clears the count, or a flood of requests for 50,000 other names that all have to wait.
+- **In memory each worker counts for itself**, and a restart clears the count, or a flood of requests for 50,000 other names that all have to wait. A [table](#login-limit-table) has neither problem.
 - **Whoever shares an address with a person can keep that person out**, as in an office.
 - **It finds the limiter on the application of the request**, so an application that you mount inside another one needs its own.
+
+### Counting in a table {#login-limit-table}
+
+`SqlLoginLimiter` has the same rule and the same numbers, and counts in a table that all workers share. You declare the table, and make its migration as for every model:
+
+```python
+from kwik.auth import LoginLimitColumns, SqlLoginLimiter
+from kwik.models import Base
+
+
+class LoginLimit(LoginLimitColumns, Base):
+    __tablename__ = "login_limits"
+
+
+kwik_app = Kwik(settings=settings, api_router=api_router, login_limiter=SqlLoginLimiter(LoginLimit))
+```
+
+Take it when the application runs with several workers or on several machines, or when the count has to survive a restart. The one in memory is enough for a single worker, and needs neither a table nor a connection.
+
+- **Set `KWIK_SECRET_KEY`**, as in production you have to anyway. The table has hashes made with it in place of the email and the address: `key` for both together, and `account` for the account alone, so that you can count or delete the rows of one account. Without the setting each process makes its own key, and finds nothing that another has counted. A new key clears the count.
+- Every step is a short transaction of its own, so the count lasts although the request is refused. The login still holds no connection while it checks the password.
+- The routes for a user who is signed in hold a connection already, and the limiter needs a second one. When the pool has none within a second, the request answers `503` with `Retry-After`. `SqlLoginLimiter(LoginLimit, session_factory=...)` takes the sessions from elsewhere, for example from a factory on an engine with a small pool of its own.
+- Rows that count no more are deleted during later attempts, up to 1,000 at a time.
+- In a test with the `client` fixture all sessions share one connection, so when a route with a signed-in user refuses the request, the count is undone too. The count of the login lasts, and with `concurrent_client` every count does.
 
 ### A check of your own {#limited-attempt}
 

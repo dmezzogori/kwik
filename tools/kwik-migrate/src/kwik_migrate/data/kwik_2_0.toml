@@ -1080,6 +1080,32 @@ blocking = false
 note = "Awaited; since 2.2, refresh_session that returns the record too"
 
 [[symbol]]
+name = "kwik.auth.sql_limiter.LoginLimitColumns"
+kind = "class"
+fate = "new"
+aliases = ["kwik.auth.LoginLimitColumns"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "The columns of the table of SqlLoginLimiter, for a model of the application; since 2.4"
+
+[[symbol]]
+name = "kwik.auth.sql_limiter.SqlLoginLimiter"
+kind = "class"
+fate = "new"
+aliases = ["kwik.auth.SqlLoginLimiter"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Counts wrong passwords in a table that all workers share; since 2.4"
+
+[[symbol]]
 name = "kwik.auth.store.AuthSession"
 kind = "class"
 fate = "unchanged"

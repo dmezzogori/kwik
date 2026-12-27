@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+import pytest
+
+# Tests that several modules take over, whose asserts are to say what they have compared too.
+pytest.register_assert_rewrite("tests.limiter_rules")
+
 # The modules with the suite's own fixtures are plugins too. An import of them here would import the testing plugin
 # before pytest can rewrite its asserts.
 pytest_plugins = ("kwik.testing.fixtures", "pytester", "tests.support", "tests.shared")

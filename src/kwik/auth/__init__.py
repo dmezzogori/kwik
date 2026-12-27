@@ -24,6 +24,7 @@ from .service import (
     revoke_user_sessions,
     rotate_session,
 )
+from .sql_limiter import LoginLimitColumns, SqlLoginLimiter
 from .store import AuthSession, AuthSessionStore, store_for
 
 __all__ = [
@@ -34,7 +35,9 @@ __all__ = [
     "InMemoryLoginLimiter",
     "IssuedSession",
     "LoginAttempt",
+    "LoginLimitColumns",
     "LoginLimiter",
+    "SqlLoginLimiter",
     "issue_session",
     "limited_attempt",
     "open_checked_session",
