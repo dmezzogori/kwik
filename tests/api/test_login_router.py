@@ -23,7 +23,13 @@ from kwik.api.endpoints.login import logout
 from kwik.auth import InMemoryAuthSessionStore, revoke_session
 from kwik.exceptions import InvalidBearerTokenError
 from kwik.schemas import TokenPayload
-from kwik.security import decode_token, generate_password_reset_token, get_password_hash
+from kwik.security import (
+    create_refresh_token,
+    create_token,
+    decode_token,
+    generate_password_reset_token,
+    get_password_hash,
+)
 
 if TYPE_CHECKING:
     from kwik.database import KwikAsyncSession
@@ -583,6 +589,136 @@ class TestLoginRouter:
         response = await legacy_client.post(LOGOUT_URL, headers=_bearer(data["access_token"]))
 
         assert response.status_code == HTTPStatus.NOT_IMPLEMENTED
+
+    @pytest.mark.parametrize("access", ["none", "expired", "valid"])
+    @pytest.mark.parametrize("refresh", ["current", "replaced", "expired"])
+    async def test_logout_with_a_refresh_token(
+        self,
+        client: KwikClient,
+        settings: BaseKwikSettings,
+        auth_store: InMemoryAuthSessionStore,
+        access: str,
+        refresh: str,
+    ) -> None:
+        """It ends its session, also without an access token that works, and also when it works no more itself."""
+        data = await _login(client, settings)
+        payload = decode_token(token=data["access_token"], settings=settings)
+        past = datetime.now(UTC) - SOON
+        names = {"user_id": payload.sub, "session_id": payload.sid, "expires_at": past, "settings": settings}
+        refresh_token = data["refresh_token"]
+        if refresh == "replaced":
+            assert (await client.post(REFRESH_URL, json={"refresh_token": refresh_token})).is_success
+        if refresh == "expired":
+            refresh_token = create_refresh_token(token_id="any", **names)
+        tokens = {"valid": data["access_token"], "expired": create_token(**names).access_token}
+        headers = _bearer(tokens[access]) if access in tokens else {}
+
+        response = await client.post(LOGOUT_URL, json={"refresh_token": refresh_token}, headers=headers)
+
+        assert response.status_code == HTTPStatus.OK
+        assert response.json() == {"msg": "Session revoked"}
+        record = await auth_store.get(payload.sid)
+        assert record is not None
+        assert record.revoked_at is not None
+
+    async def test_logout_with_the_tokens_of_two_sessions(
+        self, client: KwikClient, settings: BaseKwikSettings, auth_store: InMemoryAuthSessionStore
+    ) -> None:
+        """Both end."""
+        one, other = await _login(client, settings), await _login(client, settings)
+        body = {"refresh_token": other["refresh_token"]}
+        assert (await client.post(LOGOUT_URL, json=body, headers=_bearer(one["access_token"]))).is_success
+        for data in (one, other):
+            record = await auth_store.get(decode_token(token=data["access_token"], settings=settings).sid)
+            assert record is not None
+            assert record.revoked_at is not None
+
+    async def test_logout_with_a_token_that_names_no_session(
+        self, client: KwikClient, settings: BaseKwikSettings, auth_store: InMemoryAuthSessionStore
+    ) -> None:
+        """A broken one, or one for another purpose, ends nothing. The answer is no error, so a page can sign out."""
+        data = await _login(client, settings)
+        hashed = get_password_hash(settings.FIRST_SUPERUSER_PASSWORD)
+        reset = generate_password_reset_token(email=settings.FIRST_SUPERUSER, settings=settings, password_hash=hashed)
+        header, claims, _ = data["refresh_token"].split(".")
+        before = dict(auth_store._sessions)
+        for token in ("broken", "é", "", data["access_token"], reset, f"{header}.{claims}.forged"):
+            response = await client.post(LOGOUT_URL, json={"refresh_token": token})
+            assert (response.status_code, response.json()) == (HTTPStatus.OK, {"msg": "Session revoked"})
+        no_unicode = await client.post(LOGOUT_URL, content=b'{"refresh_token": "\\ud800"}')
+        assert no_unicode.status_code == HTTPStatus.OK
+        assert auth_store._sessions == before
+
+    async def test_logout_leaves_the_time_of_a_session_that_has_ended(
+        self, client: KwikClient, settings: BaseKwikSettings, auth_store: InMemoryAuthSessionStore
+    ) -> None:
+        """Its refresh token is no reason to ask the store again, which may write another time."""
+        data = await _login(client, settings)
+        sid = decode_token(token=data["access_token"], settings=settings).sid
+        await revoke_session(session_id=sid, store=auth_store)
+        asked: list[str] = []
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(auth_store, "revoke", lambda session_id, **_: asked.append(session_id))
+            response = await client.post(LOGOUT_URL, json={"refresh_token": data["refresh_token"]})
+        assert response.status_code == HTTPStatus.OK
+        assert asked == []
+
+    @pytest.mark.parametrize(
+        ("body", "media_type"),
+        [
+            (b"", "application/json"),
+            (b"{}", "application/json"),
+            (b'{"refresh_token": null}', "application/json"),
+            (b'{"refresh_token": 5}', "application/json"),
+            (b"[]", "application/json"),
+            (b"null", "application/json"),
+            (b"{broken", "application/json"),
+            (b"[" * 200_000, "application/json"),
+            (b"\xff\xfe", "application/json"),
+            (b"refresh_token=any", "application/x-www-form-urlencoded"),
+        ],
+    )
+    async def test_logout_with_another_body(
+        self, client: KwikClient, settings: BaseKwikSettings, body: bytes, media_type: str
+    ) -> None:
+        """What is no refresh token counts as none: an access token that works ends its session, and none is a 401."""
+        data = await _login(client, settings)
+        headers = {"Content-Type": media_type}
+        assert (await client.post(LOGOUT_URL, content=body, headers=headers)).status_code == HTTPStatus.UNAUTHORIZED
+        response = await client.post(LOGOUT_URL, content=body, headers=headers | _bearer(data["access_token"]))
+        assert response.status_code == HTTPStatus.OK
+        used = await client.post(TEST_TOKEN_URL, headers=_bearer(data["access_token"]))
+        assert used.status_code == HTTPStatus.UNAUTHORIZED
+
+    @pytest.mark.parametrize("has_store", [True, False])
+    async def test_logout_without_a_token(
+        self, client: KwikClient, legacy_client: KwikClient, settings: BaseKwikSettings, *, has_store: bool
+    ) -> None:
+        """Without any, or with an access token that has expired, the answer is the 401 of the other routes."""
+        expired = create_token(user_id=1, session_id="any", expires_at=datetime.now(UTC) - SOON, settings=settings)
+        asked = client if has_store else legacy_client
+        for headers, challenge in (({}, "Bearer"), (_bearer(expired.access_token), 'Bearer error="invalid_token"')):
+            response = await asked.post(LOGOUT_URL, headers=headers)
+            assert response.status_code == HTTPStatus.UNAUTHORIZED
+            assert response.headers["WWW-Authenticate"] == challenge
+
+    async def test_logout_from_an_impersonation(
+        self,
+        client: KwikClient,
+        settings: BaseKwikSettings,
+        regular_user: User,
+        auth_store: InMemoryAuthSessionStore,
+    ) -> None:
+        """It ends alone, whichever token names it: the administrator still has the tokens of the own session."""
+        admin = await _login(client, settings)
+        for name in ("access_token", "refresh_token"):
+            child = await _impersonate(client, admin["access_token"], regular_user.id)
+            sent = {"headers": _bearer(child[name])} if name == "access_token" else {"json": {name: child[name]}}
+            assert (await client.post(LOGOUT_URL, **sent)).status_code == HTTPStatus.OK
+            record = await auth_store.get(decode_token(token=child["access_token"], settings=settings).sid)
+            assert record is not None
+            assert record.revoked_at is not None
+        assert (await client.post(TEST_TOKEN_URL, headers=_bearer(admin["access_token"]))).status_code == HTTPStatus.OK
 
     async def test_impersonate_opens_child_session(
         self,

@@ -1388,6 +1388,7 @@ after a request of this client, so the test calls `await session.refresh(x)` bef
 | `app.state.settings` | attribute | unchanged |  |
 | `kwik.api.api.api_router` | instance | unchanged | Instance of `fastapi.routing.APIRouter`. Also importable as `kwik.api.api_router`, `kwik.api_router`. |
 | `kwik.api.api.build_api_router` | function | unchanged | Also importable as `kwik.api.build_api_router`. |
+| `kwik.api.endpoints.login._refresh_token_if_given` | function | new | The body of a logout, if it is a refresh token; since 2.5. |
 | `kwik.api.endpoints.login.impersonate` | function | coroutine |  |
 | `kwik.api.endpoints.login.is_impersonating` | function | coroutine |  |
 | `kwik.api.endpoints.login.login_access_token` | function | coroutine |  |

@@ -45,7 +45,7 @@ PATH = "/loans"
 READ, WRITE, EXPORT = "loan_read", "loan_write", "loan_export"
 BUDGET = 100
 BUILT_IN_ROUTES = 44
-PUBLIC_BUILT_IN_PATHS = ["/login/access-token", "/login/refresh", "/login/reset-password"]
+PUBLIC_BUILT_IN_PATHS = ["/login/access-token", "/login/refresh", "/login/logout", "/login/reset-password"]
 UNDECLARED_ERROR = "ask who is calling and do not say who may call them"
 
 

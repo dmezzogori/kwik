@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime
 from functools import partial
 from typing import TYPE_CHECKING, Annotated
@@ -10,6 +11,7 @@ from fastapi import APIRouter, Body, Depends, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.security import OAuth2PasswordRequestForm  # noqa: TC002
 
+from kwik._security_core import _decode_expired_refresh_token
 from kwik.api.endpoints._password import limited_password
 from kwik.auth import CheckedAccount, LoginAttempt, refresh_session, revoke_session, revoke_user_sessions
 from kwik.auth._cookies import _read_cookie, _refuse_other_sites
@@ -17,7 +19,7 @@ from kwik.auth._records import _new_record, _pair
 from kwik.auth.checked import _is_still, _is_unchanged, _save_session
 from kwik.auth.limiter import _address_of, _limiter_of
 from kwik.auth.password_reset import _attempt_to_mail
-from kwik.auth.token_cookie import _refresh_cookie_deletion, send_refresh_cookie
+from kwik.auth.token_cookie import _refresh_cookie_deletion, delete_refresh_cookie, send_refresh_cookie
 from kwik.core.enum import Permissions
 from kwik.crud import crud_users
 from kwik.crud.users import _account_of_reset, _UserRow
@@ -34,10 +36,11 @@ from kwik.dependencies import (
     signed_in_only,
 )
 from kwik.dependencies.permissions import _check_token
+from kwik.dependencies.token import _BearerPayload  # noqa: TC001 - FastAPI resolves annotations at runtime
 from kwik.exceptions import AuthenticationFailedError, AuthSessionsNotConfiguredError, MissingBearerTokenError
 from kwik.exceptions.auth import InvalidBearerTokenError
 from kwik.exceptions.base import AccessDeniedError, TokenValidationError
-from kwik.schemas import NewPassword, RefreshRequest, Token, UserProfile
+from kwik.schemas import NewPassword, RefreshRequest, Token, TokenPayload, UserProfile
 from kwik.security import _assert_acting_account_active, create_token, verify_password_reset_token
 
 if TYPE_CHECKING:
@@ -46,7 +49,6 @@ if TYPE_CHECKING:
 
     from kwik.auth import AuthSessionStore
     from kwik.models import User
-    from kwik.schemas import TokenPayload
     from kwik.settings import BaseKwikSettings
 
 login_router = APIRouter(prefix="/login", tags=["login"])
@@ -208,21 +210,96 @@ async def refresh(  # noqa: PLR0913, PLR0917
     return token if cookie is None else send_refresh_cookie(request, response, token, settings=settings)
 
 
-@login_router.post("/logout", dependencies=(_TOKEN_ONLY,))
-async def logout(token: current_token, store: AuthSessions) -> dict:
+async def _refresh_token_if_given(request: Request) -> RefreshRequest | None:
     """
-    Revoke the current session, which invalidates its access and refresh tokens.
+    Return the refresh token in the body of a logout, or None for any other body.
+
+    The logout looked at no body once, so a client may send whatever it sends with each request.
+    """
+    try:
+        return RefreshRequest.model_validate(json.loads(await request.body()))
+    except (ValueError, RecursionError):
+        return None
+
+
+def _session_named_by(refresh_token: str, settings: BaseKwikSettings) -> str | None:
+    """Return the id of the session of a refresh token, also of one that has expired, or None for a broken one."""
+    try:
+        return _decode_expired_refresh_token(token=refresh_token, settings=settings).sid
+    except (TokenValidationError, UnicodeEncodeError):
+        return None
+
+
+async def _sign_out(session_id: str, *, with_impersonator: bool, store: AuthSessionStore) -> None:
+    """End a session, and for an impersonation that of the impersonator where asked. What has ended keeps its time."""
+    record = await store.get(session_id)
+    if record is not None and with_impersonator and record.parent_session_id is not None:
+        await _sign_out(record.parent_session_id, with_impersonator=False, store=store)
+        # The store has ended this one with it, unless the other had ended before.
+        record = await store.get(session_id)
+    if record is not None and record.revoked_at is None:
+        await revoke_session(session_id=session_id, store=store)
+
+
+# In the OpenAPI document only: the logout reads the body itself, and refuses none.
+_LOGOUT_BODY = {
+    "type": "object",
+    "properties": {"refresh_token": {"type": "string", "title": "Refresh Token"}},
+    "required": ["refresh_token"],
+}
+
+
+@login_router.post(
+    "/logout", openapi_extra={"requestBody": {"content": {"application/json": {"schema": _LOGOUT_BODY}}}}
+)
+async def logout(  # noqa: PLR0913, PLR0917
+    # An access token that works, the error of one that does not, or None.
+    token: _BearerPayload = None,
+    store: AuthSessions = None,
+    body: Annotated[RefreshRequest | None, Depends(_refresh_token_if_given)] = None,
+    settings: Settings = None,  # type: ignore[assignment]
+    # With both the refresh token comes from the cookie too, and the cookie goes.
+    request: Request = None,  # type: ignore[assignment]
+    response: Response = None,  # type: ignore[assignment]
+) -> dict:
+    """
+    Revoke the sessions that the request names, which invalidates their access and refresh tokens.
+
+    That is the session of the access token, and that of a refresh token in the body or in the cookie. The refresh token
+    is enough, also when it has expired or a later one has replaced it. One that names no session ends none, and is no
+    error. When the application keeps the refresh token in a cookie, the answer deletes it, whatever the request has.
 
     Raises:
         AuthSessionsNotConfiguredError: If the application configured no auth session store.
-        InvalidBearerTokenError: If the token carries no session id.
+        MissingBearerTokenError: If there is no token, and the application has no cookie.
+        InvalidBearerTokenError: If the access token does not work, there is no refresh token, and the application has
+            no cookie; or if the access token carries no session id.
 
     """
+    refresh_tokens = [] if body is None else [body.refresh_token]
+    cookie = _cookie_of(request, response, settings)
+    if cookie is not None:
+        delete_refresh_cookie(request, response, settings=settings)
+        kept = _read_cookie(request, cookie, settings)
+        refresh_tokens += [] if kept is None else [kept]
+    elif not refresh_tokens and not isinstance(token, TokenPayload):
+        raise MissingBearerTokenError if token is None else token
     if store is None:
         raise AuthSessionsNotConfiguredError
-    if token.sid is None:
-        raise InvalidBearerTokenError
-    await revoke_session(session_id=token.sid, store=store)
+
+    if isinstance(token, TokenPayload):
+        if token.sid is None:
+            raise InvalidBearerTokenError
+        if cookie is None:
+            await revoke_session(session_id=token.sid, store=store)
+        else:
+            await _sign_out(token.sid, with_impersonator=True, store=store)
+    for refresh_token in refresh_tokens:
+        session_id = _session_named_by(refresh_token, settings)
+        if session_id is not None:
+            # Nobody holds the refresh token of the impersonator any more when the one of the impersonation has taken
+            # its place in the cookie.
+            await _sign_out(session_id, with_impersonator=cookie is not None, store=store)
     return {"msg": "Session revoked"}
 
 

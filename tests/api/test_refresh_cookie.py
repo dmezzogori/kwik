@@ -22,7 +22,7 @@ from pydantic import AnyHttpUrl
 from sqlalchemy.exc import OperationalError
 
 from kwik.api.api import build_api_router
-from kwik.api.endpoints.login import impersonate, login_access_token, refresh, stop_impersonating
+from kwik.api.endpoints.login import impersonate, login_access_token, logout, refresh, stop_impersonating
 from kwik.applications import Kwik
 from kwik.auth import InMemoryAuthSessionStore, delete_refresh_cookie, open_session, send_refresh_cookie
 from kwik.database import _NOT_CONNECTED
@@ -53,6 +53,7 @@ API = "/api/v1"
 LOGIN = f"{API}/login"
 LOGIN_URL = f"{LOGIN}/access-token"
 REFRESH_URL = f"{LOGIN}/refresh"
+LOGOUT_URL = f"{LOGIN}/logout"
 IMPERSONATE_URL = f"{LOGIN}/impersonate"
 STOP_URL = f"{LOGIN}/stop_impersonating"
 ME_URL = f"{API}/users/me"
@@ -103,6 +104,12 @@ async def own_impersonate(  # noqa: PLR0913, PLR0917
 async def own_stop(token: current_token, settings: Settings, context: NoUserContext, store: AuthSessions) -> Token:
     """Stop impersonating."""
     return await stop_impersonating(token, settings, context, store)
+
+
+@own_router.post("/logout")
+async def own_logout(token: current_token, store: AuthSessions) -> dict:
+    """Sign out."""
+    return await logout(token, store)
 
 
 @own_router.post("/required")
@@ -390,6 +397,100 @@ class TestImpersonation:
         assert (await client.post(REFRESH_URL)).status_code == HTTPStatus.OK
 
 
+class TestLogout:
+    """It ends what the browser has, deletes the cookie, and always succeeds."""
+
+    @pytest.mark.parametrize("also_named_by", [None, "access token", "body"])
+    async def test_the_session_of_the_cookie(
+        self,
+        client: KwikClient,
+        cookie_settings: BaseKwikSettings,
+        auth_store: InMemoryAuthSessionStore,
+        also_named_by: str | None,
+    ) -> None:
+        """With an access token or without, as when that has expired. What names another session ends that one too."""
+        other = await log_in(client, cookie_settings)
+        body = {"refresh_token": client.cookies[COOKIE]} if also_named_by == "body" else None
+        await log_in(client, cookie_settings)
+        kept = client.cookies[COOKIE]
+        headers = bearer(other["access_token"]) if also_named_by == "access token" else {}
+        response = await client.post(LOGOUT_URL, headers=headers, json=body)
+        assert (response.status_code, response.json()) == (HTTPStatus.OK, {"msg": "Session revoked"})
+        assert_deletes(response)
+        assert not client.cookies
+        assert (await session_of(kept, cookie_settings, auth_store)).revoked_at is not None
+        ended = await session_of(other["access_token"], cookie_settings, auth_store)
+        assert (ended.revoked_at is None) is (also_named_by is None)
+
+    async def test_without_anything_that_works(
+        self, client: KwikClient, cookie_settings: BaseKwikSettings, auth_store: InMemoryAuthSessionStore
+    ) -> None:
+        """No cookie, a broken one or two of them: whoever wants to sign out is signed out."""
+        body = await log_in(client, cookie_settings)
+        kept = client.cookies[COOKIE]
+        client.cookies.clear()
+        for cookies in ({}, {"Cookie": f"{COOKIE}=broken"}, {"Cookie": f"{COOKIE}={kept}; {COOKIE}=planted"}):
+            response = await client.post(LOGOUT_URL, headers=cookies | bearer("expired"))
+            assert response.status_code == HTTPStatus.OK
+            assert_deletes(response)
+        assert (await session_of(body["access_token"], cookie_settings, auth_store)).revoked_at is None
+
+    async def test_a_cookie_that_has_expired(
+        self, client: KwikClient, cookie_settings: BaseKwikSettings, auth_store: InMemoryAuthSessionStore
+    ) -> None:
+        """It still names its session, which a store may let live longer."""
+        body = await log_in(client, cookie_settings)
+        record = await session_of(body["access_token"], cookie_settings, auth_store)
+        expired = create_refresh_token(
+            user_id=record.user_id,
+            session_id=record.id,
+            token_id="any",
+            expires_at=datetime.now(UTC) - SOON,
+            settings=cookie_settings,
+        )
+        client.cookies.clear()
+        response = await client.post(LOGOUT_URL, headers={"Cookie": f"{COOKIE}={expired}"})
+        assert_deletes(response)
+        assert (await session_of(body["access_token"], cookie_settings, auth_store)).revoked_at is not None
+
+    @pytest.mark.parametrize("named_by", ["cookie", "access token"])
+    async def test_from_an_impersonation(
+        self,
+        client: KwikClient,
+        cookie_settings: BaseKwikSettings,
+        regular_user: User,
+        auth_store: InMemoryAuthSessionStore,
+        named_by: str,
+    ) -> None:
+        """The session of the administrator ends too: its refresh token has left the browser."""
+        own = await log_in(client, cookie_settings)
+        child = await act_as(client, own, regular_user)
+        headers = {}
+        if named_by == "access token":
+            client.cookies.clear()
+            headers = bearer(child["access_token"])
+        assert (await client.post(LOGOUT_URL, headers=headers)).status_code == HTTPStatus.OK
+        for token in (own["access_token"], child["access_token"]):
+            assert (await session_of(token, cookie_settings, auth_store)).revoked_at is not None
+
+    async def test_after_an_impersonation_was_ended_elsewhere(
+        self,
+        client: KwikClient,
+        cookie_settings: BaseKwikSettings,
+        regular_user: User,
+        auth_store: InMemoryAuthSessionStore,
+    ) -> None:
+        """The cookie still leads to the session of the administrator. What has ended before keeps its time."""
+        own = await log_in(client, cookie_settings)
+        child = await act_as(client, own, regular_user)
+        earlier = datetime.now(UTC) - SOON
+        record = await session_of(child["access_token"], cookie_settings, auth_store)
+        await auth_store.update(replace(record, revoked_at=earlier))
+        assert (await client.post(LOGOUT_URL)).status_code == HTTPStatus.OK
+        assert (await session_of(own["access_token"], cookie_settings, auth_store)).revoked_at is not None
+        assert (await session_of(child["access_token"], cookie_settings, auth_store)).revoked_at == earlier
+
+
 class TestOtherOrigins:
     """A page of another origin can neither read nor set the cookie."""
 
@@ -414,6 +515,7 @@ class TestOtherOrigins:
             REFRESH_URL: {"json": {"refresh_token": own.refresh_token}},
             IMPERSONATE_URL: {"params": {"user_id": regular_user.id}, "headers": bearer(own.access_token)},
             STOP_URL: {"headers": bearer(child.access_token)},
+            LOGOUT_URL: {"json": {"refresh_token": own.refresh_token}},
         }
         app = application(changed, store).app
         async with running(app), KwikClient(app, headers=CROSS_SITE) as client:
@@ -488,6 +590,11 @@ class TestOwnRoutes:
         assert (await session_of(child["refresh_token"], cookie_settings, auth_store)).revoked_at is not None
         refreshed = await client.post(f"{API}/own/refresh", json={"refresh_token": stopped["refresh_token"]})
         assert refreshed.json()["refresh_token"] is not None
+        left = await client.post(f"{API}/own/logout", headers=bearer(refreshed.json()["access_token"]) | CROSS_SITE)
+        assert left.json() == {"msg": "Session revoked"}
+        assert set_cookies(left) == []
+        ended = await session_of(refreshed.json()["access_token"], cookie_settings, auth_store)
+        assert ended.revoked_at is not None
         assert not client.cookies
 
 

@@ -10,12 +10,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - **The refresh token in a cookie.** With `KWIK_REFRESH_TOKEN_COOKIE=myapp_refresh` the login routes of kwik set an `HttpOnly` cookie, the refresh reads it, and no body has the refresh token any more, so no script can take it. Whoever is signed in stays signed in. Read who can use the cookie before you turn it on: every origin in `KWIK_BACKEND_CORS_ORIGINS` under your domain. `send_refresh_cookie` and `delete_refresh_cookie` do the same for a login of your own. ([The refresh token in a cookie](https://davide.mezzogori.com/kwik/authentication/#refresh-cookie))
+- **`POST /login/logout` takes a refresh token**, in the body or in the cookie, and ends its session. Until now it needed an access token that still works: after 15 minutes without a request the answer was `401`, and the session lived on for weeks. Let your frontend send the refresh token along. ([The logout](https://davide.mezzogori.com/kwik/authentication/#logout))
 - **A guard against pages of other origins** goes with each cookie of kwik: a request that such a page has caused answers `403`, as `OtherOriginError`. ([Requests from other origins](https://davide.mezzogori.com/kwik/authentication/#other-origins))
 - **`KWIK_COOKIE_SECURE=false`** for a development without `https`.
 
 ### Changed
 
 - **The body of `POST /login/refresh` is optional** in the OpenAPI document. Without the cookie a request that has none answers `422`, as before.
+- **`route_access` lists `POST /login/logout` as `public`**, since a refresh token is enough for it. It no longer depends on `get_token`, so a test that overrides this one is not signed in there.
 - **The test client of kwik sends `Secure` cookies back**, although it speaks http, so that a test sees the cookies as they are in production.
 - **The nginx configuration in the handbook hands on `Host` with its port**, `$http_host` in place of `$host`. Kwik compares it with the `Origin` of a page where a cookie counts. It matters only if your public address has a port. ([Behind a proxy](https://davide.mezzogori.com/kwik/proxy/#nginx))
 

@@ -64,10 +64,18 @@ ADDED_DEPENDENCIES = {
     ("DELETE", "/roles/{role_id}/users"): ["_get_settings"],
     ("DELETE", "/roles/{role_id}/users/{user_id}"): ["_get_settings"],
 }
+# The logout takes a refresh token too since 2.5, so it does not insist on an access token.
+OTHER_DEPENDENCIES = {
+    ("POST", "/login/logout"): [
+        "_bearer_payload",
+        "_get_auth_session_store",
+        "_refresh_token_if_given",
+        "_get_settings",
+    ],
+}
 # The routes that say since 2.3 that every signed-in user may call them: with the user, or with the token alone, which a
 # deactivated user can still end a session with.
 OPEN_ROUTES = {
-    ("POST", "/login/logout"): "_check_token",
     ("POST", "/login/is_impersonating"): "_check_token",
     ("POST", "/login/stop_impersonating"): "_check_token",
     ("POST", "/login/test-token"): "_check_signed_in",
@@ -131,6 +139,8 @@ def dependencies_of(entry: dict[str, object]) -> list[str]:
     route = (entry["methods"][0], entry["path"])
     declared = [OPEN_ROUTES[route]] if route in OPEN_ROUTES else []
     added = ADDED_DEPENDENCIES.get(route, [])
+    if route in OTHER_DEPENDENCIES:
+        return OTHER_DEPENDENCIES[route]
     if entry["path"].startswith(LOGIN_PREFIX):
         return [*declared, *entry["dependencies"], *added]
     first, *others = entry["dependencies"]

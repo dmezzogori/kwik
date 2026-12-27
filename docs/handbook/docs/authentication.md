@@ -136,7 +136,20 @@ Content-Type: application/json
 
 `/login/refresh` is public: the access token may already have expired. The refresh token travels in the JSON body, or in a [cookie](#refresh-cookie), which is the better place for a frontend in a browser.
 
-`POST /login/logout` revokes the current session, so its access and refresh tokens stop working.
+### The logout {#logout}
+
+`POST /login/logout` ends every session that the request names, so its access and refresh tokens stop working:
+
+| The request has | What happens |
+|---|---|
+| An access token that works | Its session ends. |
+| A refresh token, as `{"refresh_token": "..."}` or in the [cookie](#refresh-cookie) | Its session ends too, also without an access token that works. |
+| A refresh token that is broken, has expired, or was replaced by a later one | The answer is `200`. If the token still names a session, that one ends. |
+| Neither | `401`. With the cookie turned on `200`. |
+
+Send the refresh token along: after a quarter of an hour without a request the access token has expired, and the session would live on for weeks. Any other body counts as none, and is no error.
+
+With the cookie turned on, the answer always deletes it, so a page can sign out whatever state it is in. And a logout during an [impersonation](#impersonation) then ends the administrator's session too, since nobody holds its refresh token any more. Without the cookie the impersonation ends alone.
 
 ### The refresh token in a cookie {#refresh-cookie}
 
@@ -150,6 +163,7 @@ KWIK_REFRESH_TOKEN_COOKIE=myapp_refresh
 |---|---|
 | `POST /login/access-token` | Sets the cookie. The body has `"refresh_token": null`. |
 | `POST /login/refresh` | Reads the cookie, needs no body, and sets the next cookie. A `401` for the cookie deletes it; after any other error it stays. |
+| `POST /login/logout` | Ends the session of the cookie and deletes the cookie, see [the logout](#logout). |
 | `POST /login/impersonate` | Sets the cookie of the impersonation in the place of the administrator's own. |
 | `POST /login/stop_impersonating` | Ends the administrator's old session together with the impersonation, since its refresh token has left the browser, and sets the cookie of the new one. |
 

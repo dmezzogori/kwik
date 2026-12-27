@@ -142,6 +142,19 @@ blocking = false
 note = ""
 
 [[symbol]]
+name = "kwik.api.endpoints.login._refresh_token_if_given"
+kind = "function"
+fate = "new"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "The body of a logout, if it is a refresh token; since 2.5"
+
+[[symbol]]
 name = "kwik.api.endpoints.login.impersonate"
 kind = "function"
 fate = "coroutine"
