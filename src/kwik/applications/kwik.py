@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from contextlib import asynccontextmanager
 from pprint import pformat
 from typing import TYPE_CHECKING
@@ -18,6 +19,7 @@ from starlette.middleware.cors import CORSMiddleware
 from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
 from kwik._callables import describe_callable, is_coroutine_callable, is_sync_function
+from kwik._proxy import ProxyCountMiddleware, UnknownProxyMiddleware
 from kwik._removed_names import MIGRATION_GUIDE
 from kwik._routes import _iter_routes, iter_all_routes, with_dependencies
 from kwik.api.endpoints.password_reset import password_reset_router
@@ -67,6 +69,9 @@ if TYPE_CHECKING:
     type SendPasswordReset = Callable[[PasswordReset], Awaitable[object]]
     type AuthSessionStoreFactory = Callable[[HTTPConnection | None, AsyncSession, BaseKwikSettings], AuthSessionStore]
 
+# The proxy that is believed without a setting, as uvicorn does it.
+_THIS_HOST = "127.0.0.1"
+
 # What the lifespan puts on the application's state, and removes when it ends.
 _LIFESPAN_STATE = ("settings", "SessionLocal")
 
@@ -107,6 +112,25 @@ def _warn_if_session_tokens_live_longer(app: FastAPI, settings: BaseKwikSettings
         settings.SESSION_ACCESS_TOKEN_EXPIRE_MINUTES,
         settings.ACCESS_TOKEN_EXPIRE_MINUTES,
     )
+
+
+def _warn_if_clients_choose_their_address(app: FastAPI, settings: BaseKwikSettings) -> None:
+    """Warn when a limit goes by an address that every client can write into a header."""
+    if app.state.login_limiter is None and app.state.send_password_reset is None:
+        return
+    if not settings.PROXY_HEADERS or settings.PROXY_COUNT is not None:
+        return
+    name, trusted = "KWIK_FORWARDED_ALLOW_IPS", settings.FORWARDED_ALLOW_IPS
+    if trusted is None:
+        # The variable by which the server goes then.
+        name, trusted = "FORWARDED_ALLOW_IPS", os.environ.get("FORWARDED_ALLOW_IPS")
+    if trusted == "*":
+        logger.warning(
+            "With {}=* every client can choose its address, so a limit by address stops nobody. Set "
+            "KWIK_FORWARDED_ALLOW_IPS to the address of the proxy, or KWIK_PROXY_COUNT to the number of them. See "
+            "https://davide.mezzogori.com/kwik/proxy/",
+            name,
+        )
 
 
 def _has_to_await(dependant: Dependant) -> bool:
@@ -223,6 +247,7 @@ def _make_lifespan(
 
             _warn_if_overrides_in_production(app, settings)
             _warn_if_session_tokens_live_longer(app, settings)
+            _warn_if_clients_choose_their_address(app, settings)
             logger.debug("Kwik application lifespan started.")
             logger.opt(lazy=True).debug(
                 "Initializing Kwik application with settings: {}",
@@ -417,7 +442,12 @@ class Kwik:
 
         if self.settings.PROXY_HEADERS:
             trusted = self.settings.FORWARDED_ALLOW_IPS
-            app.add_middleware(ProxyHeadersMiddleware, **({} if trusted is None else {"trusted_hosts": trusted}))
+            if self.settings.PROXY_COUNT is None:
+                known = _THIS_HOST if trusted is None else trusted
+                app.add_middleware(ProxyHeadersMiddleware, trusted_hosts=known)
+                app.add_middleware(UnknownProxyMiddleware, trusted=known)
+            else:
+                app.add_middleware(ProxyCountMiddleware, count=self.settings.PROXY_COUNT, trusted=trusted)
         app.add_middleware(GZipMiddleware)
 
         if self.settings.BACKEND_CORS_ORIGINS:

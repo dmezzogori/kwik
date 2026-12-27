@@ -146,6 +146,9 @@ class ServerSettings(BaseSettings):
     FORWARDED_ALLOW_IPS: str | None = None
     # Off, nobody is believed: the client of a request is whoever has opened the connection.
     PROXY_HEADERS: bool = True
+    # How many proxies stand in front, in place of their addresses. The headers are then believed from a private
+    # address, or from those above where they are set, and the client is the entry that the outermost proxy has added.
+    PROXY_COUNT: PositiveInt | None = None
 
     @field_validator("LOG_LEVEL", mode="before")
     @classmethod

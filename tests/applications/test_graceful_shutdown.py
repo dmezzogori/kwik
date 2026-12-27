@@ -124,21 +124,27 @@ class ProductionServer:
         """Return the process ids of the workers."""
         return [int(pid) for pid in re.findall(r"Booting worker with pid: (\d+)", self.log.read_text())]
 
+    def port(self) -> int:
+        """Return the port on which gunicorn listens."""
+        found = re.search(rf"Listening at: http://{HOST}:(\d+)", self.log.read_text())
+        assert found is not None
+        return int(found[1])
+
     @contextmanager
     def running_request(self) -> Generator[Callable[[], bytes], None, None]:
         """Send a request, wait until the application has begun with it, and give what waits for the whole answer."""
-        found = re.search(rf"Listening at: http://{HOST}:(\d+)", self.log.read_text())
-        assert found is not None
-        with socket.create_connection((HOST, int(found[1])), timeout=SERVER_TIMEOUT) as connection:
+        with socket.create_connection((HOST, self.port()), timeout=SERVER_TIMEOUT) as connection:
             connection.sendall(REQUEST)
             self.wait_for(BEGUN)
             yield lambda: b"".join(iter(lambda: connection.recv(1024), b""))
 
 
 @contextmanager
-def production_server(directory: Path) -> Generator[ProductionServer, None, None]:
+def production_server(
+    directory: Path, application: str = APPLICATION, **variables: str
+) -> Generator[ProductionServer, None, None]:
     """Run gunicorn with kwik's workers around the block, in a process group of its own, and leave none of them."""
-    (directory / "main.py").write_text(APPLICATION)
+    (directory / "main.py").write_text(application)
     environment = os.environ | {
         "KWIK_APP_ENV": "production",
         "KWIK_SECRET_KEY": PRODUCTION_SECRET_KEY,
@@ -149,6 +155,7 @@ def production_server(directory: Path) -> Generator[ProductionServer, None, None
         "KWIK_LOG_LEVEL": "DEBUG",
         "KWIK_POSTGRES_SERVER": HOST,
         "KWIK_POSTGRES_PORT": NO_PORT,
+        **variables,
     }
     log = directory / "output"
     with log.open("wb") as output:

@@ -144,7 +144,14 @@ PROXIES = "10.0.0.1,10.1.0.0/16"
 @pytest.mark.usefixtures("production_env")
 @pytest.mark.parametrize(
     ("setting", "expected"),
-    [({}, None), ({"FORWARDED_ALLOW_IPS": PROXIES}, PROXIES), ({"PROXY_HEADERS": False}, "")],
+    [
+        ({}, None),
+        ({"FORWARDED_ALLOW_IPS": PROXIES}, PROXIES),
+        ({"PROXY_HEADERS": False}, ""),
+        # The application counts the proxies itself, and needs the address of whoever has opened the connection.
+        ({"PROXY_COUNT": 1}, ""),
+        ({"PROXY_COUNT": 1, "FORWARDED_ALLOW_IPS": PROXIES}, ""),
+    ],
 )
 def test_the_trusted_proxies_reach_gunicorn(setting: dict[str, object], expected: str | None) -> None:
     """Without the setting gunicorn goes by its own variable; an empty list trusts nobody, so no header is read."""
@@ -160,7 +167,12 @@ def test_the_trusted_proxies_reach_gunicorn(setting: dict[str, object], expected
 
 @pytest.mark.parametrize(
     ("setting", "headers", "allowed"),
-    [({}, True, None), ({"FORWARDED_ALLOW_IPS": PROXIES}, True, PROXIES), ({"PROXY_HEADERS": False}, False, None)],
+    [
+        ({}, True, None),
+        ({"FORWARDED_ALLOW_IPS": PROXIES}, True, PROXIES),
+        ({"PROXY_HEADERS": False}, False, None),
+        ({"PROXY_COUNT": 2}, False, None),
+    ],
 )
 def test_the_trusted_proxies_reach_uvicorn(setting: dict[str, object], *, headers: bool, allowed: str | None) -> None:
     """The same in development."""

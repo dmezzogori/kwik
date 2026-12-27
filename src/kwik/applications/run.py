@@ -89,6 +89,7 @@ def run(kwik_app: str | Kwik, *, settings: ServerSettings | None = None) -> None
         - HOTRELOAD: Development hot-reload setting (overridden by input type)
         - LOG_LEVEL: Logging verbosity
         - FORWARDED_ALLOW_IPS, PROXY_HEADERS: The proxies that are believed about the client
+        - PROXY_COUNT: With it the server leaves the headers of the proxies to the application
 
     Note:
         This function blocks until the server is stopped. It's designed to be the main
@@ -103,6 +104,8 @@ def run(kwik_app: str | Kwik, *, settings: ServerSettings | None = None) -> None
     # Load server configuration from settings
     reload = settings.HOTRELOAD  # Base hot-reload setting from configuration
     workers = settings.BACKEND_WORKERS  # Number of worker processes
+    # An application that counts its proxies needs the address of whoever has opened the connection.
+    server_reads_proxy_headers = settings.PROXY_HEADERS and settings.PROXY_COUNT is None
 
     # Determine application path and hot-reload behavior based on input type
     if isinstance(kwik_app, str):
@@ -126,7 +129,7 @@ def run(kwik_app: str | Kwik, *, settings: ServerSettings | None = None) -> None
             log_level=_UVICORN_LEVELS.get(settings.LOG_LEVEL, settings.LOG_LEVEL.lower()),  # Logging verbosity
             reload=reload,  # Hot-reload for development (file watching)
             http="httptools",  # Use httptools for better HTTP parsing performance
-            proxy_headers=settings.PROXY_HEADERS,  # Handle X-Forwarded-* headers (reverse proxy support)
+            proxy_headers=server_reads_proxy_headers,  # Handle X-Forwarded-* headers (reverse proxy support)
             forwarded_allow_ips=settings.FORWARDED_ALLOW_IPS,  # The proxies that are believed; None: uvicorn's variable
             workers=workers,  # Number of worker processes (usually 1 in development)
         )
@@ -148,7 +151,7 @@ def run(kwik_app: str | Kwik, *, settings: ServerSettings | None = None) -> None
             # Logging verbosity of gunicorn, which its workers take over
             "loglevel": _GUNICORN_LEVELS.get(settings.LOG_LEVEL, settings.LOG_LEVEL.lower()),
             # The proxies that its workers believe; None leaves it to gunicorn's variable, and "" is nobody
-            "forwarded_allow_ips": settings.FORWARDED_ALLOW_IPS if settings.PROXY_HEADERS else "",
+            "forwarded_allow_ips": settings.FORWARDED_ALLOW_IPS if server_reads_proxy_headers else "",
         }
 
         # Initialize and run Gunicorn application with custom configuration

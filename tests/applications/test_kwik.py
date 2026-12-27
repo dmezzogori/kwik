@@ -36,6 +36,7 @@ from sqlalchemy.pool import AsyncAdaptedQueuePool
 from starlette.middleware.cors import CORSMiddleware
 from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
+from kwik._proxy import UnknownProxyMiddleware
 from kwik.api import build_api_router
 from kwik.applications import Kwik
 from kwik.applications._time_zone import TIME_ZONE_CHECK_CONNECT_TIMEOUT_SECONDS
@@ -235,10 +236,15 @@ class TestKwikApplicationCreation:
         cors_app = Kwik(settings=with_origins, api_router=api_router).app
 
         # The middleware added last comes first.
-        assert [middleware.cls for middleware in app.user_middleware] == [GZipMiddleware, ProxyHeadersMiddleware]
+        assert [middleware.cls for middleware in app.user_middleware] == [
+            GZipMiddleware,
+            UnknownProxyMiddleware,
+            ProxyHeadersMiddleware,
+        ]
         assert [middleware.cls for middleware in cors_app.user_middleware] == [
             CORSMiddleware,
             GZipMiddleware,
+            UnknownProxyMiddleware,
             ProxyHeadersMiddleware,
         ]
         assert cors_app.user_middleware[0].kwargs["allow_origins"] == ("http://frontend.test",)

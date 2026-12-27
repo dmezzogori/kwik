@@ -35,6 +35,7 @@ SERVER_FIELDS = (
     "LOG_LEVEL",
     "FORWARDED_ALLOW_IPS",
     "PROXY_HEADERS",
+    "PROXY_COUNT",
 )
 UPLOAD_FIELDS = ("UPLOADS_DIR", "UPLOADS_MAX_BYTES")
 TEST_SECRET_KEY = "a-test-secret-key-of-at-least-32-bytes-long"
