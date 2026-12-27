@@ -27,7 +27,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from kwik.api.api import api_router
 from kwik.applications import Kwik
-from kwik.auth import InMemoryAuthSessionStore
+from kwik.auth import InMemoryAuthSessionStore, InMemoryLoginLimiter
 from kwik.database import create_engine
 from kwik.testing._threads import DEFAULT_ALLOWED_THREAD_PREFIXES
 from kwik.testing.client import KwikClient
@@ -165,6 +165,16 @@ def _started_threads(threads: set[threading.Thread]) -> Generator[None, None, No
         threads |= set(threading.enumerate()) - before
 
 
+def _clear_limiters(app: FastAPI) -> None:
+    """Let the limiters of `app` that count in memory forget what the tests before this one have tried."""
+    resets = getattr(app.state, "password_reset_limiters", None)
+    found = [getattr(app.state, "login_limiter", None)]
+    found += [] if resets is None else [resets.address, resets.account]
+    for limiter in found:
+        if isinstance(limiter, InMemoryLoginLimiter):
+            limiter._clear()  # noqa: SLF001 - for this fixture
+
+
 @contextmanager
 def _restored(app: FastAPI, problems: list[str]) -> Generator[None, None, None]:
     """
@@ -178,6 +188,7 @@ def _restored(app: FastAPI, problems: list[str]) -> Generator[None, None, None]:
     state = vars(app.state).setdefault("_state", {})
     state_before = dict(state)
     overrides_before = dict(app.dependency_overrides)
+    _clear_limiters(app)
     try:
         yield
     finally:

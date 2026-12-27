@@ -51,7 +51,7 @@ UNAUTHORIZED = HTTPStatus.UNAUTHORIZED
 TOO_MANY_REQUESTS = HTTPStatus.TOO_MANY_REQUESTS
 
 
-class Recorder:
+class NotingLimiter:
     """A limiter that notes what it is told, and answers what the test wants."""
 
     def __init__(self, answer: float | None = None) -> None:
@@ -89,50 +89,50 @@ class TestLimitedAttempt:
 
     async def test_a_right_password(self) -> None:
         """The limiter is asked before the check and told after it, about who has asked from where."""
-        recorder = Recorder()
-        request = request_to(recorder)
+        noting = NotingLimiter()
+        request = request_to(noting)
 
         async with limited_attempt(request, username=" Ada@Example.com"):
-            recorder.told.append("check")
+            noting.told.append("check")
 
-        assert recorder.told == ["admit", "check", "succeeded"]
-        (attempt,) = recorder.attempts
+        assert noting.told == ["admit", "check", "succeeded"]
+        (attempt,) = noting.attempts
         assert attempt == LoginAttempt(username=" Ada@Example.com", address=ADDRESS, request=request, purpose="login")
 
     async def test_a_wrong_password(self) -> None:
         """The error goes to the client."""
-        recorder = Recorder()
+        noting = NotingLimiter()
         with pytest.raises(AuthenticationFailedError):
-            async with limited_attempt(request_to(recorder), username=EMAIL, purpose="second-factor"):
+            async with limited_attempt(request_to(noting), username=EMAIL, purpose="second-factor"):
                 raise AuthenticationFailedError
-        assert recorder.told == ["admit", "failed"]
-        assert recorder.attempts[0].purpose == "second-factor"
+        assert noting.told == ["admit", "failed"]
+        assert noting.attempts[0].purpose == "second-factor"
 
     @pytest.mark.parametrize("error", [RuntimeError, asyncio.CancelledError, KeyboardInterrupt, TimeoutError])
     async def test_a_check_that_did_not_end(self, error: type[BaseException]) -> None:
         """It was neither right nor wrong, and the limiter is told neither."""
-        recorder = Recorder()
+        noting = NotingLimiter()
         with pytest.raises(error):
-            async with limited_attempt(request_to(recorder), username=EMAIL):
+            async with limited_attempt(request_to(noting), username=EMAIL):
                 raise error
-        assert recorder.told == ["admit"]
+        assert noting.told == ["admit"]
 
     @pytest.mark.parametrize(("answer", "seconds"), [(12.5, "13"), (0.0, "1"), (-3, "1")])
     async def test_whoever_has_to_wait(self, answer: float, seconds: str) -> None:
         """Every number is a wait, also zero, and nothing is checked."""
-        recorder = Recorder(answer)
+        noting = NotingLimiter(answer)
         with pytest.raises(TooManyRequestsError, match=r"^Too many attempts$") as refused:
-            async with limited_attempt(request_to(recorder), username=EMAIL):
+            async with limited_attempt(request_to(noting), username=EMAIL):
                 pytest.fail("the password was checked")
         assert refused.value.headers == {"Retry-After": seconds}
-        assert recorder.told == ["admit"]
+        assert noting.told == ["admit"]
 
     async def test_a_client_without_an_address(self) -> None:
         """As behind a unix socket."""
-        recorder = Recorder()
-        async with limited_attempt(request_to(recorder, client=None), username=EMAIL):
+        noting = NotingLimiter()
+        async with limited_attempt(request_to(noting, client=None), username=EMAIL):
             pass
-        assert recorder.attempts[0].address is None
+        assert noting.attempts[0].address is None
 
     @pytest.mark.parametrize("request_", [None, request_to(None), Request({"type": "http", "app": FastAPI()})])
     async def test_without_a_limiter(self, request_: Request | None) -> None:
@@ -238,10 +238,36 @@ class TestRoutes:
         self, route: str, refusal: HTTPStatus, client: KwikClient, user: User, admin_user: User
     ) -> None:
         """It cannot be right, and gets the answer of a wrong one."""
-        client.app.state.login_limiter = recorder = Recorder()
+        client.app.state.login_limiter = noting = NotingLimiter()
         guess = await guess_at(route, client, user, admin_user)
         assert (await guess(TOO_LONG)).status_code == refusal
-        assert recorder.told == []
+        assert noting.told == []
+
+    async def test_a_password_that_is_no_text_does_not_count(self, client: KwikClient, user: User) -> None:
+        """A form in UTF-7 can have half a character, which no hash is made of: such guesses would cost nothing."""
+        client.app.state.login_limiter = noting = NotingLimiter()
+        fields = {"username": user.email.encode(), "password": b"+2AA-"}
+        parts = [
+            b'--x\r\nContent-Disposition: form-data; name="%b"\r\n\r\n%b\r\n' % (name.encode(), value)
+            for name, value in fields.items()
+        ]
+        response = await client.post(
+            f"{PREFIX}/login/access-token",
+            content=b"".join([*parts, b"--x--\r\n"]),
+            headers={"Content-Type": "multipart/form-data; boundary=x; charset=utf-7"},
+        )
+        assert response.status_code == UNAUTHORIZED
+        assert noting.told == []
+
+    @every_route
+    async def test_the_limiter_learns_how_it_has_ended(
+        self, route: str, refusal: HTTPStatus, client: KwikClient, user: User, admin_user: User
+    ) -> None:
+        """One of the application may count only then."""
+        client.app.state.login_limiter = noting = NotingLimiter()
+        guess = await guess_at(route, client, user, admin_user)
+        assert [(await guess(password)).status_code for password in (WRONG, RIGHT)] == [refusal, HTTPStatus.OK]
+        assert noting.told == ["admit", "failed", "admit", "succeeded"]
 
     async def test_a_long_password_counts_where_the_application_checks_it(
         self, client: KwikClient, user: User, monkeypatch: pytest.MonkeyPatch
@@ -271,35 +297,35 @@ class TestRoutes:
         self, client: KwikClient, user: User, admin_user: User
     ) -> None:
         """Not that of the administrator who changes the password of somebody else."""
-        client.app.state.login_limiter = recorder = Recorder()
+        client.app.state.login_limiter = noting = NotingLimiter()
         for route in ("own password", "password", "email"):
             await (await guess_at(route, client, user, admin_user))(WRONG)
-        assert [each.counted[2] for each in recorder.attempts] == [EMAIL] * 3
+        assert [each.counted[2] for each in noting.attempts] == [EMAIL] * 3
 
     async def test_a_request_without_a_password_is_no_attempt(self, client: KwikClient, user: User) -> None:
         """Nor is one for a user who does not exist, or one that changes something else."""
-        client.app.state.login_limiter = recorder = Recorder()
+        client.app.state.login_limiter = noting = NotingLimiter()
         headers = await admin_headers_for(client, user)
         without = await client.put(f"{PREFIX}/users/me", json={"email": NEW_EMAIL}, headers=headers)
         name = await client.put(f"{PREFIX}/users/me", json={"name": "Ada"}, headers=headers)
         assert (without.status_code, name.status_code) == (HTTPStatus.FORBIDDEN, HTTPStatus.OK)
-        assert recorder.told == []
+        assert noting.told == []
 
     async def test_the_password_of_nobody_is_no_attempt(self, client: KwikClient, admin_user: User) -> None:
         """There is no account to count for."""
-        client.app.state.login_limiter = recorder = Recorder()
+        client.app.state.login_limiter = noting = NotingLimiter()
         nobody = 2_000_000
         change = {"old_password": WRONG, "new_password": NEW}
         headers = await admin_headers_for(client, admin_user)
         response = await client.put(f"{PREFIX}/users/{nobody}/password", json=change, headers=headers)
         assert response.status_code == HTTPStatus.NOT_FOUND
-        assert recorder.told == []
+        assert noting.told == []
 
     async def test_a_login_that_is_checked_twice_is_one_attempt(
         self, client: KwikClient, user: User, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """As when somebody changes the account while its password is checked."""
-        client.app.state.login_limiter = recorder = Recorder()
+        client.app.state.login_limiter = noting = NotingLimiter()
         opened = login_endpoints._open_session_after_check
         calls: list[int] = []
 
@@ -312,7 +338,7 @@ class TestRoutes:
         monkeypatch.setattr(login_endpoints, "_open_session_after_check", changed_once)
         assert (await log_in(client, RIGHT)).status_code == HTTPStatus.OK
         assert calls == [user.id] * 2
-        assert recorder.told == ["admit", "succeeded"]
+        assert noting.told == ["admit", "succeeded"]
 
 
 async def test_a_hundred_guesses_at_the_same_moment(concurrent_client: KwikClient, password_checks: list[str]) -> None:

@@ -141,6 +141,19 @@ class TestBound:
             await fail(bench, 1, username=f"{number}@example.com")
         assert await admitted(bench) == [WAIT]
 
+    async def test_a_flood_that_checks_no_password_ends_no_count(self, bench: MemoryBench) -> None:
+        """Such attempts cost next to nothing, so whatever they fill goes before a password that was wrong."""
+        await fail(bench, FAILURES - 1)
+        for number in range(100):
+            await admitted(bench, FAILURES, username=f"{number}@example.com")
+        assert await admitted(bench, 2) == [None, WAIT]
+
+    async def test_a_count_goes_on_where_nothing_was_checked(self, bench: MemoryBench) -> None:
+        """An attempt counts, however it has ended."""
+        await admitted(bench, 2)
+        await fail(bench, FAILURES - 2)
+        assert await admitted(bench) == [WAIT]
+
     async def test_the_oldest_goes_first(self, bench: MemoryBench) -> None:
         """The one that has not been used for the longest time, not the one that came first."""
         for name in "abc":

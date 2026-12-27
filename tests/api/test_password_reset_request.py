@@ -382,6 +382,20 @@ class TestLoginLimit:
         await client.post(RESET, json={"token": token, "password": NEW})
         assert await log_in(NEW) == HTTPStatus.OK
 
+    async def test_whoever_has_used_a_link_can_ask_for_another(
+        self, client: KwikClient, user: User, sent: list[PasswordReset]
+    ) -> None:
+        """The new password has ended all links that were sent before."""
+        await ask(client)
+        account = client.app.state.password_reset_limiters.account
+        for _ in range(2 * MAILS):
+            await ask(client)
+        assert len(sent) == MAILS
+        assert (await client.post(RESET, json={"token": sent[0].token, "password": NEW})).status_code == HTTPStatus.OK
+        await ask(client)
+        assert [reset.user.id for reset in sent] == [user.id] * (MAILS + 1)
+        assert client.app.state.password_reset_limiters.account is account
+
     async def test_a_token_that_does_not_work_clears_nothing(self, client: KwikClient) -> None:
         """Whoever has none has proved nothing."""
         client.app.state.login_limiter = noting = NotingLimiter()

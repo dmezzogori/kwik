@@ -209,6 +209,11 @@ def _expect_reset(user: User, session: AsyncSession) -> None:
     _session_itself(session).info[_CHECKED_RESET_KEY] = (user.id, user.hashed_password)
 
 
+def _account_of_reset(session: AsyncSession) -> int | None:
+    """Return the id of the user for whom `_expect_reset` was called last, or None."""
+    return _session_itself(session).info.get(_CHECKED_RESET_KEY, (None,))[0]
+
+
 def _forget_reset_token(session: AsyncSession, user: User | None = None) -> None:
     """Undo `_expect_reset`, for whichever user, or only if it was for `user`."""
     info = _session_itself(session).info

@@ -73,6 +73,9 @@ if TYPE_CHECKING:
 # The proxy that is believed without a setting, as uvicorn does it.
 _THIS_HOST = "127.0.0.1"
 
+# The networks that everybody is in, which believe as many as `*`.
+_EVERY_NETWORK = {"0.0.0.0/0", "::/0"}
+
 # What the lifespan puts on the application's state, and removes when it ends.
 _LIFESPAN_STATE = ("settings", "SessionLocal")
 
@@ -125,12 +128,13 @@ def _warn_if_clients_choose_their_address(app: FastAPI, settings: BaseKwikSettin
     if trusted is None:
         # The variable by which the server goes then.
         name, trusted = "FORWARDED_ALLOW_IPS", os.environ.get("FORWARDED_ALLOW_IPS")
-    if trusted == "*":
+    if trusted is not None and (trusted == "*" or _EVERY_NETWORK & {part.strip() for part in trusted.split(",")}):
         logger.warning(
-            "With {}=* every client can choose its address, so a limit by address stops nobody. Set "
+            "With {}={} every client can choose its address, so a limit by address stops nobody. Set "
             "KWIK_FORWARDED_ALLOW_IPS to the address of the proxy, or KWIK_PROXY_COUNT to the number of them. See "
             "https://davide.mezzogori.com/kwik/proxy/",
             name,
+            trusted,
         )
 
 

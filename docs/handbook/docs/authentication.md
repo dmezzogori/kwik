@@ -264,12 +264,13 @@ The numbers are arguments: `InMemoryLoginLimiter(failures=5, wait=30, longest_wa
 !!! warning "Set up the proxy first"
     The limit goes by the address of the client. Behind a proxy that Kwik does not know, every client has the address of the proxy, and five wrong passwords of anybody make the owner of the account wait. See [Behind a proxy](proxy.md).
 
-It counts wherever a route of Kwik checks a password: `POST /login/access-token`, `PUT /users/me/password`, `PUT /users/{id}/password`, and `PUT /users/me` when the email changes. The last three are for a stolen token, with which somebody could guess the password behind it. An email that nobody has is counted like one that somebody has, so the answers do not tell which accounts exist. The account is the email in lower case, and an IPv6 client is counted by its /64 network. A password that is too long for bcrypt cannot be right, and does not count.
+It counts wherever a route of Kwik checks a password: `POST /login/access-token`, `PUT /users/me/password`, `PUT /users/{id}/password`, and `PUT /users/me` when the email changes. The last three are for a stolen token, with which somebody could guess the password behind it. An email that nobody has is counted like one that somebody has, so the answers do not tell which accounts exist. The account is the email in lower case, and an IPv6 client is counted by its /64 network. A password of which bcrypt makes no hash, such as one of more than 72 bytes, cannot be right, and does not count.
 
 What the limit does not do:
 
 - **It stops one address.** Somebody with many addresses has five guesses from each. Against that only a ceiling for the account helps, over all addresses, with which anybody can lock its owner out. A [rule of your own](#own-limiter) can have one.
-- **In memory each worker counts for itself**, and a restart clears the count, or a flood of requests for 50,000 other names that all have to wait. A [table](#login-limit-table) has neither problem.
+- **In memory each worker counts for itself**, and a restart clears the count. So does a flood of wrong passwords for 50,000 other names, each of which costs the server a check. A [table](#login-limit-table) has neither problem.
+- **It counts attempts that are under way.** More than five at the same moment for one account from one address are refused, also with the right password, as when several devices share an account. Once the first five have succeeded, the next attempt is admitted, however long `Retry-After` was.
 - **Whoever shares an address with a person can keep that person out**, as in an office.
 - **It finds the limiter on the application of the request**, so an application that you mount inside another one needs its own.
 
@@ -291,9 +292,9 @@ kwik_app = Kwik(settings=settings, api_router=api_router, login_limiter=SqlLogin
 
 Take it when the application runs with several workers or on several machines, or when the count has to survive a restart. The one in memory is enough for a single worker, and needs neither a table nor a connection.
 
-- **Set `KWIK_SECRET_KEY`**, as in production you have to anyway. The table has hashes made with it in place of the email and the address: `key` for both together, and `account` for the account alone, so that you can count or delete the rows of one account. Without the setting each process makes its own key, and finds nothing that another has counted. A new key clears the count.
+- **Set `KWIK_SECRET_KEY`**, as in production you have to anyway. The table has hashes made with it in place of the email and the address: `key` for both together, and `account` for the account alone, with which a later Kwik can count or clear one account without another migration. Without the setting each process makes its own key, and finds nothing that another has counted. A new key clears the count.
 - Every step is a short transaction of its own, so the count lasts although the request is refused. The login still holds no connection while it checks the password.
-- The routes for a user who is signed in hold a connection already, and the limiter needs a second one. When the pool has none within a second, the request answers `503` with `Retry-After`. `SqlLoginLimiter(LoginLimit, session_factory=...)` takes the sessions from elsewhere, for example from a factory on an engine with a small pool of its own.
+- The routes for a user who is signed in hold a connection already, and the limiter needs a second one. When all of the pool are in use and none comes back within a second, the request answers `503` with `Retry-After`. `SqlLoginLimiter(LoginLimit, session_factory=...)` takes the sessions from elsewhere, for example from a factory on an engine with a small pool of its own.
 - Rows that count no more are deleted during later attempts, up to 1,000 at a time.
 - In a test with the `client` fixture all sessions share one connection, so when a route with a signed-in user refuses the request, the count is undone too. The count of the login lasts, and with `concurrent_client` every count does.
 
@@ -359,7 +360,7 @@ from kwik.mail import Email, SmtpSender
 
 
 async def send_reset_link(reset: PasswordReset) -> None:
-    link = f"https://app.example.com/reset?token={reset.token}"
+    link = f"https://app.example.com/reset#token={reset.token}"
     to = formataddr((reset.user.name, reset.user.email))
     text = f"Set a new password until {reset.expires_at:%d.%m. %H:%M} UTC: {link}"
     await SmtpSender(reset.settings).send(Email(to=to, subject="Your password", text=text))
@@ -368,7 +369,7 @@ async def send_reset_link(reset: PasswordReset) -> None:
 kwik_app = Kwik(settings=settings, api_router=api_router, send_password_reset=send_reset_link)
 ```
 
-The text, the language and the address of the page are yours, and so is the way to send it. `PasswordReset` has the `user`, the `token`, the time when it ends as `expires_at`, the `settings` and the `request`.
+The text, the language and the address of the page are yours, and so is the way to send it. Write the address as here, and do not take it from the `request`: its host is what the client has sent, so somebody could have a link to their own page mailed to somebody else. After the `#` the token gets into no access log and no `Referer`. `PasswordReset` has the `user`, the `token`, the time when it ends as `expires_at`, the `settings` and the `request`.
 
 | Route | Body | Answer |
 |---|---|---|
@@ -377,7 +378,7 @@ The text, the language and the address of the page are yours, and so is the way 
 | `POST /login/reset-password` | `{"token": "...", "password": "..."}` | Sets the password. This one is there without the function too. |
 
 - The function runs after the answer has been sent, so that the time does not tell whether there is an account. An error in it is logged with the id of the user, and the client learns nothing. In a test with `client` or `concurrent_client` the function has ended when the request returns.
-- An account that is not active gets no link. The email is looked up as the login does it.
+- An account that is not active gets no link. The email is looked up as it was typed, with its domain in lower case.
 - The link works for 48 hours, or for as long as `KWIK_PASSWORD_RESET_TOKEN_EXPIRE_MINUTES` says, and until the password changes.
 - A route of yours at one of the two new paths stays in the place of Kwik's.
 
@@ -385,7 +386,7 @@ The text, the language and the address of the page are yours, and so is the way 
 
 Without a limit anybody could fill the mailbox of somebody else. There are always two:
 
-- **An account gets three mails**, then one after 5 minutes, which doubles up to an hour. The answer stays `200`: the person has a link already, and it still works.
+- **An account gets three mails**, then one after 5 minutes, which doubles up to an hour. The answer stays `200`: the person has a link already, and it works until the password changes. Whoever sets a new password with a link can ask for three more. A mail that your function could not send counts too.
 - **An address may ask ten times**, for whatever account, then once in 6 minutes. After that it gets `429` with `Retry-After`. Set up the [proxy](proxy.md) first, or all clients count as one.
 
 Each worker counts for itself. To count elsewhere, or with other numbers, pass two [limiters](#login-limit):

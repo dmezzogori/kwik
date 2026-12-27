@@ -269,13 +269,19 @@ class _CountingLimiter:
 class _Entry:
     """What is known of one account at one address."""
 
-    __slots__ = ("blocked_until", "count", "updated_at")
+    __slots__ = ("blocked_until", "count", "has_waited", "updated_at")
 
-    def __init__(self, count: int, updated_at: float, blocked_until: float) -> None:
-        """Hold the failures in a row, the time of the last attempt, and the time when the wait ends."""
-        self.count = count
-        self.updated_at = updated_at
-        self.blocked_until = blocked_until
+    def __init__(self) -> None:
+        """Begin with an account of which nothing is known."""
+        self.count = 0
+        self.has_waited = False
+        self.updated_at = 0.0
+        self.blocked_until = 0.0
+
+    def is_forgotten(self, now: float) -> bool:
+        """Return whether there was no attempt for so long that the count begins again."""
+        lasts = _FORGET_MANY_AFTER if self.has_waited else _FORGET_FEW_AFTER
+        return max(self.updated_at + lasts, self.blocked_until) <= now
 
 
 class InMemoryLoginLimiter(_CountingLimiter):
@@ -287,8 +293,9 @@ class InMemoryLoginLimiter(_CountingLimiter):
     A right one after it clears the count. A count that no attempt adds to is forgotten: after an hour below five
     failures, after a day from there on.
 
-    Each worker counts for itself, and a restart clears the count. At most 50,000 entries are kept, and one that is in
-    a wait goes last. ``SqlLoginLimiter`` counts in a table that all workers share.
+    Each worker counts for itself, and a restart clears the count. At most 50,000 entries are kept. When there are more,
+    those go first of which no password was checked, since they cost nothing to make, and those in a wait go last.
+    ``SqlLoginLimiter`` counts in a table that all workers share.
     """
 
     def __init__(self, *, failures: int = 5, wait: float = 30, longest_wait: float = 900) -> None:
@@ -301,7 +308,9 @@ class InMemoryLoginLimiter(_CountingLimiter):
         """
         super().__init__(failures=failures, wait=wait, longest_wait=longest_wait)
         self._secret = secrets.token_bytes(32)
-        # Those that may go on, and those that have had to wait. Both are in the order of the last attempt.
+        # Those of which no password was checked, then those that may go on, and those that have had to wait. Each is in
+        # the order of the last attempt.
+        self._unchecked: dict[str, _Entry] = {}
         self._few: dict[str, _Entry] = {}
         self._many: dict[str, _Entry] = {}
 
@@ -312,40 +321,70 @@ class InMemoryLoginLimiter(_CountingLimiter):
         now = _now()
         key = _digest(self._secret, *attempt.counted)
         self._forget(now)
-        entry = self._many.get(key)
+        was_checked = key not in self._unchecked
+        entry = self._find(key)
         if entry is not None and entry.blocked_until > now:
             return entry.blocked_until - now
 
-        entry = self._few.pop(key, None) or self._many.pop(key, None)
-        count = 1 if entry is None else entry.count + 1
-        if entry is None:
+        self._drop(key)
+        if entry is None or entry.is_forgotten(now):
+            entry, was_checked = _Entry(), False
             self._make_room()
-        wait = self._rule.wait_after(count)
-        (self._many if wait else self._few)[key] = _Entry(count, updated_at=now, blocked_until=now + wait)
+        entry.count += 1
+        entry.updated_at = now
+        wait = self._rule.wait_after(entry.count)
+        entry.has_waited = wait > 0
+        entry.blocked_until = now + wait
+        self._keep(key, entry, was_checked=was_checked)
         if wait:
-            self._note_wait(attempt, key, count)
+            self._note_wait(attempt, key, entry.count)
         return None
+
+    async def failed(self, attempt: LoginAttempt) -> None:
+        """Learn that a password was checked: the attempt was counted already, but now the count is worth more."""
+        key = _digest(self._secret, *attempt.counted)
+        entry = self._unchecked.pop(key, None)
+        if entry is not None:
+            self._keep(key, entry, was_checked=True)
 
     async def succeeded(self, attempt: LoginAttempt) -> None:
         """Clear the count."""
-        key = _digest(self._secret, *attempt.counted)
-        self._few.pop(key, None)
-        self._many.pop(key, None)
+        self._drop(_digest(self._secret, *attempt.counted))
+
+    def _clear(self) -> None:
+        """Forget everybody, as the testing plugin does before each test."""
+        for entries in (self._unchecked, self._few, self._many):
+            entries.clear()
+
+    def _find(self, key: str) -> _Entry | None:
+        """Return the entry of `key`, if there is one."""
+        return self._unchecked.get(key) or self._few.get(key) or self._many.get(key)
+
+    def _drop(self, key: str) -> None:
+        """Take the entry of `key` out, if there is one."""
+        for entries in (self._unchecked, self._few, self._many):
+            entries.pop(key, None)
+
+    def _keep(self, key: str, entry: _Entry, *, was_checked: bool) -> None:
+        """Put an entry at the end of those of its kind."""
+        checked = self._many if entry.has_waited else self._few
+        (checked if was_checked else self._unchecked)[key] = entry
 
     def _forget(self, now: float) -> None:
-        """Drop the entries without an attempt for so long that they count no more; the oldest are at the front."""
-        for entries, lasts in ((self._few, _FORGET_FEW_AFTER), (self._many, _FORGET_MANY_AFTER)):
+        """Drop the entries that count no more, as far as they are the oldest of their kind."""
+        for entries in (self._unchecked, self._few, self._many):
             while entries:
                 key, oldest = next(iter(entries.items()))
-                if max(oldest.updated_at + lasts, oldest.blocked_until) > now:
+                if not oldest.is_forgotten(now):
                     break
                 del entries[key]
 
     def _make_room(self) -> None:
-        """Drop an entry when there is no room for another: one that may go on, else the wait that ends first."""
-        if len(self._few) + len(self._many) < _MAX_ENTRIES:
+        """Drop an entry when there is no room for another one."""
+        if len(self._unchecked) + len(self._few) + len(self._many) < _MAX_ENTRIES:
             return
-        if self._few:
-            del self._few[next(iter(self._few))]
+        if entries := self._unchecked or self._few:
+            del entries[next(iter(entries))]
         else:
+            # The wait that ends first. To look at all takes 4 ms, and to fill this took 250,000 checks of a password.
             del self._many[min(self._many, key=lambda key: self._many[key].blocked_until)]

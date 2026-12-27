@@ -4,7 +4,8 @@ What kwik needs of SQLAlchemy and nothing public gives, each in one function, wh
 A release of SQLAlchemy can change these names, also one that kwik's requirement allows. A function that does not find
 what it knows raises `RuntimeError`, which names the versions and says what to do. It never goes on with a guess.
 
-`is_flushing` is for `kwik.bridge`, `connection_of_a_flush` for the login, and the others are for the testing plugin.
+`is_flushing` is for `kwik.bridge`, `connection_of_a_flush` for the login, `has_free_connection` for the login limiter,
+and the others are for the testing plugin.
 """
 
 from __future__ import annotations
@@ -15,12 +16,14 @@ from typing import TYPE_CHECKING, NoReturn
 import sqlalchemy
 from sqlalchemy import Transaction, event, null
 from sqlalchemy.orm import SessionTransaction, column_property, query_expression
+from sqlalchemy.pool import QueuePool
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
     from sqlalchemy.engine import Connection
     from sqlalchemy.orm import ColumnProperty, Session
+    from sqlalchemy.pool import Pool
 
 # As `pyproject.toml` has it, which a test compares.
 SUPPORTED_VERSIONS = ">=2.1.7,<2.2"
@@ -60,6 +63,22 @@ def is_flushing(session: Session) -> bool:
     if not isinstance(flushing, bool):
         _fail_changed("Session._flushing")
     return flushing
+
+
+def has_free_connection(pool: Pool) -> bool:
+    """
+    Return whether a checkout from `pool` begins at once, with an idle connection or by opening one.
+
+    Otherwise it waits until somebody gives one back. Reads `QueuePool._max_overflow`: the pool says how many
+    connections it has opened, and not how many it may open. The pools of the other classes never wait.
+    """
+    if not isinstance(pool, QueuePool):
+        return True
+    limit = getattr(pool, "_max_overflow", None)
+    if not isinstance(limit, int):
+        _fail_changed("QueuePool._max_overflow")
+    # A limit below zero is none.
+    return pool.checkedin() > 0 or limit < 0 or pool.overflow() < limit
 
 
 def connection_of_a_flush(session: Session, **bind_arguments: object) -> Connection:

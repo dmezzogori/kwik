@@ -19,6 +19,9 @@ import pytest
 from fastapi import FastAPI
 from sqlalchemy import text
 
+from kwik.api.api import api_router
+from kwik.applications import Kwik
+from kwik.auth import InMemoryLoginLimiter
 from kwik.models import Role
 from kwik.security import decode_token
 from kwik.testing import IdentityAwareTestClient
@@ -43,8 +46,7 @@ if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncEngine
     from sqlalchemy.orm import Session
 
-    from kwik.applications import Kwik
-    from kwik.auth import InMemoryAuthSessionStore
+    from kwik.auth import InMemoryAuthSessionStore, PasswordReset
     from kwik.database import KwikAsyncSession
     from kwik.models import User
     from kwik.settings import BaseKwikSettings
@@ -788,3 +790,28 @@ async def test_sibling_session_shares_the_connection_of_the_test(
     assert await count_roles(session, SIBLING_ROLE_NAME) == ONE_ROLE
     assert await count_roles(session, LOST_ROLE_NAME) == NO_ROLE
     assert await count_roles_outside(engine, SIBLING_ROLE_NAME) == NO_ROLE
+
+
+async def test_each_test_begins_with_limiters_that_have_counted_nothing(bind: Bind, settings: BaseKwikSettings) -> None:
+    """The application lasts for the whole run, and another test may have used up what is free."""
+
+    async def send_nothing(_: PasswordReset) -> None:
+        """Stand for the function that sends a link."""
+
+    app = Kwik(
+        settings=settings,
+        api_router=api_router,
+        login_limiter=InMemoryLoginLimiter(failures=1),
+        send_password_reset=send_nothing,
+    ).app
+    form = {"username": "ada@example.com", "password": "a-wrong-password"}
+    logins, requests = [], []
+    for _ in range(2):
+        async with bind(app) as client:
+            logins += [(await client.post("/api/v1/login/access-token", data=form)).status_code for _ in range(2)]
+            for _ in range(10):
+                asked = await client.post("/api/v1/login/request-password-reset", json={"email": form["username"]})
+                requests.append(asked.status_code)
+
+    assert logins == [HTTPStatus.UNAUTHORIZED, HTTPStatus.TOO_MANY_REQUESTS] * 2
+    assert set(requests) == {HTTPStatus.OK}

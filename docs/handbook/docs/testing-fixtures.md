@@ -168,6 +168,8 @@ Around every request it keeps the test's session and the application in step:
 - After it, the objects that `session` holds are [read again](testing.md#refresh).
 - A second request while one is running fails the test.
 
+The [limits on logins](authentication.md#login-limit) and on [links for a new password](authentication.md#reset-limits) begin anew with each test, as far as they count in memory. A limiter of your own is yours to clear.
+
 When the test ends, `app.state`, the dependency overrides and the middleware stack are put back to what they were. A route that the test adds stays. The test fails when it:
 
 - leaves dependency overrides behind, or removes any;

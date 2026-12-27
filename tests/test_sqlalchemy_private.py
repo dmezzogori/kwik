@@ -25,7 +25,7 @@ from sqlalchemy.orm import (
     mapped_column,
     query_expression,
 )
-from sqlalchemy.pool import StaticPool
+from sqlalchemy.pool import AsyncAdaptedQueuePool, NullPool, QueuePool, StaticPool
 
 from kwik import _sqlalchemy_private as private
 
@@ -340,3 +340,41 @@ def test_a_query_expression_like_every_other_attribute_is_refused(monkeypatch: p
 
     with pytest.raises(RuntimeError, match=has_changed("ColumnProperty.strategy_key")):
         private.is_query_expression(sqlalchemy.inspect(Item).column_attrs["answer"])
+
+
+def object_to_connect() -> SimpleNamespace:
+    """Return what stands for a connection of a driver."""
+    return SimpleNamespace(close=lambda: None, rollback=lambda: None)
+
+
+class TestFreeConnection:
+    """Whether a checkout has to wait for somebody else."""
+
+    @pytest.mark.parametrize("pool_class", [QueuePool, AsyncAdaptedQueuePool])
+    def test_a_pool_with_a_limit(self, pool_class: type[QueuePool]) -> None:
+        """An idle connection is free, and one that the pool may still open."""
+        pool = pool_class(object_to_connect, pool_size=1, max_overflow=1)
+        assert private.has_free_connection(pool)
+        first = pool.connect()
+        assert private.has_free_connection(pool)
+        second = pool.connect()
+        assert not private.has_free_connection(pool)
+        first.close()
+        assert private.has_free_connection(pool)
+        second.close()
+
+    def test_a_pool_without_one(self) -> None:
+        """Nobody waits there."""
+        endless = QueuePool(object_to_connect, pool_size=1, max_overflow=-1)
+        held = [endless.connect() for _ in range(3)]
+        assert private.has_free_connection(endless)
+        assert private.has_free_connection(NullPool(object_to_connect))
+        for connection in held:
+            connection.close()
+
+    def test_a_pool_that_kwik_does_not_know(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """It says so, and does not guess."""
+        pool = QueuePool(object_to_connect)
+        monkeypatch.delattr(pool, "_max_overflow")
+        with pytest.raises(RuntimeError, match="_max_overflow"):
+            private.has_free_connection(pool)

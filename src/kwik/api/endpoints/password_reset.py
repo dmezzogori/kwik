@@ -13,7 +13,8 @@ from fastapi import APIRouter, BackgroundTasks, Request
 
 from kwik._security_core import _make_password_reset_token
 from kwik.auth import LoginAttempt, PasswordReset
-from kwik.auth.limiter import _RESET_MAIL, _RESET_REQUEST, _address_of
+from kwik.auth.limiter import _RESET_REQUEST, _address_of
+from kwik.auth.password_reset import _attempt_to_mail
 from kwik.crud import crud_users
 from kwik.dependencies import NoUserContext, Settings  # noqa: TC001 - as above
 from kwik.exceptions import TooManyRequestsError
@@ -34,9 +35,7 @@ async def _send_link(user: User | None, *, settings: BaseKwikSettings, request: 
         return
     state, user_id = request.app.state, user.id
     try:
-        # By the id, since the email can be spelled in several ways, and without the address, which can be any.
-        attempt = LoginAttempt(purpose=_RESET_MAIL, username=str(user_id), address=None, request=request)
-        if await state.password_reset_limiters.account.admit(attempt) is not None:
+        if await state.password_reset_limiters.account.admit(_attempt_to_mail(user_id, request)) is not None:
             return
         token, expires_at = _make_password_reset_token(
             email=user.email, settings=settings, password_hash=user.hashed_password

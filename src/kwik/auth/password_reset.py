@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
-from kwik.auth.limiter import InMemoryLoginLimiter, LoginLimiter, _check_limiter
+from kwik.auth.limiter import _RESET_MAIL, InMemoryLoginLimiter, LoginAttempt, LoginLimiter, _check_limiter
 
 if TYPE_CHECKING:
     from datetime import datetime
@@ -15,6 +15,15 @@ if TYPE_CHECKING:
     from kwik.models import User
 
 __all__ = ["PasswordReset", "PasswordResetLimiters"]
+
+
+def _attempt_to_mail(user_id: int, request: Request) -> LoginAttempt:
+    """
+    Return the attempt that stands for a mail to an account.
+
+    It has the id, since the email can be spelled in several ways, and no address, since any client may ask.
+    """
+    return LoginAttempt(purpose=_RESET_MAIL, username=str(user_id), address=None, request=request)
 
 
 @dataclass(frozen=True, kw_only=True)

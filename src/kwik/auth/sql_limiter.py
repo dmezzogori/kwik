@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Final, cast
 
 from sqlalchemy import (
     DateTime,
+    Engine,
     Integer,
     Interval,
     String,
@@ -31,6 +32,7 @@ from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from sqlalchemy.orm import Mapped, Mapper, mapped_column
 
 from kwik._security_core import _signing_key
+from kwik._sqlalchemy_private import has_free_connection
 from kwik.auth.limiter import (
     _FORGET_FEW_AFTER,
     _FORGET_MANY_AFTER,
@@ -59,13 +61,11 @@ _COLUMNS: Final = ("key", "account", "failures", "blocked_until", "updated_at")
 # Keeps the hashes of the table apart from whatever else is made with the secret key.
 _USE_OF_THE_KEY: Final = "kwik login limit"
 
-# How long a session of the limiter waits for a connection. The request may hold one already, so when each request
-# waits for a second one, none would give its own back before the timeout of the pool, which is much longer.
+# How long a session of the limiter waits until somebody gives a connection back. The request may hold one already, so
+# when each request waits for a second one, none would give its own back before the timeout of the pool, which is much
+# longer.
 _CONNECTION_SECONDS: Final = 1.0
 
-# Where transactions do not see what others commit meanwhile, one can fail once for each attempt that is admitted at the
-# same moment, and then somebody has to wait.
-_TRIES: Final = 6
 _SERIALIZATION_FAILURE: Final = "40001"
 
 # How many forgotten rows an attempt deletes, and how long it is until the next one looks for some.
@@ -80,9 +80,9 @@ class LoginLimitColumns:
     The columns of the table in which :class:`SqlLoginLimiter` counts, for a model of the application.
 
     ``class LoginLimit(LoginLimitColumns, Base)`` with a ``__tablename__`` is the whole model; the application makes the
-    migration. A row stands for one account at one address. ``key`` is a hash of both and ``account`` a hash of the
-    account alone, so an application can count or delete the rows of one account. Nobody can tell from them who it was
-    without the ``SECRET_KEY``.
+    migration. A row stands for one account at one address. ``key`` is a hash of both, and ``account`` a hash of the
+    account alone, with which a later kwik can count or clear one account. Nobody can tell from them who it was without
+    the ``SECRET_KEY``.
     """
 
     key: Mapped[str] = mapped_column(String(_HASH_LENGTH), primary_key=True)
@@ -147,6 +147,8 @@ class SqlLoginLimiter(_CountingLimiter):
         self._session_factory = session_factory
         self._next_portion_at = 0.0
         self._make_statements(_mapper_of(model))
+        # What a session needs to find the database of the table, where it has more than one.
+        self._bind_arguments = {"clause": self._count}
 
     def _make_statements(self, mapper: Mapper) -> None:
         """Make the four statements, which go by the clock of the database."""
@@ -207,7 +209,9 @@ class SqlLoginLimiter(_CountingLimiter):
         """
         self._note_missing_address(attempt)
         hashes = self._hashes(attempt)
-        for tries_left in reversed(range(_TRIES)):
+        # Where transactions do not see what others commit meanwhile, one can fail once for each attempt that is
+        # admitted at the same moment. After as many as are free somebody has to wait, and no more are admitted.
+        for tries_left in reversed(range(self._rule.failures + 1)):
             try:
                 count, seconds = await self._admit_once(attempt, hashes)
             except DBAPIError as error:
@@ -276,9 +280,13 @@ class SqlLoginLimiter(_CountingLimiter):
         """
         factory = self._session_factory or attempt.request.app.state.SessionLocal  # type: ignore[union-attr]
         async with async_session_scope(session=factory(), commit=True) as session:
+            bind = session.sync_session.get_bind(**self._bind_arguments)
+            # Only the wait for a connection that somebody else has is cut short. One that is being opened is not: cut
+            # off each time, a database that takes long to answer would never get one.
+            has_to_wait = isinstance(bind, Engine) and not has_free_connection(bind.pool)
             try:
-                async with asyncio.timeout(_CONNECTION_SECONDS):
-                    await session.connection()
+                async with asyncio.timeout(_CONNECTION_SECONDS if has_to_wait else None):
+                    await session.connection(bind_arguments=self._bind_arguments)
             except TimeoutError:
                 msg = f"The login limiter got no connection of the pool within {_CONNECTION_SECONDS:g} second"
                 raise PoolTimeoutError(msg) from None

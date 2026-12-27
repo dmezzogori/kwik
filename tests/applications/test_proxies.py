@@ -167,6 +167,16 @@ class TestCount:
         assert await client_of(app, f"{INVENTED}, {CLIENT}", peer=(CLIENT, 0)) == CLIENT
         assert await client_of(app, f"{INVENTED}, 10.0.0.9", peer=("10.0.0.9", 0)) == "10.0.0.9"
 
+    async def test_a_server_that_believes_everybody(
+        self, settings: BaseKwikSettings, loguru_messages: list[str]
+    ) -> None:
+        """It takes what the client has invented, where kwik goes on counting, and says how to start the server."""
+        app = application(settings, PROXY_COUNT=1).app
+        for _ in range(3):
+            assert await client_of(app, f"{INVENTED}, {CLIENT}", peer=(INVENTED, 0)) == CLIENT
+        (message,) = (message for message in loguru_messages if FORWARDED_FOR in message)
+        assert "--no-proxy-headers" in message
+
     async def test_nobody_is_believed_without_the_headers(self, settings: BaseKwikSettings) -> None:
         """`KWIK_PROXY_HEADERS=false` has the last word."""
         assert await client_of(application(settings, PROXY_COUNT=1, PROXY_HEADERS=False).app, CLIENT) == PROXY
@@ -229,14 +239,16 @@ class TestUnknownProxy:
     async def test_a_proxy_that_only_passes_it_on(
         self, settings: BaseKwikSettings, warnings: Callable[[], list[str]]
     ) -> None:
-        """Then the client has written it, and to believe it would let every client choose its address."""
+        """Then the client may have written it, and to believe it would let every client choose its address."""
         app = application(settings).app
         await client_of(app)
         for _ in range(2 * WATCHED_REQUESTS):
             await client_of(app, CLIENT)
         (message,) = warnings()
         assert "with and without" in message
-        assert "KWIK_FORWARDED_ALLOW_IPS" not in message
+        # The proxy may also be right, and have asked a few times itself whether the application is well.
+        assert "health check" in message
+        assert f"KWIK_FORWARDED_ALLOW_IPS={PROXY}" in message
 
     @pytest.mark.parametrize(
         ("changes", "peer", "headers"),
@@ -287,6 +299,8 @@ async def send_nothing(_: object) -> None:
     ("changes", "arguments", "named"),
     [
         ({}, {"login_limiter": InMemoryLoginLimiter()}, "With FORWARDED_ALLOW_IPS=*"),
+        ({"FORWARDED_ALLOW_IPS": "10.0.0.1, 0.0.0.0/0"}, {"login_limiter": InMemoryLoginLimiter()}, "0.0.0.0/0 every"),
+        ({"FORWARDED_ALLOW_IPS": "::/0"}, {"login_limiter": InMemoryLoginLimiter()}, "=::/0 every"),
         ({"FORWARDED_ALLOW_IPS": "*"}, {"login_limiter": InMemoryLoginLimiter()}, "KWIK_FORWARDED_ALLOW_IPS=*"),
         ({"FORWARDED_ALLOW_IPS": "*"}, {"send_password_reset": send_nothing}, "KWIK_FORWARDED_ALLOW_IPS=*"),
         ({"FORWARDED_ALLOW_IPS": PROXY}, {"login_limiter": InMemoryLoginLimiter()}, None),

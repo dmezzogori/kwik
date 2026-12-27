@@ -46,6 +46,7 @@ HOST = "127.0.0.1"
 CLIENT = "127.0.0.2"
 INVENTED = "6.6.6.6"
 PUBLIC_NAME = "api.example.com"
+OTHER_NAME = "evil.example"
 UPSTREAM = "app:8080"
 PREFIX = "/api/v1"
 UPLOAD_BYTES = 20_000_000
@@ -159,8 +160,8 @@ def nginx(directory: Path, upstream: str, certificate: tuple[Path, Path]) -> Gen
     """Run nginx as the page says, and give its ports for http and https."""
     http, https = free_port(), free_port()
     replacements = {
-        "listen 80;": f"listen {HOST}:{http};",
-        "listen 443 ssl;": f"listen {HOST}:{https} ssl;",
+        "listen 80": f"listen {HOST}:{http}",
+        "listen 443 ssl": f"listen {HOST}:{https} ssl",
         UPSTREAM: upstream,
     }
     path = directory / "nginx.conf"
@@ -250,8 +251,9 @@ class ToThisHost(httpx2.AsyncHTTPTransport):
 
     async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
         """Send the name in the request and in the TLS handshake."""
-        request.headers["Host"] = PUBLIC_NAME
-        request.extensions = {**request.extensions, "sni_hostname": PUBLIC_NAME}
+        if request.headers["Host"].startswith(HOST):
+            request.headers["Host"] = PUBLIC_NAME
+        request.extensions = {"sni_hostname": PUBLIC_NAME, **request.extensions}
         return await super().handle_async_request(request)
 
 
@@ -334,6 +336,16 @@ async def test_http_leads_to_https(ports: tuple[int, int, int]) -> None:
         response = await client.get("/seen")
     assert response.is_redirect
     assert response.headers["Location"].startswith(f"https://{PUBLIC_NAME}")
+
+
+@pytest.mark.parametrize("tls_name", [PUBLIC_NAME, OTHER_NAME])
+async def test_another_name_does_not_reach_the_application(ports: tuple[int, int, int], tls_name: str) -> None:
+    """Otherwise the application would take a name that somebody has invented for its own, as in a link."""
+    async with client_for("https", ports[1]) as client:
+        with suppress(httpx2.TransportError):
+            response = await client.get("/seen", headers={"Host": OTHER_NAME}, extensions={"sni_hostname": tls_name})
+            # The application would answer with the name.
+            assert OTHER_NAME not in response.text
 
 
 async def test_two_proxies_in_a_row(tmp_path: Path, certificate: tuple[Path, Path]) -> None:

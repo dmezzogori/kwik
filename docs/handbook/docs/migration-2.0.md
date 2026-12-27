@@ -1397,7 +1397,7 @@ after a request of this client, so the test calls `await session.refresh(x)` bef
 | `kwik.api.endpoints.login.reset_password` | function | coroutine |  |
 | `kwik.api.endpoints.login.stop_impersonating` | function | coroutine |  |
 | `kwik.api.endpoints.login.test_token` | function | coroutine |  |
-| `kwik.api.endpoints.password_reset.password_reset_router` | instance | new | The routes for a forgotten password, which Kwik(send_password_reset=...) adds; since 2.4. Instance of `fastapi.routing.APIRouter`. |
+| `kwik.api.endpoints.password_reset.password_reset_router` | instance | new | The routes for a forgotten password: Kwik(send_password_reset=...) adds them, and include_router cannot; since 2.4. Instance of `fastapi.routing.APIRouter`. |
 | `kwik.api.endpoints.permissions.create_permission` | function | coroutine |  |
 | `kwik.api.endpoints.permissions.delete_permission` | function | coroutine | New parameters, passed by keyword: `settings`. |
 | `kwik.api.endpoints.permissions.permissions_router` | instance | unchanged | Instance of `kwik.routers.AuthenticatedRouter`. Also importable as `kwik.api.endpoints.permissions_router`. |

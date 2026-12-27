@@ -8,10 +8,12 @@ from datetime import UTC, datetime, timedelta
 from http import HTTPStatus
 from typing import TYPE_CHECKING
 
+import psycopg
 import pytest
 from fastapi import Request
 from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import async_sessionmaker
+from sqlalchemy.ext.asyncio import create_async_engine as sqlalchemy_create_async_engine
 from sqlalchemy.orm import DeclarativeBase
 
 import kwik._security_core as security_core
@@ -139,7 +141,7 @@ class TestRow:
         assert len({value for row in await bench.rows() for value in (row.key, row.account)}) == 2 + 2
 
     async def test_the_account_is_the_same_from_everywhere(self, bench: SqlBench) -> None:
-        """An application can count or clear all addresses of one account and one purpose."""
+        """So a later kwik can count or clear all addresses of one account and one purpose."""
         await fail(bench, 4)
         await fail(bench, 3, address=OTHER_ADDRESS)
         await fail(bench, 2, purpose="second-factor")
@@ -158,19 +160,22 @@ class TestSharedCount:
         bench.use()
         assert await admitted(bench, 2) == [None, about(WAIT)]
 
+    @pytest.mark.parametrize("failures", [FAILURES, 4 * FAILURES])
     @pytest.mark.parametrize("level", ["READ COMMITTED", "REPEATABLE READ", "SERIALIZABLE"])
     async def test_a_hundred_attempts_at_the_same_moment(
-        self, concurrent_bench: SqlBench, level: str, monkeypatch: pytest.MonkeyPatch
+        self, concurrent_bench: SqlBench, level: str, failures: int, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Five are admitted, whatever isolation the database has by default."""
+        """As many are admitted as are free, whatever isolation the database has by default."""
         attempts = 100
         # On a busy machine they wait longer for the 30 connections than a request is to wait.
         monkeypatch.setattr(sql_limiter, "_CONNECTION_SECONDS", WAIT_LIMIT)
         engine = concurrent_bench.sessions.kw["bind"].execution_options(isolation_level=level)
-        concurrent_bench.login_limiter = SqlLoginLimiter(LimitRow, session_factory=async_sessionmaker(engine))
+        concurrent_bench.login_limiter = SqlLoginLimiter(
+            LimitRow, failures=failures, session_factory=async_sessionmaker(engine)
+        )
         answers = await asyncio.gather(*(admitted(concurrent_bench) for _ in range(attempts)))
-        assert answers.count([None]) == FAILURES
-        assert answers.count([about(WAIT)]) == attempts - FAILURES
+        assert answers.count([None]) == failures
+        assert answers.count([about(WAIT)]) == attempts - failures
 
     @pytest.mark.parametrize("path", [LOGIN, OWN_PASSWORD])
     async def test_it_lasts_although_the_request_is_refused(
@@ -262,6 +267,24 @@ class TestConnections:
                 for response in responses
                 if response.status_code == HTTPStatus.SERVICE_UNAVAILABLE
             )
+
+    async def test_a_connection_that_takes_long_to_open(
+        self, concurrent_bench: SqlBench, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The first login after a start waits for it, as every request does: cut off, no login would ever get one."""
+        monkeypatch.setattr(sql_limiter, "_CONNECTION_SECONDS", 0.05)
+        url = concurrent_bench.sessions.kw["bind"].url.set(drivername="postgresql")
+
+        async def open_slowly() -> psycopg.AsyncConnection:
+            await asyncio.sleep(0.2)
+            return await psycopg.AsyncConnection.connect(url.render_as_string(hide_password=False))
+
+        engine = sqlalchemy_create_async_engine("postgresql+psycopg://", async_creator=open_slowly)
+        try:
+            concurrent_bench.login_limiter = SqlLoginLimiter(LimitRow, session_factory=async_sessionmaker(engine))
+            assert await admitted(concurrent_bench, 2) == [None, None]
+        finally:
+            await engine.dispose()
 
     async def test_an_attempt_needs_a_request(self) -> None:
         """The key and the database are those of its application."""

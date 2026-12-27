@@ -16,6 +16,14 @@ if TYPE_CHECKING:
     from fastapi import Request
 
 
+def _can_be_hashed(password: str) -> bool:
+    """Return whether bcrypt takes `password`: it is not too long, and has no half characters."""
+    try:
+        return len(password.encode()) <= BCRYPT_MAX_PASSWORD_BYTES
+    except UnicodeEncodeError:
+        return False
+
+
 def limited_password(
     request: Request | None,
     *,
@@ -27,10 +35,9 @@ def limited_password(
     """
     Put the login limiter around the check of `password`, which goes through these `methods` of `crud_users`.
 
-    A password that is too long for bcrypt is not counted: it cannot be right, and nothing is spent on it. But where
+    A password of which bcrypt makes no hash is not counted: it cannot be right, and nothing is spent on it. But where
     the application has replaced one of the methods, it may check passwords in another way.
     """
-    is_too_long = len(password.encode("utf-8", "surrogatepass")) > BCRYPT_MAX_PASSWORD_BYTES
-    if is_too_long and all(crud_users._is_kwiks_own(name) for name in methods):  # noqa: SLF001 - kwik's own
+    if not _can_be_hashed(password) and all(crud_users._is_kwiks_own(name) for name in methods):  # noqa: SLF001 - kwik's own
         return nullcontext()
     return _limited(request, username=username, wrong=wrong)

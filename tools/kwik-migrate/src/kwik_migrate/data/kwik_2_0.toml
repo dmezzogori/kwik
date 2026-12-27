@@ -269,7 +269,7 @@ added_params = []
 replacement = ""
 context_manager = false
 blocking = false
-note = "The routes for a forgotten password, which Kwik(send_password_reset=...) adds; since 2.4"
+note = "The routes for a forgotten password: Kwik(send_password_reset=...) adds them, and include_router cannot; since 2.4"
 
 [[symbol]]
 name = "kwik.api.endpoints.permissions.create_permission"

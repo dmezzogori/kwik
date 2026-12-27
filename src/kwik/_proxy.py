@@ -89,6 +89,11 @@ def _values(scope: Scope, name: bytes) -> list[str]:
     return [value.decode("latin-1").strip() for key, value in scope["headers"] if key == name]
 
 
+def _was_read_by_the_server(peer: tuple[str, int] | None) -> bool:
+    """Return whether the server has put the client into the place of the peer: no connection has the port 0."""
+    return peer is not None and bool(peer[0]) and not peer[1]
+
+
 class ProxyCountMiddleware:
     """
     Take the client from ``X-Forwarded-For`` by the number of proxies in front, and the scheme from their header.
@@ -104,11 +109,19 @@ class ProxyCountMiddleware:
         self.count = count
         self.trusted = None if trusted is None else _addresses_in(trusted)
         self._has_warned = False
+        self._has_warned_about_the_server = False
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         """Rewrite the client and the scheme of a request or a WebSocket."""
-        if scope["type"] in {"http", "websocket"} and self._believes(scope.get("client")):
-            self._rewrite(scope)
+        if scope["type"] in {"http", "websocket"}:
+            peer = scope.get("client")
+            if _was_read_by_the_server(peer):
+                # The peer is not known any more, and the server has believed it. To count is no worse, and better than
+                # the first entry, which the server takes when it believes everybody.
+                self._warn_about_the_server(scope)
+                self._rewrite(scope)
+            elif self._believes(peer):
+                self._rewrite(scope)
         await self.app(scope, receive, send)
 
     def _believes(self, peer: tuple[str, int] | None) -> bool:
@@ -140,6 +153,18 @@ class ProxyCountMiddleware:
             return
         # The port of the client is not known, for which uvicorn puts 0 too.
         scope["client"] = (client, 0)
+
+    def _warn_about_the_server(self, scope: Scope) -> None:
+        """Log once that the server reads the header too, which hides from kwik who has sent it."""
+        if self._has_warned_about_the_server or not _values(scope, b"x-forwarded-for"):
+            return
+        self._has_warned_about_the_server = True
+        logger.warning(
+            "The server reads X-Forwarded-For before kwik counts the proxies, so kwik cannot see whether the header "
+            "comes from a proxy: whoever reaches the server past it can choose an address. Start the server with "
+            "--no-proxy-headers, or with `kwik`. See {}",
+            _HANDBOOK_PAGE,
+        )
 
     def _warn(self, problem: str, *values: object) -> None:
         """Log once what is wrong with the header; the client of such a request is the proxy."""
@@ -179,10 +204,10 @@ class UnknownProxyMiddleware:
 
     def _look_at(self, scope: Scope) -> None:
         """Count the request for its peer, and log at the last one that counts."""
-        host, port = scope.get("client") or ("", 0)
-        # The server has taken the client from the header already when the port is 0.
-        if not host or not port:
+        peer = scope.get("client")
+        if not peer or not peer[0] or _was_read_by_the_server(peer):
             return
+        host = peer[0]
         if host in self._seen:
             requests, with_header = self._seen[host]
         elif len(self._seen) < _WATCHED_PEERS and _is_private(host) and not self.trusted(host):
@@ -213,8 +238,11 @@ class UnknownProxyMiddleware:
             )
         else:
             logger.warning(
-                "{} sends requests with and without X-Forwarded-For, so it does not set the header itself: do not "
-                "believe it until it does. See {}",
+                "Requests come from {} with and without X-Forwarded-For, which kwik does not believe. If it is your "
+                "proxy, sets the header for every client, and those without are its own, as a health check, set "
+                "KWIK_FORWARDED_ALLOW_IPS={}. If it passes on what the client sends, as nginx does with proxy_pass "
+                "alone, let it set the header first. See {}",
+                host,
                 host,
                 _HANDBOOK_PAGE,
             )

@@ -17,14 +17,14 @@ Any client can send these headers too. So Kwik believes them only from a proxy t
 |---|---|
 | Runs on the same machine and connects to `127.0.0.1` | Nothing. |
 | Is in another container, or on another machine of a private network | `KWIK_PROXY_COUNT=1` |
-| Stands behind another proxy of yours | `KWIK_PROXY_COUNT=2` |
+| Stands behind another proxy, as the load balancer of a cloud or a CDN | `KWIK_PROXY_COUNT=2` |
 | Has a fixed address, and others in its network can reach Kwik too | `KWIK_FORWARDED_ALLOW_IPS` with the address, with the count or without |
 
 `KWIK_PROXY_COUNT` counts from the right of `X-Forwarded-For`, where each proxy adds the address of whoever has connected to it. What a client has invented is further left, and is not used. Kwik believes the headers from private addresses only (`127.0.0.0/8`, `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`, `169.254.0.0/16`, `::1`, `fc00::/7` and `fe80::/10`) and from a unix socket. Whoever reaches Kwik past the proxy from the internet is not believed; whoever does so from a private network is, unless you set `KWIK_FORWARDED_ALLOW_IPS` too.
 
 Do not set a number that is too high: the client could choose its address then. Do not publish the port of the application either. In Docker Compose, leave `ports` to the proxy.
 
-The server that `kwik` starts follows these settings. If you start uvicorn yourself, give it `--no-proxy-headers` with a count.
+The server that `kwik` starts follows these settings. If you start uvicorn yourself, give it `--no-proxy-headers` with a count: otherwise it reads the headers first, and Kwik cannot see any more whether they come from a proxy.
 
 ## nginx {#nginx}
 
@@ -38,6 +38,14 @@ http {
     map $http_upgrade $connection_upgrade {
         default upgrade;
         ''      '';
+    }
+
+    # Whoever asks for another name gets no answer. Without this block nginx would hand such requests on too.
+    server {
+        listen 80 default_server;
+        listen 443 ssl default_server;
+        ssl_reject_handshake on;
+        return 444;
     }
 
     server {
@@ -56,6 +64,7 @@ http {
         client_max_body_size 110m;
 
         gzip on;
+        gzip_vary on;
         gzip_types application/json application/jsonl application/x-ndjson text/csv text/plain;
 
         location / {
@@ -210,6 +219,7 @@ Kwik compresses its responses itself, in Python and on the processor of the work
 Kwik writes each of these lines once for each worker:
 
 - **"Requests come from 172.18.0.5 with X-Forwarded-For, which kwik does not believe"**: all of the first 20 requests from that private address had the header. If it is your proxy, make the setting. If it is the gateway of Docker, such as `172.17.0.1`, do not: a client that uses a published port of the container can seem to come from there, and it has written the header itself.
-- **"172.18.0.5 sends requests with and without X-Forwarded-For"**: a proxy that does not write the header, and hands on what some client has sent. Fix the proxy first; for nginx see [above](#nginx).
+- **"Requests come from 172.18.0.5 with and without X-Forwarded-For"**: either the proxy writes the header for every client, and the requests without it are its own, as when it asks whether the application is well. Then make the setting. Or it does not write the header, and hands on what some client has sent. Then set up the proxy first; for nginx see [above](#nginx).
 - **"X-Forwarded-For has fewer entries than KWIK_PROXY_COUNT"**: one of the proxies does not add its entry, or the number is too high.
+- **"The server reads X-Forwarded-For before kwik counts the proxies"**: you have started the server yourself, and it follows a list of its own, which may believe everybody. Start it with `--no-proxy-headers`.
 - **"With KWIK_FORWARDED_ALLOW_IPS=\* every client can choose its address"**: `*` believes whoever connects, and takes the entry that is furthest left, which is the one that the client has written.

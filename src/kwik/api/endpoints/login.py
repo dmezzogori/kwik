@@ -15,9 +15,10 @@ from kwik.auth import CheckedAccount, LoginAttempt, refresh_session, revoke_sess
 from kwik.auth._records import _new_record, _pair
 from kwik.auth.checked import _is_still, _is_unchanged, _save_session
 from kwik.auth.limiter import _address_of, _limiter_of
+from kwik.auth.password_reset import _attempt_to_mail
 from kwik.core.enum import Permissions
 from kwik.crud import crud_users
-from kwik.crud.users import _UserRow
+from kwik.crud.users import _account_of_reset, _UserRow
 from kwik.database import _holds_connection, _session_itself
 from kwik.dependencies import (
     AuthSessions,
@@ -302,6 +303,15 @@ async def stop_impersonating(
     return _pair(record, settings)
 
 
+async def _clear_counts(request: Request, *, email: str, user_id: int | None) -> None:
+    """Let somebody whose reset token is right log in at once, and ask for another link, as this one ends the others."""
+    if (limiter := _limiter_of(request)) is not None:
+        await limiter.succeeded(LoginAttempt(username=email, address=_address_of(request), request=request))
+    limiters = getattr(request.app.state, "password_reset_limiters", None)
+    if limiters is not None and user_id is not None:
+        await limiters.account.succeeded(_attempt_to_mail(user_id, request))
+
+
 @login_router.post("/reset-password")
 async def reset_password(  # noqa: PLR0913, PLR0917
     token: Annotated[str, Body()],
@@ -309,7 +319,7 @@ async def reset_password(  # noqa: PLR0913, PLR0917
     settings: Settings,
     context: NoUserContext,
     store: AuthSessions,
-    # Without it, as at the login, the count of the login limiter stays as it is.
+    # Without it, as at the login, the counts of the limiters stay as they are.
     request: Request = None,  # type: ignore[assignment]
 ) -> dict:
     """
@@ -320,10 +330,9 @@ async def reset_password(  # noqa: PLR0913, PLR0917
     email = await verify_password_reset_token(token=token, settings=settings, context=context)
     if not email:
         raise TokenValidationError
-    if (limiter := _limiter_of(request)) is not None:
-        # So that the new password works at once. It comes before the reset takes a connection, since a limiter may need
-        # one too.
-        await limiter.succeeded(LoginAttempt(username=email, address=_address_of(request), request=request))
+    if request is not None:
+        # Before the reset takes a connection, since a limiter may need one too.
+        await _clear_counts(request, email=email, user_id=_account_of_reset(context.session))
 
     user = await crud_users.reset_password(email=email, password=password, context=context)
     await revoke_user_sessions(user_id=user.id, store=store)

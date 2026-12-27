@@ -18,9 +18,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **Kwik warns once about a proxy that it does not know**, when each of the first 20 requests of a private address comes with `X-Forwarded-For`: every client seems to have that address, which matters for a limit. The line names the setting. It also warns at the start when there is a limit and `KWIK_FORWARDED_ALLOW_IPS=*` lets every client choose its address.
+- **Kwik warns once about a proxy that it does not know**, when the first 20 requests of a private address come with `X-Forwarded-For`, all or some of them: every client seems to have that address, which matters for a limit. The line names the setting. It also warns at the start when there is a limit and `KWIK_FORWARDED_ALLOW_IPS=*` lets every client choose its address.
 
-- **JSON lines are sent with `X-Accel-Buffering: no`**, as event streams were already, so that nginx passes each line on at once.
+- **Event streams and JSON lines are sent with `X-Accel-Buffering: no`**, so that nginx passes each line on at once. FastAPI sent it with its own event streams already.
 
 ### Upgrading
 
