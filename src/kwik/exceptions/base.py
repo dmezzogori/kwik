@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 from fastapi import HTTPException, status
 
 
@@ -95,3 +97,17 @@ class FileTooLargeError(KwikError):
     def __init__(self, detail: str = "File too large") -> None:
         """Initialize file-too-large exception with custom detail message."""
         super().__init__(status_code=status.HTTP_413_CONTENT_TOO_LARGE, detail=detail)
+
+
+class TooManyRequestsError(KwikError):
+    """
+    Exception raised when a client has to wait before it may try again.
+
+    The answer has the seconds in ``Retry-After``, as a whole number that is at least 1.
+    """
+
+    def __init__(self, retry_after: float, detail: str = "Too many requests") -> None:
+        """Initialize the exception with the seconds to wait and the message for the client."""
+        # Rounded up: a client that waits as long as it was told is not to be refused again.
+        headers = {"Retry-After": str(max(1, math.ceil(retry_after)))}
+        super().__init__(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=detail, headers=headers)

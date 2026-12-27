@@ -23,6 +23,7 @@ from .base import (
     KwikError,
     NoAdministratorLeftError,
     TokenValidationError,
+    TooManyRequestsError,
 )
 from .handler import (
     integrity_error_handler,
@@ -51,6 +52,7 @@ __all__ = [
     "RefreshTokenReusedError",
     "SessionRevokedError",
     "TokenValidationError",
+    "TooManyRequestsError",
     "UserNotFoundError",
     "integrity_error_handler",
     "kwik_exception_handler",

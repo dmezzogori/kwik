@@ -819,6 +819,45 @@ blocking = false
 note = "Awaited; since 2.2, opens the session of a login of your own if the account has not changed since its password was checked"
 
 [[symbol]]
+name = "kwik.auth.limiter.InMemoryLoginLimiter"
+kind = "class"
+fate = "new"
+aliases = ["kwik.auth.InMemoryLoginLimiter"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Counts wrong passwords in the memory of a worker; since 2.4"
+
+[[symbol]]
+name = "kwik.auth.limiter.LoginAttempt"
+kind = "class"
+fate = "new"
+aliases = ["kwik.auth.LoginAttempt"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "What a limiter is asked about: who, from where, and for what; since 2.4"
+
+[[symbol]]
+name = "kwik.auth.limiter.LoginLimiter"
+kind = "class"
+fate = "new"
+aliases = ["kwik.auth.LoginLimiter"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "The protocol of a login limiter: every method is a coroutine; since 2.4"
+
+[[symbol]]
 name = "kwik.auth.memory.InMemoryAuthSessionStore"
 kind = "class"
 fate = "unchanged"
@@ -2911,6 +2950,19 @@ replacement = ""
 context_manager = false
 blocking = false
 note = ""
+
+[[symbol]]
+name = "kwik.exceptions.base.TooManyRequestsError"
+kind = "class"
+fate = "new"
+aliases = ["kwik.exceptions.TooManyRequestsError"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "A client that has to wait: 429 with Retry-After; since 2.4"
 
 [[symbol]]
 name = "kwik.exceptions.handler.integrity_error_handler"

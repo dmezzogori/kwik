@@ -5,11 +5,14 @@ kwik defines the session record, the store protocol an application implements to
 it, an in-memory store, and the service that opens, refreshes and revokes sessions. The
 application owns the session table; kwik adds none. Every store method and every service
 function is a coroutine.
+
+A login limiter slows down the guessing of passwords.
 """
 
 from __future__ import annotations
 
 from .checked import CheckedAccount, open_checked_session
+from .limiter import InMemoryLoginLimiter, LoginAttempt, LoginLimiter
 from .memory import InMemoryAuthSessionStore
 from .service import (
     IssuedSession,
@@ -28,7 +31,10 @@ __all__ = [
     "AuthSessionStore",
     "CheckedAccount",
     "InMemoryAuthSessionStore",
+    "InMemoryLoginLimiter",
     "IssuedSession",
+    "LoginAttempt",
+    "LoginLimiter",
     "issue_session",
     "open_checked_session",
     "open_session",

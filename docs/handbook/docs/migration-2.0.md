@@ -1440,6 +1440,9 @@ after a request of this client, so the test calls `await session.refresh(x)` bef
 | `kwik.auth.checked.CheckedAccount` | class | new | An account as it was when its password was checked, for open_checked_session; since 2.2. Also importable as `kwik.auth.CheckedAccount`. |
 | `kwik.auth.checked.CheckedAccount.of` | method | new | Awaited; since 2.2. Also importable as `kwik.auth.CheckedAccount.of`. |
 | `kwik.auth.checked.open_checked_session` | function | new | Awaited; since 2.2, opens the session of a login of your own if the account has not changed since its password was checked. Also importable as `kwik.auth.open_checked_session`. |
+| `kwik.auth.limiter.InMemoryLoginLimiter` | class | new | Counts wrong passwords in the memory of a worker; since 2.4. Also importable as `kwik.auth.InMemoryLoginLimiter`. |
+| `kwik.auth.limiter.LoginAttempt` | class | new | What a limiter is asked about: who, from where, and for what; since 2.4. Also importable as `kwik.auth.LoginAttempt`. |
+| `kwik.auth.limiter.LoginLimiter` | class | new | The protocol of a login limiter: every method is a coroutine; since 2.4. Also importable as `kwik.auth.LoginLimiter`. |
 | `kwik.auth.memory.InMemoryAuthSessionStore` | class | unchanged | Implements the async protocol; its methods are coroutines. Also importable as `kwik.auth.InMemoryAuthSessionStore`. |
 | `kwik.auth.memory.InMemoryAuthSessionStore.create` | method | coroutine | Also importable as `kwik.auth.InMemoryAuthSessionStore.create`. |
 | `kwik.auth.memory.InMemoryAuthSessionStore.get` | method | coroutine | Also importable as `kwik.auth.InMemoryAuthSessionStore.get`. |
@@ -1601,6 +1604,7 @@ after a request of this client, so the test calls `await session.refresh(x)` bef
 | `kwik.exceptions.base.KwikError` | class | unchanged | Bases: `builtins.Exception`. Also importable as `kwik.exceptions.KwikError`. |
 | `kwik.exceptions.base.NoAdministratorLeftError` | class | new | A change that would leave nobody who can administer access control, which kwik's routes refuse with 409; since 2.3. Also importable as `kwik.exceptions.NoAdministratorLeftError`. |
 | `kwik.exceptions.base.TokenValidationError` | class | unchanged | Bases: `kwik.exceptions.base.KwikError`. Also importable as `kwik.exceptions.TokenValidationError`. |
+| `kwik.exceptions.base.TooManyRequestsError` | class | new | A client that has to wait: 429 with Retry-After; since 2.4. Also importable as `kwik.exceptions.TooManyRequestsError`. |
 | `kwik.exceptions.handler.integrity_error_handler` | function | new | Since 2.1. Answers 409 when a foreign key is violated. Also importable as `kwik.exceptions.integrity_error_handler`. |
 | `kwik.exceptions.handler.kwik_exception_handler` | function | unchanged | Also importable as `kwik.exceptions.kwik_exception_handler`. |
 | `kwik.exceptions.handler.operational_error_handler` | function | new | Since 2.1. Answers 503 with Retry-After when PostgreSQL refuses the connection or cannot be reached. Also importable as `kwik.exceptions.operational_error_handler`. |
