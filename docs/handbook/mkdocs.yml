@@ -32,6 +32,7 @@ nav:
     - Database: database.md
     - Authentication: authentication.md
     - Mail: mail.md
+    - Behind a proxy: proxy.md
   - Testing:
       - Overview: testing.md
       - Fixtures: testing-fixtures.md

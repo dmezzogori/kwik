@@ -262,7 +262,7 @@ Five wrong passwords in a row for one account from one address are free. Then th
 The numbers are arguments: `InMemoryLoginLimiter(failures=5, wait=30, longest_wait=900)`.
 
 !!! warning "Set up the proxy first"
-    The limit goes by the address of the client. Behind a proxy that Kwik does not know, every client has the address of the proxy, and five wrong passwords of anybody make the owner of the account wait. See [Behind a proxy](writing-endpoints.md#proxy).
+    The limit goes by the address of the client. Behind a proxy that Kwik does not know, every client has the address of the proxy, and five wrong passwords of anybody make the owner of the account wait. See [Behind a proxy](proxy.md).
 
 It counts wherever a route of Kwik checks a password: `POST /login/access-token`, `PUT /users/me/password`, `PUT /users/{id}/password`, and `PUT /users/me` when the email changes. The last three are for a stolen token, with which somebody could guess the password behind it. An email that nobody has is counted like one that somebody has, so the answers do not tell which accounts exist. The account is the email in lower case, and an IPv6 client is counted by its /64 network. A password that is too long for bcrypt cannot be right, and does not count.
 
@@ -386,7 +386,7 @@ The text, the language and the address of the page are yours, and so is the way 
 Without a limit anybody could fill the mailbox of somebody else. There are always two:
 
 - **An account gets three mails**, then one after 5 minutes, which doubles up to an hour. The answer stays `200`: the person has a link already, and it still works.
-- **An address may ask ten times**, for whatever account, then once in 6 minutes. After that it gets `429` with `Retry-After`. Set up the [proxy](writing-endpoints.md#proxy) first, or all clients count as one.
+- **An address may ask ten times**, for whatever account, then once in 6 minutes. After that it gets `429` with `Retry-After`. Set up the [proxy](proxy.md) first, or all clients count as one.
 
 Each worker counts for itself. To count elsewhere, or with other numbers, pass two [limiters](#login-limit):
 

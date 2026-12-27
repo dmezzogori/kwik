@@ -69,6 +69,9 @@ uv run pytest tests/crud/test_crud_users.py
 # Run specific test method
 uv run pytest tests/crud/test_crud_users.py::TestUserCRUD::test_create_user
 
+# Run the proxies of the handbook's page, which are left out by default (needs Docker)
+uv run pytest -m proxies -n 0 --no-cov
+
 # Disable coverage for even faster execution during development
 uv run pytest --no-cov --disable-warnings --tb=short
 ```
@@ -94,6 +97,7 @@ tests/
 ├── crud/          # AutoCRUD and the CRUD classes of users, roles, permissions
 ├── dependencies/  # Sessions, commits, bearer and API key authentication, list queries
 ├── models/        # Models
+├── proxies/       # The configurations of the handbook's proxy.md, with nginx, Caddy and Traefik in containers
 ├── security/      # Tokens and passwords
 ├── testing/       # The testing plugin, clients, scenarios and factories
 ├── utils/         # Utility functions

@@ -681,13 +681,14 @@ An error at the start ends the start of the application. For listeners and instr
 
 ### Behind a proxy {#proxy}
 
-Behind a proxy every connection comes from the proxy, which says in `X-Forwarded-For` and `X-Forwarded-Proto` who the client is. Kwik believes these headers only from a proxy that it trusts, since any client can send them:
+Behind a proxy every connection comes from the proxy, which says in `X-Forwarded-For` and `X-Forwarded-Proto` who the client is. Kwik believes these headers only from a proxy that it trusts, since any client can send them. [Behind a proxy](proxy.md) says which setting to take, and has a complete configuration for nginx, Caddy and Traefik.
 
 | Setting | Default | Meaning |
 |---------|---------|---------|
 | `KWIK_FORWARDED_ALLOW_IPS` | not set | The proxies that are believed: addresses or networks, separated by commas, as `10.0.0.1,10.1.0.0/16`. `*` believes everybody, so only where nobody but the proxy can connect. |
 | `KWIK_PROXY_COUNT` | not set | How many proxies stand in front, where their addresses are not known, as in Docker. The client is then the entry that the outermost one has added. Believed are private addresses and a unix socket, or only `KWIK_FORWARDED_ALLOW_IPS` where that is set too. |
 | `KWIK_PROXY_HEADERS` | true | Off, nobody is believed: `request.client` is whoever has opened the connection. |
+| `KWIK_RESPONSE_COMPRESSION` | true | Off, Kwik does not compress the responses, and leaves it to the proxy. |
 
 Without the first two it is as before these settings: the server that `kwik` starts goes by the variable `FORWARDED_ALLOW_IPS` of uvicorn and gunicorn, whose default is the host itself, and the application believes the host itself. If you start uvicorn yourself, it does not know these settings: give it `--forwarded-allow-ips`, or `--no-proxy-headers`, too.
 
