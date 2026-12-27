@@ -41,6 +41,7 @@ if TYPE_CHECKING:
 
 REFRESH_URL = "/api/v1/login/refresh"
 NO_GRACE_SECONDS = 0
+COOKIE = "myapp_refresh"
 REUSE_DETAIL = "Refresh token reused; session revoked"
 INVALID_TOKEN_CHALLENGE = 'Bearer error="invalid_token"'
 
@@ -217,6 +218,25 @@ async def test_reuse_commits_revocation_and_nothing_else(
     assert await _committed_markers(engine, marker) == {_revoke_marker(marker, sid)}
     after = await _committed_row_counts(engine)
     assert after == {**before, Role.__tablename__: before[Role.__tablename__] + 1}
+
+
+async def test_reuse_of_a_cookie_commits_the_revocation(
+    settings: BaseKwikSettings, engine: AsyncEngine, admin_user: User, marker: str
+) -> None:
+    """The answer deletes the cookie, and the error that carries this is still the one that kwik commits for."""
+    changes = {"REFRESH_TOKEN_COOKIE": COOKIE, "REFRESH_REUSE_GRACE_SECONDS": NO_GRACE_SECONDS}
+    changed = settings.model_copy(update=changes)
+    inner = InMemoryAuthSessionStore()
+    first = await open_session(user_id=admin_user.id, settings=changed, store=inner)
+    kwik = _kwik_with_store(changed, inner, admin_user, marker, write_on_get=False)
+    async with running(kwik.app), KwikClient(kwik.app) as client:
+        headers = {"Cookie": f"{COOKIE}={first.refresh_token}"}
+        assert (await client.post(REFRESH_URL, headers=headers)).status_code == HTTPStatus.OK
+        client.cookies.clear()
+        reused = await client.post(REFRESH_URL, headers=headers)
+    assert reused.json()["detail"] == REUSE_DETAIL
+    assert "Max-Age=0" in reused.headers["Set-Cookie"]
+    assert await _committed_markers(engine, marker) == {_revoke_marker(marker, _sid(first, changed))}
 
 
 async def test_plain_refusal_commits_nothing(

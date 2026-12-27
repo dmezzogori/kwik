@@ -27,6 +27,7 @@ from .service import (
 )
 from .sql_limiter import LoginLimitColumns, SqlLoginLimiter
 from .store import AuthSession, AuthSessionStore, store_for
+from .token_cookie import delete_refresh_cookie, send_refresh_cookie
 
 __all__ = [
     "AuthSession",
@@ -41,6 +42,7 @@ __all__ = [
     "PasswordReset",
     "PasswordResetLimiters",
     "SqlLoginLimiter",
+    "delete_refresh_cookie",
     "issue_session",
     "limited_attempt",
     "open_checked_session",
@@ -50,5 +52,6 @@ __all__ = [
     "revoke_session",
     "revoke_user_sessions",
     "rotate_session",
+    "send_refresh_cookie",
     "store_for",
 ]

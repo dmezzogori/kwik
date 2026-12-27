@@ -1210,6 +1210,32 @@ blocking = false
 note = "The app's store instance, else one its auth_session_store_factory builds for a database session; None without either"
 
 [[symbol]]
+name = "kwik.auth.token_cookie.delete_refresh_cookie"
+kind = "function"
+fate = "new"
+aliases = ["kwik.auth.delete_refresh_cookie"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Not awaited; deletes the cookie of the refresh token, for a logout of your own; since 2.5"
+
+[[symbol]]
+name = "kwik.auth.token_cookie.send_refresh_cookie"
+kind = "function"
+fate = "new"
+aliases = ["kwik.auth.send_refresh_cookie"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Not awaited; puts the refresh token into the cookie of a login of your own; since 2.5"
+
+[[symbol]]
 name = "kwik.bridge.call_sync"
 kind = "function"
 fate = "new"

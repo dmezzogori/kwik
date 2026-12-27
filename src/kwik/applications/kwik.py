@@ -73,6 +73,8 @@ if TYPE_CHECKING:
 # The proxy that is believed without a setting, as uvicorn does it.
 _THIS_HOST = "127.0.0.1"
 
+_REFRESH_COOKIE_SECTION = "https://davide.mezzogori.com/kwik/authentication/#refresh-cookie"
+
 # The networks that everybody is in, which believe as many as `*`.
 _EVERY_NETWORK = {"0.0.0.0/0", "::/0"}
 
@@ -100,14 +102,18 @@ def _warn_if_overrides_in_production(app: FastAPI, settings: BaseKwikSettings) -
     )
 
 
-def _warn_if_session_tokens_live_longer(app: FastAPI, settings: BaseKwikSettings) -> None:
-    """Warn when the tokens of auth sessions live longer than the lifetime that kwik 1 took for them too."""
-    has_store = (
+def _has_store(app: FastAPI) -> bool:
+    """Return whether the application has auth sessions, however it has got its store."""
+    return (
         app.state.auth_session_store is not None
         or app.state.auth_session_store_factory is not None
         or _get_auth_session_store in app.dependency_overrides
     )
-    if not has_store or settings.ACCESS_TOKEN_EXPIRE_MINUTES >= settings.SESSION_ACCESS_TOKEN_EXPIRE_MINUTES:
+
+
+def _warn_if_session_tokens_live_longer(app: FastAPI, settings: BaseKwikSettings) -> None:
+    """Warn when the tokens of auth sessions live longer than the lifetime that kwik 1 took for them too."""
+    if not _has_store(app) or settings.ACCESS_TOKEN_EXPIRE_MINUTES >= settings.SESSION_ACCESS_TOKEN_EXPIRE_MINUTES:
         return
     logger.warning(
         "The access tokens of auth sessions live {} minutes, longer than the {} of ACCESS_TOKEN_EXPIRE_MINUTES. Since "
@@ -144,6 +150,26 @@ def _warn_if_cookies_go_over_http(settings: BaseKwikSettings) -> None:
         logger.warning(
             "With KWIK_COOKIE_SECURE=false a browser sends the cookies of kwik over plain http too, where anybody on "
             "the way can read them. It is for a development without https: take it out in production."
+        )
+
+
+def _describe_refresh_cookie(app: FastAPI, settings: BaseKwikSettings) -> None:
+    """Say what the cookie for the refresh token needs, and who can use it besides the application's own pages."""
+    if settings.REFRESH_TOKEN_COOKIE is None:
+        return
+    if not _has_store(app):
+        logger.warning(
+            "KWIK_REFRESH_TOKEN_COOKIE is set, but there is no refresh token without auth sessions, so no cookie "
+            "either: give Kwik an auth_session_store or an auth_session_store_factory. See {}",
+            _REFRESH_COOKIE_SECTION,
+        )
+    if settings.BACKEND_CORS_ORIGINS:
+        # No warning: a frontend on a host of its own has to be there.
+        logger.info(
+            "The refresh token is in a cookie, so a page of each of these origins can act as whoever is signed in and "
+            "visits it: {}. Take out of KWIK_BACKEND_CORS_ORIGINS what is not yours or not needed. See {}",
+            ", ".join(str(origin).rstrip("/") for origin in settings.BACKEND_CORS_ORIGINS),
+            _REFRESH_COOKIE_SECTION,
         )
 
 
@@ -263,6 +289,7 @@ def _make_lifespan(
             _warn_if_session_tokens_live_longer(app, settings)
             _warn_if_clients_choose_their_address(app, settings)
             _warn_if_cookies_go_over_http(settings)
+            _describe_refresh_cookie(app, settings)
             logger.debug("Kwik application lifespan started.")
             logger.opt(lazy=True).debug(
                 "Initializing Kwik application with settings: {}",

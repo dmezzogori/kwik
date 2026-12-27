@@ -134,34 +134,62 @@ Content-Type: application/json
 {"refresh_token": "..."}
 ```
 
-`/login/refresh` is public: the access token may already have expired. The refresh token travels in the JSON body only. An application that wants an HttpOnly cookie re-declares the route and calls `refresh_session` itself:
-
-```python
-from fastapi import APIRouter, Request, Response
-from kwik.api import build_api_router
-from kwik.auth import refresh_session
-from kwik.dependencies import AuthSessions, NoUserContext, Settings
-from kwik.schemas import Token
-
-api_router = APIRouter()
-
-
-@api_router.post("/login/refresh", response_model=Token)
-async def refresh_from_cookie(
-    request: Request, response: Response, settings: Settings, store: AuthSessions, context: NoUserContext
-) -> Token:
-    token = request.cookies.get("refresh_token", "")
-    pair = await refresh_session(refresh_token=token, settings=settings, store=store, context=context)
-    response.set_cookie("refresh_token", pair.refresh_token, httponly=True, secure=True, samesite="strict")
-    return pair.model_copy(update={"refresh_token": None})
-
-
-api_router.include_router(build_api_router(exclude=[("POST", "/login/refresh")]))
-```
-
-`context` is for the sessions of an [impersonation](#impersonation), which are checked again at the refresh. The login sets the cookie for the first time, so it is re-declared too, see [A login route of your own](#own-login).
+`/login/refresh` is public: the access token may already have expired. The refresh token travels in the JSON body, or in a [cookie](#refresh-cookie), which is the better place for a frontend in a browser.
 
 `POST /login/logout` revokes the current session, so its access and refresh tokens stop working.
+
+### The refresh token in a cookie {#refresh-cookie}
+
+What is in the JSON body, JavaScript has to keep, so a script that somebody smuggles into your page can take the refresh token, and use it elsewhere for as long as the session lasts. In a cookie no script can read it. One setting turns this on:
+
+```dotenv
+KWIK_REFRESH_TOKEN_COOKIE=myapp_refresh
+```
+
+| Route | With the cookie |
+|---|---|
+| `POST /login/access-token` | Sets the cookie. The body has `"refresh_token": null`. |
+| `POST /login/refresh` | Reads the cookie, needs no body, and sets the next cookie. A `401` for the cookie deletes it; after any other error it stays. |
+| `POST /login/impersonate` | Sets the cookie of the impersonation in the place of the administrator's own. |
+| `POST /login/stop_impersonating` | Ends the administrator's old session together with the impersonation, since its refresh token has left the browser, and sets the cookie of the new one. |
+
+The cookie is `HttpOnly`, `Secure` and `SameSite=Strict`. It has the path `/api/v1/login`, so the browser sends it to these routes only, and it lasts as long as the session. The access token stays in the body: the frontend keeps it in memory, and asks for a new one after a reload with a refresh.
+
+The name is yours, and kwik refuses one that begins with `__Host-`, which a browser takes for the path `/` only.
+
+**In the frontend:**
+
+- Send no body to `/login/refresh`. `{"refresh_token": null}` answers `422`. A token in the body counts when there is no cookie, so whoever was signed in before you turned the setting on stays signed in: the first refresh sets the cookie.
+- All tabs of a browser share the cookie. Whoever signs in as somebody else in one tab, or impersonates somebody there, does so in the other tabs after their next refresh. Compare the `sub` of the new access token with the one before, and load the page again when it is another user.
+- For a frontend on another host than the API, as `app.example.com` with `api.example.com`, put its origin into [`KWIK_BACKEND_CORS_ORIGINS`](writing-endpoints.md#cors), and send the requests to `/login` with `credentials: "include"`. Both hosts have to belong to one domain: a browser does not send this cookie from another site.
+
+**Who can use it:**
+
+- A page of **every origin in `KWIK_BACKEND_CORS_ORIGINS`** under your domain can ask for a refresh, and read the access token of whoever is signed in and visits it. Take out what is not yours or is not needed, as an old preview. Kwik writes the list into the log at the start.
+- Run **no code of others under your domain**, as on `blog.example.com`. Another host cannot read the cookie, but it can set one with the same name. When the browser sends two, kwik uses neither, and says so once in the log. So such a host can keep out somebody who is signed in, but not slip them into another account. In a browser that has no cookie yet, the planted one counts.
+- Requests that a page of any other origin has caused are [refused](#other-origins).
+
+| Setting | Default | Meaning |
+|---------|---------|---------|
+| `KWIK_REFRESH_TOKEN_COOKIE` | not set | The name of the cookie. Without it the refresh token is in the body. |
+| `KWIK_COOKIE_SECURE` | true | Off, the cookies of kwik go over plain `http` too. Browsers take a `Secure` cookie on `http://localhost`, but Safari does not, and none does for an address of your network. For the development only: in production kwik warns. |
+
+If you turn the setting off again, or change the name, everybody has to sign in again, and the sessions of the old cookies go on for up to `KWIK_REFRESH_TOKEN_EXPIRE_MINUTES`. To end them, revoke them in your store.
+
+### Requests from other origins {#other-origins}
+
+A browser sends a cookie by itself, also when a page of somebody else has caused the request. `SameSite=Strict` stops that for other sites, but not for another host of your domain. So wherever kwik reads or sets a cookie it looks at two headers that a page cannot forge. With `GET`, `HEAD` and `OPTIONS` it does not, since these change nothing. The first line that fits decides:
+
+| The request | Answer |
+|---|---|
+| `Origin` is in `KWIK_BACKEND_CORS_ORIGINS` | passes |
+| `Sec-Fetch-Site` is `same-origin` or `none` | passes |
+| `Sec-Fetch-Site` is anything else | `403` |
+| `Origin` names the host and the port of the request | passes |
+| `Origin` is anything else | `403` |
+| Neither header, as from a script | passes: it has no cookies of a visitor |
+
+A `403` is an `OtherOriginError`, and the log has a line with the headers that decided. If it is a page of yours, there are two reasons. Either its origin is not in the CORS list. Or a proxy has changed `Host`: over plain `http` a browser sends `Origin` alone, and kwik compares the two. Let the proxy hand `Host` on with its port, as the [configurations](proxy.md) do, or put the origin of the application itself into the list.
 
 ### A login route of your own {#own-login}
 
@@ -170,15 +198,18 @@ Checking a password takes long. If the password is changed meanwhile, the change
 ```python
 from typing import Annotated
 
-from fastapi import Depends, Request, Response
+from fastapi import APIRouter, Depends, Request, Response
 from fastapi.security import OAuth2PasswordRequestForm
+from kwik.api import build_api_router
 from kwik.api.endpoints.login import login_access_token
 from kwik.dependencies import AuthSessions, NoUserContext, Settings
 from kwik.schemas import Token
 
+api_router = APIRouter()
+
 
 @api_router.post("/login/access-token", response_model=Token)
-async def login_with_cookie(
+async def login_and_greet(
     request: Request,
     response: Response,
     form_data: Annotated[OAuth2PasswordRequestForm, Depends()],
@@ -186,17 +217,20 @@ async def login_with_cookie(
     context: NoUserContext,
     store: AuthSessions,
 ) -> Token:
-    pair = await login_access_token(form_data, settings, context, store, request)
-    response.set_cookie("refresh_token", pair.refresh_token, httponly=True, secure=True, samesite="strict")
-    return pair.model_copy(update={"refresh_token": None})
+    token = await login_access_token(form_data, settings, context, store, request, response)
+    ...  # whatever else a login of yours does
+    return token
+
+
+api_router.include_router(build_api_router(exclude=[("POST", "/login/access-token")]))
 ```
 
-`build_api_router` then excludes `("POST", "/login/access-token")` as well. Without the `request` the login works too, but a [login limit](#login-limit) does not count it.
+Without the `request` the login works too, but a [login limit](#login-limit) does not count it. Without the `response` the refresh token is in the body, also when there is a [cookie](#refresh-cookie) for it.
 
 A login that has something to do between the password and the session, such as a second factor, calls the two halves itself: `crud_users.authenticate` checks the password, and `open_checked_session` opens the session if the account has not changed since. `limited_attempt` puts the [login limit](#login-limit) around the first, if there is one.
 
 ```python
-from kwik.auth import CheckedAccount, limited_attempt, open_checked_session
+from kwik.auth import CheckedAccount, limited_attempt, open_checked_session, send_refresh_cookie
 from kwik.crud import crud_users
 
 async with limited_attempt(request, username=email):
@@ -204,9 +238,11 @@ async with limited_attempt(request, username=email):
 account = await CheckedAccount.of(user, context.session)
 ...  # whatever else the login needs
 issued = await open_checked_session(account, session=context.session, settings=settings, store=store)
-issued.token  # the access and refresh tokens, for the client
-issued.record  # the record that the store has: its id, and expires_at for the age of a cookie
+issued.record  # the record that the store has, as for its id
+return send_refresh_cookie(request, response, issued.token, settings=settings)
 ```
+
+`send_refresh_cookie` puts the refresh token into the [cookie](#refresh-cookie) and returns the body without it, and raises `OtherOriginError` for a page of another origin. Without the setting it returns the tokens as they are, so the route works either way. `delete_refresh_cookie(request, response, settings=settings)` is for a logout of your own. If your route returns a `Response` that it makes itself, give the two that one: FastAPI drops the headers of the parameter then.
 
 Do not call `open_session` there: it compares nothing, so a login that overlaps a change of the password would leave a session open.
 

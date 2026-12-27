@@ -130,8 +130,18 @@ def decode_token(
     token_type: Literal["access", "refresh"] = "access",  # noqa: S107
 ) -> schemas.TokenPayload:
     """Decode and validate a JWT, returning its payload; the token must be of ``token_type``."""
+    return _decode(token, settings, token_type, verify_exp=True)
+
+
+def _decode_expired_refresh_token(*, token: str, settings: BaseKwikSettings) -> schemas.TokenPayload:
+    """Decode a refresh token that may have expired, which still names its session. Its signature is checked."""
+    return _decode(token, settings, "refresh", verify_exp=False)
+
+
+def _decode(token: str, settings: BaseKwikSettings, token_type: str, *, verify_exp: bool) -> schemas.TokenPayload:
+    """Decode a token of kwik, or raise `TokenValidationError`."""
     try:
-        claims = jwt.decode(token, _signing_key(settings), algorithms=[ALGORITHM])
+        claims = jwt.decode(token, _signing_key(settings), algorithms=[ALGORITHM], options={"verify_exp": verify_exp})
         if claims.get("typ") == "refresh":
             # Refresh tokens carry no impersonation claim; the payload schema requires one.
             claims.setdefault("kwik_impersonate", "")

@@ -2,20 +2,22 @@
 
 from __future__ import annotations
 
-from contextlib import suppress
 from datetime import UTC, datetime
 from functools import partial
 from typing import TYPE_CHECKING, Annotated
 
-from fastapi import APIRouter, Body, Depends, Request
+from fastapi import APIRouter, Body, Depends, Request, Response
+from fastapi.exceptions import RequestValidationError
 from fastapi.security import OAuth2PasswordRequestForm  # noqa: TC002
 
 from kwik.api.endpoints._password import limited_password
 from kwik.auth import CheckedAccount, LoginAttempt, refresh_session, revoke_session, revoke_user_sessions
+from kwik.auth._cookies import _read_cookie, _refuse_other_sites
 from kwik.auth._records import _new_record, _pair
 from kwik.auth.checked import _is_still, _is_unchanged, _save_session
 from kwik.auth.limiter import _address_of, _limiter_of
 from kwik.auth.password_reset import _attempt_to_mail
+from kwik.auth.token_cookie import _refresh_cookie_deletion, send_refresh_cookie
 from kwik.core.enum import Permissions
 from kwik.crud import crud_users
 from kwik.crud.users import _account_of_reset, _UserRow
@@ -32,7 +34,7 @@ from kwik.dependencies import (
     signed_in_only,
 )
 from kwik.dependencies.permissions import _check_token
-from kwik.exceptions import AuthenticationFailedError, AuthSessionsNotConfiguredError
+from kwik.exceptions import AuthenticationFailedError, AuthSessionsNotConfiguredError, MissingBearerTokenError
 from kwik.exceptions.auth import InvalidBearerTokenError
 from kwik.exceptions.base import AccessDeniedError, TokenValidationError
 from kwik.schemas import NewPassword, RefreshRequest, Token, UserProfile
@@ -56,6 +58,19 @@ _TOKEN_ONLY = Depends(_check_token)
 def _expiry_of(token: TokenPayload) -> datetime | None:
     """Return the expiry of a decoded token, which a token derived from it must not outlive."""
     return None if token.exp is None else datetime.fromtimestamp(token.exp, tz=UTC)
+
+
+def _cookie_of(request: Request | None, response: Response | None, settings: BaseKwikSettings) -> str | None:
+    """
+    Return the name of the refresh cookie when this call uses one, and refuse a page of another origin then.
+
+    A route of an application that calls an endpoint function without the two, as it could before there was a cookie,
+    gets the token in the body, and nothing else changes for it.
+    """
+    if request is None or response is None or settings.REFRESH_TOKEN_COOKIE is None:
+        return None
+    _refuse_other_sites(request, settings)
+    return settings.REFRESH_TOKEN_COOKIE
 
 
 class _AccountChangedError(AuthenticationFailedError):
@@ -96,7 +111,7 @@ async def _open_session_after_check(
 
 
 @login_router.post("/access-token", response_model=Token)
-async def login_access_token(
+async def login_access_token(  # noqa: PLR0913, PLR0917
     form_data: Annotated[OAuth2PasswordRequestForm, Depends()],
     settings: Settings,
     context: NoUserContext,
@@ -104,6 +119,8 @@ async def login_access_token(
     # With it the login limiter of the application counts, and may raise a `TooManyRequestsError`. A route of an
     # application that calls this function without it, as it could before, limits nothing.
     request: Request = None,  # type: ignore[assignment]
+    # With both the refresh token goes into the cookie, where the settings name one.
+    response: Response = None,  # type: ignore[assignment]
 ) -> Token:
     """
     OAuth2 compatible token login, get an access token for future requests.
@@ -116,6 +133,7 @@ async def login_access_token(
             changed or the user deactivated or deleted while they were checked
 
     """
+    cookie = _cookie_of(request, response, settings)
     session = context.session
 
     async def log_in() -> Token:
@@ -132,27 +150,62 @@ async def login_access_token(
     async with limited_password(
         request, username=form_data.username, password=form_data.password, methods=("authenticate",)
     ):
-        with suppress(_AccountChangedError):
-            return await log_in()
-        return await log_in()
+        try:
+            token = await log_in()
+        except _AccountChangedError:
+            token = await log_in()
+    return token if cookie is None else send_refresh_cookie(request, response, token, settings=settings)
 
 
 @login_router.post("/refresh", response_model=Token)
-async def refresh(body: RefreshRequest, settings: Settings, store: AuthSessions, context: NoUserContext) -> Token:
+async def refresh(  # noqa: PLR0913, PLR0917
+    body: RefreshRequest | None = None,
+    settings: Settings = None,  # type: ignore[assignment]
+    store: AuthSessions = None,
+    context: NoUserContext = None,  # type: ignore[assignment]
+    # With both the token comes from the cookie, and goes into it, where the settings name one.
+    request: Request = None,  # type: ignore[assignment]
+    response: Response = None,  # type: ignore[assignment]
+) -> Token:
     """
     Exchange a refresh token for a new access and refresh token pair (public route).
 
+    When the application keeps the refresh token in a cookie, the request needs no body, and the new token is in the
+    next cookie and not in the response. A token in the body counts when there is no cookie.
+
     Raises:
+        RequestValidationError: If the body is missing and the application has no cookie.
         AuthSessionsNotConfiguredError: If the application configured no auth session store.
+        MissingBearerTokenError: If there is neither a cookie nor a body.
         InvalidBearerTokenError: If the refresh token is invalid or expired.
         SessionRevokedError: If the token was reused, the user is inactive or gone, or its session is an impersonation
             that may not go on, because the parent session is dead, the impersonator may not impersonate any more, or
             the user has gained a permission that the impersonator lacks; the session is revoked.
 
     """
+    cookie = _cookie_of(request, response, settings)
+    if cookie is None and body is None:
+        # What FastAPI says about a body that a route needs.
+        missing = {"type": "missing", "loc": ("body",), "msg": "Field required", "input": None}
+        raise RequestValidationError([missing])
     if store is None:
         raise AuthSessionsNotConfiguredError
-    return await refresh_session(refresh_token=body.refresh_token, settings=settings, store=store, context=context)
+    kept = None if cookie is None else _read_cookie(request, cookie, settings)
+    if kept is not None:
+        refresh_token = kept
+    elif body is not None:
+        refresh_token = body.refresh_token
+    else:
+        raise MissingBearerTokenError
+    try:
+        token = await refresh_session(refresh_token=refresh_token, settings=settings, store=store, context=context)
+    except InvalidBearerTokenError as error:
+        if cookie is not None and kept is not None:
+            # On the error itself: kwik commits what the store has revoked for this one, and for no other.
+            deletion = _refresh_cookie_deletion(request, cookie, settings)
+            error.headers = {**(error.headers or {}), "Set-Cookie": deletion}
+        raise
+    return token if cookie is None else send_refresh_cookie(request, response, token, settings=settings)
 
 
 @login_router.post("/logout", dependencies=(_TOKEN_ONLY,))
@@ -191,6 +244,9 @@ async def impersonate(  # noqa: PLR0913, PLR0917
     settings: Settings,
     context: UserContext,
     store: AuthSessions,
+    # With both the refresh token goes into the cookie, in the place of the caller's own.
+    request: Request = None,  # type: ignore[assignment]
+    response: Response = None,  # type: ignore[assignment]
 ) -> Token:
     """
     Impersonate a user.
@@ -206,6 +262,7 @@ async def impersonate(  # noqa: PLR0913, PLR0917
         InvalidBearerTokenError: If the caller's password was changed meanwhile, which has ended their own session.
 
     """
+    cookie = _cookie_of(request, response, settings)
     if token.kwik_impersonate != "":
         raise AccessDeniedError(detail="Already impersonating")
     user_to_impersonate = await crud_users.get_if_exist(entity_id=user_id, context=context)
@@ -234,7 +291,8 @@ async def impersonate(  # noqa: PLR0913, PLR0917
         session=context.session,
         store=store,
     )
-    return _pair(record, settings)
+    pair = _pair(record, settings)
+    return pair if cookie is None else send_refresh_cookie(request, response, pair, settings=settings)
 
 
 @login_router.post("/is_impersonating", response_model=bool, dependencies=(_TOKEN_ONLY,))
@@ -243,11 +301,14 @@ async def is_impersonating(token: current_token) -> bool:
 
 
 @login_router.post("/stop_impersonating", response_model=Token, dependencies=(_TOKEN_ONLY,))
-async def stop_impersonating(
+async def stop_impersonating(  # noqa: PLR0913, PLR0917
     token: current_token,
     settings: Settings,
     context: NoUserContext,
     store: AuthSessions,
+    # With both the refresh token goes into the cookie, and the impersonator's own session ends, where there is one.
+    request: Request = None,  # type: ignore[assignment]
+    response: Response = None,  # type: ignore[assignment]
 ) -> Token:
     """
     Stop impersonating and return a token for the impersonator.
@@ -265,6 +326,7 @@ async def stop_impersonating(
             password, or the impersonation session or the impersonator's session is no longer active.
 
     """
+    cookie = _cookie_of(request, response, settings)
     if token.kwik_impersonate == "":
         raise TokenValidationError(detail="Not impersonating")
     impersonator_user_id = int(token.kwik_impersonate)
@@ -299,8 +361,13 @@ async def stop_impersonating(
     )
     # Last, since a change of the password locks the user before the sessions too. The other way round, the two could
     # wait for each other, and PostgreSQL would end one of them with an error.
-    await revoke_session(session_id=child.id, store=store, now=now)
-    return _pair(record, settings)
+    if cookie is None:
+        await revoke_session(session_id=child.id, store=store, now=now)
+        return _pair(record, settings)
+    # The impersonation has taken the place of the impersonator's cookie, so nobody holds the refresh token of that
+    # session any more. The store revokes the impersonation with it.
+    await revoke_session(session_id=parent.id, store=store, now=now)
+    return send_refresh_cookie(request, response, _pair(record, settings), settings=settings)
 
 
 async def _clear_counts(request: Request, *, email: str, user_id: int | None) -> None:
