@@ -21,6 +21,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`route_access` lists `POST /login/logout` as `public`**, since a refresh token is enough for it. It no longer depends on `get_token`, so a test that overrides this one is not signed in there.
 - **The test client of kwik sends `Secure` cookies back**, although it speaks http, so that a test sees the cookies as they are in production.
 - **The nginx configuration in the handbook hands on `Host` with its port**, `$http_host` in place of `$host`. Kwik compares it with the `Origin` of a page where a cookie counts. It matters only if your public address has a port. ([Behind a proxy](https://davide.mezzogori.com/kwik/proxy/#nginx))
+- **A settings class of yours with a `REFRESH_TOKEN_COOKIE` or a `COOKIE_SECURE`** gives kwik's setting of that name its value now.
+
+### If you turn the cookie on
+
+- Let your frontend send no body to `POST /login/refresh`: `{"refresh_token": null}` answers `422`.
+- If a route of yours calls the endpoint function `login_access_token`, `refresh`, `logout`, `impersonate` or `stop_impersonating`, give it the `request` and the `response` too. Without them it works as before, with the refresh token in the body.
 
 ## [2.4.0] - 2026-12-27
 
