@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.4.0] - 2026-12-27
+
+An application can slow down the guessing of passwords and send a link for a forgotten one, and kwik can count the proxies in front of it. An application that works with 2.3.0 needs no change: the limit and the link are there to be asked for. Look at the two points under "Changed", which every application gets.
+
 ### Added
 
 - **A limit on guessing passwords.** With `Kwik(login_limiter=InMemoryLoginLimiter())` the routes that check a password make a client wait after five wrong ones in a row for one account: 30 seconds, then twice as long after each further one, up to 15 minutes. `SqlLoginLimiter` counts in a table of the application that all workers share. `limited_attempt` puts the same limit around a login or a code of your own, and `LoginLimiter` is the protocol for a rule of your own. It is off by default, and needs a proxy that kwik knows. ([The login limit](https://davide.mezzogori.com/kwik/authentication/#login-limit))
@@ -19,10 +23,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - **Kwik warns once about a proxy that it does not know**, when the first 20 requests of a private address come with `X-Forwarded-For`, all or some of them: every client seems to have that address, which matters for a limit. The line names the setting. It also warns at the start when there is a limit and `KWIK_FORWARDED_ALLOW_IPS=*` lets every client choose its address.
-
 - **Event streams and JSON lines are sent with `X-Accel-Buffering: no`**, so that nginx passes each line on at once. FastAPI sent it with its own event streams already.
 
-### Upgrading
+### If you turn the limit on
 
 If a login route of yours calls the endpoint function `login_access_token`, give it the `request` too: without it nothing is limited there. The same goes for `update_my_password`, `update_password` and `update_myself`.
 
