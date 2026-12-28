@@ -11,7 +11,7 @@ import asyncio
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from http import HTTPStatus
-from typing import TYPE_CHECKING, Annotated
+from typing import TYPE_CHECKING, Annotated, Any
 
 import jwt
 import psycopg
@@ -332,6 +332,31 @@ class TestRefusal:
             assert_deletes(response)
         # The last one was a reuse.
         assert (await session_of(used, cookie_settings, auth_store)).revoked_at is not None
+
+    async def test_a_session_that_is_too_old_for_its_store(
+        self,
+        cookie_settings: BaseKwikSettings,
+        kwik_app: Kwik,
+        client: KwikClient,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A store that ends the session in `rotate`, by a limit of its own: no new tokens, and no cookie any more."""
+
+        class LimitedStore(InMemoryAuthSessionStore):
+            async def rotate(self, session_id: str, *, rotated_at: datetime, **values: Any) -> AuthSession | None:  # noqa: ANN401
+                return await super().rotate(session_id, rotated_at=rotated_at, **values | {"expires_at": rotated_at})
+
+        store = LimitedStore()
+        monkeypatch.setattr(kwik_app.app.state, "auth_session_store", store)
+        await log_in(client, cookie_settings)
+        cookie = client.cookies[COOKIE]
+
+        response = await client.post(REFRESH_URL)
+
+        assert response.status_code == HTTPStatus.UNAUTHORIZED
+        assert response.json()["detail"] == "Invalid or expired token"
+        assert_deletes(response)
+        assert (await session_of(cookie, cookie_settings, store)).revoked_at is None
 
     @pytest.mark.parametrize("cookies", [None, f"{COOKIE}=one; {COOKIE}=two"])
     async def test_no_cookie_that_counts(self, client: KwikClient, cookies: str | None) -> None:

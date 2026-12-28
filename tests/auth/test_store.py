@@ -6,7 +6,7 @@ import asyncio
 import inspect
 import re
 from dataclasses import replace
-from datetime import UTC, datetime, timedelta
+from datetime import timedelta
 from functools import partial, wraps
 from typing import TYPE_CHECKING
 
@@ -16,17 +16,16 @@ from fastapi import APIRouter, FastAPI
 from kwik.applications import Kwik
 from kwik.auth import AuthSession, AuthSessionStore, InMemoryAuthSessionStore, revoke_user_sessions, store_for
 from kwik.auth.store import _STORE_METHODS
+from tests.store_rules import EXPIRES, NOW, People, StoreRules, record_of
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Coroutine
+    from datetime import datetime
 
     from fastapi import Request
 
     from kwik.settings import BaseKwikSettings
 
-NOW = datetime(2026, 1, 1, tzinfo=UTC)
-EXPIRES = NOW + timedelta(days=30)
-LATER = NOW + timedelta(hours=1)
 ONE_SECOND = timedelta(seconds=1)
 USER_ID = 7
 ADMIN_ID = 1
@@ -35,138 +34,22 @@ OTHER_USER_ID = 8
 _SENTINEL_SESSION = object()
 
 
-def _session(session_id: str = "s-1", **overrides: object) -> AuthSession:
-    """Build a session record with fixed timestamps; keyword arguments override fields."""
-    fields: dict[str, object] = {
-        "id": session_id,
-        "user_id": USER_ID,
-        "created_at": NOW,
-        "expires_at": EXPIRES,
-        "refresh_token_id": "jti-1",
-    }
-    fields.update(overrides)
-    return AuthSession(**fields)  # type: ignore[arg-type]
+class TestTheStoreInMemory(StoreRules):
+    """The contract, for the store in memory. The fixture `store` is that of the package."""
 
-
-async def test_create_then_get_returns_equal_record() -> None:
-    """A created record is returned by get with the same field values."""
-    store = InMemoryAuthSessionStore()
-    record = _session()
-    await store.create(record)
-    assert await store.get(record.id) == record
-
-
-async def test_get_unknown_returns_none() -> None:
-    """Get returns None for an id the store has never seen."""
-    assert await InMemoryAuthSessionStore().get("missing") is None
-
-
-async def test_update_replaces_record() -> None:
-    """Update stores the new field values under the same id."""
-    store = InMemoryAuthSessionStore()
-    await store.create(_session())
-    updated = _session(expires_at=LATER)
-    await store.update(updated)
-    assert await store.get(updated.id) == updated
-
-
-async def test_revoke_sets_revoked_at_and_cascades_to_children() -> None:
-    """Revoke marks the session and every session whose parent it is, and leaves others alone."""
-    store = InMemoryAuthSessionStore()
-    await store.create(_session("parent", user_id=ADMIN_ID))
-    await store.create(_session("child", impersonator_user_id=ADMIN_ID, parent_session_id="parent"))
-    await store.create(_session("unrelated"))
-
-    await store.revoke("parent", at=LATER)
-
-    assert (await store.get("parent")).revoked_at == LATER
-    assert (await store.get("child")).revoked_at == LATER
-    assert (await store.get("unrelated")).revoked_at is None
-
-
-async def test_rotate_matches_expected_id_and_returns_new_record() -> None:
-    """Rotate with the current token id moves it to previous and installs the new id and expiry."""
-    store = InMemoryAuthSessionStore()
-    await store.create(_session())
-    new_expires = EXPIRES + timedelta(hours=1)
-
-    rotated = await store.rotate(
-        "s-1", expected_token_id="jti-1", new_token_id="jti-2", expires_at=new_expires, rotated_at=LATER
-    )
-
-    assert rotated is not None
-    assert (rotated.refresh_token_id, rotated.previous_refresh_token_id) == ("jti-2", "jti-1")
-    assert (rotated.expires_at, rotated.rotated_at) == (new_expires, LATER)
-    assert await store.get("s-1") == rotated
-
-
-async def test_rotate_with_stale_expected_id_returns_none_and_changes_nothing() -> None:
-    """Rotate with a token id that is no longer current loses the compare-and-set."""
-    store = InMemoryAuthSessionStore()
-    original = _session(refresh_token_id="jti-2", previous_refresh_token_id="jti-1", rotated_at=NOW)
-    await store.create(original)
-
-    result = await store.rotate(
-        "s-1", expected_token_id="jti-1", new_token_id="jti-3", expires_at=LATER, rotated_at=LATER
-    )
-
-    assert result is None
-    assert await store.get("s-1") == original
-    assert (
-        await store.rotate("missing", expected_token_id="jti-1", new_token_id="x", expires_at=LATER, rotated_at=LATER)
-        is None
-    )
+    @pytest.fixture
+    def people(self) -> People:
+        """Return the ids of three accounts, of which this store knows nothing."""
+        return People(user=USER_ID, admin=ADMIN_ID, other=OTHER_USER_ID)
 
 
 def test_is_active_false_when_revoked_or_expired() -> None:
     """A session is active only while it is unrevoked and its expiry is in the future."""
-    record = _session()
+    record = record_of(USER_ID)
     assert record.is_active(now=NOW)
     assert not record.is_active(now=EXPIRES)
     assert not record.is_active(now=EXPIRES + ONE_SECOND)
     assert not replace(record, revoked_at=NOW).is_active(now=NOW)
-
-
-async def test_store_returns_copies() -> None:
-    """Mutating a returned record does not change what the store holds."""
-    store = InMemoryAuthSessionStore()
-    record = _session()
-    await store.create(record)
-    fetched = await store.get(record.id)
-    assert fetched is not None
-    fetched.revoked_at = LATER
-    record.revoked_at = LATER
-    assert (await store.get(record.id)).revoked_at is None
-
-
-async def test_revoke_user_revokes_own_sessions_and_their_children() -> None:
-    """The user's sessions and the impersonation sessions opened from them are revoked."""
-    store = InMemoryAuthSessionStore()
-    await store.create(_session("own-1"))
-    await store.create(_session("own-2"))
-    await store.create(
-        _session("child", user_id=OTHER_USER_ID, impersonator_user_id=USER_ID, parent_session_id="own-1")
-    )
-
-    await store.revoke_user(USER_ID, at=LATER)
-
-    assert {(await store.get(key)).revoked_at for key in ("own-1", "own-2", "child")} == {LATER}
-
-
-async def test_revoke_user_spares_the_excepted_session_and_other_users() -> None:
-    """The excepted session, other users, and sessions impersonating the user stay active."""
-    store = InMemoryAuthSessionStore()
-    await store.create(_session("current"))
-    await store.create(_session("elsewhere"))
-    await store.create(_session("other-user", user_id=OTHER_USER_ID))
-    await store.create(_session("admin-parent", user_id=ADMIN_ID))
-    await store.create(_session("impersonated", impersonator_user_id=ADMIN_ID, parent_session_id="admin-parent"))
-
-    await store.revoke_user(USER_ID, at=LATER, except_session_id="current")
-
-    assert (await store.get("elsewhere")).revoked_at == LATER
-    for key in ("current", "other-user", "admin-parent", "impersonated"):
-        assert (await store.get(key)).revoked_at is None
 
 
 def test_store_for_prefers_instance_then_factory(settings: BaseKwikSettings) -> None:

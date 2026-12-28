@@ -1155,7 +1155,7 @@ added_params = []
 replacement = ""
 context_manager = false
 blocking = false
-note = "Awaited; the store is an async store"
+note = "Awaited; the store is an async store; returns the ids of the sessions that it has ended since 2.6"
 
 [[symbol]]
 name = "kwik.auth.service.revoke_user_sessions"

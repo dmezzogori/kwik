@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import inspect
 from typing import TYPE_CHECKING, Protocol
+from weakref import WeakSet
 
 from kwik._callables import (
     describe_callable,
@@ -14,9 +15,10 @@ from kwik._callables import (
 
 # The record lives in a module of its own; it stays importable from here.
 from kwik.auth._records import AuthSession
+from kwik.logging import logger
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Sequence
     from datetime import datetime
 
     from fastapi import FastAPI
@@ -66,19 +68,55 @@ class AuthSessionStore(Protocol):
         ``expires_at`` and ``rotated_at``, and return the new record. Return None when another
         rotation won or the session does not exist. In SQL this is one
         ``UPDATE ... WHERE id = :id AND refresh_token_id = :expected RETURNING *``.
+
+        A store that limits the age of a session gives the record a nearer ``expires_at``. When the limit has passed
+        already, it returns the record all the same, and kwik refuses the refresh: None would say that the token was
+        used before, and kwik would take it for a stolen one.
         """
 
-    async def revoke(self, session_id: str, *, at: datetime) -> None:
-        """Set ``revoked_at`` on the session and on every session whose ``parent_session_id`` is it."""
+    async def revoke(self, session_id: str, *, at: datetime) -> Sequence[str] | None:
+        """
+        Set ``revoked_at`` on the session and on every session whose ``parent_session_id`` is it.
 
-    async def revoke_user(self, user_id: int, *, at: datetime, except_session_id: str | None = None) -> None:
+        Return the ids of the sessions that this call has ended, without those that had ended before, or None from a
+        store that does not say.
+        """
+
+    async def revoke_user(
+        self, user_id: int, *, at: datetime, except_session_id: str | None = None
+    ) -> Sequence[str] | None:
         """
         Set ``revoked_at`` on every session the user signed in to, except ``except_session_id``.
 
         Those are the sessions whose ``user_id`` is ``user_id`` and whose ``impersonator_user_id`` is null, and with
         them the impersonation sessions opened from them. kwik calls it when a password is changed or reset, and when
-        the user is deactivated.
+        the user is deactivated. Return what ``revoke`` does.
         """
+
+
+# The classes of stores whose answer to a revocation was no collection of ids, each of which the log has named once.
+_named_in_the_log: WeakSet[type] = WeakSet()
+
+
+def _ids_of(ended: object, store: AuthSessionStore) -> tuple[str, ...] | None:
+    """
+    Return the ids of the sessions that `store` says it has `ended`, or None when it does not say.
+
+    Up to 2.5 nobody has read what ``revoke`` returns, so a store may return anything there, as the number of its rows.
+    """
+    if ended is None:
+        return None
+    if isinstance(ended, list | tuple | set | frozenset) and all(isinstance(each, str) for each in ended):
+        return tuple(ended)
+    if type(store) not in _named_in_the_log:
+        _named_in_the_log.add(type(store))
+        logger.warning(
+            "{} has returned {} for the sessions that it has ended, and not their ids: the sessions have ended, "
+            "and kwik cannot say which. Let revoke and revoke_user return a list of strings, or None",
+            describe_callable(type(store)),
+            type(ended).__name__,
+        )
+    return None
 
 
 # The methods a store must have: those the protocol declares.

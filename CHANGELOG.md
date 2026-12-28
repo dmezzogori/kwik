@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **A store says which sessions it has ended.** `revoke` and `revoke_user` of an auth session store may return the ids, and `revoke_session` returns them, as the `ended_session_ids` of `SessionRevokedError` and `RefreshTokenReusedError` do. A store that returns nothing works as before. One that returns something else does too, and the log says so once. ([The store contract](https://davide.mezzogori.com/kwik/authentication/#store))
+
+### Changed
+
+- **`revoke_session` returns a tuple of ids**, where it returned None. A route of yours that returns what it gives sends them to the client.
+- **A refresh of a session that its store has ended by a limit of its own answers `401`.** It answered `200` when the limit passed at this refresh, with tokens that worked for nothing.
+
 ## [2.5.0] - 2026-12-28
 
 The refresh token can be in a cookie that no script reads, people outside `users` can have sessions, and a logout works after the access token has expired. An application that works with 2.4.0 needs no change: the cookie and the sessions are there to be asked for. Look at the points under "Changed", and let your frontend send the refresh token to the logout.

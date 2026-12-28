@@ -27,6 +27,7 @@ from kwik.auth._records import (  # noqa: F401
     _refresh_expiry,
     _whole_seconds,
 )
+from kwik.auth.store import _ids_of
 from kwik.crud import crud_users
 from kwik.exceptions.auth import InvalidBearerTokenError, RefreshTokenReusedError, SessionRevokedError
 from kwik.exceptions.base import TokenValidationError
@@ -210,7 +211,7 @@ async def rotate_session(
 
     Raises:
         SessionRevokedError: As ``refresh_session`` does; a ``RefreshTokenReusedError`` if the token was reused. Its
-            ``record`` is the record of the session that was revoked.
+            ``record`` is the record of the session that was revoked, and its ``ended_session_ids`` say what has ended.
         InvalidBearerTokenError: As ``refresh_session`` does; nothing is revoked.
 
     """
@@ -224,8 +225,8 @@ async def rotate_session(
         raise InvalidBearerTokenError
     if await _may_not_go_on(record, settings=settings, store=store, context=context, now=now):
         # The session does not go on when the conditions hold again: it is revoked for good.
-        await store.revoke(record.id, at=now)
-        raise SessionRevokedError(record=record)
+        ended = await revoke_session(session_id=record.id, store=store, now=now)
+        raise SessionRevokedError(record=record, ended_session_ids=ended)
     if payload.jti == record.refresh_token_id:
         # Current generation: rotate through the store's compare-and-set.
         rotated = await store.rotate(
@@ -236,6 +237,9 @@ async def rotate_session(
             rotated_at=now,
         )
         if rotated is not None:
+            if not rotated.is_active(now=now):
+                # By a limit of the store, which has passed: tokens of this session would work for nothing.
+                raise InvalidBearerTokenError
             return IssuedSession(rotated, _pair(rotated, settings))
         # Another request rotated first: re-read and fall through to the grace check.
         record = await store.get(record.id)
@@ -249,13 +253,33 @@ async def rotate_session(
     ):
         # Same successor: the claims are re-minted from the record, so the string is identical.
         return IssuedSession(record, _pair(record, settings))
-    await store.revoke(record.id, at=now)
-    raise RefreshTokenReusedError(record=record)
+    ended = await revoke_session(session_id=record.id, store=store, now=now)
+    raise RefreshTokenReusedError(record=record, ended_session_ids=ended)
 
 
-async def revoke_session(*, session_id: str, store: AuthSessionStore, now: datetime | None = None) -> None:
-    """Revoke the session and every impersonation session opened from it."""
-    await store.revoke(session_id, at=now or datetime.now(UTC))
+async def revoke_session(*, session_id: str, store: AuthSessionStore, now: datetime | None = None) -> tuple[str, ...]:
+    """
+    Revoke the session and every impersonation session opened from it.
+
+    Returns:
+        The ids of the sessions that this has ended: none when they had ended before, or when the store does not say.
+
+    """
+    return _ids_of(await store.revoke(session_id, at=now or datetime.now(UTC)), store) or ()
+
+
+async def _revoke_user_sessions(
+    *,
+    user_id: int,
+    store: AuthSessionStore | None,
+    except_session_id: str | None = None,
+    now: datetime | None = None,
+) -> tuple[str, ...]:
+    """Do what `revoke_user_sessions` does, and return the ids of what has ended, as `revoke_session` does."""
+    if store is None:
+        return ()
+    ended = await store.revoke_user(user_id, at=now or datetime.now(UTC), except_session_id=except_session_id)
+    return _ids_of(ended, store) or ()
 
 
 async def revoke_user_sessions(
@@ -275,10 +299,8 @@ async def revoke_user_sessions(
         True when the store revoked the sessions; False when there is no store.
 
     """
-    if store is None:
-        return False
-    await store.revoke_user(user_id, at=now or datetime.now(UTC), except_session_id=except_session_id)
-    return True
+    await _revoke_user_sessions(user_id=user_id, store=store, except_session_id=except_session_id, now=now)
+    return store is not None
 
 
 async def require_active_session(

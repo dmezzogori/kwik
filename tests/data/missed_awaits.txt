@@ -4,14 +4,20 @@ A module of an application, for a type checker: each line that ends in "missed" 
 It is no Python file, so that the check of kwik's own sources does not find what is wrong in it.
 """
 
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Annotated, assert_type
 
 from fastapi import APIRouter, Depends, Request, Response
 from sqlalchemy import select
 from sqlalchemy.orm import Mapped
 
-from kwik.auth import CookieSessionColumns, CookieSessions
+from kwik.auth import (
+    AuthSessionStore,
+    CookieSessionColumns,
+    CookieSessions,
+    InMemoryAuthSessionStore,
+    revoke_session,
+)
 from kwik.crud import crud_users, sort_query
 from kwik.dependencies import Session, Settings, UserContext
 from kwik.security import authenticate_from_token, check_password
@@ -63,3 +69,18 @@ async def leave(
     assert_type(await member_sessions.current(request, session), MemberSession)
     ended = await member_sessions.close(request, response, session)
     return 0 if ended is None else ended.member_id
+
+
+class QuietStore(InMemoryAuthSessionStore):
+    """A store of an application that does not say what it has ended, as before 2.6."""
+
+    async def revoke(self, session_id: str, *, at: datetime) -> None:
+        """End a session."""
+        await super().revoke(session_id, at=at)
+
+
+async def end(session_id: str) -> tuple[str, ...]:
+    """End a session."""
+    store: AuthSessionStore = QuietStore()
+    revoke_session(session_id=session_id, store=store)  # missed
+    return await revoke_session(session_id=session_id, store=store)

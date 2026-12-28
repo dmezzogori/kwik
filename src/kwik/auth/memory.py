@@ -7,6 +7,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from collections.abc import Collection, Sequence
     from datetime import datetime
 
     from .store import AuthSession
@@ -67,23 +68,34 @@ class InMemoryAuthSessionStore:
             self._sessions[session_id] = rotated
             return replace(rotated)
 
-    async def revoke(self, session_id: str, *, at: datetime) -> None:
+    def _end(self, session_ids: Collection[str], at: datetime) -> list[str]:
+        """Revoke the sessions, and those opened from them, where they go on, and return the ids. The lock is held."""
+        ended = [
+            key
+            for key, record in self._sessions.items()
+            if record.revoked_at is None and (key in session_ids or record.parent_session_id in session_ids)
+        ]
+        for key in ended:
+            self._sessions[key] = replace(self._sessions[key], revoked_at=at)
+        return ended
+
+    async def revoke(self, session_id: str, *, at: datetime) -> Sequence[str] | None:
         """
-        Set ``revoked_at`` on the session and on each session whose parent it is.
+        Set ``revoked_at`` on the session and on each session whose parent it is, and return their ids.
 
         A record that is already revoked keeps its original ``revoked_at``.
         """
         with self._lock:
-            for key, record in self._sessions.items():
-                if record.revoked_at is None and session_id in (key, record.parent_session_id):
-                    self._sessions[key] = replace(record, revoked_at=at)
+            return self._end({session_id}, at)
 
-    async def revoke_user(self, user_id: int, *, at: datetime, except_session_id: str | None = None) -> None:
+    async def revoke_user(
+        self, user_id: int, *, at: datetime, except_session_id: str | None = None
+    ) -> Sequence[str] | None:
         """
         Revoke the sessions ``user_id`` signed in to, and the impersonation sessions opened from them.
 
         Sessions in which someone else impersonates the user are left alone, and so is
-        ``except_session_id``.
+        ``except_session_id``. The ids of those that have ended are returned.
         """
         with self._lock:
             own = {
@@ -91,6 +103,4 @@ class InMemoryAuthSessionStore:
                 for key, record in self._sessions.items()
                 if record.user_id == user_id and record.impersonator_user_id is None and key != except_session_id
             }
-            for key, record in self._sessions.items():
-                if record.revoked_at is None and (key in own or record.parent_session_id in own):
-                    self._sessions[key] = replace(record, revoked_at=at)
+            return self._end(own, at)

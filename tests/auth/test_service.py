@@ -7,7 +7,7 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from http import HTTPStatus
 from types import SimpleNamespace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock
 
 import pytest
@@ -21,6 +21,7 @@ from kwik.auth import (
     refresh_session,
     require_active_session,
     revoke_session,
+    revoke_user_sessions,
     rotate_session,
 )
 from kwik.crud import Context, crud_users
@@ -353,13 +354,15 @@ async def test_an_issued_and_a_rotated_session_come_with_their_record(
 async def test_what_the_error_of_a_revoked_session_knows_stays_in_the_application(
     settings: BaseKwikSettings, store: InMemoryAuthSessionStore, now: datetime
 ) -> None:
-    """The record is on the error, and neither in its text nor in the response."""
+    """The record and the ids are on the error, and neither in its text nor in the response."""
     record = (await issue_session(user_id=USER_ID, settings=settings, store=store, now=now)).record
 
     for error in (SessionRevokedError, RefreshTokenReusedError):
-        with_record, without = error(record=record), error()
+        with_record, without = error(record=record, ended_session_ids=(record.id,)), error()
         assert (with_record.record, without.record) == (record, None)
+        assert (with_record.ended_session_ids, without.ended_session_ids) == ((record.id,), ())
         assert str(with_record) == str(without) == without.detail
+        assert repr(with_record) == repr(without)
         assert vars(with_record.http_exc) == vars(without.http_exc)
 
 
@@ -503,6 +506,115 @@ async def test_revoke_session_defaults_to_wall_clock(
     revoked_at = (await _record(store, sid)).revoked_at
     assert revoked_at is not None
     assert revoked_at >= before
+
+
+async def test_what_has_ended_is_returned_and_on_the_error(
+    settings: BaseKwikSettings, store: InMemoryAuthSessionStore, now: datetime
+) -> None:
+    """`revoke_session` returns the ids of the sessions that it ends, and the error of a reused token has them."""
+    late = now + _grace(settings) + ONE_HOUR
+
+    parent = await open_session(user_id=ADMIN_ID, settings=settings, store=store, now=now)
+    parent_sid = _sid(parent, settings)
+    _, child = await _impersonation(settings, store, now, parent_sid=parent_sid)
+    await refresh_session(refresh_token=parent.refresh_token, settings=settings, store=store, context=CONTEXT, now=now)
+
+    with pytest.raises(RefreshTokenReusedError) as reused:
+        await refresh_session(
+            refresh_token=parent.refresh_token, settings=settings, store=store, context=CONTEXT, now=late
+        )
+    assert isinstance(reused.value.ended_session_ids, tuple)
+    assert set(reused.value.ended_session_ids) == {parent_sid, _sid(child, settings)}
+
+    other_sid, other_child = await _impersonation(settings, store, now)
+    ended = await revoke_session(session_id=other_sid, store=store)
+    assert isinstance(ended, tuple)
+    assert set(ended) == {other_sid, _sid(other_child, settings)}
+    assert await revoke_session(session_id=other_sid, store=store) == ()
+
+
+async def test_a_session_that_may_not_go_on_has_its_id_on_the_error(
+    settings: BaseKwikSettings, store: InMemoryAuthSessionStore, now: datetime, users: set[int]
+) -> None:
+    """The other error of a refresh that ends a session has the ids too."""
+    token = await open_session(user_id=USER_ID, settings=settings, store=store, now=now)
+    users.discard(USER_ID)
+
+    with pytest.raises(SessionRevokedError) as revoked:
+        await refresh_session(
+            refresh_token=token.refresh_token, settings=settings, store=store, context=CONTEXT, now=now
+        )
+
+    assert revoked.value.ended_session_ids == (_sid(token, settings),)
+
+
+class TellingStore(InMemoryAuthSessionStore):
+    """A store that revokes, and returns something else than the ids, as one of an application may do."""
+
+    says: object = None
+
+    async def revoke(self, session_id: str, *, at: datetime) -> object:  # type: ignore[override]
+        """Revoke, and return what the test wants."""
+        await super().revoke(session_id, at=at)
+        return self.says
+
+    async def revoke_user(  # type: ignore[override]
+        self, user_id: int, *, at: datetime, except_session_id: str | None = None
+    ) -> object:
+        """Revoke, and return what the test wants."""
+        await super().revoke_user(user_id, at=at, except_session_id=except_session_id)
+        return self.says
+
+
+@pytest.mark.parametrize("says", [None, 3, True, "abc", [1, 2], {"s-1": 1}], ids=repr)
+async def test_a_store_that_returns_something_else(
+    says: object, settings: BaseKwikSettings, now: datetime, loguru_messages: list[str]
+) -> None:
+    """Only a collection of strings is taken for ids. The sessions end all the same, and one line in the log tells."""
+
+    class Store(TellingStore):
+        """A class of its own, since the log has one line for each."""
+
+    store = Store()
+    store.says = says
+    late = now + _grace(settings) + ONE_HOUR
+    token = await open_session(user_id=USER_ID, settings=settings, store=store, now=now)
+    await refresh_session(refresh_token=token.refresh_token, settings=settings, store=store, context=CONTEXT, now=now)
+
+    with pytest.raises(RefreshTokenReusedError) as reused:
+        await refresh_session(
+            refresh_token=token.refresh_token, settings=settings, store=store, context=CONTEXT, now=late
+        )
+    assert reused.value.ended_session_ids == ()
+    assert (await _record(store, _sid(token, settings))).revoked_at == late
+
+    other = _sid(await open_session(user_id=USER_ID, settings=settings, store=store, now=now), settings)
+    assert await revoke_session(session_id=other, store=store, now=now) == ()
+    assert await revoke_user_sessions(user_id=USER_ID, store=store) is True
+
+    lines = [line for line in loguru_messages if "ended" in line]
+    assert len(lines) == (0 if says is None else 1)
+    assert all("Store" in line and "WARNING" in line for line in lines)
+
+
+async def test_refresh_refused_when_the_store_ends_the_session_in_rotate(
+    settings: BaseKwikSettings, store: InMemoryAuthSessionStore, now: datetime
+) -> None:
+    """A store whose limit has passed returns a record that is over: no tokens are made of it, and none is reused."""
+    first = await open_session(user_id=USER_ID, settings=settings, store=store, now=now)
+    sid = _sid(first, settings)
+
+    class LimitedStore(InMemoryAuthSessionStore):
+        async def rotate(self, session_id: str, **values: Any) -> AuthSession | None:  # noqa: ANN401
+            return await store.rotate(session_id, **values | {"expires_at": now - ONE_SECOND})
+
+        get = store.get
+
+    with _plain_refusal():
+        await refresh_session(
+            refresh_token=first.refresh_token, settings=settings, store=LimitedStore(), context=CONTEXT, now=now
+        )
+    assert (await _record(store, sid)).revoked_at is None
 
 
 async def test_refresh_refused_when_store_expired_session(

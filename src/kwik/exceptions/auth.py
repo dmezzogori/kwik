@@ -43,14 +43,23 @@ class SessionRevokedError(InvalidBearerTokenError):
     ``exc.headers = {**(exc.headers or {}), ...}`` on the caught instance and re-raise it with a bare
     ``raise``, or register an exception handler, or make the store's ``revoke`` commit on its own.
 
-    ``record`` is the record of the session, as it was before it was revoked. It is for the application, and not
-    in the response. It is None when whoever raised the error did not give it.
+    ``record`` is the record of the session, as it was before it was revoked. It is None when whoever raised the error
+    did not give it. ``ended_session_ids`` are the ids of the sessions that have ended, those of the impersonations
+    opened from it included, and empty when the store does not say. Both are for the application, and not in the
+    response.
     """
 
-    def __init__(self, detail: str = "Invalid or expired token", *, record: AuthSession | None = None) -> None:
-        """Initialize the exception as an invalid bearer token, with the record of the session that was revoked."""
+    def __init__(
+        self,
+        detail: str = "Invalid or expired token",
+        *,
+        record: AuthSession | None = None,
+        ended_session_ids: tuple[str, ...] = (),
+    ) -> None:
+        """Initialize the exception as an invalid bearer token, with what is known of the sessions that have ended."""
         super().__init__(detail)
         self.record = record
+        self.ended_session_ids = ended_session_ids
 
 
 class RefreshTokenReusedError(SessionRevokedError):
@@ -62,10 +71,14 @@ class RefreshTokenReusedError(SessionRevokedError):
     """
 
     def __init__(
-        self, detail: str = "Refresh token reused; session revoked", *, record: AuthSession | None = None
+        self,
+        detail: str = "Refresh token reused; session revoked",
+        *,
+        record: AuthSession | None = None,
+        ended_session_ids: tuple[str, ...] = (),
     ) -> None:
-        """Initialize the exception with the record of the session that was revoked."""
-        super().__init__(detail, record=record)
+        """Initialize the exception with what is known of the sessions that have ended."""
+        super().__init__(detail, record=record, ended_session_ids=ended_session_ids)
 
 
 class MissingBearerTokenError(KwikError):

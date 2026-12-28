@@ -1465,7 +1465,7 @@ after a request of this client, so the test calls `await session.refresh(x)` bef
 | `kwik.auth.service.open_session` | function | coroutine | Awaited; the store is an async store. New parameters, passed by keyword: `continues`. Also importable as `kwik.auth.open_session`. |
 | `kwik.auth.service.refresh_session` | function | coroutine | Awaited; the store is an async store. New parameters, passed by keyword: `context`. Also importable as `kwik.auth.refresh_session`. |
 | `kwik.auth.service.require_active_session` | function | coroutine | Awaited; the store is an async store. Also importable as `kwik.auth.require_active_session`. |
-| `kwik.auth.service.revoke_session` | function | coroutine | Awaited; the store is an async store. Also importable as `kwik.auth.revoke_session`. |
+| `kwik.auth.service.revoke_session` | function | coroutine | Awaited; the store is an async store; returns the ids of the sessions that it has ended since 2.6. Also importable as `kwik.auth.revoke_session`. |
 | `kwik.auth.service.revoke_user_sessions` | function | coroutine | Awaited; the store is an async store. Also importable as `kwik.auth.revoke_user_sessions`. |
 | `kwik.auth.service.rotate_session` | function | new | Awaited; since 2.2, refresh_session that returns the record too. Also importable as `kwik.auth.rotate_session`. |
 | `kwik.auth.sql_limiter.LoginLimitColumns` | class | new | The columns of the table of SqlLoginLimiter, for a model of the application; since 2.4. Also importable as `kwik.auth.LoginLimitColumns`. |
