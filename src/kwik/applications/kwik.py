@@ -62,11 +62,12 @@ if TYPE_CHECKING:
     from fastapi.telemetry import TelemetryConfig
     from sqlalchemy.ext.asyncio import AsyncSession
 
-    from kwik.auth import AuthSessionStore, LoginLimiter, PasswordReset
+    from kwik.auth import AuthSessionStore, LoginLimiter, PasswordReset, SignInEvent
     from kwik.database import KwikAsyncSession
     from kwik.settings import BaseKwikSettings
 
     type SeedDb = Callable[[KwikAsyncSession, BaseKwikSettings], Awaitable[object]]
+    type OnSignInEvent = Callable[[SignInEvent, KwikAsyncSession], Awaitable[object]]
     type SendPasswordReset = Callable[[PasswordReset], Awaitable[object]]
     type AuthSessionStoreFactory = Callable[[HTTPConnection | None, AsyncSession, BaseKwikSettings], AuthSessionStore]
 
@@ -353,6 +354,7 @@ class Kwik:
         login_limiter: LoginLimiter | None = None,
         send_password_reset: SendPasswordReset | None = None,
         password_reset_limiters: PasswordResetLimiters | None = None,
+        on_sign_in_event: OnSignInEvent | None = None,
         telemetry: TelemetryConfig | None = None,
         require_declared_access: bool = False,
     ) -> None:
@@ -383,6 +385,12 @@ class Kwik:
         their place. `password_reset_limiters` replaces the two limits on asking for a link. Both are
         held in `app.state` under their names.
 
+        `on_sign_in_event` is a coroutine function that is told who signs in, who is refused, and which
+        sessions end. It gets a `kwik.auth.SignInEvent` and a database session of its own, which is
+        committed when it returns. It is called when a route has ended, committed or rolled back, and
+        before the answer goes out. An error in it goes into the log and changes no answer. It is held in
+        `app.state.on_sign_in_event`.
+
         `telemetry` is passed unchanged to `FastAPI(telemetry=...)`, which configures FastAPI's
         native OpenTelemetry instrumentation (for example `{"tracing": False}`); `None` keeps
         FastAPI's defaults.
@@ -399,8 +407,8 @@ class Kwik:
             `auth_session_store` is a class, lacks a method or has one that is no coroutine function,
             `auth_session_store_factory` is a coroutine function, a generator function or an async
             generator function, none of which returns the store, `login_limiter` is a class, lacks a
-            method or has one that is no coroutine function, or `send_password_reset` is no coroutine
-            function.
+            method or has one that is no coroutine function, or `send_password_reset` or
+            `on_sign_in_event` is no coroutine function.
         ValueError
             When both `auth_session_store` and `auth_session_store_factory` are given, or
             `password_reset_limiters` without `send_password_reset`.
@@ -418,10 +426,10 @@ class Kwik:
             raise ValueError(msg)
         if login_limiter is not None:
             _check_limiter(login_limiter, "login_limiter")
-        if send_password_reset is not None and not is_coroutine_callable(send_password_reset):
-            name = describe_callable(send_password_reset)
-            msg = f"send_password_reset must be a coroutine function (async def), and {name} is not"
-            raise TypeError(msg)
+        for name, function in (("send_password_reset", send_password_reset), ("on_sign_in_event", on_sign_in_event)):
+            if function is not None and not is_coroutine_callable(function):
+                msg = f"{name} must be a coroutine function (async def), and {describe_callable(function)} is not"
+                raise TypeError(msg)
         if password_reset_limiters is not None and send_password_reset is None:
             msg = "password_reset_limiters needs send_password_reset: without it nobody can ask for a link"
             raise ValueError(msg)
@@ -432,6 +440,7 @@ class Kwik:
         self._login_limiter = login_limiter
         self._send_password_reset = send_password_reset
         self._password_reset_limiters = password_reset_limiters
+        self._on_sign_in_event = on_sign_in_event
         self._telemetry = telemetry
         self._require_declared_access = require_declared_access
         configure_password_policy(min_length=settings.PASSWORD_MIN_LENGTH)
@@ -455,7 +464,7 @@ class Kwik:
         Initialize the FastAPI application.
 
         Set the lifespan and the app-wide commit of every route's session.
-        Hold the auth session store, its factory, and what limits logins and resets on the app state.
+        Hold on the app state the auth session store, its factory, what limits logins and resets, and who hears of them.
         Add the middlewares, CORS only when origins are configured.
         Register the api_router, and the routes for a forgotten password where the application sends a link.
         Register the handlers of `KwikError`, of `ValueError` and of the errors of the database that have an answer.
@@ -479,6 +488,7 @@ class Kwik:
         app.state.login_limiter = self._login_limiter
         app.state.send_password_reset = self._send_password_reset
         app.state.password_reset_limiters = self._password_reset_limiters
+        app.state.on_sign_in_event = self._on_sign_in_event
         if self._send_password_reset is not None and self._password_reset_limiters is None:
             app.state.password_reset_limiters = PasswordResetLimiters()
 

@@ -1383,6 +1383,7 @@ after a request of this client, so the test calls `await session.refresh(x)` bef
 | `app.state.auth_session_store` | attribute | unchanged |  |
 | `app.state.auth_session_store_factory` | attribute | new | Builds the store when auth_session_store is None: called with the request or WebSocket (None outside both), its AsyncSession and the settings. |
 | `app.state.login_limiter` | attribute | new | The limiter of Kwik(login_limiter=...), or None; may be assigned; since 2.4. |
+| `app.state.on_sign_in_event` | attribute | new | The function of Kwik(on_sign_in_event=...), or None; may be assigned; since 2.6. |
 | `app.state.password_reset_limiters` | attribute | new | The limits on asking for a link, or None without send_password_reset; may be assigned; since 2.4. |
 | `app.state.send_password_reset` | attribute | new | The function of Kwik(send_password_reset=...), or None; may be assigned where one was passed; since 2.4. |
 | `app.state.settings` | attribute | unchanged |  |
@@ -1468,6 +1469,8 @@ after a request of this client, so the test calls `await session.refresh(x)` bef
 | `kwik.auth.service.revoke_session` | function | coroutine | Awaited; the store is an async store; returns the ids of the sessions that it has ended since 2.6. Also importable as `kwik.auth.revoke_session`. |
 | `kwik.auth.service.revoke_user_sessions` | function | coroutine | Awaited; the store is an async store. Also importable as `kwik.auth.revoke_user_sessions`. |
 | `kwik.auth.service.rotate_session` | function | new | Awaited; since 2.2, refresh_session that returns the record too. Also importable as `kwik.auth.rotate_session`. |
+| `kwik.auth.sign_in_events.SignInEvent` | class | new | What on_sign_in_event gets: something that happened to an account or to its sessions; since 2.6. Also importable as `kwik.auth.SignInEvent`. |
+| `kwik.auth.sign_in_events.emit_sign_in_event` | function | new | Tells the on_sign_in_event of the application of something that kwik cannot know; since 2.6. Also importable as `kwik.auth.emit_sign_in_event`. |
 | `kwik.auth.sql_limiter.LoginLimitColumns` | class | new | The columns of the table of SqlLoginLimiter, for a model of the application; since 2.4. Also importable as `kwik.auth.LoginLimitColumns`. |
 | `kwik.auth.sql_limiter.SqlLoginLimiter` | class | new | Counts wrong passwords in a table that all workers share; since 2.4. Also importable as `kwik.auth.SqlLoginLimiter`. |
 | `kwik.auth.store.AuthSession` | class | unchanged | Also importable as `kwik.auth.AuthSession`. |

@@ -6,7 +6,8 @@ Helpers and fixtures of the 2.0 test suite, a plugin that its root conftest acti
 `count_statements` counts the statements a test sends to the database through the `session` fixture's connection,
 leaving out the refresh statements (see `kwik.testing.is_refresh`) and SAVEPOINT control.
 
-`running` runs an application's lifespan around a block. `admin_headers_for` returns the headers of requests as a user.
+`running` runs an application's lifespan around a block. `converse` sends texts to a WebSocket. `admin_headers_for`
+returns the headers of requests as a user.
 
 `until_one_waits` returns when a transaction waits for another one in the database. `end_statement` ends a statement
 that the server may still run after the test has interrupted it.
@@ -16,7 +17,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import pytest
 from sqlalchemy import select, text
@@ -28,10 +29,11 @@ from kwik.testing.lifespan import LifespanTask
 from kwik.testing.query_counting import captured_statements
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Callable, Generator
+    from collections.abc import AsyncGenerator, Callable, Generator, Mapping
 
     from fastapi import FastAPI
     from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+    from starlette.types import Message
 
     from kwik.database import KwikAsyncSession
     from kwik.testing.client import KwikClient
@@ -44,6 +46,7 @@ INACTIVE_PASSWORD = "inactivepassword123"
 # Only ends a test that would otherwise hang.
 WAIT_LIMIT = 30.0
 POLL_SECONDS = 0.02
+NORMAL_CLOSURE = 1000
 WAITING = text("SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'")
 # Waits up to 10 seconds for each connection to end.
 END_STATEMENT = text(
@@ -61,6 +64,40 @@ async def running(app: FastAPI) -> AsyncGenerator[None, None]:
         yield
     finally:
         await lifespan.stop()
+
+
+async def converse(app: FastAPI, path: str, *texts: str) -> list[Message]:
+    """Open a WebSocket at `path`, send each of `texts` and leave; return what the application sent."""
+    incoming: list[Message] = [
+        {"type": "websocket.connect"},
+        *({"type": "websocket.receive", "text": sent} for sent in texts),
+        {"type": "websocket.disconnect", "code": NORMAL_CLOSURE},
+    ]
+    outgoing: list[Message] = []
+
+    async def receive() -> Message:
+        return incoming.pop(0)
+
+    async def send(message: Message) -> None:
+        outgoing.append(dict(message))
+
+    scope: Mapping[str, Any] = {
+        "type": "websocket",
+        "asgi": {"version": "3.0", "spec_version": "2.3"},
+        "http_version": "1.1",
+        "scheme": "ws",
+        "path": path,
+        "raw_path": path.encode(),
+        "query_string": b"",
+        "root_path": "",
+        "headers": [(b"host", b"testserver")],
+        "client": ("testclient", 50000),
+        "server": ("testserver", 80),
+        "subprotocols": [],
+        "state": {},
+    }
+    await app(dict(scope), receive, send)
+    return outgoing
 
 
 async def admin_id(session: AsyncSession) -> int:

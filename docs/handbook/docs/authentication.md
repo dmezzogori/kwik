@@ -404,6 +404,88 @@ class WithCeiling(InMemoryLoginLimiter):
 - `succeeded` and `failed` come after the check. `succeeded` also comes when somebody has set a new password with a [link](#reset-link), so that it works at once. Neither comes when the check has ended with another error, as one of the database, or when the client has left.
 - `attempt.counted` has the purpose, the network of the client and the account as Kwik counts them. `attempt.username`, `attempt.address` and `attempt.request` are as they came; the address is `None` behind a unix socket.
 
+## Sign-in events {#sign-in-events}
+
+Kwik tells a function of yours who signs in, who is refused, and which sessions end. What you do with it is up to you. This one keeps a row of each:
+
+```python
+from datetime import datetime
+
+from kwik.applications import Kwik
+from kwik.auth import SignInEvent
+from kwik.models import Base
+from sqlalchemy import DateTime, String
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import Mapped, mapped_column
+
+
+class SignInRecord(Base):
+    __tablename__ = "sign_in_records"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    name: Mapped[str] = mapped_column(String(64))
+    user_id: Mapped[int | None] = mapped_column(index=True)
+    address: Mapped[str | None] = mapped_column(String(45))
+    reason: Mapped[str | None] = mapped_column(String(64))
+
+
+async def record_sign_in(event: SignInEvent, session: AsyncSession) -> None:
+    session.add(
+        SignInRecord(at=event.at, name=event.name, user_id=event.user_id, address=event.address, reason=event.reason)
+    )
+
+
+kwik_app = Kwik(settings=settings, api_router=api_router, on_sign_in_event=record_sign_in)
+```
+
+The function gets a database session of its own, which Kwik commits when the function returns. An event has:
+
+| Field | |
+|---|---|
+| `name` | What happened, one of the names below or one of yours. |
+| `at` | When, in UTC. |
+| `user_id` | The account that it is about, or None for an email that nobody has. |
+| `by_user_id` | The person who did it, when it was somebody else: an administrator, or whoever impersonates the account. |
+| `session_id` | The session that it is about, if you have [sessions](#sessions-on): the one that was opened or has ended, and otherwise the one of the request. |
+| `ended_session_ids` | All sessions that ended with it, in no order, as far as [your store](#store) says which. |
+| `reason` | Why something was refused, or how a password was changed. |
+| `details` | A dictionary for events of your own. |
+| `request`, `address` | The request, as for its `User-Agent`, and the address of the client. Behind a proxy [set that up](proxy.md) first. |
+
+No field has a password, a token or the email that somebody has typed: people type their password into that field now and then. But `request` is the whole request, with its headers and its form, so do not save it.
+
+### When your function is called {#sign-in-events-when}
+
+When the route has ended, after its commit or its rollback, and before the answer goes out. So:
+
+- **A refused login has its event**, although the request is rolled back, and a login whose commit fails gives no `signed_in`.
+- **The request holds no database connection and no lock any more.** Your function can write to the user too.
+- **The answer waits for it.** A row takes no time that anybody notices. A mail or a call to another service belongs into a task that reads the rows.
+- **Do the same work whatever the `reason` of a refused login is.** If the answer for an email that somebody has takes longer than the one for an email that nobody has, the time tells which accounts exist. So do not read the user there, and give `user_id` no foreign key to `users`. Without one the rows also stay when the user is deleted.
+- **An event comes at most once.** If your function fails, or gets no connection in time, the answer stays what it was, and the log has the error with the name of the event. A process that is stopped at that moment loses the event too.
+
+A later Kwik can have more names, so save an event whose name you do not know. The rows are personal data: say in your privacy notice what you keep and for how long, and delete the old ones in a task.
+
+### Events of your own {#own-sign-in-events}
+
+`emit_sign_in_event` calls the same function for what Kwik cannot know, such as a second factor:
+
+```python
+from kwik.auth import emit_sign_in_event
+from kwik.database import after_commit
+
+await emit_sign_in_event(request, "second_factor_refused", user_id=account.user_id)
+```
+
+In a route it goes out when the route has ended, also when you refuse the request after it. Outside one, as in a task after the answer or in a WebSocket, your function is called at once. For something that counts only when the request succeeds, wait for the commit:
+
+```python
+after_commit(session, emit_sign_in_event, request, "second_factor_added", user_id=user.id, details={"kind": "totp"})
+```
+
+Without an `on_sign_in_event`, or with None as the request, it does nothing. The function is found on the application of the request, so an application that you mount inside another one has its own.
+
 ## A forgotten password {#reset-link}
 
 Give `Kwik` a coroutine function that sends a link, and it has the route that somebody who has forgotten the password asks:

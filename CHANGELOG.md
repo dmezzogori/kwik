@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Sign-in events.** `Kwik(on_sign_in_event=...)` takes a function that is told who signs in, who is refused, and which sessions end. It gets a `SignInEvent` and a database session of its own, when the route has ended and before the answer goes out, also for a request that was refused and rolled back. `emit_sign_in_event` sends events of your own to the same function. ([Sign-in events](https://davide.mezzogori.com/kwik/authentication/#sign-in-events))
 - **A store says which sessions it has ended.** `revoke` and `revoke_user` of an auth session store may return the ids, and `revoke_session` returns them, as the `ended_session_ids` of `SessionRevokedError` and `RefreshTokenReusedError` do. A store that returns nothing works as before. One that returns something else does too, and the log says so once. ([The store contract](https://davide.mezzogori.com/kwik/authentication/#store))
 
 ### Changed

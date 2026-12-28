@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 import pytest
 from fastapi import APIRouter, Depends, WebSocket
@@ -24,12 +24,11 @@ from kwik.models import Role
 from kwik.routers import ApiKeyRouter, AuthenticatedRouter
 from kwik.security import authenticate_from_token
 from tests.shared import marker_name
-from tests.support import running
+from tests.support import converse, running
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping
+    from collections.abc import Callable
 
-    from fastapi import FastAPI
     from sqlalchemy.ext.asyncio import AsyncEngine
     from starlette.requests import HTTPConnection
     from starlette.types import Message
@@ -38,45 +37,10 @@ if TYPE_CHECKING:
     from kwik.settings import BaseKwikSettings
 
 SOCKET_PATH = "/socket"
-NORMAL_CLOSURE = 1000
 GUARDED_PREFIX = "/guarded"
 INNER_PREFIX = "/inner"
 WAY_OUT = "plain APIRouter, without these dependencies, and authenticate with kwik.security.authenticate_from_token"
 WAY_OUT_GUIDE = "https://davide.mezzogori.com/kwik/writing-endpoints/#websockets"
-
-
-async def converse(app: FastAPI, path: str, *texts: str) -> list[Message]:
-    """Open a WebSocket at `path`, send each of `texts` and leave; return what the application sent."""
-    incoming: list[Message] = [
-        {"type": "websocket.connect"},
-        *({"type": "websocket.receive", "text": sent} for sent in texts),
-        {"type": "websocket.disconnect", "code": NORMAL_CLOSURE},
-    ]
-    outgoing: list[Message] = []
-
-    async def receive() -> Message:
-        return incoming.pop(0)
-
-    async def send(message: Message) -> None:
-        outgoing.append(dict(message))
-
-    scope: Mapping[str, Any] = {
-        "type": "websocket",
-        "asgi": {"version": "3.0", "spec_version": "2.3"},
-        "http_version": "1.1",
-        "scheme": "ws",
-        "path": path,
-        "raw_path": path.encode(),
-        "query_string": b"",
-        "root_path": "",
-        "headers": [(b"host", b"testserver")],
-        "client": ("testclient", 50000),
-        "server": ("testserver", 80),
-        "subprotocols": [],
-        "state": {},
-    }
-    await app(dict(scope), receive, send)
-    return outgoing
 
 
 def texts_of(messages: list[Message]) -> list[str]:

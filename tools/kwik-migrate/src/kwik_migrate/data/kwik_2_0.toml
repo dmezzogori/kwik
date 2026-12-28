@@ -77,6 +77,19 @@ blocking = false
 note = "The limiter of Kwik(login_limiter=...), or None; may be assigned; since 2.4"
 
 [[symbol]]
+name = "app.state.on_sign_in_event"
+kind = "attribute"
+fate = "new"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "The function of Kwik(on_sign_in_event=...), or None; may be assigned; since 2.6"
+
+[[symbol]]
 name = "app.state.password_reset_limiters"
 kind = "attribute"
 fate = "new"
@@ -1182,6 +1195,32 @@ replacement = ""
 context_manager = false
 blocking = false
 note = "Awaited; since 2.2, refresh_session that returns the record too"
+
+[[symbol]]
+name = "kwik.auth.sign_in_events.SignInEvent"
+kind = "class"
+fate = "new"
+aliases = ["kwik.auth.SignInEvent"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "What on_sign_in_event gets: something that happened to an account or to its sessions; since 2.6"
+
+[[symbol]]
+name = "kwik.auth.sign_in_events.emit_sign_in_event"
+kind = "function"
+fate = "new"
+aliases = ["kwik.auth.emit_sign_in_event"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Tells the on_sign_in_event of the application of something that kwik cannot know; since 2.6"
 
 [[symbol]]
 name = "kwik.auth.sql_limiter.LoginLimitColumns"

@@ -16,6 +16,7 @@ from fastapi.requests import HTTPConnection
 from sqlalchemy.exc import PendingRollbackError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from kwik.auth.sign_in_events import _events_after
 from kwik.database import async_session_scope
 from kwik.exceptions.auth import SessionRevokedError
 from kwik.logging import logger
@@ -64,7 +65,9 @@ async def _get_session(request: HTTPConnection) -> AsyncGenerator[AsyncSession, 
         )
 
 
-async def _commit_session(session: Annotated[AsyncSession, Depends(_get_session)]) -> AsyncGenerator[None, None]:
+async def _commit_session(
+    request: HTTPConnection, session: Annotated[AsyncSession, Depends(_get_session)]
+) -> AsyncGenerator[None, None]:
     """
     Commit the request's session once the endpoint returns, before the response is sent.
 
@@ -92,13 +95,18 @@ async def _commit_session(session: Annotated[AsyncSession, Depends(_get_session)
     application route that writes other data and then calls ``refresh_session``
     has those writes committed too. If that commit fails, its error propagates
     and the client gets a server error.
+
+    An application with an ``on_sign_in_event`` gets the events of the endpoint after
+    all this, committed or not. When there are events of an endpoint that raised, the
+    session is rolled back here already, and not only in ``_get_session``.
     """
-    try:
-        yield
-    except SessionRevokedError:
+    async with _events_after(request, session):
+        try:
+            yield
+        except SessionRevokedError:
+            await session.commit()
+            raise
         await session.commit()
-        raise
-    await session.commit()
 
 
 Session = Annotated[AsyncSession, Depends(_get_session)]

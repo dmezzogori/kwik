@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING
 from unittest.mock import MagicMock
 
 import pytest
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, FastAPI, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -190,9 +190,14 @@ def test_dependency_installed_app_wide(settings: BaseKwikSettings) -> None:
     )
 
 
+def _request() -> Request:
+    """Return a request to an application that asks for no sign-in events."""
+    return Request({"type": "http", "app": FastAPI()})
+
+
 async def _throw_into_commit(session: MagicMock, error: Exception) -> None:
     """Drive ``_commit_session`` by hand as FastAPI does when the endpoint raised ``error``."""
-    teardown = _commit_session(session)
+    teardown = _commit_session(_request(), session)
     await anext(teardown)
     await teardown.athrow(error)
 
@@ -200,7 +205,7 @@ async def _throw_into_commit(session: MagicMock, error: Exception) -> None:
 async def test_normal_return_commits_once() -> None:
     """An endpoint that returns gets exactly one commit."""
     session = MagicMock(spec=AsyncSession)
-    teardown = _commit_session(session)
+    teardown = _commit_session(_request(), session)
     await anext(teardown)
     with pytest.raises(StopAsyncIteration):
         await anext(teardown)

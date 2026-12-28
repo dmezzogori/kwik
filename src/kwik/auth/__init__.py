@@ -9,6 +9,8 @@ function is a coroutine.
 Cookie sessions are for people outside ``users``, on a table of the application.
 
 A login limiter slows down the guessing of passwords, and two of them the requests for a link to a new one.
+
+Sign-in events tell a function of the application who signs in, who is refused, and which sessions end.
 """
 
 from __future__ import annotations
@@ -28,6 +30,7 @@ from .service import (
     revoke_user_sessions,
     rotate_session,
 )
+from .sign_in_events import SignInEvent, emit_sign_in_event
 from .sql_limiter import LoginLimitColumns, SqlLoginLimiter
 from .store import AuthSession, AuthSessionStore, store_for
 from .token_cookie import delete_refresh_cookie, send_refresh_cookie
@@ -46,8 +49,10 @@ __all__ = [
     "LoginLimiter",
     "PasswordReset",
     "PasswordResetLimiters",
+    "SignInEvent",
     "SqlLoginLimiter",
     "delete_refresh_cookie",
+    "emit_sign_in_event",
     "issue_session",
     "limited_attempt",
     "open_checked_session",
