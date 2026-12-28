@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.5.0] - 2026-12-28
+
+The refresh token can be in a cookie that no script reads, people outside `users` can have sessions, and a logout works after the access token has expired. An application that works with 2.4.0 needs no change: the cookie and the sessions are there to be asked for. Look at the points under "Changed", and let your frontend send the refresh token to the logout.
+
 ### Added
 
 - **The refresh token in a cookie.** With `KWIK_REFRESH_TOKEN_COOKIE=myapp_refresh` the login routes of kwik set an `HttpOnly` cookie, the refresh reads it, and no body has the refresh token any more, so no script can take it. Whoever is signed in stays signed in, if the frontend sends the token that it has once more, and no body after that. Take a name that your application has not used for a cookie before. Read who can use the cookie before you turn it on: every origin in `KWIK_BACKEND_CORS_ORIGINS` under your domain. `send_refresh_cookie` and `delete_refresh_cookie` do the same for a login of your own. ([The refresh token in a cookie](https://davide.mezzogori.com/kwik/authentication/#refresh-cookie))
