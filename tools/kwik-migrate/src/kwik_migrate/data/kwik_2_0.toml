@@ -1652,6 +1652,19 @@ blocking = false
 note = "Names for values that are no column, for lists; since 2.7"
 
 [[symbol]]
+name = "kwik.crud.autocrud.AutoCRUD.list_search_fields"
+kind = "attribute"
+fate = "new"
+aliases = ["kwik.crud.AutoCRUD.list_search_fields"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "The fields in which a search in a list looks; since 2.7"
+
+[[symbol]]
 name = "kwik.crud.autocrud.AutoCRUD.not_found_error"
 kind = "method"
 fate = "new"
@@ -2807,6 +2820,32 @@ replacement = ""
 context_manager = false
 blocking = false
 note = "Not awaited; since 2.3, a dependency for a route that every signed-in user may call"
+
+[[symbol]]
+name = "kwik.dependencies.search_query.Search"
+kind = "attribute"
+fate = "new"
+aliases = ["kwik.dependencies.Search"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "The text of ?search=, for paginate and filtered; since 2.7"
+
+[[symbol]]
+name = "kwik.dependencies.search_query._read_search"
+kind = "function"
+fate = "new"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Private; since 2.7, the callable of Search"
 
 [[symbol]]
 name = "kwik.dependencies.session.Session"

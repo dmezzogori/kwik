@@ -620,7 +620,7 @@ class TestListQueryValidation:
         assert at_cap.status_code == HTTPStatus.OK
         assert over_cap.status_code == HTTPStatus.UNPROCESSABLE_ENTITY
 
-    @pytest.mark.parametrize("reserved", ["skip", "limit", "sort", "context"])
+    @pytest.mark.parametrize("reserved", ["skip", "limit", "sort", "search", "context", "self"])
     async def test_filter_key_cannot_shadow_a_list_parameter(
         self, client: KwikClient, settings: BaseKwikSettings, reserved: str
     ) -> None:

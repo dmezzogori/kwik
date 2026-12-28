@@ -7,7 +7,8 @@ from unittest.mock import Mock, patch
 
 import pytest
 from pydantic import BaseModel
-from sqlalchemy import Column, ForeignKey, Integer, String, func, literal, select
+from sqlalchemy import JSON, Column, Enum, ForeignKey, Integer, String, Text, TypeDecorator, func, literal, select
+from sqlalchemy.dialects.postgresql import CITEXT
 from sqlalchemy.exc import InvalidRequestError
 from sqlalchemy.ext.hybrid import hybrid_property
 from sqlalchemy.orm import DeclarativeBase, Mapped, aliased, column_property, mapped_column, relationship, synonym
@@ -444,6 +445,44 @@ def test_a_default_order_without_a_direction_is_refused(wrong: object) -> None:
         _crud_with_lists(list_default_sort=(wrong,))
 
 
+def test_what_a_search_can_look_in() -> None:
+    """Texts, and whatever has no known type: a hybrid is not read, and a type of one's own may be a text."""
+
+    class Trimmed(TypeDecorator[str]):
+        impl = String
+        cache_ok = True
+
+    _crud_with_lists(
+        list_expressions={
+            "typed": func.lower(_Listed.name, type_=Text),
+            "untyped": func.lower(_Listed.name),
+            "trimmed": func.lower(_Listed.name, type_=Trimmed),
+            "folded": func.lower(_Listed.name, type_=CITEXT),
+            "varied": func.lower(_Listed.name, type_=JSON().with_variant(Text(), "postgresql")),
+        },
+        list_search_fields=("name", "label", "shouted", "lowered", "typed", "untyped", "trimmed", "folded", "varied"),
+    )
+
+
+@pytest.mark.parametrize("name", ["nmae", "parent"])
+def test_a_search_in_an_unknown_field_is_refused(name: str) -> None:
+    """As an allowed field."""
+    with pytest.raises(ValueError, match=rf"ListedCRUD\.list_search_fields names '{name}'.*_Listed"):
+        _crud_with_lists(list_search_fields=("name", name))
+
+
+@pytest.mark.parametrize("name", ["id", "size", "kind", "moment"])
+def test_a_search_in_what_is_no_text_is_refused(name: str) -> None:
+    """PostgreSQL has no such search in a number or an enum, and the error says how to get a text."""
+    expressions = {
+        "size": _LENGTH,
+        "kind": literal("a", Enum("a", "b", name="kwik_test_kind")),
+        "moment": func.now(),
+    }
+    with pytest.raises(ValueError, match=rf"ListedCRUD\.list_search_fields names '{name}'.*cast"):
+        _crud_with_lists(list_expressions=expressions, list_search_fields=(name,))
+
+
 def test_the_check_of_the_allowed_fields_needs_no_other_model() -> None:
     """A CRUD object is made at import, when a model that a relationship names may not be imported yet."""
 
@@ -472,6 +511,7 @@ def test_the_check_of_the_allowed_fields_needs_no_other_model() -> None:
         list_allowed_fields: ClassVar[set[str]] = {"id", "friend_id", "friend_name", "number"}
         list_expressions: ClassVar[dict[str, Any]] = {"number": Lonely.friend_id}
         list_default_sort = (("friend_name", "asc"),)
+        list_search_fields = ("friend_name",)
 
     with pytest.raises(InvalidRequestError, match="NotImportedYet"):
         _ = Lonely.friend_name

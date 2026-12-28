@@ -1503,6 +1503,7 @@ after a request of this client, so the test calls `await session.refresh(x)` bef
 | `kwik.crud.autocrud.AutoCRUD.get_multi` | method | coroutine | Also importable as `kwik.crud.AutoCRUD.get_multi`. |
 | `kwik.crud.autocrud.AutoCRUD.list_default_sort` | attribute | new | The order of a list that nobody has asked one for; since 2.7. Also importable as `kwik.crud.AutoCRUD.list_default_sort`. |
 | `kwik.crud.autocrud.AutoCRUD.list_expressions` | attribute | new | Names for values that are no column, for lists; since 2.7. Also importable as `kwik.crud.AutoCRUD.list_expressions`. |
+| `kwik.crud.autocrud.AutoCRUD.list_search_fields` | attribute | new | The fields in which a search in a list looks; since 2.7. Also importable as `kwik.crud.AutoCRUD.list_search_fields`. |
 | `kwik.crud.autocrud.AutoCRUD.not_found_error` | method | new | Not awaited; since 2.2, the error of get_if_exist, for a class of your own to replace. Also importable as `kwik.crud.AutoCRUD.not_found_error`. |
 | `kwik.crud.autocrud.AutoCRUD.paginate` | method | new | Awaited; a page of what a select of your own gives, by the rules of get_multi; since 2.7. Also importable as `kwik.crud.AutoCRUD.paginate`. |
 | `kwik.crud.autocrud.AutoCRUD.refuse_duplicates` | attribute | new | Since 2.2; True makes a duplicate a DuplicatedEntityError in create and update. Also importable as `kwik.crud.AutoCRUD.refuse_duplicates`. |
@@ -1593,6 +1594,8 @@ after a request of this client, so the test calls `await session.refresh(x)` bef
 | `kwik.dependencies.permissions.has_permission` | function | unchanged | Sync factory; the dependency it returns is async. Also importable as `kwik.dependencies.has_permission`. |
 | `kwik.dependencies.permissions.has_permission.<locals>.check_permissions` | function | coroutine | Same identity; now an async def dependency. |
 | `kwik.dependencies.permissions.signed_in_only` | function | new | Not awaited; since 2.3, a dependency for a route that every signed-in user may call. Also importable as `kwik.dependencies.signed_in_only`. |
+| `kwik.dependencies.search_query.Search` | attribute | new | The text of ?search=, for paginate and filtered; since 2.7. Also importable as `kwik.dependencies.Search`. |
+| `kwik.dependencies.search_query._read_search` | function | new | Private; since 2.7, the callable of Search. |
 | `kwik.dependencies.session.Session` | attribute | retyped | Annotated AsyncSession. Also importable as `kwik.dependencies.Session`. |
 | `kwik.dependencies.session._commit_session` | function | retyped | Async generator dependency; not awaited. |
 | `kwik.dependencies.session._get_session` | function | retyped | Async generator dependency that yields an AsyncSession; not awaited. |

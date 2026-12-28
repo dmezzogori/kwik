@@ -10,8 +10,10 @@ from enum import Enum
 from typing import TYPE_CHECKING, Final
 
 from pydantic import TypeAdapter, ValidationError
-from sqlalchemy import BigInteger, Integer, SmallInteger, inspect
+from sqlalchemy import BigInteger, Integer, SmallInteger, String, TypeDecorator, inspect
+from sqlalchemy import Enum as SqlEnum
 from sqlalchemy.dialects import postgresql
+from sqlalchemy.types import NullType
 
 from kwik.exceptions import BadRequestError
 
@@ -43,7 +45,7 @@ ALL_FIELDS: Final = AllFields.ALL_FIELDS
 # sorted on: an equality filter or an ordering on a secret lets a client that can list the model work its value out.
 _SENSITIVE_COLUMN_NAME_PARTS: tuple[str, ...] = ("password", "secret", "token", "hash")
 
-# The parameters of a list, and of the methods that give one. No field of a list can have their names.
+# The parameters of `AutoCRUD.get_multi` and `AutoCRUD.paginate`, which the name of a filter must not shadow.
 LIST_PARAMETERS: Final[frozenset[str]] = frozenset({"skip", "limit", "sort", "search", "context", "self"})
 
 _POSTGRESQL: Final = postgresql.dialect()
@@ -77,6 +79,19 @@ def is_out_of_range(value: object, column_type: TypeEngine) -> bool:
         if isinstance(on_postgresql, integer_type):
             return not -largest - 1 <= value <= largest
     return False
+
+
+def is_no_text(column_type: TypeEngine) -> bool:
+    """
+    Return whether the values of `column_type` are known to be no text, in which PostgreSQL can search.
+
+    An `Enum` is none. What has no known type may be one, and so may a `TypeDecorator`. The type that the column has
+    on PostgreSQL counts, if it has variants.
+    """
+    on_postgresql = column_type.dialect_impl(_POSTGRESQL)
+    if isinstance(on_postgresql, (NullType, TypeDecorator)):
+        return False
+    return isinstance(on_postgresql, SqlEnum) or not isinstance(on_postgresql, String)
 
 
 def cap_rows(count: int | None) -> int | None:

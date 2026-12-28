@@ -6,6 +6,7 @@ from textwrap import indent
 
 import pytest
 from kwik_migrate.convert import names, signatures
+from kwik_migrate.convert.manifest import Manifest
 from kwik_migrate.report import Entry
 
 from .snippets import convert_files
@@ -264,8 +265,8 @@ def _functions() -> dict[str, ast.FunctionDef | ast.AsyncFunctionDef]:
 
 
 def test_the_dependencies_of_kwik_are_those_in_its_source() -> None:
-    """Each public ``Annotated`` name leads to the function in its ``Depends``."""
-    found = dict[str, str]()
+    """Each public ``Annotated`` name leads to the function in its ``Depends``. No application of 1.18 has a new one."""
+    found, symbols = dict[str, str](), Manifest.load().symbols
     for path in KWIK.glob("*.py"):
         module = f"kwik.dependencies.{path.stem}"
         for node in ast.parse(path.read_text(encoding="utf-8")).body:
@@ -276,7 +277,7 @@ def test_the_dependencies_of_kwik_are_those_in_its_source() -> None:
                         value=ast.Name(id="Annotated"),
                         slice=ast.Tuple(elts=[_, ast.Call(func=ast.Name(id="Depends"), args=[ast.Name(id=function)])]),
                     ),
-                ) if not name.startswith("_"):
+                ) if not name.startswith("_") and symbols[f"{module}.{name}"].fate != "new":
                     found[f"{module}.{name}"] = f"{module}.{function}"
     assert found == names.MARKED_BY_KWIK
     assert _functions().keys() >= {*names.MARKED_BY_KWIK.values(), *names.GIVE_MARKERS.values()}

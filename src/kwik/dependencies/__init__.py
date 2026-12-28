@@ -19,6 +19,7 @@ from .permissions import (
     has_permission,
     signed_in_only,
 )
+from .search_query import Search
 from .session import Session
 from .settings import Settings, get_settings
 from .sorting_query import ParsedSortingQuery, Sorting
@@ -34,6 +35,7 @@ __all__ = [
     "Pagination",
     "PaginationParameters",
     "ParsedSortingQuery",
+    "Search",
     "Session",
     "Settings",
     "Sorting",

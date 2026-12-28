@@ -12,9 +12,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Lists of a statement of your own.** `paginate(select(Product).where(...), context=context, **q)` returns the total and a page of what the statement selects, by the rules of `get_multi`: the filters and the sort of the client are checked, and `select_options` are loaded. `filtered` gives a statement the same filters and sends nothing, for the ids of every match. ([A list of a statement of your own](https://davide.mezzogori.com/kwik/autocrud/#own-statement))
 - **Lists sorted and filtered by values that are no column**, such as the name of a related row. `list_expressions` of a CRUD class gives them names, and `list_allowed_fields` says which ones clients may use. ([Fields that are no column](https://davide.mezzogori.com/kwik/autocrud/#expressions))
 - **A default order.** `list_default_sort = (("name", "asc"),)` is the order of a list that nobody has asked one for, before the primary key.
+- **A search in lists.** `list_search_fields` of a CRUD class names the fields to look in, the dependency `Search` reads `?search=`, and `paginate` and `filtered` take it. It finds a text whatever its case, and has no wildcards. ([Search](https://davide.mezzogori.com/kwik/autocrud/#search))
 
 ### Changed
 
+- **`search` is no name of a filter any more**: `?filter_key=search` answers `400` in a route with `ListQuery`, also where a model has a column `search`. If clients filter by such a column, give it another name in `list_expressions`. `?filter_key=self` answers `400` too, where it was a `500`.
 - **A client can sort by a hybrid property or a synonym** that `list_allowed_fields` names. It could only filter by it, and sorting answered `400`.
 - **A filter value with a NUL character answers `400`**, where PostgreSQL refused the statement and the answer was `500`.
 - **A CRUD class of yours that has a `paginate` or a `filtered` of its own keeps it**, and its lists work as before, since `get_multi` calls neither. A type checker may say that its parameters are not those of kwik's.

@@ -134,15 +134,16 @@ async def read_products(store_id: int, q: ListQuery, context: UserContext) -> Pa
 - **To leave a filter out, do not give it.** `status=None` finds the rows that have no status.
 - **`limit=None`** gives all rows, as for an export.
 
-`filtered()` returns a statement with the filters of a list, checked in the same way, and sends nothing. The statement may select whatever it needs of the model. So "select all" on a screen gets the ids of every match, on all pages:
+`filtered()` returns a statement with the filters and the [search](#search) of a list, checked in the same way, and sends nothing. The statement may select whatever it needs of the model. So "select all" on a screen gets the ids of every match, on all pages:
 
 ```python
-from kwik.dependencies import Filters
+from kwik.dependencies import Filters, Search
 
 
 @router.get("/ids")
-async def read_product_ids(filters: Filters, context: UserContext) -> list[int]:
-    return list(await context.session.scalars(crud_products.filtered(select(Product.id), **filters)))
+async def read_product_ids(filters: Filters, search: Search, context: UserContext) -> list[int]:
+    matching = crud_products.filtered(select(Product.id), search=search, **filters)
+    return list(await context.session.scalars(matching))
 ```
 
 ### Fields that are no column {#expressions}
@@ -174,6 +175,47 @@ class ProductCRUD(AutoCRUD[UserCtx, Product, ProductCreate, ProductUpdate, int])
 
 All of them are checked when the CRUD object is made, so a wrong name is a `ValueError` at the start of the application.
 
+### Search {#search}
+
+`list_search_fields` names the fields that a search looks in: columns, hybrid properties and [`list_expressions`](#expressions) that are texts. `Search` reads the text from `?search=`, and `paginate()` takes it:
+
+```python
+from kwik.dependencies import ListQuery, Search, UserContext
+
+
+class ProductCRUD(AutoCRUD[UserCtx, Product, ProductCreate, ProductUpdate, int]):
+    list_allowed_fields = {"id", "name", "status"}
+    list_expressions = {"brand_name": brand_name}
+    list_search_fields = ("name", "brand_name")
+
+
+@router.get("/", response_model=Paginated[ProductRead])
+async def read_products(q: ListQuery, search: Search, context: UserContext) -> Page[Product]:
+    total, data = await crud_products.paginate(select(Product), search=search, context=context, **q)
+    return {"total": total, "data": data}
+```
+
+- **What it finds:** the rows that have the text in one of the fields, whatever the case. The spaces around it do not count, and an empty search is none. `%` and `_` stand for themselves. A search goes together with the filter, the sort and the page of the same request, and with a statement of your own. `filtered()` takes it too.
+- **What it does not find:** the words of a text in two fields. Nobody finds `Acme lamp` when `Acme` is the brand and `lamp` the name. Give both in one a name in `list_expressions`, such as `"full_name": brand_name + literal(" ", String) + Product.name`, and search in that. A row where one of the two is missing has no such value: put `func.coalesce(brand_name, "")` in its place if there are such rows.
+- **What clients can learn:** whoever may use the search can read a field letter by letter, also one that the response leaves out. So name only what it shows. `list_allowed_fields` does not matter here.
+- **The errors:** a search of more than 100 characters answers `422`. A class without `list_search_fields` answers `400`, and a warning in the log says what to set. A field that is no text, such as a number or an enum, raises `ValueError` when the CRUD object is made: give a `cast(Product.number, String)` a name, and search in that.
+- **The case of letters** goes by the database: one with the `LC_CTYPE` `C` or `POSIX` knows only that of `a` to `z`. The official image of PostgreSQL has `en_US.utf8`, which knows `É` and `é` too.
+
+PostgreSQL reads the whole table for a search. That is quick for some ten thousand rows. For more, make a trigram index on **each** column that is searched, since one without it is enough for the whole table to be read:
+
+```python
+from sqlalchemy import Index
+
+
+class Product(Base):
+    __tablename__ = "products"
+    __table_args__ = (
+        Index("ix_products_name_trgm", "name", postgresql_using="gin", postgresql_ops={"name": "gin_trgm_ops"}),
+    )
+```
+
+A migration has to run `CREATE EXTENSION IF NOT EXISTS pg_trgm` before it. The index helps from three characters on, and not for a subquery such as `brand_name`.
+
 ### Sorting without a CRUD class {#sort-query}
 
 For a list that no CRUD class has, `sort_query` applies an order to any select. It raises `BadRequestError` for a field that is no mapped column of the model, and does not read `list_allowed_fields`, so check those first if you restrict sorting:
@@ -193,7 +235,7 @@ All of them are coroutines and take keyword arguments only, except for the state
 - `get(entity_id, context)` → Model | None: Fetch by id. No row has an id that is too large for its column, so that is `None` too, and not an error of PostgreSQL.
 - `get_if_exist(entity_id, context)` → Model: Fetch by id or raise `EntityNotFoundError`.
 - `get_multi(context, skip=0, limit=100, sort=None, **filters)` → `(count, list[Model])`: List with pagination/sorting/filters.
-- `paginate(statement, context, skip=0, limit=100, sort=None, **filters)` → `(count, list[Model])`: The same for the rows that [a statement of your own](#own-statement) selects.
+- `paginate(statement, context, skip=0, limit=100, sort=None, search=None, **filters)` → `(count, list[Model])`: The same for the rows that [a statement of your own](#own-statement) selects, with a [search](#search).
 - `create(obj_in, context)` → Model: Insert a new row; applies `creator_user_id` if available.
 - `create_if_not_exist(obj_in, context, filters: dict[str, str], raise_on_error=False)` → Model: Insert or return existing; raises `DuplicatedEntityError` if `raise_on_error=True` and a match exists. When another transaction creates the user, role or permission at the same time, `crud_users`, `crud_roles` and `crud_permissions` return that one. The names of roles and permissions are stored in lower case and without spaces around them, and the domain of an email in lower case. The three find a row here also by the name or the email as you wrote it, and so does `get_by_name`. `crud_users.get_by_email` compares exactly with the email that is stored.
 - `update(entity_id, obj_in, context)` → Model: Update a row; applies `last_modifier_user_id` if available.

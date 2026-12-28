@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Annotated, Final, TypedDict
+from typing import TYPE_CHECKING, Annotated, TypedDict
 
 from fastapi import Depends
 
+from kwik.crud._query import LIST_PARAMETERS
 from kwik.exceptions import BadRequestError
 
 from .filter_query import Filters  # noqa: TC001
@@ -14,10 +15,6 @@ from .sorting_query import Sorting  # noqa: TC001
 
 if TYPE_CHECKING:
     from .sorting_query import ParsedSortingQuery
-
-
-# Keyword arguments of ``AutoCRUD.get_multi`` that a filter key must not shadow.
-_RESERVED_FILTER_KEYS: Final[frozenset[str]] = frozenset({"skip", "limit", "sort", "context"})
 
 
 class _ListQueryParameters(TypedDict, total=False):
@@ -42,7 +39,7 @@ async def _list_query(
 
     """
     for key in filters:
-        if key in _RESERVED_FILTER_KEYS:
+        if key in LIST_PARAMETERS:
             msg = f"Invalid filter field '{key}'"
             raise BadRequestError(msg)
     return {**pagination, "sort": sort, **filters}  # type: ignore[return-value]

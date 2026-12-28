@@ -30,7 +30,7 @@ from kwik.auth import (
     revoke_session,
 )
 from kwik.crud import AutoCRUD, UserCtx, crud_users, sort_query
-from kwik.dependencies import ListQuery, Session, Settings, UserContext
+from kwik.dependencies import ListQuery, ParsedSortingQuery, Search, Session, Settings, UserContext
 from kwik.security import authenticate_from_token, check_password
 from kwik.exceptions import AccessDeniedError
 from kwik.models import Base, User
@@ -137,6 +137,20 @@ class UserSessionCRUD(AutoCRUD[UserCtx, UserSession, SessionData, SessionData, s
         "id_length": func.length(UserSession.id, type_=Integer),
     }
     list_default_sort = (("version", "desc"),)
+    list_search_fields = ("user_name",)
+
+    async def get_multi(
+        self,
+        *,
+        skip: int = 0,
+        limit: int = 100,
+        sort: ParsedSortingQuery | None = None,
+        context: UserCtx,
+        **filters: str | float | bool,
+    ) -> tuple[int, list[UserSession]]:
+        """List the newest first, with the parameters that the method has had since before lists had a search."""
+        order = sort or [("terms", "desc")]
+        return await super().get_multi(skip=skip, limit=limit, sort=order, context=context, **filters)
 
     async def of_user(self, user_id: int, /, *, context: UserCtx, **query: Any) -> tuple[int, list[UserSession]]:
         """Return a page of the sessions of a user."""
@@ -146,14 +160,14 @@ class UserSessionCRUD(AutoCRUD[UserCtx, UserSession, SessionData, SessionData, s
 
 
 @router.get("/sessions")
-async def read_sessions(q: ListQuery, context: UserContext) -> list[str]:
+async def read_sessions(q: ListQuery, search: Search, context: UserContext) -> list[str]:
     """Return the ids of the sessions of the user, of a page and then of all."""
     crud = UserSessionCRUD()
     total, rows = await crud.of_user(context.user.id, context=context, **q)
     assert_type(rows, list[UserSession])
-    await crud.paginate(select(UserSession), context=context, **q)
+    await crud.paginate(select(UserSession), search=search, context=context, **q)
     await crud.get_multi(context=context, **q)
-    return list(await context.session.scalars(crud.filtered(select(UserSession.id), terms=1)))
+    return list(await context.session.scalars(crud.filtered(select(UserSession.id), search=search, terms=1)))
 
 
 def make_store(request: HTTPConnection | None, session: AsyncSession, settings: BaseKwikSettings) -> CarefulStore:

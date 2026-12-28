@@ -120,6 +120,12 @@ class OrderedPaintingCRUD(DescribedPaintingCRUD):
     list_default_sort: ClassVar[Sequence[tuple[str, str]]] = (("place", "desc"), ("painter_name", "asc"))
 
 
+class SearchedPaintingCRUD(DescribedPaintingCRUD):
+    """CRUD for paintings with a search in two columns and in the name of the painter."""
+
+    list_search_fields: ClassVar[Sequence[str]] = ("title", "place", "painter_name")
+
+
 class SeatCRUD(AutoCRUD[NoUserCtx, Seat, Nothing, Nothing, tuple[int, int]]):
     """CRUD for seats, whose key has two columns."""
 
@@ -448,6 +454,106 @@ class TestDefaultSort:
 
         assert titles(found) == (4, list(reversed(PAINTINGS)))
         assert order_of(sent[-1]) == f"{Painting.__tablename__}.id DESC"
+
+
+class TestSearch:
+    """A search finds a text in one of the `list_search_fields`, as it is, whatever the case."""
+
+    @pytest.mark.parametrize(
+        ("search", "expected"),
+        [
+            ("WIN", ["Winter"]),
+            ("oslo", IN_OSLO),
+            ("berta", ["Winter"]),
+            ("  Ada\t", ["Autumn", "Spring"]),
+            ("summer", ["Summer"]),
+            ("er", ["Winter", "Autumn", "Summer"]),
+            ("win ter", []),
+        ],
+    )
+    async def test_it_looks_in_every_field(self, context: NoUserCtx, search: str, expected: list[str]) -> None:
+        """In the columns and in the expression, which has no value for one of the rows."""
+        found = await SearchedPaintingCRUD().paginate(select(Painting), search=search, context=context)
+
+        assert titles(found) == (len(expected), expected)
+
+    async def test_it_goes_with_filters_an_order_and_pages(self, context: NoUserCtx) -> None:
+        """Each of them narrows what the others leave, and the total is that of all of them."""
+        in_oslo = select(Painting).where(Painting.place == OSLO)
+
+        found = await SearchedPaintingCRUD().paginate(
+            in_oslo, search="r", painter_name=None, sort=[("title", "desc")], context=context
+        )
+        page = await SearchedPaintingCRUD().paginate(
+            in_oslo, search="r", sort=[("title", "desc")], skip=1, limit=1, context=context
+        )
+
+        assert titles(found) == (1, ["Summer"])
+        assert titles(page) == (3, ["Summer"])
+
+    async def test_every_match_without_a_page(self, context: NoUserCtx) -> None:
+        """The same search in a statement of one's own."""
+        statement = SearchedPaintingCRUD().filtered(
+            select(Painting.title).where(Painting.place == OSLO), search="ada", title_length="6"
+        )
+
+        assert (await context.session.scalars(statement)).all() == ["Spring"]
+
+    @pytest.mark.parametrize("text", ["%", "_", "\\", "/", "'", "100%", "a_b", "/%", "İz", "é"])
+    async def test_no_character_is_a_wildcard(self, context: NoUserCtx, text: str) -> None:
+        """Only the painting whose title has the text is found."""
+        context.session.add(Painting(title=f"One {text} two", place=OSLO))
+        await context.session.flush()
+
+        found = await SearchedPaintingCRUD().paginate(select(Painting), search=text, context=context)
+
+        assert titles(found) == (1, [f"One {text} two"])
+
+    async def test_a_hybrid_property_and_a_function_can_be_searched(self, context: NoUserCtx) -> None:
+        """Also a function whose type SQLAlchemy does not know."""
+
+        class CaptionCRUD(PaintingCRUD):
+            list_expressions: ClassVar[Mapping[str, SQLColumnExpression[Any]]] = {
+                "backwards": func.reverse(Painting.title)
+            }
+            list_search_fields: ClassVar[Sequence[str]] = ("caption", "backwards")
+
+        crud = CaptionCRUD()
+
+        assert titles(await crud.paginate(select(Painting), search="oslo: w", context=context)) == (1, ["Winter"])
+        assert titles(await crud.paginate(select(Painting), search="retn", context=context)) == (1, ["Winter"])
+
+    @pytest.mark.parametrize("crud", [SearchedPaintingCRUD(), PaintingCRUD()], ids=["search", "no search"])
+    @pytest.mark.parametrize("search", [None, "", "  ", "\t\n"])
+    async def test_nothing_to_look_for_is_no_search(
+        self, context: NoUserCtx, crud: PaintingCRUD, search: str | None
+    ) -> None:
+        """An empty field on a screen shows the whole list."""
+        with captured_statements(context.session) as sent:
+            found = await crud.paginate(select(Painting), search=search, context=context)
+
+        assert titles(found) == (4, list(PAINTINGS))
+        assert "LIKE" not in "".join(sent)
+
+    async def test_a_text_that_no_row_can_have_is_refused(self, context: NoUserCtx) -> None:
+        """PostgreSQL has an error for a NUL."""
+        with pytest.raises(BadRequestError, match=r"^Invalid search$"):
+            await SearchedPaintingCRUD().paginate(select(Painting), search="a\0", context=context)
+
+    async def test_a_class_without_fields_to_search_in_refuses_it(
+        self, context: NoUserCtx, loguru_messages: list[str]
+    ) -> None:
+        """Rather than to show rows that do not match. The log says what is missing."""
+        with pytest.raises(BadRequestError, match=r"^This list has no search$"):
+            await PaintingCRUD().paginate(select(Painting), search="win", context=context)
+
+        (warning,) = loguru_messages
+        assert "PaintingCRUD has no list_search_fields" in warning
+
+    async def test_get_multi_has_no_search(self, context: NoUserCtx) -> None:
+        """There it is the name of a filter, as before, and so an error for a model without such a column."""
+        with pytest.raises(BadRequestError, match=r"^Invalid filter field 'search'$"):
+            await SearchedPaintingCRUD().get_multi(search="win", context=context)
 
 
 @pytest.mark.parametrize(

@@ -95,6 +95,7 @@ PUBLIC_NAMES = {
     "Pagination",
     "PaginationParameters",
     "ParsedSortingQuery",
+    "Search",
     "Session",
     "Settings",
     "Sorting",

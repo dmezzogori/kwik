@@ -14,10 +14,10 @@ from types import get_original_bases
 from typing import TYPE_CHECKING, Any, ClassVar, NoReturn, TypeVar, get_args, get_origin
 
 from pydantic import BaseModel
-from sqlalchemy import ColumnElement, Select, SQLColumnExpression, func, inspect, literal, select
+from sqlalchemy import ColumnElement, Select, SQLColumnExpression, func, inspect, literal, or_, select
 from sqlalchemy.exc import NoResultFound
 from sqlalchemy.orm import RelationshipProperty
-from sqlalchemy.types import NullType
+from sqlalchemy.types import NULLTYPE, NullType
 
 from kwik._removed_names import removed_names
 from kwik._sqlalchemy_private import cuts_or_merges_rows
@@ -32,6 +32,7 @@ from kwik.crud._query import (  # noqa: F401
     _coerce_filter_value,
     _is_sensitive_column,
     cap_rows,
+    is_no_text,
     is_out_of_range,
     sort_query,
 )
@@ -99,6 +100,10 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
     # The order of a list that nobody has asked an order for, before the primary key: pairs of a field and ``asc`` or
     # ``desc``. It is not the client's, so `list_allowed_fields` does not matter.
     list_default_sort: ClassVar[Sequence[tuple[str, str]]] = ()
+    # The fields in which the `search` of `paginate` and `filtered` looks, each of them a text. Without any there is no
+    # search. Whoever may list the rows can read such a field letter by letter, also when `list_allowed_fields` does
+    # not name it, so name only what the response shows.
+    list_search_fields: ClassVar[Sequence[str]] = ()
     # Loader options applied to the read paths (get/get_if_exist/get_multi) and to the reload after
     # create/update, e.g. undeferring column properties the read schema serializes.
     select_options: ClassVar[tuple[ExecutableOption, ...]] = ()
@@ -161,6 +166,14 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
                     self._refuse_list(
                         "list_default_sort", f"has {entry!r}, which is no pair of a field and 'asc' or 'desc'"
                     )
+        for name in self.list_search_fields:
+            self._refuse_unknown_field("list_search_fields", name)
+            field = self.list_expressions.get(name, inspect(self.model).columns.get(name))
+            if field is not None and is_no_text(getattr(field, "type", NULLTYPE)):
+                self._refuse_list(
+                    "list_search_fields",
+                    f"names '{name}', which is no text: give a cast(..., String) of it a name in list_expressions",
+                )
 
     def _refuse_list(self, attribute: str, problem: str) -> NoReturn:
         """Raise the error for an `attribute` that says something wrong about the lists of the class."""
@@ -330,16 +343,19 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
         """
         Get multiple records with pagination, filtering, and sorting: one statement counts, one reads the page.
 
-        For a list of some of the rows, or of what a statement of your own selects, see `paginate`.
+        For a list of some of the rows, or with a search, see `paginate`: ``paginate(select(Model), search=...)``. A
+        ``search`` that is given here is the name of a filter.
 
         Raises:
             BadRequestError: If a filter or the sort names a field that `list_allowed_fields` does not allow, or if
                 the value of a filter cannot be read as the type of its column, or is out of the range of it
 
         """
-        return await self._page(select(self.model), filters, skip=skip, limit=limit, sort=sort, context=context)
+        return await self._page(
+            select(self.model), filters, search=None, skip=skip, limit=limit, sort=sort, context=context
+        )
 
-    async def paginate(
+    async def paginate(  # noqa: PLR0913
         self,
         statement: Select[ModelType],
         /,
@@ -347,6 +363,7 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
         skip: int = 0,
         limit: int | None = 100,
         sort: ParsedSortingQuery | None = None,
+        search: str | None = None,
         context: Ctx,
         **filters: str | float | bool,
     ) -> tuple[int, list[ModelType]]:
@@ -366,8 +383,11 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
         options stay beside `select_options`, and can load what these do not. SQLAlchemy refuses to load a relationship
         in two ways. Without a `limit` the page has every row.
 
+        With a `search` the rows have its text in one of the `list_search_fields`, whatever the case. The spaces around
+        it do not count, and when nothing is left there is no search. No character is a wildcard.
+
         Raises:
-            BadRequestError: As `get_multi`
+            BadRequestError: As `get_multi`, and if there is a `search` and the class has no `list_search_fields`
             TypeError: If the statement selects anything else than the model, or if it has a ``LIMIT``, an ``OFFSET``
                 or a ``DISTINCT``
 
@@ -383,38 +403,41 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
                 f"OFFSET or DISTINCT into a condition, as {name}.id.in_(...)"
             )
             raise TypeError(msg)
-        return await self._page(statement, filters, skip=skip, limit=limit, sort=sort, context=context)
+        return await self._page(statement, filters, search=search, skip=skip, limit=limit, sort=sort, context=context)
 
-    def filtered[*Selected](self, statement: Select[*Selected], /, **filters: str | float | bool) -> Select[*Selected]:
+    def filtered[*Selected](
+        self, statement: Select[*Selected], /, *, search: str | None = None, **filters: str | float | bool
+    ) -> Select[*Selected]:
         """
-        Return `statement` with the filters of a list, checked and converted as `get_multi` does, and send nothing.
+        Return `statement` with the search and the filters of a list, checked as `paginate` does, and send nothing.
 
         For every match without a page. The statement selects from the model, whatever it takes of it::
 
-            ids = await context.session.scalars(crud.filtered(select(Product.id), status="active"))
+            ids = await context.session.scalars(crud.filtered(select(Product.id), search=search, status="active"))
 
         Raises:
-            BadRequestError: As `get_multi`, for the filters
+            BadRequestError: As `paginate`, for the search and the filters
 
         """
-        return self._narrow(statement, filters)
+        return self._narrow(statement, filters, search)
 
     async def _page(  # noqa: PLR0913
         self,
         statement: Select[ModelType],
         filters: Mapping[str, object],
         *,
+        search: str | None,
         skip: int,
         limit: int | None,
         sort: ParsedSortingQuery | None,
         context: Ctx,
     ) -> tuple[int, list[ModelType]]:
         """
-        Count the rows of `statement` that the `filters` leave, and read a page of them.
+        Count the rows of `statement` that the `filters` and the `search` leave, and read a page of them.
 
         `get_multi` calls this and not `paginate`, which a class of an application may have had before kwik.
         """
-        matching = self._narrow(statement.options(*self.select_options), filters)
+        matching = self._narrow(statement.options(*self.select_options), filters, search)
         order: Sequence[tuple[str, str]] = sort or self.list_default_sort
         ordered = matching
         if sort:
@@ -430,13 +453,37 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
         count = await context.session.execute(select(func.count()).select_from(matching.order_by(None).subquery()))
         return count.scalar() or 0, await self._all(ordered.offset(cap_rows(skip)).limit(cap_rows(limit)), context)
 
-    def _narrow[*Selected](self, statement: Select[*Selected], filters: Mapping[str, object]) -> Select[*Selected]:
-        """Return `statement` with the `filters`, which clients may have given."""
+    def _narrow[*Selected](
+        self, statement: Select[*Selected], filters: Mapping[str, object], search: str | None
+    ) -> Select[*Selected]:
+        """Return `statement` with the `filters` and the `search`, which clients may have given."""
         for name, value in filters.items():
             self._check_field("filter", name)
             field = self._value_of(name)
             statement = statement.where(field == _coerce_filter_value(field, value))
-        return statement
+        text = (search or "").strip()
+        return statement.where(self._has_text(text)) if text else statement
+
+    def _has_text(self, text: str) -> ColumnElement[bool]:
+        """
+        Return the condition that `text` is in one of the `list_search_fields`.
+
+        Raises:
+            BadRequestError: If the class has none, which its developer may not know: that logs a warning. Or if the
+                text has a NUL, which no text of PostgreSQL has.
+
+        """
+        if not self.list_search_fields:
+            logger.warning(
+                "{} has no list_search_fields, so its lists have no search: set it to the fields to look in",
+                type(self).__name__,
+            )
+            msg = "This list has no search"
+            raise BadRequestError(msg)
+        if "\0" in text:
+            msg = "Invalid search"
+            raise BadRequestError(msg)
+        return or_(*(self._value_of(name).icontains(text, autoescape=True) for name in self.list_search_fields))
 
     def _value_of(self, name: str) -> SQLColumnExpression[Any]:
         """Return what a field of a list is in a statement: a name that `_check_field` or the class has let pass."""
