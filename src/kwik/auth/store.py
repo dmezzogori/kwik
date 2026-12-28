@@ -78,8 +78,8 @@ class AuthSessionStore(Protocol):
         """
         Set ``revoked_at`` on the session and on every session whose ``parent_session_id`` is it.
 
-        Return the ids of the sessions that this call has ended, without those that had ended before, or None from a
-        store that does not say.
+        Return the ids of the sessions that this call has ended, or None from a store that does not say. One that was
+        revoked before, or that had expired at ``at``, had ended before.
         """
 
     async def revoke_user(

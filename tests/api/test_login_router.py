@@ -847,7 +847,7 @@ class TestLoginRouter:
         regular_user: User,
         auth_store: InMemoryAuthSessionStore,
     ) -> None:
-        """Stopping is refused when the administrator's session is no longer active."""
+        """The impersonation has ended when the administrator's session is no longer active, for every route."""
         admin = await _login(client, settings)
         admin_sid = decode_token(token=admin["access_token"], settings=settings).sid
         child = await _impersonate(client, admin["access_token"], regular_user.id)
@@ -855,12 +855,10 @@ class TestLoginRouter:
         assert parent is not None
         # Revoke only the parent row, without the cascade, as an admin UI revoking one row might.
         await auth_store.update(replace(parent, revoked_at=datetime.now(UTC)))
-        assert (await client.post(TEST_TOKEN_URL, headers=_bearer(child["access_token"]))).status_code == HTTPStatus.OK
-
-        response = await client.post(STOP_IMPERSONATING_URL, headers=_bearer(child["access_token"]))
-
-        assert response.status_code == HTTPStatus.UNAUTHORIZED
-        assert response.headers["WWW-Authenticate"] == 'Bearer error="invalid_token"'
+        for url in (TEST_TOKEN_URL, STOP_IMPERSONATING_URL):
+            response = await client.post(url, headers=_bearer(child["access_token"]))
+            assert response.status_code == HTTPStatus.UNAUTHORIZED
+            assert response.headers["WWW-Authenticate"] == 'Bearer error="invalid_token"'
 
     async def test_refresh_child_refused_when_parent_revoked_without_cascade(
         self,

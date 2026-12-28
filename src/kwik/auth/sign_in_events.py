@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any, Final
 import anyio
 
 from kwik.auth.limiter import _address_of
-from kwik.database import _rollback_after, after_commit, async_session_scope
+from kwik.database import after_commit, async_session_scope
 from kwik.logging import logger
 
 if TYPE_CHECKING:
@@ -83,9 +83,13 @@ async def _tell(event: SignInEvent, request: HTTPConnection) -> None:
             logger.exception("on_sign_in_event failed, and the event {!r} is lost", event.name)
 
 
-async def _tell_all(request: HTTPConnection) -> None:
-    """Send the events that have waited. What is emitted from now on, as by the handler of an error, goes at once."""
-    for event in request.scope.pop(_WAITING):
+async def _tell_waiting(request: HTTPConnection) -> None:
+    """
+    Send the events that have waited for the end of the transaction of the request.
+
+    What is emitted from now on, as by a background task or by the handler of an error, goes at once.
+    """
+    for event in request.scope.pop(_WAITING, ()):
         await _tell(event, request)
 
 
@@ -150,23 +154,21 @@ def _emit_after_commit(
 
 
 @asynccontextmanager
-async def _events_after(request: HTTPConnection, session: AsyncSession) -> AsyncGenerator[None, None]:
+async def _events_wait(request: HTTPConnection) -> AsyncGenerator[None, None]:
     """
-    Keep the events of the block, which is a route and its commit, and send them when it has ended.
+    Let the events of the block wait until it has ended, or until `_tell_waiting` is called in it.
 
-    `session` holds no connection and no lock then, whether the block has committed or raised, so the function of the
-    application can get the last connection, and write to whatever the request has written to. A WebSocket keeps none:
-    its route may go on for hours.
+    The block has the database session of the request. When it has ended, the request holds no connection and no lock,
+    so the function of the application can get the last connection, and write to whatever the request has written to.
+    The events of a WebSocket do not wait: its route may go on for hours.
     """
-    if _function_of(request) is None or request.scope["type"] != "http":
+    if request.scope.get("type") != "http" or _function_of(request) is None:
         yield
         return
     request.scope[_WAITING] = []
     try:
         yield
-    except Exception as error:
-        if request.scope[_WAITING]:
-            await _rollback_after(error, session)
-        await _tell_all(request)
+    except Exception:
+        await _tell_waiting(request)
         raise
-    await _tell_all(request)
+    await _tell_waiting(request)

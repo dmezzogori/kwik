@@ -45,7 +45,8 @@ class UserSession(AuthSessionColumns, Base):
     __tablename__ = "kwik_test_user_sessions"
 
     address: Mapped[str | None] = mapped_column(String(45))
-    kind: Mapped[str] = mapped_column(default="browser")
+    terms: Mapped[int] = mapped_column(default=1)
+    remember: Mapped[bool] = mapped_column(default=True)
 
 
 class OtherBase(DeclarativeBase):
@@ -156,15 +157,15 @@ class TestWhatIsItsOwn:
 
     async def test_columns_of_the_application(self, session: KwikAsyncSession, people: People) -> None:
         """They are written with the session, and stay."""
-        store = SqlAuthSessionStore(session, UserSession, columns={"address": ADDRESS, "kind": "app"})
+        store = SqlAuthSessionStore(session, UserSession, columns={"address": ADDRESS, "terms": 2})
         await store.create(record_of(people.user))
         await store.rotate("s-1", expected_token_id="jti-1", new_token_id="jti-2", expires_at=EXPIRES, rotated_at=LATER)
         await store.update(record_of(people.user, expires_at=LATER))
         await store.revoke("s-1", at=LATER)
 
-        rows = (await session.execute(select(UserSession.address, UserSession.kind, UserSession.expires_at))).all()
+        rows = (await session.execute(select(UserSession.address, UserSession.terms, UserSession.expires_at))).all()
 
-        assert rows == [(ADDRESS, "app", LATER)]
+        assert rows == [(ADDRESS, 2, LATER)]
 
     async def test_an_update_of_no_session(
         self, store: SqlAuthSessionStore[UserSession], session: KwikAsyncSession, people: People
@@ -230,28 +231,28 @@ class TestWhatIsItsOwn:
             assert count_statements() - before == 1
 
     async def test_a_derived_class(self, session: KwikAsyncSession, people: People) -> None:
-        """A rule of the application about its own columns: it refuses one kind, and lets another keep its end."""
+        """Rules of the application about its own columns, as the handbook has them."""
 
         class Store(SqlAuthSessionStore[UserSession]):
             async def get(self, session_id: str) -> AuthSession | None:
                 row = await self.session.get(self.model, session_id, populate_existing=True)
-                return None if row is None or row.kind == "refused" else row.as_auth_session()
+                return None if row is None or row.terms < 1 else row.as_auth_session()
 
             async def rotate(self, session_id: str, *, expires_at: datetime, **values: Any) -> AuthSession | None:  # noqa: ANN401
-                row = await self.session.get_one(self.model, session_id)
-                end = row.expires_at if row.kind == "short" else expires_at
-                return await super().rotate(session_id, expires_at=end, **values)
+                row = await self.session.get(self.model, session_id)
+                if row is not None and not row.remember:
+                    expires_at = row.expires_at
+                return await super().rotate(session_id, expires_at=expires_at, **values)
 
-        for kind in ("refused", "short", "browser"):
-            await Store(session, UserSession, columns={"kind": kind}).create(record_of(people.user, kind))
+        for session_id, columns in (("old terms", {"terms": 0}), ("short", {"remember": False}), ("long", {})):
+            await Store(session, UserSession, columns=columns).create(record_of(people.user, session_id))
         store = Store(session, UserSession)
 
-        assert await store.get("refused") is None
+        assert await store.get("old terms") is None
         assert await store.get("short") == record_of(people.user, "short")
-        for kind, end in (("short", EXPIRES), ("browser", EXPIRES + ONE_DAY)):
-            rotated = await store.rotate(
-                kind, expected_token_id="jti-1", new_token_id="jti-2", expires_at=EXPIRES + ONE_DAY, rotated_at=LATER
-            )
+        rotation = {"expected_token_id": "jti-1", "new_token_id": "jti-2", "rotated_at": LATER}
+        for session_id, end in (("short", EXPIRES), ("long", EXPIRES + ONE_DAY)):
+            rotated = await store.rotate(session_id, expires_at=EXPIRES + ONE_DAY, **rotation)
             assert rotated is not None
             assert rotated.expires_at == end
 

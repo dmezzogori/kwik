@@ -154,6 +154,17 @@ class StoreRules:
 
         assert await _revoked(store, "parent", "child") == [LATER_STILL, LATER]
 
+    async def test_what_has_expired_has_not_ended_now(self, store: AuthSessionStore, people: People) -> None:
+        """It is revoked, so that no later limit brings it back, but this call has not ended it."""
+        await store.create(record_of(people.user, "expired", expires_at=NOW))
+        await store.create(record_of(people.user, "expires now", expires_at=LATER))
+        await store.create(record_of(people.user, "goes on"))
+
+        assert await store.revoke("expired", at=LATER) in ([], ())
+        assert list(await store.revoke_user(people.user, at=LATER) or ()) == ["goes on"]
+
+        assert await _revoked(store, "expired", "expires now", "goes on") == [LATER] * 3
+
     async def test_revoke_user_ends_own_sessions_and_their_impersonations(
         self, store: AuthSessionStore, people: People
     ) -> None:

@@ -10,10 +10,10 @@ from __future__ import annotations
 from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from http import HTTPStatus
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Annotated
 
 import pytest
-from fastapi import APIRouter, BackgroundTasks, Request, WebSocket
+from fastapi import APIRouter, BackgroundTasks, Depends, Request, WebSocket
 from fastapi.responses import JSONResponse
 from sqlalchemy import JSON, DateTime, String, func, select, text
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
@@ -31,7 +31,7 @@ from tests.shared import marker_name
 from tests.support import converse
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import AsyncGenerator, Awaitable, Callable
 
     from sqlalchemy.ext.asyncio import AsyncSession
     from starlette.types import Message, Receive, Scope, Send
@@ -141,12 +141,30 @@ async def later(request: Request, tasks: BackgroundTasks) -> None:
 
 
 @own_router.websocket("/socket")
-async def socket(websocket: WebSocket) -> None:
-    """Emit an event, and say how many there are now."""
+async def socket(websocket: WebSocket, session: Session) -> None:
+    """Use the session and end its transaction, emit an event, and say how many there are now."""
     await websocket.accept()
+    await session.execute(text("SELECT 1"))
+    await session.commit()
     await emit_sign_in_event(websocket, "in a socket", user_id=1)
-    async with websocket.app.state.SessionLocal() as session:
-        await websocket.send_text(str(await session.scalar(select(func.count()).select_from(SignInRecord))))
+    await websocket.send_text(str(await session.scalar(select(func.count()).select_from(SignInRecord))))
+
+
+async def noting(request: Request, session: Session) -> AsyncGenerator[Note, None]:
+    """Give a note, and emit an event with its name when the route fails, as a dependency may that keeps a log."""
+    note = (await session.scalars(select(Note))).one()
+    try:
+        yield note
+    except AccessDeniedError:
+        await emit_sign_in_event(request, "in a dependency", details={"name": note.name})
+        raise
+
+
+@own_router.post("/noted")
+async def noted(request: Request, note: Annotated[Note, Depends(noting)]) -> None:
+    """Refuse the request."""
+    await emit_sign_in_event(request, "in the route", details={"name": note.name})
+    raise AccessDeniedError
 
 
 class HandledError(Exception):
@@ -233,6 +251,16 @@ class TestWhenTheFunctionIsCalled:
         assert response.json() == name
         assert await names(recorder) == ["first", "second"]
         assert await has_note(recorder, name)
+
+    async def test_a_dependency_that_sees_the_refusal(self, recorder: KwikClient) -> None:
+        """It finds its objects as they were, as without the function, and its own event is sent with the others."""
+        name = marker_name()
+        async with recorder.app.state.SessionLocal.begin() as session:
+            session.add(Note(name=name))
+        assert (await recorder.post(f"{OWN}/noted")).status_code == HTTPStatus.FORBIDDEN
+        first, second = await records(recorder)
+        assert (first.name, second.name) == ("in the route", "in a dependency")
+        assert first.details == second.details == {"name": name}
 
     async def test_what_counts_only_when_it_is_committed(self, recorder: KwikClient) -> None:
         """A commit that fails sends what always counts, and nothing else."""
@@ -350,7 +378,10 @@ class TestAFunctionThatFails:
         assert await names(recorder) == ["second", "committed", "committed too"]
         assert await has_note(recorder, name)
         lines = [line for line in loguru_messages if "on_sign_in_event" in line.splitlines()[0]]
-        assert [line.splitlines()[0].count(f"'{name}'") for line, name in zip(lines, ("first", "always"), strict=True)]
+        heads = [line.splitlines()[0] for line in lines]
+        assert [head[head.index("on_sign_in_event") :] for head in heads] == [
+            f"on_sign_in_event failed, and the event '{event}' is lost" for event in ("first", "always")
+        ]
         assert all("Traceback" in line and "a value of the row" not in line for line in lines)
 
 

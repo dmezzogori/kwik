@@ -101,21 +101,21 @@ class UserSession(AuthSessionColumns, Base):
 
     __tablename__ = "user_sessions"
 
-    kind: Mapped[str]
+    terms: Mapped[int]
 
 
-class KindStore(SqlAuthSessionStore[UserSession]):
+class CarefulStore(SqlAuthSessionStore[UserSession]):
     """A store with a rule about a column of the application."""
 
     async def get(self, session_id: str) -> AuthSession | None:
-        """Refuse one kind."""
+        """Refuse the sessions of older terms."""
         row = await self.session.get(self.model, session_id, populate_existing=True)
-        return None if row is None or row.kind == "refused" else row.as_auth_session()
+        return None if row is None or row.terms < 1 else row.as_auth_session()
 
 
-def make_store(request: HTTPConnection | None, session: AsyncSession, settings: BaseKwikSettings) -> KindStore:
+def make_store(request: HTTPConnection | None, session: AsyncSession, settings: BaseKwikSettings) -> CarefulStore:
     """Return the store of a request."""
-    return KindStore(session, UserSession, lifetime=timedelta(days=90), columns={"kind": "browser"})
+    return CarefulStore(session, UserSession, lifetime=timedelta(days=90), columns={"terms": 1})
 
 
 async def tell(event: SignInEvent, session: AsyncSession) -> None:

@@ -763,21 +763,6 @@ async def _close_when_connected(session: AsyncSession) -> None:
         await anyio.sleep(_CLOSE_RETRY_SECONDS)
 
 
-async def _rollback_after(error: BaseException, session: AsyncSession) -> None:
-    """Roll back after `error`, whatever cancels the caller. When that fails, only log it: `error` matters more."""
-    with anyio.CancelScope(shield=True):
-        try:
-            await session.rollback()
-        except Exception as rollback_error:  # noqa: BLE001 - as above
-            # No traceback: it would include the original exception, whose text may hold statement parameters.
-            logger.error(
-                "The rollback after {} failed: {}: {}",
-                type(error).__name__,
-                type(rollback_error).__name__,
-                rollback_error,
-            )
-
-
 @asynccontextmanager
 async def async_session_scope[S: AsyncSession](*, session: S, commit: bool = False) -> AsyncGenerator[S, None]:
     """
@@ -809,7 +794,17 @@ async def async_session_scope[S: AsyncSession](*, session: S, commit: bool = Fal
         if commit:
             await session.commit()
     except BaseException as error:
-        await _rollback_after(error, session)
+        with anyio.CancelScope(shield=True):
+            try:
+                await session.rollback()
+            except Exception as rollback_error:  # noqa: BLE001 - the original exception matters more
+                # No traceback: it would include the original exception, whose text may hold statement parameters.
+                logger.error(
+                    "The rollback after {} failed: {}: {}",
+                    type(error).__name__,
+                    type(rollback_error).__name__,
+                    rollback_error,
+                )
         raise
     finally:
         with anyio.CancelScope(shield=True):

@@ -14,7 +14,7 @@ from fastapi.security import OAuth2PasswordRequestForm  # noqa: TC002
 from kwik._security_core import _decode_expired_refresh_token
 from kwik.api.endpoints._events import impersonator_of
 from kwik.api.endpoints._password import limited_password
-from kwik.auth import CheckedAccount, IssuedSession, LoginAttempt, refresh_session, revoke_session
+from kwik.auth import CheckedAccount, IssuedSession, LoginAttempt, refresh_session
 from kwik.auth._cookies import _read_cookie, _refuse_other_sites
 from kwik.auth._records import _new_record, _pair
 from kwik.auth.checked import _is_still, _is_unchanged, _save_session
@@ -282,8 +282,8 @@ async def _sign_out(session_id: str, *, with_impersonator: bool, store: AuthSess
         record = await store.get(session_id)
     if record is not None and record.revoked_at is None:
         ids = await _revoke(session_id, store)
-        # A store that does not say has ended the session that went on, as far as anybody knows.
-        has_ended = has_ended or ids is None or bool(ids)
+        # A store that does not say has ended the session if it went on, as far as anybody knows.
+        has_ended = has_ended or bool(ids) or (ids is None and record.is_active(now=datetime.now(UTC)))
         ended = (*ended, *(ids or ()))
     return {**about, "ended_session_ids": ended} if has_ended else None
 
@@ -524,13 +524,18 @@ async def stop_impersonating(  # noqa: PLR0913, PLR0917
         session=context.session,
         store=store,
     )
+    if not record.is_active(now=now):
+        # By a limit of the store on the age of the session, which has passed: the tokens would work for nothing.
+        raise InvalidBearerTokenError
     # Last, since a change of the password locks the user before the sessions too. The other way round, the two could
     # wait for each other, and PostgreSQL would end one of them with an error.
     # With a cookie, the impersonation has taken the place of the impersonator's, so nobody holds the refresh token of
     # that session any more: it ends, and the store revokes the impersonation with it.
     ending = child if cookie is None else parent
-    ended = await revoke_session(session_id=ending.id, store=store, now=now)
-    _emit_after_commit(context.session, request, "impersonation_ended", **about, ended_session_ids=ended)
+    ended = await _revoke(ending.id, store, now)
+    if ended != ():
+        # Otherwise another request with the token has ended it a moment ago.
+        _emit_after_commit(context.session, request, "impersonation_ended", **about, ended_session_ids=ended or ())
     if cookie is None:
         return _pair(record, settings)
     return send_refresh_cookie(request, response, _pair(record, settings), settings=settings)

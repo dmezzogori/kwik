@@ -16,7 +16,7 @@ from fastapi.requests import HTTPConnection
 from sqlalchemy.exc import PendingRollbackError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from kwik.auth.sign_in_events import _events_after
+from kwik.auth.sign_in_events import _events_wait, _tell_waiting
 from kwik.database import async_session_scope
 from kwik.exceptions.auth import SessionRevokedError
 from kwik.logging import logger
@@ -40,6 +40,8 @@ async def _get_session(request: HTTPConnection) -> AsyncGenerator[AsyncSession, 
     or a savepoint that it put around the statement: PostgreSQL otherwise answers the commit
     with a rollback, which is no error, and the writes are lost without a word.
 
+    The sign-in events of a request that raised are sent when it is rolled back and closed.
+
     A WebSocket has one session for as long as it is open. Its route commits what it has
     to keep, and commits or rolls back before it waits for the client, since the session
     keeps its database connection until then. What is left is committed when the route
@@ -51,7 +53,7 @@ async def _get_session(request: HTTPConnection) -> AsyncGenerator[AsyncSession, 
     session: AsyncSession = request.app.state.SessionLocal()
     is_last_commit = False
     try:
-        async with async_session_scope(session=session, commit=True) as session:
+        async with _events_wait(request), async_session_scope(session=session, commit=True) as session:
             yield session
             is_last_commit = True
     except PendingRollbackError:
@@ -96,17 +98,17 @@ async def _commit_session(
     has those writes committed too. If that commit fails, its error propagates
     and the client gets a server error.
 
-    An application with an ``on_sign_in_event`` gets the events of the endpoint after
-    all this, committed or not. When there are events of an endpoint that raised, the
-    session is rolled back here already, and not only in ``_get_session``.
+    An application with an ``on_sign_in_event`` gets the events of the endpoint right
+    after the commit. Those of an endpoint that raised wait until ``_get_session`` has
+    rolled back, which is before the response too.
     """
-    async with _events_after(request, session):
-        try:
-            yield
-        except SessionRevokedError:
-            await session.commit()
-            raise
+    try:
+        yield
+    except SessionRevokedError:
         await session.commit()
+        raise
+    await session.commit()
+    await _tell_waiting(request)
 
 
 Session = Annotated[AsyncSession, Depends(_get_session)]

@@ -2,16 +2,23 @@
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import json
 from datetime import UTC, datetime, timedelta
+from typing import TYPE_CHECKING
 
+import anyio
+import anyio.lowlevel
 import pytest
 from fastapi import FastAPI, Request
 
 from kwik.auth import SignInEvent, emit_sign_in_event
 from kwik.auth.sign_in_events import _emit_after_commit
 from kwik.database import KwikAsyncSession
+
+if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
 
 ADDRESS = "192.0.2.1"
 USER_ID = 7
@@ -112,3 +119,55 @@ async def test_without_a_function_nothing_happens(*, with_state: bool) -> None:
     # It does not look at the session, which would have to be one of kwik.
     _emit_after_commit(None, request_to(app), "signed_in")  # type: ignore[arg-type]
     _emit_after_commit(None, None, "signed_in")  # type: ignore[arg-type]
+
+
+def app_with(function: Callable[[SignInEvent, KwikAsyncSession], Awaitable[None]]) -> FastAPI:
+    """Return an application with a function, and sessions that nobody uses."""
+    app = FastAPI()
+    app.state.on_sign_in_event = function
+    app.state.SessionLocal = KwikAsyncSession
+    return app
+
+
+async def test_a_caller_that_is_cancelled() -> None:
+    """A cancel scope, as that of a middleware when the client leaves, waits until the function has the event."""
+    given: list[str] = []
+
+    async def on_event(event: SignInEvent, _: KwikAsyncSession) -> None:
+        scope.cancel()
+        await anyio.lowlevel.checkpoint()
+        given.append(event.name)
+
+    with anyio.CancelScope() as scope:
+        await emit_sign_in_event(request_to(app_with(on_event)), "signed_in")
+        await anyio.lowlevel.checkpoint()
+        given.append("the caller goes on")
+
+    assert given == ["signed_in"]
+
+
+async def test_a_function_that_is_cancelled() -> None:
+    """A task that is cancelled ends: only an error of the function goes into the log."""
+
+    async def on_event(*_: object) -> None:
+        raise asyncio.CancelledError
+
+    with pytest.raises(asyncio.CancelledError):
+        await emit_sign_in_event(request_to(app_with(on_event)), "signed_in")
+
+
+async def test_the_time_is_that_of_the_call() -> None:
+    """The commit may come much later."""
+    given: list[datetime] = []
+
+    async def on_event(event: SignInEvent, _: KwikAsyncSession) -> None:
+        given.append(event.at)
+
+    async with KwikAsyncSession() as session:
+        _emit_after_commit(session, request_to(app_with(on_event)), "signed_in")
+        called = datetime.now(UTC)
+        await anyio.sleep(0.01)
+        await session.commit()
+
+    (at,) = given
+    assert at <= called

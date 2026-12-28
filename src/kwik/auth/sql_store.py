@@ -192,12 +192,16 @@ class SqlAuthSessionStore[Row: AuthSessionColumns]:
         return await self._end(at, or_(self.model.id.in_(own), self.model.parent_session_id.in_(own)))
 
     async def _end(self, at: datetime, which: ColumnElement[bool]) -> Sequence[str]:
-        """Revoke the sessions that go on, and return their ids. A row that the database session holds has it too."""
+        """
+        Revoke the sessions, and return the ids of those that went on until now, which one that has expired did not.
+
+        A row that the database session holds has the time of the revocation too.
+        """
         statement = update(self.model).where(which, self.model.revoked_at.is_(None)).values(revoked_at=at)
-        ended = await self.session.scalars(
-            statement.returning(self.model.id).execution_options(synchronize_session="fetch")
+        revoked = await self.session.execute(
+            statement.returning(self.model.id, self.model.expires_at).execution_options(synchronize_session="fetch")
         )
-        return ended.all()
+        return [session_id for session_id, expires_at in revoked if expires_at > at]
 
     async def delete_ended(self, *, older_than: timedelta) -> int:
         """

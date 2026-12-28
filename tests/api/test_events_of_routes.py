@@ -254,6 +254,16 @@ async def ada(office: Office, admin_pair: dict[str, str]) -> Person:
     return await office.add(admin_pair)
 
 
+class SlowStore(InMemoryAuthSessionStore):
+    """A store with which requests at the same moment have all read a session before one of them ends it."""
+
+    async def get(self, session_id: str) -> AuthSession | None:
+        """Read, and wait."""
+        record = await super().get(session_id)
+        await asyncio.sleep(0.05)
+        return record
+
+
 class SilentStore(InMemoryAuthSessionStore):
     """A store that does not say what it has ended."""
 
@@ -467,16 +477,36 @@ class TestLogout:
             }
         ]
 
+    @pytest.mark.parametrize("kind", [InMemoryAuthSessionStore, SilentStore])
+    async def test_a_session_that_has_expired(
+        self, office: Office, ada: Person, kind: type[InMemoryAuthSessionStore]
+    ) -> None:
+        """Its refresh token still names it, and it had ended before the logout, whatever the store says."""
+        office.state.auth_session_store = store = kind()
+        pair = await office.pair_of(ada.email)
+        record = await store.get(sid_of(pair))
+        await store.update(dataclasses.replace(record, expires_at=datetime.now(UTC)))
+        body = {"refresh_token": pair["refresh_token"]}
+        assert (await office.client.post(f"{LOGIN}/logout", json=body)).is_success
+        assert (await store.get(sid_of(pair))).revoked_at is not None
+        assert office.told() == []
+
+    async def test_a_commit_that_fails(self, office: Office, ada: Person, monkeypatch: pytest.MonkeyPatch) -> None:
+        """The store may have written nothing then."""
+        pair = await office.pair_of(ada.email)
+
+        async def fail(_: object) -> None:
+            raise AccessDeniedError
+
+        monkeypatch.setattr(type(office.state.SessionLocal()), "commit", fail)
+        response = await office.client.post(f"{LOGIN}/logout", headers=bearer(pair))
+        monkeypatch.undo()
+        assert response.status_code == HTTPStatus.FORBIDDEN
+        assert office.told() == []
+
     @pytest.mark.parametrize("with_access_token", [False, True])
     async def test_at_the_same_moment(self, office: Office, ada: Person, *, with_access_token: bool) -> None:
         """Requests that have all seen the session go on end it once."""
-
-        class SlowStore(InMemoryAuthSessionStore):
-            async def get(self, session_id: str) -> AuthSession | None:
-                record = await super().get(session_id)
-                await asyncio.sleep(0.05)
-                return record
-
         office.state.auth_session_store = SlowStore()
         pair = await office.pair_of(ada.email)
         sent = {"headers": bearer(pair)} if with_access_token else {"json": {"refresh_token": pair["refresh_token"]}}
@@ -529,6 +559,35 @@ class TestImpersonation:
             {"name": "impersonation_began", **people},
             {"name": "impersonation_ended", **people},
         ]
+
+    async def test_back_at_the_same_moment(self, office: Office, admin: Person, ada: Person) -> None:
+        """Each request gets a session of its own, and the impersonation has ended once."""
+        office.state.auth_session_store = SlowStore()
+        pair = await office.pair_of(admin.email, office.settings.FIRST_SUPERUSER_PASSWORD)
+        child = await office.act_as(pair, ada)
+        stops = (office.client.post(f"{LOGIN}/stop_impersonating", headers=bearer(child)) for _ in range(3))
+        assert all(response.is_success for response in await asyncio.gather(*stops))
+        assert [event["ended_session_ids"] for event in office.told()] == [[sid_of(child)]]
+
+    async def test_back_to_a_session_that_is_too_old(self, office: Office, admin: Person, ada: Person) -> None:
+        """A store that ends the new session at once, by a limit of its own: no tokens that work for nothing."""
+
+        class LimitedStore(InMemoryAuthSessionStore):
+            async def create(self, session: AuthSession) -> None:
+                if limits:
+                    session.expires_at = session.created_at
+                await super().create(session)
+
+        limits: list[bool] = []
+        office.state.auth_session_store = LimitedStore()
+        pair = await office.pair_of(admin.email, office.settings.FIRST_SUPERUSER_PASSWORD)
+        child = await office.act_as(pair, ada)
+        limits.append(True)
+
+        response = await office.client.post(f"{LOGIN}/stop_impersonating", headers=bearer(child))
+
+        assert response.status_code == HTTPStatus.UNAUTHORIZED
+        assert office.told() == []
 
 
 CHANGE = {"old_password": RIGHT, "new_password": NEW}

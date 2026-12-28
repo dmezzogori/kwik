@@ -135,6 +135,14 @@ async def open_session(  # noqa: PLR0913
     return issued.token
 
 
+async def _parent_goes_on(record: AuthSession, *, store: AuthSessionStore, now: datetime) -> bool:
+    """Return whether the impersonator's own session is active, or whether ``record`` is no impersonation."""
+    if record.parent_session_id is None:
+        return True
+    parent = await store.get(record.parent_session_id)
+    return parent is not None and parent.is_active(now=now)
+
+
 async def _may_not_go_on(
     record: AuthSession,
     *,
@@ -149,10 +157,8 @@ async def _may_not_go_on(
     A session needs an account that is there and active. That of an impersonation is the impersonator's, since they may
     look at an inactive user; it cannot outlive the impersonator's own session either, nor the rights that allowed it.
     """
-    if record.parent_session_id is not None:
-        parent = await store.get(record.parent_session_id)
-        if parent is None or not parent.is_active(now=now):
-            return True
+    if not await _parent_goes_on(record, store=store, now=now):
+        return True
     user = await crud_users.get(entity_id=record.user_id, context=context)
     if user is None:
         return True
@@ -162,6 +168,20 @@ async def _may_not_go_on(
     if impersonator is None:
         return True
     return not await impersonation_may_go_on(impersonator=impersonator, target=user, settings=settings, context=context)
+
+
+async def _end_refused(record: AuthSession, *, store: AuthSessionStore, now: datetime) -> tuple[str, ...]:
+    """
+    Revoke a session whose refresh is refused, and return the ids of what has ended.
+
+    Raises:
+        InvalidBearerTokenError: If another request has ended the session a moment ago. This one has ended nothing.
+
+    """
+    ended = await _revoke(record.id, store, now)
+    if ended == ():
+        raise InvalidBearerTokenError
+    return ended or ()
 
 
 async def refresh_session(
@@ -225,8 +245,7 @@ async def rotate_session(
         raise InvalidBearerTokenError
     if await _may_not_go_on(record, settings=settings, store=store, context=context, now=now):
         # The session does not go on when the conditions hold again: it is revoked for good.
-        ended = await revoke_session(session_id=record.id, store=store, now=now)
-        raise SessionRevokedError(record=record, ended_session_ids=ended)
+        raise SessionRevokedError(record=record, ended_session_ids=await _end_refused(record, store=store, now=now))
     if payload.jti == record.refresh_token_id:
         # Current generation: rotate through the store's compare-and-set.
         rotated = await store.rotate(
@@ -253,8 +272,7 @@ async def rotate_session(
     ):
         # Same successor: the claims are re-minted from the record, so the string is identical.
         return IssuedSession(record, _pair(record, settings))
-    ended = await revoke_session(session_id=record.id, store=store, now=now)
-    raise RefreshTokenReusedError(record=record, ended_session_ids=ended)
+    raise RefreshTokenReusedError(record=record, ended_session_ids=await _end_refused(record, store=store, now=now))
 
 
 async def _revoke(session_id: str, store: AuthSessionStore, now: datetime | None = None) -> tuple[str, ...] | None:
@@ -319,16 +337,20 @@ async def require_active_session(
 
     Without a store there are no sessions to check and this returns None.
 
+    The session of an impersonation needs that of the impersonator too. A store revokes both together, but it does not
+    see an impersonation that begins at the same moment.
+
     Raises:
         InvalidBearerTokenError: If the token carries no session id, is not an access token,
-            or its session is unknown, revoked or expired.
+            or its session, or that of the impersonator, is unknown, revoked or expired.
 
     """
     if store is None:
         return None
     if payload.sid is None or payload.typ != "access":
         raise InvalidBearerTokenError
+    now = now or datetime.now(UTC)
     record = await store.get(payload.sid)
-    if record is None or not record.is_active(now=now or datetime.now(UTC)):
+    if record is None or not record.is_active(now=now) or not await _parent_goes_on(record, store=store, now=now):
         raise InvalidBearerTokenError
     return record

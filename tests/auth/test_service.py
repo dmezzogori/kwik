@@ -5,6 +5,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from http import HTTPStatus
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
@@ -597,6 +598,31 @@ async def test_a_store_that_returns_something_else(
     assert all("Store" in line and "WARNING" in line for line in lines)
 
 
+@pytest.mark.parametrize("reused", [True, False])
+async def test_a_refusal_that_another_request_has_seen_first(
+    settings: BaseKwikSettings, store: InMemoryAuthSessionStore, now: datetime, users: set[int], *, reused: bool
+) -> None:
+    """Of two at the same moment only one ends the session, and the other is refused as one a little later is."""
+    late = now + _grace(settings) + ONE_HOUR
+    token = await open_session(user_id=USER_ID, settings=settings, store=store, now=now)
+    refresh = partial(refresh_session, refresh_token=token.refresh_token, settings=settings, context=CONTEXT)
+    if reused:
+        await refresh(store=store, now=now)
+    else:
+        users.discard(USER_ID)
+
+    class SlowStore(InMemoryAuthSessionStore):
+        get, rotate = store.get, store.rotate
+
+        async def revoke(self, session_id: str, *, at: datetime) -> list[str] | None:
+            await store.revoke(session_id, at=now)
+            return await store.revoke(session_id, at=at)
+
+    with _plain_refusal():
+        await refresh(store=SlowStore(), now=late)
+    assert (await _record(store, _sid(token, settings))).revoked_at == now
+
+
 async def test_refresh_refused_when_the_store_ends_the_session_in_rotate(
     settings: BaseKwikSettings, store: InMemoryAuthSessionStore, now: datetime
 ) -> None:
@@ -736,6 +762,26 @@ async def test_require_active_session_rejects_unknown_revoked_expired(
     expires_at = (await _record(store, expired.sid)).expires_at
     with pytest.raises(InvalidBearerTokenError):
         await require_active_session(payload=expired, store=store, now=expires_at)
+
+
+@pytest.mark.parametrize("parent_is", ["revoked", "expired", "missing"])
+async def test_require_active_session_looks_at_the_parent_of_an_impersonation(
+    settings: BaseKwikSettings, store: InMemoryAuthSessionStore, now: datetime, parent_is: str
+) -> None:
+    """The impersonator may sign out while the impersonation begins, and the store has then missed it."""
+    parent_sid, child = await _impersonation(settings, store, now)
+    payload = decode_token(token=child.access_token, settings=settings)
+    assert (await require_active_session(payload=payload, store=store, now=now)) is not None
+
+    parent = await _record(store, parent_sid)
+    if parent_is == "missing":
+        del store._sessions[parent_sid]
+    else:
+        ends = {"revoked_at": now} if parent_is == "revoked" else {"expires_at": now}
+        await store.update(replace(parent, **ends))
+
+    with _plain_refusal():
+        await require_active_session(payload=payload, store=store, now=now)
 
 
 async def test_require_active_session_returns_record(

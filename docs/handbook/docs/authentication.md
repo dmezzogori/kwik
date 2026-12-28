@@ -164,10 +164,10 @@ def make_store(
 ```
 
 - **`columns`** are the values of your columns for a session that is opened with this store. They stay when it is refreshed.
-- **`lifetime`** ends a session so long after its login, however often it is refreshed. Without it a session goes on for as long as somebody refreshes it within `KWIK_REFRESH_TOKEN_EXPIRE_MINUTES`. If you turn it on later, sessions that are older end at their next refresh.
+- **`lifetime`** ends a session so long after its login, however often it is refreshed. Without it a session goes on for as long as somebody refreshes it within `KWIK_REFRESH_TOKEN_EXPIRE_MINUTES`. If you turn it on later, sessions that are older end at their next refresh, which answers `401`. Their rows keep the `expires_at` that they have, so until then your page and `delete_ended` take them for sessions that go on.
 - **The store commits nothing.** Under `Kwik` the request does, also when a refresh is refused and has [ended a session](#durable-revocation). In a script commit yourself.
 - **It is for `READ COMMITTED`**, the default of PostgreSQL. At `REPEATABLE READ` or `SERIALIZABLE` a change of the password does not see, and does not end, a session that is opened while it runs.
-- A base class of yours with `MappedAsDataclass` does not take `AuthSessionColumns`, which is no dataclass. Declare the ten columns in the model itself then, with the types that `AuthSessionColumns` has.
+- A base class of yours with `MappedAsDataclass` does not take `AuthSessionColumns`, which is no dataclass. Declare the ten columns in the model itself then, with the types that `AuthSessionColumns` has. The store works with it, but the model has no `as_auth_session`, and a type checker wants a `# type: ignore[type-var]` where you make the store.
 
 A page on which people see their sessions needs nothing more from Kwik, and `revoke_session` ends one:
 
@@ -205,22 +205,22 @@ async def _delete_old_sessions() -> int:
         return await SqlAuthSessionStore(session, UserSession).delete_ended(older_than=timedelta(days=30))
 ```
 
-For a rule of your own derive a class and replace a method. This one has a column `kind`. It does not accept the sessions of a device at the routes of the browser, and lets a session of the support end when it was to end, however often it is refreshed:
+For a rule of your own derive a class and replace a method. This one has two columns. `terms` is the version of the terms of use that somebody has accepted at the login: when you raise `TERMS`, everybody signs in again. `remember` is what they have ticked there: without it a session ends when it was to end, however often it is refreshed.
 
 ```python
-class BrowserStore(SqlAuthSessionStore[UserSession]):
+class CarefulStore(SqlAuthSessionStore[UserSession]):
     async def get(self, session_id: str) -> AuthSession | None:
         row = await self.session.get(self.model, session_id, populate_existing=True)
-        return None if row is None or row.kind == "device" else row.as_auth_session()
+        return None if row is None or row.terms < TERMS else row.as_auth_session()
 
     async def rotate(self, session_id: str, *, expires_at: datetime, **values: Any) -> AuthSession | None:
         row = await self.session.get(self.model, session_id)
-        if row is not None and row.kind == "support":
+        if row is not None and not row.remember:
             expires_at = row.expires_at
         return await super().rotate(session_id, expires_at=expires_at, **values)
 ```
 
-Leave the statement of `rotate` to Kwik's: of two refreshes at the same moment only one may win. What belongs to a session and has to go with it, as a grant that you have given to a device, you end in `revoke` and `revoke_user`: `super()` returns the ids of the sessions that have ended, and all of it is one transaction. A [sign-in event](#sign-in-events) may be lost, so do not do it there.
+Leave the statement of `rotate` to Kwik's: of two refreshes at the same moment only one may win. What belongs to a session and has to go with it, such as the address for push messages, you delete in `revoke` and `revoke_user`: `super()` returns the ids of the sessions that have ended, and all of it is one transaction. A [sign-in event](#sign-in-events) may be lost, so do not do it there.
 
 #### If you have the store of an earlier handbook {#session-table-before}
 
@@ -572,7 +572,7 @@ No field has a password, a token or the email that somebody has typed: people ty
 
 `ended_session_ids` has every session that has ended with it, `session_id` too when it is one of them.
 
-- **`by_user_id` is the person.** When an administrator impersonates somebody and changes the password of a third account, it is the administrator. Which account they used is in the row of `session_id`. `own` is a password of the account that one uses, whoever that is.
+- **`by_user_id` is the person.** When an administrator impersonates somebody and changes the password of a third account, it is the administrator. Which account they used is in the row of `session_id`. It is None when the account is that person's own, also when they act on it through an account that they impersonate. `own` is a password of the account that one uses, whoever that is.
 - **An impersonation can end in other ways than `impersonation_ended`**: with `signed_out` or `session_stopped`, among the `ended_session_ids` of another event, or when it expires, which gives no event. With the refresh token in a [cookie](#refresh-cookie), a logout during an impersonation ends the session of the impersonator too, and is one event about the impersonated account.
 - **A refresh that works gives no event**, nor does a request for a [link](#reset-link), since the function that sends the link is yours.
 - **What the [login limit](#login-limit) does not count gives none either**: an attempt that has to wait, and a password of more than 72 bytes. They cost next to nothing, so anybody could fill your table with them. Without a limiter every wrong password gives an event.
@@ -587,7 +587,7 @@ When the route has ended, after its commit or its rollback, and before the answe
 - **The request holds no database connection and no lock any more.** Your function can write to the user too.
 - **The answer waits for it.** A row takes no time that anybody notices. A mail or a call to another service belongs into a task that reads the rows.
 - **Do the same work whatever the `reason` of a refused login is.** If the answer for an email that somebody has takes longer than the one for an email that nobody has, the time tells which accounts exist. So do not read the user there, and give `user_id` no foreign key to `users`. Without one the rows also stay when the user is deleted.
-- **An event comes at most once.** If your function fails, or gets no connection in time, the answer stays what it was, and the log has the error with the name of the event. A process that is stopped at that moment loses the event too.
+- **An event may be lost.** If your function fails, or gets no connection in time, the answer stays what it was, and the log has the error with the name of the event. A process that is stopped at that moment loses the event too. And when two requests deactivate an account at the same moment, each has its event.
 
 A later Kwik can have more names, so save an event whose name you do not know. The rows are personal data: say in your privacy notice what you keep and for how long, and delete the old ones in a task.
 
@@ -599,14 +599,22 @@ A later Kwik can have more names, so save an event whose name you do not know. T
 from kwik.auth import emit_sign_in_event
 from kwik.database import after_commit
 
-await emit_sign_in_event(request, "second_factor_refused", user_id=account.user_id)
+await emit_sign_in_event(request, "myapp.second_factor_refused", user_id=account.user_id)
 ```
 
-In a route it goes out when the route has ended, also when you refuse the request after it. Outside one, as in a task after the answer or in a WebSocket, your function is called at once. For something that counts only when the request succeeds, wait for the commit:
+In a route it goes out when the route has ended, also when you refuse the request after it. For something that counts only when the request succeeds, wait for the commit:
 
 ```python
-after_commit(session, emit_sign_in_event, request, "second_factor_added", user_id=user.id, details={"kind": "totp"})
+after_commit(
+    session, emit_sign_in_event, request, "myapp.second_factor_added", user_id=user.id, details={"method": "totp"}
+)
 ```
+
+Begin your names with one of your own, as with `myapp.` here, since a later Kwik may add names.
+
+Outside a route, as in a task after the answer or in a WebSocket, your function is called at once, and waits for whatever the caller still holds. A caller that has used its database session commits or rolls back first, or it needs a second connection. If your function then writes to a row that the caller has locked, neither of them goes on.
+
+`after_commit` needs a session of Kwik's class, `KwikAsyncSession`. The routes of Kwik use it for their events, so an application that has put another session factory in `app.state.SessionLocal` answers `500` there.
 
 Without an `on_sign_in_event`, or with None as the request, it does nothing. The function is found on the application of the request, so an application that you mount inside another one has its own.
 
@@ -692,7 +700,7 @@ Every datetime is timezone-aware UTC, on the way in and on the way out; normalis
 | `get(session_id)` | Return the record or `None`. |
 | `update(session)` | Replace the record. For your own use; kwik's refresh never calls it. Setting `revoked_at` through `update` does not cascade to child sessions, so revoke with `revoke`. |
 | `rotate(session_id, *, expected_token_id, new_token_id, expires_at, rotated_at)` | Compare-and-set, see below. |
-| `revoke(session_id, *, at)` | Set `revoked_at` on the session and on every session whose `parent_session_id` is it. Return a list of the ids that this call has ended, or `None` when the store does not say. |
+| `revoke(session_id, *, at)` | Set `revoked_at` on the session and on every session whose `parent_session_id` is it. Return a list of the ids that this call has ended, or `None` when the store does not say. One that had expired had ended before. |
 | `revoke_user(user_id, *, at, except_session_id=None)` | Revoke every session the user signed in to (`user_id` matches and `impersonator_user_id` is null) and the impersonation sessions opened from them, except `except_session_id`. Return what `revoke` does. |
 
 kwik calls `revoke_user` when a password is changed or reset (`PUT /users/me/password`, `PUT /users/{id}/password`, `PUT /users/{id}/reset-password`, `POST /login/reset-password`), keeping the session the change was made from. The request has locked the row of the user by then, so a store with a connection of its own must not lock that row in `revoke_user`: the two would wait for each other without end. `POST /login/stop_impersonating` calls `revoke` with the row of the impersonator locked, so there the same goes for the user of `impersonator_user_id`. Your own code can do the same with `await kwik.auth.revoke_user_sessions(user_id=..., store=...)`, after it has written the new password and flushed it.
@@ -743,12 +751,12 @@ Outside a `Kwik` app (a worker, a script, a FastAPI app without kwik's commit de
 - Impersonating while already impersonating is refused with `403`, with or without a store.
 - Impersonating a user who holds permissions the caller lacks is refused with `403` (see below).
 - Without a store, the impersonation token and the token `stop_impersonating` returns expire when the caller's original token does, so the pair cannot be used to renew a token.
-- `POST /login/stop_impersonating` revokes the child session and opens a fresh session for the impersonator. The impersonator's own session, possibly in use in another tab, is left alone, unless the refresh token is in a [cookie](#refresh-cookie), where the browser has lost the one of that session: then it ends too. The fresh one takes over its `created_at` and expires no later, so the hard cap of the store counts from the login. It answers `401` if the child or the parent is no longer active.
+- `POST /login/stop_impersonating` revokes the child session and opens a fresh session for the impersonator. The impersonator's own session, possibly in use in another tab, is left alone, unless the refresh token is in a [cookie](#refresh-cookie), where the browser has lost the one of that session: then it ends too. The fresh one takes over its `created_at` and expires no later, so the hard cap of the store counts from the login. It answers `401` if the child or the parent is no longer active, or when the fresh one would be older than the store lets a session be.
 - An impersonation ends when the impersonator no longer holds `impersonification`, or when the user holds a permission that the impersonator lacks, for example because of a new role. Every route that loads the user checks both on each request and refuses the token with `401`, with or without a store. For the second reason each refused request logs the warning of the guard. `POST /login/refresh`, or a route of yours that calls `refresh_session`, revokes the child session. With a store that refresh ends the impersonation for good; before it, and without a store, the token works again when both conditions hold again, until it expires.
 - A route of your own that begins an impersonation can leave the rest to `impersonate` of `kwik.api.endpoints.login`, as [every route that adds a rule](writing-endpoints.md#overriding-built-in-routes). Give it the `request` and the `response` too, or the refresh token is in the body also when there is a cookie for it. It answers `401` when the password of the impersonator was changed meanwhile from another session. One that calls `open_session` itself first locks the row of the impersonator, as [a login](#own-login) does for the user, and then checks the token of the request once more with `require_active_session`.
 - Until then, `POST /login/stop_impersonating` still gives the impersonator a token of their own. After the refresh the session of the impersonation is gone, but not the impersonator's own: a client that kept its tokens goes on with them, and any other has to log in, as everybody with the cookie. `logout`, `is_impersonating` and a route of a plain `APIRouter` that reads only `current_token` do not load the user, so they accept the token as long as its session is active.
 - Revoking the parent revokes the children, so the store's `revoke` must cascade.
-- `refresh_session` refuses a child whose parent session is missing or inactive, and revokes the child. The per-request check does not look at the parent; it relies on the cascade.
+- Each request of an impersonation looks at the parent session too, since the store does not see a child that is opened at the moment when the parent ends. The token is refused with `401` when the parent is missing or inactive, and `refresh_session` revokes the child then.
 
 ## Privilege escalation guard {#escalation-guard}
 

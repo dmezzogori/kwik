@@ -69,15 +69,15 @@ class InMemoryAuthSessionStore:
             return replace(rotated)
 
     def _end(self, session_ids: Collection[str], at: datetime) -> list[str]:
-        """Revoke the sessions, and those opened from them, where they go on, and return the ids. The lock is held."""
-        ended = [
+        """Revoke the sessions and those opened from them, and return the ids of what went on. The lock is held."""
+        revoked = [
             key
             for key, record in self._sessions.items()
             if record.revoked_at is None and (key in session_ids or record.parent_session_id in session_ids)
         ]
-        for key in ended:
+        for key in revoked:
             self._sessions[key] = replace(self._sessions[key], revoked_at=at)
-        return ended
+        return [key for key in revoked if self._sessions[key].expires_at > at]
 
     async def revoke(self, session_id: str, *, at: datetime) -> Sequence[str] | None:
         """
