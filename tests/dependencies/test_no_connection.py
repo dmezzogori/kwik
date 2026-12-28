@@ -74,7 +74,7 @@ async def test_a_starved_request_answers_503(settings: BaseKwikSettings, loguru_
     # What the pool looks like is for the log.
     assert starved.json() == BUSY
     assert served.status_code == HTTPStatus.OK
-    lines = [line for message in loguru_messages for line in message.splitlines() if "503" in line]
+    lines = [line for message in loguru_messages for line in message.splitlines() if ANSWERED in line]
     assert len(lines) == 1
     assert f"GET {path}" in lines[0]
     assert POOL_MESSAGE in lines[0]
