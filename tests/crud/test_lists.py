@@ -1,0 +1,342 @@
+"""
+Tests for the lists of a CRUD class: a statement of one's own, names for values that are no column, order and search.
+
+`get_multi` lists the whole table, and `paginate` what a statement selects, by the same rules. The paintings here hang
+in two places, and one of them has no painter.
+"""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any, ClassVar
+
+import pytest
+from pydantic import BaseModel
+from sqlalchemy import ForeignKey, String, inspect, select
+from sqlalchemy.dialects.postgresql import distinct_on
+from sqlalchemy.exc import InvalidRequestError
+from sqlalchemy.ext.hybrid import hybrid_property
+from sqlalchemy.orm import Mapped, aliased, contains_eager, mapped_column, relationship, selectinload
+
+from kwik.crud import AutoCRUD, Context, NoUserCtx
+from kwik.exceptions import BadRequestError
+from kwik.models import Base
+from kwik.testing.query_counting import captured_statements
+from tests.crud.models_for_tests import Bookmark, Reader, Seat
+
+if TYPE_CHECKING:
+    from sqlalchemy import Select
+    from sqlalchemy.sql.base import ExecutableOption
+
+    from kwik.database import KwikAsyncSession
+
+ADA, BERTA = "Ada", "Berta"
+OSLO, BERGEN = "Oslo", "Bergen"
+# Each painting with its place and its painter, in the order of their keys.
+PAINTINGS = {"Winter": (OSLO, BERTA), "Autumn": (BERGEN, ADA), "Spring": (OSLO, ADA), "Summer": (OSLO, None)}
+IN_OSLO = ["Winter", "Spring", "Summer"]
+UNKNOWN_NAME = "unknown"
+
+
+class Painter(Base):
+    """Somebody who has painted."""
+
+    __tablename__ = "kwik_test_painter"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(String(100))
+
+
+class Painting(Base):
+    """A painting, whose place is in a column of another name."""
+
+    __tablename__ = "kwik_test_painting"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    title: Mapped[str] = mapped_column(String(100))
+    place: Mapped[str] = mapped_column("kept_in", String(100))
+    painter_id: Mapped[int | None] = mapped_column(ForeignKey(Painter.id))
+    painter: Mapped[Painter | None] = relationship()
+    remarks: Mapped[list[Remark]] = relationship(order_by="Remark.id")
+
+    @hybrid_property
+    def caption(self) -> str:
+        """Return the place and the title in one."""
+        return self.place + ": " + self.title
+
+
+class Remark(Base):
+    """What somebody has said about a painting."""
+
+    __tablename__ = "kwik_test_remark"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    painting_id: Mapped[int] = mapped_column(ForeignKey(Painting.id))
+
+
+class Nothing(BaseModel):
+    """The data to write a row, which no list needs."""
+
+
+class PaintingCRUD(AutoCRUD[NoUserCtx, Painting, Nothing, Nothing, int]):
+    """CRUD for paintings."""
+
+    list_allowed_fields: ClassVar[set[str]] = {"title", "place", "caption", "painter_id"}
+
+
+class LoadedPaintingCRUD(PaintingCRUD):
+    """CRUD for paintings that loads the remarks."""
+
+    select_options: ClassVar[tuple[ExecutableOption, ...]] = (selectinload(Painting.remarks),)
+
+
+class SeatCRUD(AutoCRUD[NoUserCtx, Seat, Nothing, Nothing, tuple[int, int]]):
+    """CRUD for seats, whose key has two columns."""
+
+    list_allowed_fields: ClassVar[set[str]] = {"row", "number"}
+
+
+class ReaderCRUD(AutoCRUD[NoUserCtx, Reader, Nothing, Nothing, int]):
+    """CRUD for readers, which have the columns of two tables."""
+
+    list_allowed_fields: ClassVar[set[str]] = {"name"}
+
+
+@pytest.fixture
+def context(session: KwikAsyncSession) -> NoUserCtx:
+    """Return a context over the test's session, without a user."""
+    return Context(session=session, user=None)
+
+
+@pytest.fixture(autouse=True)
+async def paintings(session: KwikAsyncSession) -> None:
+    """Add the painters and the paintings, each painting with two remarks, and empty the session."""
+    painters = {name: Painter(name=name) for name in (ADA, BERTA)}
+    for title, (place, painter) in PAINTINGS.items():
+        remarks = [Remark(), Remark()]
+        session.add(Painting(title=title, place=place, painter=painters.get(painter), remarks=remarks))
+        await session.flush()
+    session.expunge_all()
+
+
+def titles(found: tuple[int, list[Painting]]) -> tuple[int, list[str]]:
+    """Return the total of a list, and the titles of its page."""
+    total, page = found
+    return total, [painting.title for painting in page]
+
+
+def order_of(statement: str) -> str:
+    """Return the order of a statement for a page."""
+    return statement.split("ORDER BY ", 1)[1].splitlines()[0].strip()
+
+
+class TestPaginate:
+    """`paginate` gives the total and a page of what a statement selects."""
+
+    async def test_the_total_and_the_page_are_those_of_the_statement(self, context: NoUserCtx) -> None:
+        """In the order of the key, as `get_multi`, and in two statements."""
+        in_oslo = select(Painting).where(Painting.place == OSLO)
+        crud = PaintingCRUD()
+
+        with captured_statements(context.session) as sent:
+            assert titles(await crud.paginate(in_oslo, skip=1, limit=1, context=context)) == (3, ["Spring"])
+
+        assert [statement.startswith("SELECT count(*)") for statement in sent] == [True, False]
+        assert titles(await crud.paginate(in_oslo, limit=None, context=context)) == (3, IN_OSLO)
+
+    async def test_a_filter_and_a_sort_of_the_client_come_on_top(self, context: NoUserCtx) -> None:
+        """A value is read as the type of its column, and a name is that of the attribute, not of the column."""
+        in_oslo = select(Painting).where(Painting.place == OSLO)
+        ada_id = await context.session.scalar(select(Painter.id).where(Painter.name == ADA))
+        crud = PaintingCRUD()
+
+        assert titles(await crud.paginate(in_oslo, sort=[("title", "asc")], context=context)) == (3, sorted(IN_OSLO))
+        assert titles(await crud.paginate(in_oslo, painter_id=str(ada_id), context=context)) == (1, ["Spring"])
+        assert titles(await crud.paginate(in_oslo, place=BERGEN, context=context)) == (0, [])
+
+    @pytest.mark.parametrize(
+        "query", [{"id": "1"}, {"sort": [("id", "asc")]}, {UNKNOWN_NAME: "1"}, {"sort": [(UNKNOWN_NAME, "asc")]}]
+    )
+    async def test_a_field_that_is_not_allowed_is_refused(self, context: NoUserCtx, query: dict[str, Any]) -> None:
+        """Before anything is sent."""
+        with captured_statements(context.session) as sent, pytest.raises(BadRequestError, match=r"^Invalid \w+ field"):
+            await PaintingCRUD().paginate(select(Painting), context=context, **query)
+
+        assert sent == []
+
+    async def test_the_order_of_the_statement_counts_without_a_sort(self, context: NoUserCtx) -> None:
+        """A client that asks for an order gets that one alone. The rest of the key comes last in both."""
+        by_place = select(Painting).order_by(Painting.place, Painting.title.desc())
+        crud = PaintingCRUD()
+
+        with captured_statements(context.session) as sent:
+            own = await crud.paginate(by_place, context=context)
+            sorted_by_title = await crud.paginate(by_place, sort=[("title", "desc")], context=context)
+
+        assert titles(own) == (4, ["Autumn", "Winter", "Summer", "Spring"])
+        assert titles(sorted_by_title) == (4, ["Winter", "Summer", "Spring", "Autumn"])
+        own_count, own_page, sorted_count, sorted_page = sent
+        table = Painting.__tablename__
+        assert order_of(own_page) == f"{table}.kept_in, {table}.title DESC, {table}.id ASC"
+        assert order_of(sorted_page) == f"{table}.title DESC, {table}.id ASC"
+        assert "ORDER BY" not in own_count + sorted_count
+
+    async def test_none_as_the_value_of_a_filter_finds_the_rows_without_a_value(self, context: NoUserCtx) -> None:
+        """It does not leave the filter out, in none of the methods."""
+        crud = PaintingCRUD()
+
+        assert titles(await crud.paginate(select(Painting), painter_id=None, context=context)) == (1, ["Summer"])
+        assert titles(await crud.get_multi(painter_id=None, context=context)) == (1, ["Summer"])
+
+    async def test_a_statement_keeps_its_loader_options(self, context: NoUserCtx) -> None:
+        """The relationship that it joins comes loaded, and the one of `select_options` too."""
+        with_painter = select(Painting).join(Painting.painter).options(contains_eager(Painting.painter))
+
+        total, page = await LoadedPaintingCRUD().paginate(
+            with_painter.where(Painter.name == ADA), sort=[("title", "asc")], context=context
+        )
+
+        assert (total, [painting.title for painting in page]) == (2, ["Autumn", "Spring"])
+        assert not any(inspect(painting).unloaded for painting in page)
+        assert [painting.painter.name for painting in page if painting.painter] == [ADA, ADA]
+
+    async def test_two_ways_to_load_one_relationship_are_an_error(self, context: NoUserCtx) -> None:
+        """SQLAlchemy refuses a loader option of the statement for what `select_options` load in another way."""
+        with_remarks = select(Painting).join(Painting.remarks).options(contains_eager(Painting.remarks))
+
+        with pytest.raises(InvalidRequestError, match="conflict with existing strategy"):
+            await LoadedPaintingCRUD().paginate(with_remarks, context=context)
+
+    async def test_the_rows_are_read_with_the_method_for_all_reads(self, context: NoUserCtx) -> None:
+        """A class that overrides `_all`, to load more with the same statement, does so for its lists too."""
+
+        class RecordedPaintingCRUD(PaintingCRUD):
+            async def _all(self, statement: Select[Painting], context: NoUserCtx) -> list[Painting]:
+                return list(reversed(await super()._all(statement, context)))
+
+        total, page = await RecordedPaintingCRUD().paginate(select(Painting), limit=2, context=context)
+
+        assert (total, [painting.title for painting in page]) == (4, ["Autumn", "Winter"])
+
+    async def test_a_condition_on_other_rows_gives_each_row_once(self, context: NoUserCtx) -> None:
+        """As the handbook says to write it, where a join would repeat the paintings for each remark."""
+        remarked = select(Painting).where(Painting.id.in_(select(Remark.painting_id)))
+
+        assert titles(await PaintingCRUD().paginate(remarked, context=context)) == (4, list(PAINTINGS))
+
+    @pytest.mark.parametrize(
+        "statement",
+        [
+            select(Painting).union(select(Painting)),
+            select(Painting.id),
+            select(Painting, Painter),
+            select(aliased(Painting)),
+            select(Painter),
+            select(Painting.__table__),
+        ],
+        ids=["union", "column", "two models", "alias", "other model", "table"],
+    )
+    async def test_only_a_select_of_the_model_is_taken(self, context: NoUserCtx, statement: Any) -> None:  # noqa: ANN401
+        """Whatever else a statement gives is no page of paintings."""
+        with pytest.raises(TypeError, match=r"^paginate needs a select of Painting and of nothing else"):
+            await PaintingCRUD().paginate(statement, context=context)
+
+    @pytest.mark.parametrize(
+        "statement",
+        [
+            select(Painting).limit(1),
+            select(Painting).offset(1),
+            select(Painting).fetch(1),
+            select(Painting).distinct(),
+            select(Painting).ext(distinct_on(Painting.place)),
+        ],
+        ids=["limit", "offset", "fetch", "distinct", "distinct on"],
+    )
+    async def test_a_statement_that_cuts_or_merges_rows_is_refused(
+        self, context: NoUserCtx, statement: Select[Painting]
+    ) -> None:
+        """The page would replace its bound, and PostgreSQL sorts distinct rows by nothing that is not selected."""
+        with pytest.raises(TypeError, match=r"Painting\.id\.in_\("):
+            await PaintingCRUD().paginate(statement, context=context)
+
+    async def test_the_bound_goes_into_a_condition(self, context: NoUserCtx) -> None:
+        """As the error says: the last two paintings, and a client can sort them."""
+        last = select(Painting.id).order_by(Painting.id.desc()).limit(2)
+
+        found = await PaintingCRUD().paginate(
+            select(Painting).where(Painting.id.in_(last)), sort=[("title", "desc")], context=context
+        )
+
+        assert titles(found) == (2, ["Summer", "Spring"])
+
+
+class TestKeys:
+    """The key that ends every order is that of the model, whatever its shape."""
+
+    async def test_a_key_of_two_columns(self, context: NoUserCtx) -> None:
+        """What a client does not sort by comes after it."""
+        context.session.add_all(Seat(row=row, number=number) for row in (1, 2) for number in (1, 2))
+        await context.session.flush()
+
+        total, page = await SeatCRUD().paginate(
+            select(Seat).where(Seat.number > 0), sort=[("number", "desc")], context=context
+        )
+
+        assert (total, [(seat.row, seat.number) for seat in page]) == (4, [(1, 2), (2, 2), (1, 1), (2, 1)])
+
+    async def test_a_model_of_two_tables(self, context: NoUserCtx) -> None:
+        """A reader is sorted by a column of the users, and found by a bookmark."""
+        for name in (BERTA, ADA, UNKNOWN_NAME):
+            context.session.add(
+                Reader(
+                    name=name,
+                    surname=name,
+                    email=f"{name}@example.com",
+                    hashed_password=name,
+                    bookmarks=[] if name == UNKNOWN_NAME else [Bookmark(page=1)],
+                )
+            )
+        await context.session.flush()
+        with_bookmarks = select(Reader).where(Reader.id.in_(select(Bookmark.reader_id)))
+
+        total, page = await ReaderCRUD().paginate(with_bookmarks, sort=[("name", "asc")], context=context)
+
+        assert (total, [reader.name for reader in page]) == (2, [ADA, BERTA])
+
+
+class TestFiltered:
+    """`filtered` gives a statement with the filters of a list, and sends nothing."""
+
+    async def test_every_match_without_a_page(self, context: NoUserCtx) -> None:
+        """Of whatever the statement selects."""
+        with captured_statements(context.session) as sent:
+            statement = PaintingCRUD().filtered(select(Painting.title).order_by(Painting.id), place=OSLO)
+
+        assert sent == []
+        assert (await context.session.scalars(statement)).all() == IN_OSLO
+
+    def test_a_field_that_is_not_allowed_is_refused(self) -> None:
+        """As in a list."""
+        with pytest.raises(BadRequestError, match=r"^Invalid filter field 'id'$"):
+            PaintingCRUD().filtered(select(Painting.title), id="1")
+
+
+@pytest.mark.parametrize(
+    ("direction", "expected"),
+    [("asc", ["Autumn", "Spring", "Summer", "Winter"]), ("desc", ["Winter", "Summer", "Spring", "Autumn"])],
+)
+async def test_a_client_can_sort_by_a_hybrid_property(context: NoUserCtx, direction: str, expected: list[str]) -> None:
+    """Which `list_allowed_fields` could name before, and only a filter could use."""
+    assert titles(await PaintingCRUD().get_multi(sort=[("caption", direction)], context=context)) == (4, expected)
+
+
+async def test_a_class_with_methods_of_these_names_keeps_its_lists(context: NoUserCtx) -> None:
+    """`get_multi` calls neither of them, so an application that had them before kwik goes on working."""
+
+    class OwnPaintingCRUD(PaintingCRUD):
+        def paginate(self, page: int) -> int:  # type: ignore[override]
+            return page
+
+        def filtered(self) -> None:  # type: ignore[override]
+            return None
+
+    assert titles(await OwnPaintingCRUD().get_multi(place=OSLO, context=context)) == (3, IN_OSLO)

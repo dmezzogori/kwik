@@ -8,7 +8,7 @@ so database-generated and undeferred columns are loaded.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar
 
 import pytest
 from pydantic import BaseModel
@@ -20,6 +20,7 @@ from kwik.crud._query import is_out_of_range
 from kwik.exceptions import BadRequestError, DuplicatedEntityError, EntityNotFoundError
 from kwik.models import Base, User
 from kwik.schemas import UserProfileUpdate, UserRegistration
+from kwik.testing.query_counting import captured_statements
 from tests.crud.models_for_tests import DEFAULT_NOTES, Book, Child, Parent, Seat, Shelf
 
 if TYPE_CHECKING:
@@ -47,6 +48,20 @@ EMPTY_LIMIT = 0
 LARGEST_SMALLINT = 2**15 - 1
 LARGEST_INTEGER = 2**31 - 1
 LARGEST_BIGINT = 2**63 - 1
+# The two statements of `get_multi`, as kwik 2.6 sends them.
+COUNT_OF_2_6 = (
+    "SELECT count(*) AS count_1 \n"
+    "FROM (SELECT kwik_test_parent.id AS id, kwik_test_parent.name AS name, kwik_test_parent.notes AS notes, "
+    "kwik_test_parent.creation_time AS creation_time, "
+    "kwik_test_parent.last_modification_time AS last_modification_time \n"
+    "FROM kwik_test_parent{where}) AS anon_1"
+)
+PAGE_OF_2_6 = (
+    "SELECT kwik_test_parent.id, kwik_test_parent.name, {notes}kwik_test_parent.creation_time, "
+    "kwik_test_parent.last_modification_time \n"
+    "FROM kwik_test_parent{where} ORDER BY {order}kwik_test_parent.id ASC \n"
+    " LIMIT %(param_1)s::INTEGER OFFSET %(param_2)s::INTEGER"
+)
 
 
 class ParentCreate(BaseModel):
@@ -87,6 +102,12 @@ class LoadedParentCRUD(AutoCRUD[NoUserCtx, Parent, ParentCreate, ParentUpdate, i
     """CRUD for parents that loads their notes and children."""
 
     select_options: ClassVar[tuple[ExecutableOption, ...]] = (undefer(Parent.notes), selectinload(Parent.children))
+
+
+class ListedLoadedParentCRUD(LoadedParentCRUD):
+    """The same, with fields that lists can be filtered and sorted by."""
+
+    list_allowed_fields: ClassVar[set[str]] = {"name"}
 
 
 class JoinedParentCRUD(AutoCRUD[NoUserCtx, Parent, ParentCreate, ParentUpdate, int]):
@@ -425,6 +446,30 @@ async def test_get_multi_runs_two_statements(context: NoUserCtx, count_statement
     assert page == parents
 
 
+@pytest.mark.parametrize(
+    ("query", "added"),
+    [
+        ({}, {"where": "", "order": ""}),
+        ({"name": PARENT_NAME}, {"where": " \nWHERE kwik_test_parent.name = %(name_1)s::VARCHAR", "order": ""}),
+        ({"sort": [("name", "desc")]}, {"where": "", "order": "kwik_test_parent.name DESC, "}),
+    ],
+    ids=["all", "filter", "sort"],
+)
+@pytest.mark.parametrize(
+    ("crud", "notes"),
+    [(ParentCRUD(), ""), (ListedLoadedParentCRUD(), "kwik_test_parent.notes, ")],
+    ids=["no options", "options"],
+)
+async def test_get_multi_sends_the_statements_of_2_6(
+    context: NoUserCtx, crud: AutoCRUD, notes: str, query: dict[str, Any], added: dict[str, str]
+) -> None:
+    """What lists can do since then changes nothing for a class that uses none of it."""
+    with captured_statements(context.session) as sent:
+        await crud.get_multi(context=context, **query)
+
+    assert sent == [COUNT_OF_2_6.format(**added), PAGE_OF_2_6.format(notes=notes, **added)]
+
+
 async def test_get_multi_applies_the_options(context: NoUserCtx) -> None:
     """`get_multi` loads what `select_options` names on every row of the page."""
     await _flushed_parent(context.session)
@@ -491,6 +536,13 @@ async def test_all_fields_allows_every_column_that_does_not_look_secret(context:
 
     assert total == len(page)
     assert [user.id for user in page] == [regular_user.id]
+
+
+@pytest.mark.parametrize(("field", "value"), [("name", "a\0"), ("name", "\0"), ("id", "1\0")])
+async def test_get_multi_refuses_a_value_that_no_text_can_have(context: NoUserCtx, field: str, value: str) -> None:
+    """PostgreSQL has no text with a NUL, and an error for a statement with one."""
+    with pytest.raises(BadRequestError, match="Invalid filter value"):
+        await ParentCRUD().get_multi(context=context, **{field: value})
 
 
 async def test_get_multi_refuses_a_value_of_another_type(context: NoUserCtx) -> None:

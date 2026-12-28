@@ -5,13 +5,14 @@ A release of SQLAlchemy can change these names, also one that kwik's requirement
 what it knows raises `RuntimeError`, which names the versions and says what to do. It never goes on with a guess.
 
 `is_flushing` is for `kwik.bridge`, `connection_of_a_flush` for the login, `has_free_connection` for the login limiter
-and the cookie sessions, and the others are for the testing plugin.
+and the cookie sessions, `cuts_or_merges_rows` for the lists of the CRUD classes, and the others are for the testing
+plugin.
 """
 
 from __future__ import annotations
 
 from functools import cache, wraps
-from typing import TYPE_CHECKING, NoReturn
+from typing import TYPE_CHECKING, Any, NoReturn
 
 import sqlalchemy
 from sqlalchemy import Transaction, event, null
@@ -21,6 +22,7 @@ from sqlalchemy.pool import QueuePool
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from sqlalchemy import Select
     from sqlalchemy.engine import Connection
     from sqlalchemy.orm import ColumnProperty, Session
     from sqlalchemy.pool import Pool
@@ -96,6 +98,20 @@ def connection_of_a_flush(session: Session, **bind_arguments: object) -> Connect
         return session.connection(bind_arguments=bind_arguments)
     finally:
         session._flushing = False  # noqa: SLF001
+
+
+def cuts_or_merges_rows(statement: Select[Any]) -> bool:
+    """
+    Return whether `statement` has a ``LIMIT``, an ``OFFSET``, a ``FETCH``, a ``DISTINCT`` or a ``DISTINCT ON``.
+
+    Reads `Select._has_row_limiting_clause` and `Select._distinct`, which `postgresql.distinct_on` sets too. A
+    statement has methods to add these, and nothing public that tells whether it has them.
+    """
+    flags = {name: getattr(statement, name, None) for name in ("_has_row_limiting_clause", "_distinct")}
+    for name, flag in flags.items():
+        if not isinstance(flag, bool):
+            _fail_changed(f"Select.{name}")
+    return any(flags.values())
 
 
 class _GuardedCalls:

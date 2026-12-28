@@ -1497,10 +1497,12 @@ after a request of this client, so the test calls `await session.refresh(x)` bef
 | `kwik.crud.autocrud.AutoCRUD.create_from_values` | method | new | Awaited; since 2.2, create from values by the names of the attributes. Also importable as `kwik.crud.AutoCRUD.create_from_values`. |
 | `kwik.crud.autocrud.AutoCRUD.create_if_not_exist` | method | coroutine | Also importable as `kwik.crud.AutoCRUD.create_if_not_exist`. |
 | `kwik.crud.autocrud.AutoCRUD.delete` | method | coroutine | Also importable as `kwik.crud.AutoCRUD.delete`. |
+| `kwik.crud.autocrud.AutoCRUD.filtered` | method | new | Builds a statement; nothing to await; a select with the filters of a list; since 2.7. Also importable as `kwik.crud.AutoCRUD.filtered`. |
 | `kwik.crud.autocrud.AutoCRUD.get` | method | coroutine | Also importable as `kwik.crud.AutoCRUD.get`. |
 | `kwik.crud.autocrud.AutoCRUD.get_if_exist` | method | coroutine | Also importable as `kwik.crud.AutoCRUD.get_if_exist`. |
 | `kwik.crud.autocrud.AutoCRUD.get_multi` | method | coroutine | Also importable as `kwik.crud.AutoCRUD.get_multi`. |
 | `kwik.crud.autocrud.AutoCRUD.not_found_error` | method | new | Not awaited; since 2.2, the error of get_if_exist, for a class of your own to replace. Also importable as `kwik.crud.AutoCRUD.not_found_error`. |
+| `kwik.crud.autocrud.AutoCRUD.paginate` | method | new | Awaited; a page of what a select of your own gives, by the rules of get_multi; since 2.7. Also importable as `kwik.crud.AutoCRUD.paginate`. |
 | `kwik.crud.autocrud.AutoCRUD.refuse_duplicates` | attribute | new | Since 2.2; True makes a duplicate a DuplicatedEntityError in create and update. Also importable as `kwik.crud.AutoCRUD.refuse_duplicates`. |
 | `kwik.crud.autocrud.AutoCRUD.update` | method | coroutine | Also importable as `kwik.crud.AutoCRUD.update`. |
 | `kwik.crud.autocrud.AutoCRUD.update_from_values` | method | new | Awaited; since 2.2, update from values by the names of the attributes. Also importable as `kwik.crud.AutoCRUD.update_from_values`. |

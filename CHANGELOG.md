@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Lists of a statement of your own.** `paginate(select(Product).where(...), context=context, **q)` returns the total and a page of what the statement selects, by the rules of `get_multi`: the filters and the sort of the client are checked, and `select_options` are loaded. `filtered` gives a statement the same filters and sends nothing, for the ids of every match. ([A list of a statement of your own](https://davide.mezzogori.com/kwik/autocrud/#own-statement))
+
+### Changed
+
+- **A client can sort by a hybrid property or a synonym** that `list_allowed_fields` names. It could only filter by it, and sorting answered `400`.
+- **A filter value with a NUL character answers `400`**, where PostgreSQL refused the statement and the answer was `500`.
+- **A CRUD class of yours that has a `paginate` or a `filtered` of its own keeps it**, and its lists work as before, since `get_multi` calls neither. A type checker may say that its parameters are not those of kwik's.
+
 ## [2.6.0] - 2026-12-28
 
 An application can be told who signs in, who is refused and which sessions end, and it can have auth sessions in a table without a store of its own. An application that works with 2.5.0 needs no change: both are there to be asked for. Look at the points under "Changed", of which the last one is for every application with sessions.

@@ -92,7 +92,7 @@ def _coerce_filter_value(attribute: object, value: object) -> object:
 
     Raises:
         BadRequestError: If the string cannot be read as the column's type, or if the value is an
-            integer that the column cannot hold.
+            integer that the column cannot hold, or a text with a NUL, which PostgreSQL has none of.
 
     """
     column_type = getattr(attribute, "type", None)
@@ -101,6 +101,9 @@ def _coerce_filter_value(attribute: object, value: object) -> object:
     read = _read_as(column_type, value) if isinstance(value, str) else value
     if is_out_of_range(read, column_type):
         msg = f"Invalid filter value {value!r}: out of range"
+        raise BadRequestError(msg)
+    if isinstance(read, str) and "\0" in read:
+        msg = f"Invalid filter value {value!r}"
         raise BadRequestError(msg)
     return read
 

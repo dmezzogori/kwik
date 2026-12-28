@@ -13,11 +13,12 @@ from types import get_original_bases
 from typing import TYPE_CHECKING, Any, ClassVar, TypeVar, get_args, get_origin
 
 from pydantic import BaseModel
-from sqlalchemy import ColumnElement, func, inspect, literal, select
+from sqlalchemy import ColumnElement, Select, func, inspect, literal, select
 from sqlalchemy.exc import NoResultFound
 from sqlalchemy.orm import RelationshipProperty
 
 from kwik._removed_names import removed_names
+from kwik._sqlalchemy_private import cuts_or_merges_rows
 
 # The query helpers live in a module of their own; they stay importable from here.
 from kwik.crud._query import (  # noqa: F401
@@ -42,7 +43,7 @@ from .context import Context, UserCtx
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Mapping, Sequence
 
-    from sqlalchemy import Select
+    from sqlalchemy import SQLColumnExpression
     from sqlalchemy.sql.base import ExecutableOption
 
     from kwik.dependencies.sorting_query import ParsedSortingQuery
@@ -271,39 +272,117 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
         """
         Get multiple records with pagination, filtering, and sorting: one statement counts, one reads the page.
 
+        For a list of some of the rows, or of what a statement of your own selects, see `paginate`.
+
         Raises:
             BadRequestError: If a filter or the sort names a field that `list_allowed_fields` does not allow, or if
                 the value of a filter cannot be read as the type of its column, or is out of the range of it
 
         """
-        # Build base select statement
-        stmt = select(self.model)
-        if self.select_options:
-            stmt = stmt.options(*self.select_options)
+        return await self._page(select(self.model), filters, skip=skip, limit=limit, sort=sort, context=context)
 
-        # Apply filters if provided
-        if filters:
-            for key, value in filters.items():
-                self._check_field("filter", key)
-                attribute = getattr(self.model, key)
-                stmt = stmt.where(attribute == _coerce_filter_value(attribute, value))
+    async def paginate(
+        self,
+        statement: Select[ModelType],
+        /,
+        *,
+        skip: int = 0,
+        limit: int | None = 100,
+        sort: ParsedSortingQuery | None = None,
+        context: Ctx,
+        **filters: str | float | bool,
+    ) -> tuple[int, list[ModelType]]:
+        """
+        Return how many rows `statement` selects, and a page of them, by the rules of `get_multi`.
 
-        # Get count for pagination
-        count_stmt = select(func.count()).select_from(stmt.subquery())
-        count = (await context.session.execute(count_stmt)).scalar() or 0
+        The statement is a select of the model, which says what is in the list::
 
-        # Apply sorting if provided
+            in_store = select(Stock.product_id).where(Stock.store_id == store_id)
+            await self.paginate(select(Product).where(Product.id.in_(in_store)), context=context, **query)
+
+        It has to give each row once. A join that repeats rows makes the total and the pages wrong, so ask for a
+        condition on other rows with ``in_`` or ``exists()``.
+
+        An order of the statement counts when there is no `sort`; the primary key comes after either. Its loader
+        options stay beside `select_options`, and can load what these do not. SQLAlchemy refuses to load a relationship
+        in two ways. Without a `limit` the page has every row.
+
+        Raises:
+            BadRequestError: As `get_multi`
+            TypeError: If the statement selects anything else than the model, or if it has a ``LIMIT``, an ``OFFSET``
+                or a ``DISTINCT``
+
+        """
+        name = self.model.__name__
+        selected = statement.column_descriptions if isinstance(statement, Select) else ()
+        if len(selected) != 1 or selected[0]["expr"] is not self.model:
+            msg = f"paginate needs a select of {name} and of nothing else: use filtered for another one"
+            raise TypeError(msg)
+        if cuts_or_merges_rows(statement):
+            msg = (
+                "paginate cuts the pages itself, and sorts by what the statement does not select: put its LIMIT, "
+                f"OFFSET or DISTINCT into a condition, as {name}.id.in_(...)"
+            )
+            raise TypeError(msg)
+        return await self._page(statement, filters, skip=skip, limit=limit, sort=sort, context=context)
+
+    def filtered[*Selected](self, statement: Select[*Selected], /, **filters: str | float | bool) -> Select[*Selected]:
+        """
+        Return `statement` with the filters of a list, checked and converted as `get_multi` does, and send nothing.
+
+        For every match without a page. The statement selects from the model, whatever it takes of it::
+
+            ids = await context.session.scalars(crud.filtered(select(Product.id), status="active"))
+
+        Raises:
+            BadRequestError: As `get_multi`, for the filters
+
+        """
+        return self._narrow(statement, filters)
+
+    async def _page(  # noqa: PLR0913
+        self,
+        statement: Select[ModelType],
+        filters: Mapping[str, object],
+        *,
+        skip: int,
+        limit: int | None,
+        sort: ParsedSortingQuery | None,
+        context: Ctx,
+    ) -> tuple[int, list[ModelType]]:
+        """
+        Count the rows of `statement` that the `filters` leave, and read a page of them.
+
+        `get_multi` calls this and not `paginate`, which a class of an application may have had before kwik.
+        """
+        matching = self._narrow(statement.options(*self.select_options), filters)
+        ordered = matching
         if sort:
-            # Validate sort fields against allowlist
-            for key, _ in sort:
-                self._check_field("sort", key)
-            stmt = sort_query(model=self.model, stmt=stmt, sort=sort)
+            for name, _ in sort:
+                self._check_field("sort", name)
+            ordered = matching.order_by(None).order_by(
+                *(
+                    self._value_of(name).asc() if direction == "asc" else self._value_of(name).desc()
+                    for name, direction in sort
+                )
+            )
         # Rows with the same values have an order too, or a page could repeat or leave out one of them
-        stmt = stmt.order_by(*self._rest_of_the_key(sort or []))
+        ordered = ordered.order_by(*self._rest_of_the_key(sort or []))
 
-        # Apply pagination and execute
-        stmt = stmt.offset(cap_rows(skip)).limit(cap_rows(limit))
-        return count, await self._all(stmt, context)
+        count = await context.session.execute(select(func.count()).select_from(matching.order_by(None).subquery()))
+        return count.scalar() or 0, await self._all(ordered.offset(cap_rows(skip)).limit(cap_rows(limit)), context)
+
+    def _narrow[*Selected](self, statement: Select[*Selected], filters: Mapping[str, object]) -> Select[*Selected]:
+        """Return `statement` with the `filters`, which clients may have given."""
+        for name, value in filters.items():
+            self._check_field("filter", name)
+            field = self._value_of(name)
+            statement = statement.where(field == _coerce_filter_value(field, value))
+        return statement
+
+    def _value_of(self, name: str) -> SQLColumnExpression[Any]:
+        """Return what a field of a list, which `_check_field` has let pass, is in a statement."""
+        return getattr(self.model, name)
 
     def _rest_of_the_key(self, sort: ParsedSortingQuery) -> list[ColumnElement]:
         """Return the columns of the primary key that `sort` does not name, in ascending order."""

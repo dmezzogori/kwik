@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING
 import pytest
 import sqlalchemy
 from sqlalchemy import create_engine, event, literal, select
+from sqlalchemy.dialects.postgresql import distinct_on
 from sqlalchemy.orm import (
     DeclarativeBase,
     Mapped,
@@ -32,7 +33,7 @@ from kwik import _sqlalchemy_private as private
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator
 
-    from sqlalchemy import Engine
+    from sqlalchemy import Engine, Select
 
 USE = "use"
 END = "end"
@@ -345,6 +346,37 @@ def test_a_query_expression_like_every_other_attribute_is_refused(monkeypatch: p
 def object_to_connect() -> SimpleNamespace:
     """Return what stands for a connection of a driver."""
     return SimpleNamespace(close=lambda: None, rollback=lambda: None)
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        select(Item).limit(1),
+        select(Item).offset(1),
+        select(Item).fetch(1),
+        select(Item).distinct(),
+        select(Item).ext(distinct_on(Item.note)),
+    ],
+    ids=["limit", "offset", "fetch", "distinct", "distinct on"],
+)
+def test_a_statement_that_cuts_or_merges_its_rows(statement: Select[Item]) -> None:
+    """Whichever way it does."""
+    assert private.cuts_or_merges_rows(statement)
+
+
+def test_a_statement_that_gives_all_its_rows() -> None:
+    """A condition or an order leaves the rows as they are, and so does a limit in a condition."""
+    first = select(Item.id).distinct().limit(1)
+    assert not private.cuts_or_merges_rows(select(Item).where(Item.id.in_(first)).order_by(Item.id))
+
+
+@pytest.mark.parametrize("name", ["_has_row_limiting_clause", "_distinct"])
+def test_a_statement_that_does_not_say_so_is_refused(name: str) -> None:
+    """As every name that a release of SQLAlchemy has changed."""
+    flags = {"_has_row_limiting_clause": False, "_distinct": False} | {name: None}
+
+    with pytest.raises(RuntimeError, match=has_changed(f"Select.{name}")):
+        private.cuts_or_merges_rows(SimpleNamespace(**flags))
 
 
 class TestFreeConnection:

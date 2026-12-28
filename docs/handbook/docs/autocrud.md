@@ -67,7 +67,7 @@ count, rows = await crud.get_multi(
 Notes:
 
 - Sorting uses a list of `(field, direction)` pairs. Rows with equal values come in the order of the primary key(s), which is also the order when no sort is given, so that pages neither repeat nor leave out a row.
-- Filters are passed as keyword arguments. AutoCRUD validates both sort and filter fields; invalid ones raise `BadRequestError`, a 400 for the client. So does a value that the column cannot hold: a text for a number, or a number out of its range.
+- Filters are passed as keyword arguments. AutoCRUD validates both sort and filter fields; invalid ones raise `BadRequestError`, a 400 for the client. So does a value that the column cannot hold: a text for a number, a number out of its range, or a text with a NUL character.
 - In routes, prefer the `ListQuery` dependency to build these parameters consistently:
 
 ```python
@@ -100,11 +100,54 @@ async def export_items(page: ExportPage, context: UserContext) -> Page[MyModel]:
     return {"total": total, "data": data}
 ```
 
-A CRUD class that builds its own select statement (joins, extra conditions) can apply the same ordering with `sort_query`, the function `get_multi()` uses:
+### A list of a statement of your own {#own-statement}
+
+`get_multi()` lists the whole table. For a list of some of its rows, write the select, and give it to `paginate()`. It returns the total and the page by the same rules: the filters are checked and converted, the sort is checked, and `select_options` are loaded.
 
 ```python
+from typing import Any
+
 from sqlalchemy import select
 
+from kwik.crud import AutoCRUD, UserCtx
+
+
+class ProductCRUD(AutoCRUD[UserCtx, Product, ProductCreate, ProductUpdate, int]):
+    list_allowed_fields = {"id", "name", "status"}
+
+    async def in_store(self, store_id: int, /, *, context: UserCtx, **query: Any) -> tuple[int, list[Product]]:
+        in_stock = select(Stock.product_id).where(Stock.store_id == store_id)
+        return await self.paginate(select(Product).where(Product.id.in_(in_stock)), context=context, **query)
+
+
+@router.get("/stores/{store_id}/products", response_model=Paginated[ProductRead])
+async def read_products(store_id: int, q: ListQuery, context: UserContext) -> Page[Product]:
+    total, data = await crud_products.in_store(store_id, context=context, **q)
+    return {"total": total, "data": data}
+```
+
+- **The statement selects the model, each row once.** A join to several rows, as to the stock of each store, repeats the product: the total and the pages are wrong then. Ask with `Product.id.in_(...)`, as here, or with `exists()`. A join to one row, as to the brand of a product, is fine.
+- **It has no `LIMIT`, `OFFSET` or `DISTINCT`**: these go into the `in_(...)` too. `paginate()` raises `TypeError` for them, and for a select of anything else than the model.
+- **An order of the statement** counts when the client asks for none. The primary key comes after either.
+- **Loader options of the statement** stay beside `select_options`, so a list can load more than `get()` does. It cannot load the same relationship in another way: SQLAlchemy raises an error for that.
+- **Parameters of your method** come before a `/`, as `store_id` here. Without it a client could send `?filter_key=store_id`, and the request would end with an error 500.
+- **To leave a filter out, do not give it.** `status=None` finds the rows that have no status.
+- **`limit=None`** gives all rows, as for an export.
+
+`filtered()` returns a statement with the filters of a list, checked in the same way, and sends nothing. The statement may select whatever it needs of the model. So "select all" on a screen gets the ids of every match, on all pages:
+
+```python
+from kwik.dependencies import Filters
+
+
+@router.get("/ids")
+async def read_product_ids(filters: Filters, context: UserContext) -> list[int]:
+    return list(await context.session.scalars(crud_products.filtered(select(Product.id), **filters)))
+```
+
+For a list that no CRUD class has, `sort_query` applies an order to any select. It raises `BadRequestError` for a field that is no mapped column of the model, and does not read `list_allowed_fields`, so check those first if you restrict sorting:
+
+```python
 from kwik.crud import sort_query
 
 stmt = select(Product).where(Product.status == "active")
@@ -112,15 +155,14 @@ if sort:
     stmt = sort_query(model=Product, stmt=stmt, sort=sort)
 ```
 
-`sort_query` raises `BadRequestError` for a field that is not a mapped column of the model. It does not read `list_allowed_fields`, so check those first if you restrict sorting.
-
 ## Core Methods {#methods}
 
-All of them are coroutines and take keyword arguments only.
+All of them are coroutines and take keyword arguments only, except for the statement of `paginate()`.
 
 - `get(entity_id, context)` → Model | None: Fetch by id. No row has an id that is too large for its column, so that is `None` too, and not an error of PostgreSQL.
 - `get_if_exist(entity_id, context)` → Model: Fetch by id or raise `EntityNotFoundError`.
 - `get_multi(context, skip=0, limit=100, sort=None, **filters)` → `(count, list[Model])`: List with pagination/sorting/filters.
+- `paginate(statement, context, skip=0, limit=100, sort=None, **filters)` → `(count, list[Model])`: The same for the rows that [a statement of your own](#own-statement) selects.
 - `create(obj_in, context)` → Model: Insert a new row; applies `creator_user_id` if available.
 - `create_if_not_exist(obj_in, context, filters: dict[str, str], raise_on_error=False)` → Model: Insert or return existing; raises `DuplicatedEntityError` if `raise_on_error=True` and a match exists. When another transaction creates the user, role or permission at the same time, `crud_users`, `crud_roles` and `crud_permissions` return that one. The names of roles and permissions are stored in lower case and without spaces around them, and the domain of an email in lower case. The three find a row here also by the name or the email as you wrote it, and so does `get_by_name`. `crud_users.get_by_email` compares exactly with the email that is stored.
 - `update(entity_id, obj_in, context)` → Model: Update a row; applies `last_modifier_user_id` if available.
@@ -192,7 +234,7 @@ class ProductCRUD(AutoCRUD[UserCtx, Product, ProductCreate, ProductUpdate, int])
     list_allowed_fields = {"id", "name", "status"}
 ```
 
-A client that can filter by a column can work out its value, also when the response leaves the column out. So name only what the response shows. The names hold for the filters that your own code gives to `get_multi()` too; for one that clients must not have, write a query of your own. Another field raises `BadRequestError` → HTTP 400 with `Invalid filter field 'x'` or `Invalid sort field 'x'`, which does not tell whether the model has a column of the name. If the class has no `list_allowed_fields` at all, a warning in the log says what to set. A name that the model does not have, or that is a relationship, raises `ValueError` when the CRUD object is made.
+A client that can filter by a column can work out its value, also when the response leaves the column out. So name only what the response shows. The names hold for the filters that your own code gives to `get_multi()` too; one that clients must not have goes into [a statement of your own](#own-statement). Another field raises `BadRequestError` → HTTP 400 with `Invalid filter field 'x'` or `Invalid sort field 'x'`, which does not tell whether the model has a column of the name. If the class has no `list_allowed_fields` at all, a warning in the log says what to set. A name that the model does not have, or that is a relationship, raises `ValueError` when the CRUD object is made.
 
 `ALL_FIELDS`, of `kwik.crud`, allows every mapped column, except those whose name contains `password`, `secret`, `token` or `hash`. The name rule is a safety net, not a guarantee: a column `iban` or `pin` passes it.
 
@@ -262,7 +304,7 @@ class OwnProductCRUD(ProductCRUD):
         return product if product is not None and product.creator_user_id == context.user.id else None
 ```
 
-`get_multi()` does not go through `get()`: a rule for lists needs an override of its own.
+`get_multi()` does not go through `get()`: a rule for lists needs an override of its own, which gives [a statement with the rule](#own-statement) to `paginate()`.
 
 For an error of your own when no row has the id, override `not_found_error()`, which is no coroutine. `get_if_exist()` raises what it returns, and so do `update()` and `delete()`:
 
