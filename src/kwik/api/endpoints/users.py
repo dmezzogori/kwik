@@ -4,14 +4,16 @@ from __future__ import annotations
 
 from contextlib import nullcontext
 from functools import partial
-from typing import TYPE_CHECKING, Annotated
+from typing import TYPE_CHECKING, Annotated, Any
 
 from fastapi import Depends, Request
 
 from kwik._access import administrator_kept, refuse_own_deactivation
+from kwik.api.endpoints._events import acting_on
 from kwik.api.endpoints._password import limited_password
-from kwik.auth import revoke_user_sessions
 from kwik.auth.limiter import _limiter_of
+from kwik.auth.service import _revoke_user_sessions
+from kwik.auth.sign_in_events import _emit_after_commit, emit_sign_in_event
 from kwik.core.enum import Permissions
 from kwik.crud import crud_users
 from kwik.crud.users import _hold_account
@@ -51,8 +53,21 @@ users_router = AuthenticatedRouter(prefix="/users")
 
 _TokenIfGiven = Annotated[TokenPayload | None, Depends(get_token)]
 
+# The sign-in event for a wrong password of somebody who is signed in.
+_REFUSED = "password_refused"
+
 # The login limiter around a change of the password that asks for the old one.
-_limited_change = partial(limited_password, methods=("change_password", "authenticate"))
+_limited_change = partial(limited_password, methods=("change_password", "authenticate"), event=_REFUSED)
+
+
+def _emit_password_changed(
+    request: Request | None, context: UserContext, about: dict[str, Any], ended_session_ids: tuple[str, ...]
+) -> None:
+    """Tell the application of a new password: one's own is that of the account that one uses."""
+    reason = "own" if about["user_id"] == context.user.id else "administrator"
+    _emit_after_commit(
+        context.session, request, "password_changed", **about, reason=reason, ended_session_ids=ended_session_ids
+    )
 
 
 @users_router.get(
@@ -98,8 +113,10 @@ async def update_myself(
     user_in: UserSelfUpdate,
     context: UserContext,
     # With it the login limiter of the application counts, and may raise a `TooManyRequestsError`. Routes of an
-    # application that call this function, or the two for a password, without it limit nothing.
+    # application that call this function, or the two for a password, without it limit nothing, and give no event.
     request: Request = None,  # type: ignore[assignment]
+    # For the event of a wrong password, which says in which session somebody has tried it.
+    token: _TokenIfGiven = None,
 ) -> User:
     """
     Update details of the logged in user.
@@ -115,17 +132,21 @@ async def update_myself(
         refusal = AccessDeniedError(detail="Changing the email requires the current password")
         if user_in.current_password is None:
             raise refusal
+        about = acting_on(user.id, account_id=user.id, token=token)
         async with limited_password(
             request,
             username=user.email,
             password=user_in.current_password,
             methods=(),
+            event=_REFUSED,
+            about={**about, "reason": "password"},
             wrong=(AccessDeniedError,),
         ):
             if not await check_password(user_in.current_password, checked):
                 raise refusal
         now = await _hold_account(user, context.session, changes_email=True)
         if now.was_deactivated or now.hashed_password != checked:
+            await emit_sign_in_event(request, _REFUSED, **about, reason="changed")
             raise refusal
     changes = UserProfileUpdate(**user_in.model_dump(exclude_unset=True, exclude={"current_password"}))
     return await crud_users.update(entity_id=user.id, obj_in=changes, context=context)
@@ -159,9 +180,11 @@ async def update_my_password(  # noqa: PLR0913, PLR0917
     token of the request ends with the old password like every other token of the user: log in
     again with the new password.
     """
-    async with _limited_change(request, username=user.email, password=obj_in.old_password):
+    about = acting_on(user.id, account_id=user.id, token=token)
+    async with _limited_change(request, username=user.email, password=obj_in.old_password, about=about):
         updated = await crud_users.change_password(user_id=user.id, obj_in=obj_in, context=context)
-    await revoke_user_sessions(user_id=updated.id, store=store, except_session_id=token.sid)
+    ended = await _revoke_user_sessions(user_id=updated.id, store=store, except_session_id=token.sid)
+    _emit_password_changed(request, context, about, ended)
     return updated
 
 
@@ -189,6 +212,8 @@ async def update_user(  # noqa: PLR0913, PLR0917
     store: AuthSessions = None,
     # And without this one an impersonator can deactivate their own account.
     token: _TokenIfGiven = None,
+    # Without it there is no sign-in event.
+    request: Request = None,  # type: ignore[assignment]
 ) -> User:
     """
     Update a user, and revoke the user's sessions when the update deactivates the account.
@@ -202,6 +227,7 @@ async def update_user(  # noqa: PLR0913, PLR0917
     """
     target = await crud_users.get_if_exist(entity_id=user_id, context=context)
     deactivates = user_in.is_active is False
+    was_active = target.is_active
     if deactivates:
         impersonator_id = None if token is None else token.kwik_impersonate
         refuse_own_deactivation(target, settings=settings, context=context, impersonator_id=impersonator_id)
@@ -210,7 +236,10 @@ async def update_user(  # noqa: PLR0913, PLR0917
         updated = await crud_users.update(entity_id=user_id, obj_in=user_in, context=context)
     if deactivates:
         # After the update, which has locked the row: a login at the same time waits for it, or is seen here.
-        await revoke_user_sessions(user_id=user_id, store=store)
+        ended = await _revoke_user_sessions(user_id=user_id, store=store)
+        if was_active:
+            about = acting_on(user_id, account_id=context.user.id, token=token)
+            _emit_after_commit(context.session, request, "account_deactivated", **about, ended_session_ids=ended)
     return updated
 
 
@@ -258,15 +287,19 @@ async def update_password(  # noqa: PLR0913, PLR0917
     request: Request = None,  # type: ignore[assignment]
 ) -> User:
     """Update user's password (admin operation) and revoke the user's sessions."""
-    # Only the limiter needs to know whose password it is.
-    target = None if _limiter_of(request) is None else await crud_users.get(entity_id=user_id, context=context)
+    about = acting_on(user_id, account_id=context.user.id, token=token)
+    # Only the limiter needs to know whose password it is, and it counts none of a user who does not exist.
+    has_limiter = _limiter_of(request) is not None
+    target = await crud_users.get(entity_id=user_id, context=context) if has_limiter else None
+    username = "" if target is None else target.email
     async with (
         nullcontext()
-        if target is None
-        else _limited_change(request, username=target.email, password=obj_in.old_password)
+        if has_limiter and target is None
+        else _limited_change(request, username=username, password=obj_in.old_password, about=about)
     ):
         updated = await crud_users.change_password(user_id=user_id, obj_in=obj_in, context=context)
-    await revoke_user_sessions(user_id=updated.id, store=store, except_session_id=token.sid)
+    ended = await _revoke_user_sessions(user_id=updated.id, store=store, except_session_id=token.sid)
+    _emit_password_changed(request, context, about, ended)
     return updated
 
 
@@ -282,6 +315,8 @@ async def admin_reset_password(  # noqa: PLR0913, PLR0917
     settings: Settings,
     token: current_token,
     store: AuthSessions,
+    # Without it there is no sign-in event.
+    request: Request = None,  # type: ignore[assignment]
 ) -> User:
     """
     Reset user's password (admin operation, no old password required) and revoke the user's sessions.
@@ -293,7 +328,9 @@ async def admin_reset_password(  # noqa: PLR0913, PLR0917
     target = await crud_users.get_if_exist(entity_id=user_id, context=context)
     await forbid_privilege_escalation(actor=context.user, target=target, settings=settings, context=context)
     updated = await crud_users.admin_reset_password(user_id=user_id, password=obj_in.new_password, context=context)
-    await revoke_user_sessions(user_id=updated.id, store=store, except_session_id=token.sid)
+    ended = await _revoke_user_sessions(user_id=updated.id, store=store, except_session_id=token.sid)
+    about = acting_on(user_id, account_id=context.user.id, token=token)
+    _emit_password_changed(request, context, about, ended)
     return updated
 
 

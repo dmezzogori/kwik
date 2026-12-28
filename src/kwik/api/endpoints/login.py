@@ -5,20 +5,23 @@ from __future__ import annotations
 import json
 from datetime import UTC, datetime
 from functools import partial
-from typing import TYPE_CHECKING, Annotated
+from typing import TYPE_CHECKING, Annotated, Any
 
 from fastapi import APIRouter, Body, Depends, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.security import OAuth2PasswordRequestForm  # noqa: TC002
 
 from kwik._security_core import _decode_expired_refresh_token
+from kwik.api.endpoints._events import impersonator_of
 from kwik.api.endpoints._password import limited_password
-from kwik.auth import CheckedAccount, LoginAttempt, refresh_session, revoke_session, revoke_user_sessions
+from kwik.auth import CheckedAccount, IssuedSession, LoginAttempt, refresh_session, revoke_session
 from kwik.auth._cookies import _read_cookie, _refuse_other_sites
 from kwik.auth._records import _new_record, _pair
 from kwik.auth.checked import _is_still, _is_unchanged, _save_session
 from kwik.auth.limiter import _address_of, _limiter_of
 from kwik.auth.password_reset import _attempt_to_mail
+from kwik.auth.service import _revoke, _revoke_user_sessions
+from kwik.auth.sign_in_events import _emit_after_commit, emit_sign_in_event
 from kwik.auth.token_cookie import _refresh_cookie_deletion, delete_refresh_cookie, send_refresh_cookie
 from kwik.core.enum import Permissions
 from kwik.crud import crud_users
@@ -27,6 +30,7 @@ from kwik.database import _holds_connection, _session_itself
 from kwik.dependencies import (
     AuthSessions,
     NoUserContext,
+    Session,
     Settings,
     UserContext,
     current_token,
@@ -38,7 +42,7 @@ from kwik.dependencies import (
 from kwik.dependencies.permissions import _check_token
 from kwik.dependencies.token import _BearerPayload  # noqa: TC001 - FastAPI resolves annotations at runtime
 from kwik.exceptions import AuthenticationFailedError, AuthSessionsNotConfiguredError, MissingBearerTokenError
-from kwik.exceptions.auth import InvalidBearerTokenError
+from kwik.exceptions.auth import InvalidBearerTokenError, RefreshTokenReusedError, SessionRevokedError
 from kwik.exceptions.base import AccessDeniedError, TokenValidationError
 from kwik.schemas import NewPassword, RefreshRequest, Token, TokenPayload, UserProfile
 from kwik.security import _assert_acting_account_active, create_token, verify_password_reset_token
@@ -47,7 +51,7 @@ if TYPE_CHECKING:
     from sqlalchemy import Row
     from sqlalchemy.ext.asyncio import AsyncSession
 
-    from kwik.auth import AuthSessionStore
+    from kwik.auth import AuthSession, AuthSessionStore
     from kwik.models import User
     from kwik.settings import BaseKwikSettings
 
@@ -75,13 +79,18 @@ def _cookie_of(request: Request | None, response: Response | None, settings: Bas
     return settings.REFRESH_TOKEN_COOKIE
 
 
+def _whose(record: AuthSession) -> dict[str, Any]:
+    """Return the fields of a sign-in event that say which session it is about, and whose that is."""
+    return {"user_id": record.user_id, "by_user_id": record.impersonator_user_id, "session_id": record.id}
+
+
 class _AccountChangedError(AuthenticationFailedError):
     """The account is not as it was when its password was checked. The password may be right all the same."""
 
 
 async def _open_session_after_check(
     user: User, *, had_begun: bool, settings: BaseKwikSettings, session: AsyncSession, store: AuthSessionStore
-) -> Token:
+) -> IssuedSession:
     """
     Open a session for `user`, whose password was checked, which takes long.
 
@@ -109,7 +118,7 @@ async def _open_session_after_check(
     refusal = kind(reason="changed", user_id=account.user_id)
     may_open = partial(_is_still, account)
     await _save_session(record, row=row, may_open=may_open, refusal=refusal, session=session, store=store)
-    return _pair(record, settings)
+    return IssuedSession(record, _pair(record, settings))
 
 
 @login_router.post("/access-token", response_model=Token)
@@ -119,7 +128,7 @@ async def login_access_token(  # noqa: PLR0913, PLR0917
     context: NoUserContext,
     store: AuthSessions,
     # With it the login limiter of the application counts, and may raise a `TooManyRequestsError`. A route of an
-    # application that calls this function without it, as it could before, limits nothing.
+    # application that calls this function without it, as it could before, limits nothing, and gives no sign-in event.
     request: Request = None,  # type: ignore[assignment]
     # With both the refresh token goes into the cookie, where the settings name one.
     response: Response = None,  # type: ignore[assignment]
@@ -138,24 +147,31 @@ async def login_access_token(  # noqa: PLR0913, PLR0917
     cookie = _cookie_of(request, response, settings)
     session = context.session
 
-    async def log_in() -> Token:
+    async def log_in() -> tuple[Token, dict[str, Any]]:
         had_begun = _session_itself(session).in_transaction()
         user = await crud_users.authenticate(email=form_data.username, password=form_data.password, context=context)
         if store is None:
-            return create_token(user_id=user.id, password_hash=user.hashed_password, settings=settings)
-        return await _open_session_after_check(
+            token = create_token(user_id=user.id, password_hash=user.hashed_password, settings=settings)
+            return token, {"user_id": user.id}
+        issued = await _open_session_after_check(
             user, had_begun=had_begun, settings=settings, session=session, store=store
         )
+        return issued.token, {"user_id": issued.record.user_id, "session_id": issued.record.id}
 
     # A replaced `authenticate` may write a new hash of the same password at each login, so the password is checked once
     # more, and not a third time. A wrong one gets no second check: that error goes to the client.
     async with limited_password(
-        request, username=form_data.username, password=form_data.password, methods=("authenticate",)
+        request,
+        username=form_data.username,
+        password=form_data.password,
+        methods=("authenticate",),
+        event="sign_in_refused",
     ):
         try:
-            token = await log_in()
+            token, about = await log_in()
         except _AccountChangedError:
-            token = await log_in()
+            token, about = await log_in()
+    _emit_after_commit(session, request, "signed_in", **about)
     return token if cookie is None else send_refresh_cookie(request, response, token, settings=settings)
 
 
@@ -202,6 +218,14 @@ async def refresh(  # noqa: PLR0913, PLR0917
     try:
         token = await refresh_session(refresh_token=refresh_token, settings=settings, store=store, context=context)
     except InvalidBearerTokenError as error:
+        if isinstance(error, SessionRevokedError) and error.record is not None:
+            _emit_after_commit(
+                context.session,
+                request,
+                "token_reused" if isinstance(error, RefreshTokenReusedError) else "session_stopped",
+                **_whose(error.record),
+                ended_session_ids=error.ended_session_ids,
+            )
         if cookie is not None and kept is not None:
             # On the error itself: kwik commits what the store has revoked for this one, and for no other.
             deletion = _refresh_cookie_deletion(request, cookie, settings)
@@ -238,15 +262,63 @@ def _settings_of(request: Request | None) -> BaseKwikSettings:
     return request.app.state.settings
 
 
-async def _sign_out(session_id: str, *, with_impersonator: bool, store: AuthSessionStore) -> None:
-    """End a session, and for an impersonation that of the impersonator where asked. What has ended keeps its time."""
+async def _sign_out(session_id: str, *, with_impersonator: bool, store: AuthSessionStore) -> dict[str, Any] | None:
+    """
+    End a session, and for an impersonation that of the impersonator where asked. What has ended keeps its time.
+
+    Return the fields of the sign-in event, or None when nothing has ended now.
+    """
     record = await store.get(session_id)
-    if record is not None and with_impersonator and record.parent_session_id is not None:
-        await _sign_out(record.parent_session_id, with_impersonator=False, store=store)
+    if record is None:
+        return None
+    about = _whose(record)
+    has_ended = False
+    ended: tuple[str, ...] = ()
+    if with_impersonator and record.parent_session_id is not None:
+        parent = await _sign_out(record.parent_session_id, with_impersonator=False, store=store)
+        if parent is not None:
+            has_ended, ended = True, parent["ended_session_ids"]
         # The store has ended this one with it, unless the other had ended before.
         record = await store.get(session_id)
     if record is not None and record.revoked_at is None:
-        await revoke_session(session_id=session_id, store=store)
+        ids = await _revoke(session_id, store)
+        # A store that does not say has ended the session that went on, as far as anybody knows.
+        has_ended = has_ended or ids is None or bool(ids)
+        ended = (*ended, *(ids or ()))
+    return {**about, "ended_session_ids": ended} if has_ended else None
+
+
+async def _sign_out_with(
+    token: TokenPayload, *, with_impersonator: bool, store: AuthSessionStore
+) -> dict[str, Any] | None:
+    """
+    End the session of an access token that works, and return what `_sign_out` does.
+
+    Raises:
+        InvalidBearerTokenError: If the token carries no session id.
+
+    """
+    if token.sid is None:
+        raise InvalidBearerTokenError
+    if with_impersonator:
+        return await _sign_out(token.sid, with_impersonator=True, store=store)
+    ids = await _revoke(token.sid, store)
+    if ids == ():
+        # The session went on a moment ago, so another logout has ended it.
+        return None
+    about = {"user_id": token.sub, "by_user_id": impersonator_of(token), "session_id": token.sid}
+    return {**about, "ended_session_ids": ids or ()}
+
+
+async def _tell_signed_out(about: dict[str, Any] | None, request: Request | None, session: AsyncSession | None) -> None:
+    """Tell the application of a logout, if a session has ended."""
+    if about is None:
+        return
+    if session is None:
+        # A route of an application that calls the logout as it could before. The event goes out in any case then.
+        await emit_sign_in_event(request, "signed_out", **about)
+    else:
+        _emit_after_commit(session, request, "signed_out", **about)
 
 
 # In the OpenAPI document only: the logout reads the body itself, and refuses none.
@@ -269,6 +341,8 @@ async def logout(  # noqa: PLR0913, PLR0917
     # With both the refresh token comes from the cookie too, and the cookie goes. With the first the settings are known.
     request: Request = None,  # type: ignore[assignment]
     response: Response = None,  # type: ignore[assignment]
+    # With it a logout whose commit fails gives no sign-in event.
+    session: Session = None,  # type: ignore[assignment]
 ) -> dict:
     """
     Revoke the sessions that the request names, which invalidates their access and refresh tokens.
@@ -298,18 +372,15 @@ async def logout(  # noqa: PLR0913, PLR0917
         raise AuthSessionsNotConfiguredError
 
     if isinstance(token, TokenPayload):
-        if token.sid is None:
-            raise InvalidBearerTokenError
-        if cookie is None:
-            await revoke_session(session_id=token.sid, store=store)
-        else:
-            await _sign_out(token.sid, with_impersonator=True, store=store)
+        about = await _sign_out_with(token, with_impersonator=cookie is not None, store=store)
+        await _tell_signed_out(about, request, session)
     for refresh_token in refresh_tokens:
         session_id = _session_named_by(refresh_token, settings)
         if session_id is not None:
             # Nobody holds the refresh token of the impersonator any more when the one of the impersonation has taken
             # its place in the cookie.
-            await _sign_out(session_id, with_impersonator=cookie is not None, store=store)
+            about = await _sign_out(session_id, with_impersonator=cookie is not None, store=store)
+            await _tell_signed_out(about, request, session)
     return {"msg": "Session revoked"}
 
 
@@ -355,6 +426,9 @@ async def impersonate(  # noqa: PLR0913, PLR0917
     user_to_impersonate = await crud_users.get_if_exist(entity_id=user_id, context=context)
     await forbid_privilege_escalation(actor=user, target=user_to_impersonate, settings=settings, context=context)
     if store is None:
+        _emit_after_commit(
+            context.session, request, "impersonation_began", user_id=user_to_impersonate.id, by_user_id=user.id
+        )
         return create_token(
             user_id=user_to_impersonate.id,
             impersonator_user_id=user.id,
@@ -378,6 +452,7 @@ async def impersonate(  # noqa: PLR0913, PLR0917
         session=context.session,
         store=store,
     )
+    _emit_after_commit(context.session, request, "impersonation_began", **_whose(record))
     pair = _pair(record, settings)
     return pair if cookie is None else send_refresh_cookie(request, response, pair, settings=settings)
 
@@ -424,7 +499,9 @@ async def stop_impersonating(  # noqa: PLR0913, PLR0917
     # Whoever may not go on impersonating may still go back, so the impersonator is checked as their own user.
     own = token.model_copy(update={"kwik_impersonate": ""})
     await _assert_acting_account_active(user=impersonator, payload=own, session=context.session, settings=settings)
+    about = {"user_id": token.sub, "by_user_id": impersonator_user_id, "session_id": token.sid}
     if store is None:
+        _emit_after_commit(context.session, request, "impersonation_ended", **about)
         return create_token(
             user_id=impersonator.id,
             expires_at=_expiry_of(token),
@@ -449,12 +526,13 @@ async def stop_impersonating(  # noqa: PLR0913, PLR0917
     )
     # Last, since a change of the password locks the user before the sessions too. The other way round, the two could
     # wait for each other, and PostgreSQL would end one of them with an error.
+    # With a cookie, the impersonation has taken the place of the impersonator's, so nobody holds the refresh token of
+    # that session any more: it ends, and the store revokes the impersonation with it.
+    ending = child if cookie is None else parent
+    ended = await revoke_session(session_id=ending.id, store=store, now=now)
+    _emit_after_commit(context.session, request, "impersonation_ended", **about, ended_session_ids=ended)
     if cookie is None:
-        await revoke_session(session_id=child.id, store=store, now=now)
         return _pair(record, settings)
-    # The impersonation has taken the place of the impersonator's cookie, so nobody holds the refresh token of that
-    # session any more. The store revokes the impersonation with it.
-    await revoke_session(session_id=parent.id, store=store, now=now)
     return send_refresh_cookie(request, response, _pair(record, settings), settings=settings)
 
 
@@ -474,7 +552,7 @@ async def reset_password(  # noqa: PLR0913, PLR0917
     settings: Settings,
     context: NoUserContext,
     store: AuthSessions,
-    # Without it, as at the login, the counts of the limiters stay as they are.
+    # Without it, as at the login, the counts of the limiters stay as they are, and there is no sign-in event.
     request: Request = None,  # type: ignore[assignment]
 ) -> dict:
     """
@@ -490,7 +568,10 @@ async def reset_password(  # noqa: PLR0913, PLR0917
         await _clear_counts(request, email=email, user_id=_account_of_reset(context.session))
 
     user = await crud_users.reset_password(email=email, password=password, context=context)
-    await revoke_user_sessions(user_id=user.id, store=store)
+    ended = await _revoke_user_sessions(user_id=user.id, store=store)
+    _emit_after_commit(
+        context.session, request, "password_changed", user_id=user.id, reason="link", ended_session_ids=ended
+    )
     return {"msg": "Password updated successfully"}
 
 

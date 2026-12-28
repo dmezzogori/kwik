@@ -257,6 +257,11 @@ async def rotate_session(
     raise RefreshTokenReusedError(record=record, ended_session_ids=ended)
 
 
+async def _revoke(session_id: str, store: AuthSessionStore, now: datetime | None = None) -> tuple[str, ...] | None:
+    """Do what `revoke_session` does, and return None when the store does not say what has ended."""
+    return _ids_of(await store.revoke(session_id, at=now or datetime.now(UTC)), store)
+
+
 async def revoke_session(*, session_id: str, store: AuthSessionStore, now: datetime | None = None) -> tuple[str, ...]:
     """
     Revoke the session and every impersonation session opened from it.
@@ -265,7 +270,7 @@ async def revoke_session(*, session_id: str, store: AuthSessionStore, now: datet
         The ids of the sessions that this has ended: none when they had ended before, or when the store does not say.
 
     """
-    return _ids_of(await store.revoke(session_id, at=now or datetime.now(UTC)), store) or ()
+    return await _revoke(session_id, store, now) or ()
 
 
 async def _revoke_user_sessions(

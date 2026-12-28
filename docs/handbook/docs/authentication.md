@@ -260,6 +260,8 @@ issued.record  # the record that the store has, as for its id
 return send_refresh_cookie(request, response, issued.token, settings=settings)
 ```
 
+Kwik cannot know when such a login is complete, so with [sign-in events](#own-sign-in-events) it sends `signed_in` and `sign_in_refused` itself.
+
 `send_refresh_cookie` puts the refresh token into the [cookie](#refresh-cookie) and returns the body without it, and raises `OtherOriginError` for a page of another origin. Without the setting it returns the tokens as they are, so the route works either way. `delete_refresh_cookie(request, response, settings=settings)` is for a logout of your own. If your route returns a `Response` that it makes itself, give the two that one: FastAPI drops the headers of the parameter then.
 
 The browser sends the cookie to the routes under `/api/v1/login` only. So a refresh or a logout of your own that needs it has to stay there, and best calls `refresh` or `logout` of `kwik.api.endpoints.login`, with the `request` and the `response`.
@@ -454,6 +456,30 @@ The function gets a database session of its own, which Kwik commits when the fun
 | `request`, `address` | The request, as for its `User-Agent`, and the address of the client. Behind a proxy [set that up](proxy.md) first. |
 
 No field has a password, a token or the email that somebody has typed: people type their password into that field now and then. But `request` is the whole request, with its headers and its form, so do not save it.
+
+### What Kwik tells {#sign-in-event-names}
+
+| `name` | When | `user_id` | `by_user_id` | `session_id` | `reason` |
+|---|---|---|---|---|---|
+| `signed_in` | A login. | who | | the new one | |
+| `sign_in_refused` | A login with a wrong email or password, or for an inactive account. | who, None for an email that nobody has | | | `unknown`, `password`, `inactive`, or `changed` when the account was changed during the check |
+| `password_refused` | A wrong old password, when somebody who is signed in changes a password or their email. | whose password | the person, if another | the one of the request | as above |
+| `signed_out` | A logout. One for each session that a token names, if it ends now. | whose session | the impersonator | the one that the token names | |
+| `token_reused` | A refresh token came back after [a later one had replaced it](#rotation). Somebody else may have it, so the session has ended. | whose session | the impersonator | the one that has ended | |
+| `session_stopped` | A refresh was refused and has ended the session, because the account is inactive or gone, or an [impersonation](#impersonation) may not go on. | whose session | the impersonator | the one that has ended | |
+| `impersonation_began` | | who is impersonated | the impersonator | the one of the impersonation | |
+| `impersonation_ended` | Somebody has gone back to their own account. | who is impersonated | the impersonator | the one of the impersonation | |
+| `password_changed` | | whose password | the person, if another | the one of the request, None with a link | `own`, `administrator`, or `link` |
+| `account_deactivated` | `PUT /users/{id}` with an `is_active` that is false, for an active account. | whose account | the person | the one of the request | |
+
+`ended_session_ids` has every session that has ended with it, `session_id` too when it is one of them.
+
+- **`by_user_id` is the person.** When an administrator impersonates somebody and changes the password of a third account, it is the administrator. Which account they used is in the row of `session_id`. `own` is a password of the account that one uses, whoever that is.
+- **An impersonation can end in other ways than `impersonation_ended`**: with `signed_out` or `session_stopped`, among the `ended_session_ids` of another event, or when it expires, which gives no event. With the refresh token in a [cookie](#refresh-cookie), a logout during an impersonation ends the session of the impersonator too, and is one event about the impersonated account.
+- **A refresh that works gives no event**, nor does a request for a [link](#reset-link), since the function that sends the link is yours.
+- **What the [login limit](#login-limit) does not count gives none either**: an attempt that has to wait, and a password of more than 72 bytes. They cost next to nothing, so anybody could fill your table with them. Without a limiter every wrong password gives an event.
+
+A route of yours that calls an endpoint function of Kwik, such as `login_access_token`, `update_user` or `admin_reset_password`, gives it the `request`, or there is no event. Give `logout` the `session` as well: without it a logout whose commit fails has its event all the same.
 
 ### When your function is called {#sign-in-events-when}
 

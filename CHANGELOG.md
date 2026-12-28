@@ -9,11 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- **Sign-in events.** `Kwik(on_sign_in_event=...)` takes a function that is told who signs in, who is refused, and which sessions end. It gets a `SignInEvent` and a database session of its own, when the route has ended and before the answer goes out, also for a request that was refused and rolled back. `emit_sign_in_event` sends events of your own to the same function. ([Sign-in events](https://davide.mezzogori.com/kwik/authentication/#sign-in-events))
+- **Sign-in events.** `Kwik(on_sign_in_event=...)` takes a function that is told who signs in, who is refused, and which sessions end. It gets a `SignInEvent` and a database session of its own, when the route has ended and before the answer goes out, also for a request that was refused and rolled back. `emit_sign_in_event` sends events of your own to the same function. Without the function no route does anything that it did not do in 2.5. ([Sign-in events](https://davide.mezzogori.com/kwik/authentication/#sign-in-events))
 - **A store says which sessions it has ended.** `revoke` and `revoke_user` of an auth session store may return the ids, and `revoke_session` returns them, as the `ended_session_ids` of `SessionRevokedError` and `RefreshTokenReusedError` do. A store that returns nothing works as before. One that returns something else does too, and the log says so once. ([The store contract](https://davide.mezzogori.com/kwik/authentication/#store))
 
 ### Changed
 
+- **Four endpoint functions take one more argument**, the last one, which may be left out: `update_user` and `admin_reset_password` the `request`, `update_myself` the `token`, and `logout` the `session`. If a route of yours calls one of them and you want its sign-in events, give it that.
 - **`revoke_session` returns a tuple of ids**, where it returned None. A route of yours that returns what it gives sends them to the client.
 - **A refresh of a session that its store has ended by a limit of its own answers `401`.** It answered `200` when the limit passed at this refresh, with tokens that worked for nothing.
 

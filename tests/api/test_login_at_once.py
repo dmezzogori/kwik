@@ -457,7 +457,7 @@ async def test_a_login_waits_for_a_change_that_is_done_but_not_committed(  # noq
     """The change has revoked what there was, and the login sees the account of now only after the commit."""
     form = {"username": regular_user.email, "password": OLD_PASSWORD}
     login = Meanwhile(sessions, lambda: concurrent_client.post(path, data=form))
-    then(monkeypatch, users_endpoints, "revoke_user_sessions", login)
+    then(monkeypatch, users_endpoints, "_revoke_user_sessions", login)
 
     response = await change_by(admin_user, concurrent_client, regular_user)()
 
@@ -1218,7 +1218,7 @@ async def test_an_impersonation_needs_the_session_of_now(  # noqa: PLR0913, PLR0
     change = reset_by(regular_user, concurrent_client, admin_user)
     if moment == "not committed":
         meanwhile = Meanwhile(sessions, send)
-        then(monkeypatch, users_endpoints, "revoke_user_sessions", meanwhile)
+        then(monkeypatch, users_endpoints, "_revoke_user_sessions", meanwhile)
         changed, response = await change(), await meanwhile.response()
     else:
         meanwhile = Meanwhile(sessions, change)
