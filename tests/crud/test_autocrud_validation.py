@@ -2,14 +2,15 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar
 from unittest.mock import Mock, patch
 
 import pytest
 from pydantic import BaseModel
-from sqlalchemy import Column, ForeignKey, Integer, String, func, select
+from sqlalchemy import Column, ForeignKey, Integer, String, func, literal, select
+from sqlalchemy.exc import InvalidRequestError
 from sqlalchemy.ext.hybrid import hybrid_property
-from sqlalchemy.orm import DeclarativeBase, Mapped, column_property, mapped_column, relationship, synonym
+from sqlalchemy.orm import DeclarativeBase, Mapped, aliased, column_property, mapped_column, relationship, synonym
 
 import kwik.crud
 from kwik.crud import Context
@@ -18,6 +19,8 @@ from kwik.crud.context import NoUserCtx, UserCtx
 from kwik.models import Base
 
 if TYPE_CHECKING:
+    from sqlalchemy import ColumnElement
+
     from kwik.database import KwikAsyncSession
     from kwik.models import User
 
@@ -324,6 +327,17 @@ class _Listed(_LocalBase):
         """Return the name in capitals."""
         return self.name.upper()
 
+    @shouted.inplace.expression
+    @classmethod
+    def _shouted(cls) -> ColumnElement[str]:
+        """Return the same in a statement."""
+        return func.upper(cls.name)
+
+    @property
+    def initial(self) -> str:
+        """Return the first letter of the name."""
+        return self.name[:1]
+
 
 _Listed.length = column_property(func.length(_Listed.name))
 _Listed.lowered = func.lower(_Listed.name)
@@ -350,6 +364,86 @@ def test_an_allowed_field_that_the_model_cannot_be_filtered_by_is_refused(wrong:
         _crud_of_listed("name", wrong)
 
 
+def _crud_with_lists(**attributes: object) -> AutoCRUD:
+    """Return a CRUD object for `_Listed` that has these attributes."""
+
+    class ListedCRUD(AutoCRUD[NoUserCtx, _Listed, _CreateSchema, _UpdateSchema, int]):
+        pass
+
+    for name, value in attributes.items():
+        setattr(ListedCRUD, name, value)
+    return ListedCRUD()
+
+
+_LENGTH = func.length(_Listed.name, type_=Integer)
+
+
+def test_what_an_expression_of_a_list_can_be() -> None:
+    """A column under another name, a hybrid, a function and a subquery; without a type if clients do not use it."""
+    parent = aliased(_Listed)
+    _crud_with_lists(
+        list_allowed_fields={"name", "title", "loud", "size", "parent_name"},
+        list_expressions={
+            "title": _Listed.name,
+            "loud": _Listed.shouted + literal("!", String),
+            "size": _LENGTH,
+            "parent_name": select(parent.name).where(parent.id == _Listed.parent_id).scalar_subquery(),
+            "position": func.row_number().over(),
+            "untyped": func.reverse(_Listed.name),
+            "described": _LENGTH,
+        },
+        list_default_sort=[("untyped", "asc"), ("shouted", "desc"), ("label", "asc"), ("length", "asc")],
+    )
+
+
+@pytest.mark.parametrize("name", ["id", "label", "shouted", "parent", "length", "lowered"])
+def test_an_expression_with_the_name_of_an_attribute_is_refused(name: str) -> None:
+    """One name would mean two values."""
+    with pytest.raises(ValueError, match=rf"ListedCRUD\.list_expressions.*'{name}'.*_Listed"):
+        _crud_with_lists(list_expressions={name: _LENGTH})
+
+
+def test_an_expression_can_have_the_name_of_a_python_property() -> None:
+    """The response may show under this name what the list is sorted by, and no statement can use the property."""
+    _crud_with_lists(list_allowed_fields={"initial"}, list_expressions={"initial": _LENGTH})
+
+
+@pytest.mark.parametrize("name", ["skip", "limit", "sort", "search", "context", "self", "two words", "a-b", ""])
+def test_an_expression_that_no_client_could_name_is_refused(name: str) -> None:
+    """The names of the parameters of a list, and what the sorting of a request cannot contain."""
+    with pytest.raises(ValueError, match=rf"ListedCRUD\.list_expressions.*'{name}'"):
+        _crud_with_lists(list_expressions={name: _LENGTH})
+
+
+@pytest.mark.parametrize(
+    "wrong", ["name", _Listed.parent, select(_Listed.name), None], ids=["text", "relationship", "select", "none"]
+)
+def test_an_expression_that_is_none_is_refused(wrong: object) -> None:
+    """A select needs `scalar_subquery()` to be a value."""
+    with pytest.raises(ValueError, match=r"ListedCRUD\.list_expressions.*'other'.*scalar_subquery"):
+        _crud_with_lists(list_expressions={"other": wrong})
+
+
+def test_an_expression_for_clients_needs_a_type() -> None:
+    """Without one the value of a filter would reach PostgreSQL as a text, which is an error 500 for a number."""
+    with pytest.raises(ValueError, match=r"ListedCRUD\.list_expressions.*'size'.*type_="):
+        _crud_with_lists(list_allowed_fields={"size"}, list_expressions={"size": func.length(_Listed.name)})
+
+
+@pytest.mark.parametrize("name", ["nmae", "parent"])
+def test_a_default_order_by_an_unknown_field_is_refused(name: str) -> None:
+    """As an allowed field."""
+    with pytest.raises(ValueError, match=rf"ListedCRUD\.list_default_sort.*'{name}'.*_Listed"):
+        _crud_with_lists(list_default_sort=[("name", "asc"), (name, "asc")])
+
+
+@pytest.mark.parametrize("wrong", [("name", "up"), ("name", "DESC"), ("name",), "name"])
+def test_a_default_order_without_a_direction_is_refused(wrong: object) -> None:
+    """The last one is what a comma that is missing gives: `(("name", "asc"))`."""
+    with pytest.raises(ValueError, match=r"ListedCRUD\.list_default_sort.*'asc' or 'desc'"):
+        _crud_with_lists(list_default_sort=(wrong,))
+
+
 def test_the_check_of_the_allowed_fields_needs_no_other_model() -> None:
     """A CRUD object is made at import, when a model that a relationship names may not be imported yet."""
 
@@ -363,7 +457,23 @@ def test_the_check_of_the_allowed_fields_needs_no_other_model() -> None:
         friend_id: Mapped[int] = mapped_column(ForeignKey("kwik_test_friend.id"))
         friend = relationship("NotImportedYet")
 
+        @hybrid_property
+        def friend_name(self) -> str:
+            """Return the name of the friend."""
+            return self.friend.name
+
+        @friend_name.inplace.expression
+        @classmethod
+        def _friend_name(cls) -> ColumnElement[str]:
+            """Read the other model, which is not there."""
+            return cls.friend.property.mapper.class_.name
+
     class LonelyCRUD(AutoCRUD[NoUserCtx, Lonely, _CreateSchema, _UpdateSchema, int]):
-        list_allowed_fields: ClassVar[set[str]] = {"id", "friend_id"}
+        list_allowed_fields: ClassVar[set[str]] = {"id", "friend_id", "friend_name", "number"}
+        list_expressions: ClassVar[dict[str, Any]] = {"number": Lonely.friend_id}
+        list_default_sort = (("friend_name", "asc"),)
+
+    with pytest.raises(InvalidRequestError, match="NotImportedYet"):
+        _ = Lonely.friend_name
 
     LonelyCRUD()

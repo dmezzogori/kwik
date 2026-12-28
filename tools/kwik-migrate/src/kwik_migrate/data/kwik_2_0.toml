@@ -1626,6 +1626,32 @@ blocking = false
 note = ""
 
 [[symbol]]
+name = "kwik.crud.autocrud.AutoCRUD.list_default_sort"
+kind = "attribute"
+fate = "new"
+aliases = ["kwik.crud.AutoCRUD.list_default_sort"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "The order of a list that nobody has asked one for; since 2.7"
+
+[[symbol]]
+name = "kwik.crud.autocrud.AutoCRUD.list_expressions"
+kind = "attribute"
+fate = "new"
+aliases = ["kwik.crud.AutoCRUD.list_expressions"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Names for values that are no column, for lists; since 2.7"
+
+[[symbol]]
 name = "kwik.crud.autocrud.AutoCRUD.not_found_error"
 kind = "method"
 fate = "new"

@@ -66,7 +66,7 @@ count, rows = await crud.get_multi(
 
 Notes:
 
-- Sorting uses a list of `(field, direction)` pairs. Rows with equal values come in the order of the primary key(s), which is also the order when no sort is given, so that pages neither repeat nor leave out a row.
+- Sorting uses a list of `(field, direction)` pairs. Rows with equal values come in the order of the primary key(s), so that pages neither repeat nor leave out a row. When no sort is given, that is the order, after the one of [`list_default_sort`](#expressions).
 - Filters are passed as keyword arguments. AutoCRUD validates both sort and filter fields; invalid ones raise `BadRequestError`, a 400 for the client. So does a value that the column cannot hold: a text for a number, a number out of its range, or a text with a NUL character.
 - In routes, prefer the `ListQuery` dependency to build these parameters consistently:
 
@@ -128,7 +128,7 @@ async def read_products(store_id: int, q: ListQuery, context: UserContext) -> Pa
 
 - **The statement selects the model, each row once.** A join to several rows, as to the stock of each store, repeats the product: the total and the pages are wrong then. Ask with `Product.id.in_(...)`, as here, or with `exists()`. A join to one row, as to the brand of a product, is fine.
 - **It has no `LIMIT`, `OFFSET` or `DISTINCT`**: these go into the `in_(...)` too. `paginate()` raises `TypeError` for them, and for a select of anything else than the model.
-- **An order of the statement** counts when the client asks for none. The primary key comes after either.
+- **An order of the statement** counts when the client asks for none, before [`list_default_sort`](#expressions). The primary key comes last in any case.
 - **Loader options of the statement** stay beside `select_options`, so a list can load more than `get()` does. It cannot load the same relationship in another way: SQLAlchemy raises an error for that.
 - **Parameters of your method** come before a `/`, as `store_id` here. Without it a client could send `?filter_key=store_id`, and the request would end with an error 500.
 - **To leave a filter out, do not give it.** `status=None` finds the rows that have no status.
@@ -144,6 +144,37 @@ from kwik.dependencies import Filters
 async def read_product_ids(filters: Filters, context: UserContext) -> list[int]:
     return list(await context.session.scalars(crud_products.filtered(select(Product.id), **filters)))
 ```
+
+### Fields that are no column {#expressions}
+
+A table on a screen often shows more than the columns of the model, such as the name of the brand of a product. To sort and filter by such a value, give it a name in `list_expressions`:
+
+```python
+from sqlalchemy import Integer, func, select
+
+brand_name = select(Brand.name).where(Brand.id == Product.brand_id).correlate(Product).scalar_subquery()
+
+
+class ProductCRUD(AutoCRUD[UserCtx, Product, ProductCreate, ProductUpdate, int]):
+    list_allowed_fields = {"id", "name", "status", "brand_name", "name_length"}
+    list_expressions = {
+        "brand_name": brand_name,
+        "name_length": func.length(Product.name, type_=Integer),
+    }
+    list_default_sort = (("brand_name", "asc"), ("name", "asc"))
+```
+
+`?sorting=brand_name:desc` and `?filter_key=brand_name&value=Acme` work then as for a column, in `get_multi()`, `paginate()` and `filtered()`. A name that `list_allowed_fields` does not have is for your own code, as in `list_default_sort`. `ALL_FIELDS` allows the columns only.
+
+- **An expression has one value for each row of the model.** For a related row that is a subquery, tied to the model by its `where`. Write `correlate(Product)`, so that it also works in a statement that joins the brand. PostgreSQL runs it for the rows that it filters or sorts, which can be all of them. It cannot filter by a window function, so leave the name of one out of `list_allowed_fields`.
+- **An expression that clients may use needs a type**, or the value of a filter could not be read. SQLAlchemy knows it for a column and for a subquery of one. Most functions need `type_=`.
+- **A hybrid property needs no entry**: `list_allowed_fields` and `list_default_sort` take its name as it is. An entry with the name of an attribute of the model is refused, and so is one named like a parameter of a list, such as `limit`. For a column with such a name, take another one here: `{"max_items": Product.limit}`.
+
+**`list_default_sort`** is the order when the client asks for none: pairs of a field and `"asc"` or `"desc"`. An order of [your own statement](#own-statement) comes before it, and the primary key after it. It may name what clients cannot sort by.
+
+All of them are checked when the CRUD object is made, so a wrong name is a `ValueError` at the start of the application.
+
+### Sorting without a CRUD class {#sort-query}
 
 For a list that no CRUD class has, `sort_query` applies an order to any select. It raises `BadRequestError` for a field that is no mapped column of the model, and does not read `list_allowed_fields`, so check those first if you restrict sorting:
 
@@ -234,9 +265,9 @@ class ProductCRUD(AutoCRUD[UserCtx, Product, ProductCreate, ProductUpdate, int])
     list_allowed_fields = {"id", "name", "status"}
 ```
 
-A client that can filter by a column can work out its value, also when the response leaves the column out. So name only what the response shows. The names hold for the filters that your own code gives to `get_multi()` too; one that clients must not have goes into [a statement of your own](#own-statement). Another field raises `BadRequestError` → HTTP 400 with `Invalid filter field 'x'` or `Invalid sort field 'x'`, which does not tell whether the model has a column of the name. If the class has no `list_allowed_fields` at all, a warning in the log says what to set. A name that the model does not have, or that is a relationship, raises `ValueError` when the CRUD object is made.
+A client that can filter by a column can work out its value, also when the response leaves the column out. So name only what the response shows. The names hold for the filters that your own code gives to `get_multi()` too; one that clients must not have goes into [a statement of your own](#own-statement). Another field raises `BadRequestError` → HTTP 400 with `Invalid filter field 'x'` or `Invalid sort field 'x'`, which does not tell whether the model has a column of the name. If the class has no `list_allowed_fields` at all, a warning in the log says what to set. A name that neither the model nor [`list_expressions`](#expressions) has, or that is a relationship, raises `ValueError` when the CRUD object is made.
 
-`ALL_FIELDS`, of `kwik.crud`, allows every mapped column, except those whose name contains `password`, `secret`, `token` or `hash`. The name rule is a safety net, not a guarantee: a column `iban` or `pin` passes it.
+`ALL_FIELDS`, of `kwik.crud`, allows every mapped column, except those whose name contains `password`, `secret`, `token` or `hash`. It allows none of the `list_expressions`. The name rule is a safety net, not a guarantee: a column `iban` or `pin` passes it.
 
 ```python
 from kwik.crud import ALL_FIELDS

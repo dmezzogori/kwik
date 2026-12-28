@@ -8,14 +8,16 @@ they eager-load) and the database-generated columns are readable without another
 
 from __future__ import annotations
 
+import re
 from contextlib import asynccontextmanager
 from types import get_original_bases
-from typing import TYPE_CHECKING, Any, ClassVar, TypeVar, get_args, get_origin
+from typing import TYPE_CHECKING, Any, ClassVar, NoReturn, TypeVar, get_args, get_origin
 
 from pydantic import BaseModel
-from sqlalchemy import ColumnElement, Select, func, inspect, literal, select
+from sqlalchemy import ColumnElement, Select, SQLColumnExpression, func, inspect, literal, select
 from sqlalchemy.exc import NoResultFound
 from sqlalchemy.orm import RelationshipProperty
+from sqlalchemy.types import NullType
 
 from kwik._removed_names import removed_names
 from kwik._sqlalchemy_private import cuts_or_merges_rows
@@ -24,6 +26,7 @@ from kwik._sqlalchemy_private import cuts_or_merges_rows
 from kwik.crud._query import (  # noqa: F401
     _SENSITIVE_COLUMN_NAME_PARTS,
     ALL_FIELDS,
+    LIST_PARAMETERS,
     AllFields,
     NoDatabaseConnectionError,
     _coerce_filter_value,
@@ -43,7 +46,6 @@ from .context import Context, UserCtx
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Mapping, Sequence
 
-    from sqlalchemy import SQLColumnExpression
     from sqlalchemy.sql.base import ExecutableOption
 
     from kwik.dependencies.sorting_query import ParsedSortingQuery
@@ -90,6 +92,13 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
     # reveals its value, also when the response leaves the column out. `ALL_FIELDS` allows every mapped column whose
     # name does not suggest a secret (password, secret, token, hash).
     list_allowed_fields: ClassVar[set[str] | AllFields | None] = None
+    # Names for values that are no column, such as the name of a related row, each a column expression with one value
+    # for each row of the model. Such a name is a field like a column then: clients can filter and sort by it if
+    # `list_allowed_fields` names it, which `ALL_FIELDS` does not.
+    list_expressions: ClassVar[Mapping[str, SQLColumnExpression[Any]]] = {}
+    # The order of a list that nobody has asked an order for, before the primary key: pairs of a field and ``asc`` or
+    # ``desc``. It is not the client's, so `list_allowed_fields` does not matter.
+    list_default_sort: ClassVar[Sequence[tuple[str, str]]] = ()
     # Loader options applied to the read paths (get/get_if_exist/get_multi) and to the reload after
     # create/update, e.g. undeferring column properties the read schema serializes.
     select_options: ClassVar[tuple[ExecutableOption, ...]] = ()
@@ -117,7 +126,7 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
             self._list_allowed_fields = {name for name in model_columns.keys() if not _is_sensitive_column(name)}  # noqa: SIM118
         else:
             self._list_allowed_fields = set(self.list_allowed_fields or ())
-            self._refuse_unknown_fields(self._list_allowed_fields)
+        self._check_lists()
 
         # Validate consistency: if model has audit fields, Context must be UserCtx
         if (self.record_creator_user_id or self.record_modifier_user_id) and ctx_type is not UserCtx:
@@ -129,29 +138,78 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
             )
             raise ValueError(msg)
 
-    def _refuse_unknown_fields(self, allowed: set[str]) -> None:
+    def _check_lists(self) -> None:
         """
-        Refuse a name in `list_allowed_fields` that the model has no value for in a statement.
+        Check what the class says about its lists: here, and not at the first client that uses it.
 
-        A relationship is not one. The mappers are not configured here, since a model that a relationship names may be
+        The mappers are not configured, and no hybrid property is read, since a model that a relationship names may be
         in a module that is imported later.
 
         Raises:
-            ValueError: If there is such a name.
+            ValueError: If one of the attributes is wrong. The text names the class, the attribute and the field.
 
         """
+        for name, expression in self.list_expressions.items():
+            self._check_expression(name, expression)
+        for name in sorted(self._list_allowed_fields):
+            self._refuse_unknown_field("list_allowed_fields", name)
+        for entry in self.list_default_sort:
+            match entry:
+                case (str(name), "asc" | "desc"):
+                    self._refuse_unknown_field("list_default_sort", name)
+                case _:
+                    self._refuse_list(
+                        "list_default_sort", f"has {entry!r}, which is no pair of a field and 'asc' or 'desc'"
+                    )
+
+    def _refuse_list(self, attribute: str, problem: str) -> NoReturn:
+        """Raise the error for an `attribute` that says something wrong about the lists of the class."""
+        msg = f"{type(self).__name__}.{attribute} {problem}"
+        raise ValueError(msg)
+
+    def _check_expression(self, name: str, expression: object) -> None:
+        """Refuse an entry of `list_expressions` that no list could use, or that would give a name two meanings."""
+        model = self.model.__name__
+        if name in inspect(self.model).all_orm_descriptors or self._is_attribute(name):
+            self._refuse_list("list_expressions", f"has '{name}', which is an attribute of {model}: take another name")
+        if name in LIST_PARAMETERS or not re.fullmatch(r"\w+", name):
+            self._refuse_list(
+                "list_expressions",
+                f"has '{name}', which no request can name: take letters, digits and underscores, and none of "
+                f"{', '.join(sorted(LIST_PARAMETERS))}",
+            )
+        is_relationship = isinstance(getattr(expression, "prop", None), RelationshipProperty)
+        if not isinstance(expression, SQLColumnExpression) or is_relationship:
+            self._refuse_list(
+                "list_expressions",
+                f"has no column expression for '{name}': a select becomes one with scalar_subquery()",
+            )
+        # A column gets the type of the one that its foreign key names, also when that table is imported later.
+        is_untyped = isinstance(getattr(expression, "type", None), NullType) and not getattr(
+            expression, "foreign_keys", None
+        )
+        if name in self._list_allowed_fields and is_untyped:
+            self._refuse_list(
+                "list_expressions",
+                f"has an expression without a type for '{name}', so that the value of a filter cannot be read: give "
+                "the function a type_=",
+            )
+
+    def _is_attribute(self, name: str) -> bool:
+        """Return whether the model has a value for `name` in a statement. A relationship is not one."""
         attributes = inspect(self.model).all_orm_descriptors
-        for name in sorted(allowed):
-            if name in attributes:
-                has_value = not isinstance(getattr(attributes[name], "prop", None), RelationshipProperty)
-            else:
-                has_value = isinstance(getattr(self.model, name, None), ColumnElement)
-            if not has_value:
-                msg = (
-                    f"{type(self).__name__}.list_allowed_fields names '{name}', which is no column, column property, "
-                    f"synonym or hybrid property of {self.model.__name__}: clients cannot filter or sort by it"
-                )
-                raise ValueError(msg)
+        if name in attributes:
+            return not isinstance(getattr(attributes[name], "prop", None), RelationshipProperty)
+        return isinstance(getattr(self.model, name, None), ColumnElement)
+
+    def _refuse_unknown_field(self, attribute: str, name: str) -> None:
+        """Refuse a `name` in an `attribute` that is no field of a list."""
+        if name not in self.list_expressions and not self._is_attribute(name):
+            self._refuse_list(
+                attribute,
+                f"names '{name}', which is no column, column property, synonym or hybrid property of "
+                f"{self.model.__name__}, and is not in list_expressions",
+            )
 
     def _reload_statement(self, primary_key: Sequence[object]) -> Select[ModelType]:
         """
@@ -303,7 +361,8 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
         It has to give each row once. A join that repeats rows makes the total and the pages wrong, so ask for a
         condition on other rows with ``in_`` or ``exists()``.
 
-        An order of the statement counts when there is no `sort`; the primary key comes after either. Its loader
+        An order of the statement counts when there is no `sort`, before `list_default_sort`; the primary key comes
+        after either. Its loader
         options stay beside `select_options`, and can load what these do not. SQLAlchemy refuses to load a relationship
         in two ways. Without a `limit` the page has every row.
 
@@ -356,18 +415,17 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
         `get_multi` calls this and not `paginate`, which a class of an application may have had before kwik.
         """
         matching = self._narrow(statement.options(*self.select_options), filters)
+        order: Sequence[tuple[str, str]] = sort or self.list_default_sort
         ordered = matching
         if sort:
             for name, _ in sort:
                 self._check_field("sort", name)
-            ordered = matching.order_by(None).order_by(
-                *(
-                    self._value_of(name).asc() if direction == "asc" else self._value_of(name).desc()
-                    for name, direction in sort
-                )
-            )
+            ordered = matching.order_by(None)
+        for name, direction in order:
+            field = self._value_of(name)
+            ordered = ordered.order_by(field.asc() if direction == "asc" else field.desc())
         # Rows with the same values have an order too, or a page could repeat or leave out one of them
-        ordered = ordered.order_by(*self._rest_of_the_key(sort or []))
+        ordered = ordered.order_by(*self._rest_of_the_key(order))
 
         count = await context.session.execute(select(func.count()).select_from(matching.order_by(None).subquery()))
         return count.scalar() or 0, await self._all(ordered.offset(cap_rows(skip)).limit(cap_rows(limit)), context)
@@ -381,10 +439,11 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
         return statement
 
     def _value_of(self, name: str) -> SQLColumnExpression[Any]:
-        """Return what a field of a list, which `_check_field` has let pass, is in a statement."""
-        return getattr(self.model, name)
+        """Return what a field of a list is in a statement: a name that `_check_field` or the class has let pass."""
+        expression = self.list_expressions.get(name)
+        return getattr(self.model, name) if expression is None else expression
 
-    def _rest_of_the_key(self, sort: ParsedSortingQuery) -> list[ColumnElement]:
+    def _rest_of_the_key(self, sort: Sequence[tuple[str, str]]) -> list[ColumnElement]:
         """Return the columns of the primary key that `sort` does not name, in ascending order."""
         mapper = inspect(self.model)
         named = {field for field, _ in sort}

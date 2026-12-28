@@ -10,6 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - **Lists of a statement of your own.** `paginate(select(Product).where(...), context=context, **q)` returns the total and a page of what the statement selects, by the rules of `get_multi`: the filters and the sort of the client are checked, and `select_options` are loaded. `filtered` gives a statement the same filters and sends nothing, for the ids of every match. ([A list of a statement of your own](https://davide.mezzogori.com/kwik/autocrud/#own-statement))
+- **Lists sorted and filtered by values that are no column**, such as the name of a related row. `list_expressions` of a CRUD class gives them names, and `list_allowed_fields` says which ones clients may use. ([Fields that are no column](https://davide.mezzogori.com/kwik/autocrud/#expressions))
+- **A default order.** `list_default_sort = (("name", "asc"),)` is the order of a list that nobody has asked one for, before the primary key.
 
 ### Changed
 

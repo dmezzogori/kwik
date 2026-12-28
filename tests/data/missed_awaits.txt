@@ -5,10 +5,12 @@ It is no Python file, so that the check of kwik's own sources does not find what
 """
 
 from datetime import datetime, timedelta
-from typing import Annotated, assert_type
+from typing import Annotated, Any, assert_type
 
 from fastapi import APIRouter, Depends, Request, Response
-from sqlalchemy import select
+from pydantic import BaseModel
+from sqlalchemy import Integer, func, select
+from sqlalchemy.ext.hybrid import hybrid_property
 from sqlalchemy.orm import Mapped
 
 from fastapi.requests import HTTPConnection
@@ -27,8 +29,8 @@ from kwik.auth import (
     emit_sign_in_event,
     revoke_session,
 )
-from kwik.crud import crud_users, sort_query
-from kwik.dependencies import Session, Settings, UserContext
+from kwik.crud import AutoCRUD, UserCtx, crud_users, sort_query
+from kwik.dependencies import ListQuery, Session, Settings, UserContext
 from kwik.security import authenticate_from_token, check_password
 from kwik.exceptions import AccessDeniedError
 from kwik.models import Base, User
@@ -103,6 +105,11 @@ class UserSession(AuthSessionColumns, Base):
 
     terms: Mapped[int]
 
+    @hybrid_property
+    def next_terms(self) -> int:
+        """Return the terms that come after these."""
+        return self.terms + 1
+
 
 class CarefulStore(SqlAuthSessionStore[UserSession]):
     """A store with a rule about a column of the application."""
@@ -111,6 +118,42 @@ class CarefulStore(SqlAuthSessionStore[UserSession]):
         """Refuse the sessions of older terms."""
         row = await self.session.get(self.model, session_id, populate_existing=True)
         return None if row is None or row.terms < 1 else row.as_auth_session()
+
+
+class SessionData(BaseModel):
+    """The data of a session."""
+
+    terms: int
+
+
+class UserSessionCRUD(AutoCRUD[UserCtx, UserSession, SessionData, SessionData, str]):
+    """Lists of sessions, with every kind of value that is no column."""
+
+    list_allowed_fields = {"terms", "user_name", "id_length"}
+    list_expressions = {
+        "version": UserSession.terms,
+        "next_version": UserSession.next_terms,
+        "user_name": select(User.name).where(User.id == UserSession.user_id).scalar_subquery(),
+        "id_length": func.length(UserSession.id, type_=Integer),
+    }
+    list_default_sort = (("version", "desc"),)
+
+    async def of_user(self, user_id: int, /, *, context: UserCtx, **query: Any) -> tuple[int, list[UserSession]]:
+        """Return a page of the sessions of a user."""
+        own = select(UserSession).where(UserSession.user_id == user_id)
+        self.paginate(own, context=context)  # missed
+        return await self.paginate(own, context=context, **query)
+
+
+@router.get("/sessions")
+async def read_sessions(q: ListQuery, context: UserContext) -> list[str]:
+    """Return the ids of the sessions of the user, of a page and then of all."""
+    crud = UserSessionCRUD()
+    total, rows = await crud.of_user(context.user.id, context=context, **q)
+    assert_type(rows, list[UserSession])
+    await crud.paginate(select(UserSession), context=context, **q)
+    await crud.get_multi(context=context, **q)
+    return list(await context.session.scalars(crud.filtered(select(UserSession.id), terms=1)))
 
 
 def make_store(request: HTTPConnection | None, session: AsyncSession, settings: BaseKwikSettings) -> CarefulStore:

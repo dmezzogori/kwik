@@ -1501,6 +1501,8 @@ after a request of this client, so the test calls `await session.refresh(x)` bef
 | `kwik.crud.autocrud.AutoCRUD.get` | method | coroutine | Also importable as `kwik.crud.AutoCRUD.get`. |
 | `kwik.crud.autocrud.AutoCRUD.get_if_exist` | method | coroutine | Also importable as `kwik.crud.AutoCRUD.get_if_exist`. |
 | `kwik.crud.autocrud.AutoCRUD.get_multi` | method | coroutine | Also importable as `kwik.crud.AutoCRUD.get_multi`. |
+| `kwik.crud.autocrud.AutoCRUD.list_default_sort` | attribute | new | The order of a list that nobody has asked one for; since 2.7. Also importable as `kwik.crud.AutoCRUD.list_default_sort`. |
+| `kwik.crud.autocrud.AutoCRUD.list_expressions` | attribute | new | Names for values that are no column, for lists; since 2.7. Also importable as `kwik.crud.AutoCRUD.list_expressions`. |
 | `kwik.crud.autocrud.AutoCRUD.not_found_error` | method | new | Not awaited; since 2.2, the error of get_if_exist, for a class of your own to replace. Also importable as `kwik.crud.AutoCRUD.not_found_error`. |
 | `kwik.crud.autocrud.AutoCRUD.paginate` | method | new | Awaited; a page of what a select of your own gives, by the rules of get_multi; since 2.7. Also importable as `kwik.crud.AutoCRUD.paginate`. |
 | `kwik.crud.autocrud.AutoCRUD.refuse_duplicates` | attribute | new | Since 2.2; True makes a duplicate a DuplicatedEntityError in create and update. Also importable as `kwik.crud.AutoCRUD.refuse_duplicates`. |

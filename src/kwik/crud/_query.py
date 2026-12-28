@@ -43,6 +43,9 @@ ALL_FIELDS: Final = AllFields.ALL_FIELDS
 # sorted on: an equality filter or an ordering on a secret lets a client that can list the model work its value out.
 _SENSITIVE_COLUMN_NAME_PARTS: tuple[str, ...] = ("password", "secret", "token", "hash")
 
+# The parameters of a list, and of the methods that give one. No field of a list can have their names.
+LIST_PARAMETERS: Final[frozenset[str]] = frozenset({"skip", "limit", "sort", "search", "context", "self"})
+
 _POSTGRESQL: Final = postgresql.dialect()
 _LARGEST_BIGINT: Final[int] = 2**63 - 1
 # The integer types with the largest number that each can hold. `Integer` is a base class of the other two.

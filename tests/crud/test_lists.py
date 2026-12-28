@@ -11,20 +11,22 @@ from typing import TYPE_CHECKING, Any, ClassVar
 
 import pytest
 from pydantic import BaseModel
-from sqlalchemy import ForeignKey, String, inspect, select
+from sqlalchemy import ForeignKey, Integer, String, func, inspect, select
 from sqlalchemy.dialects.postgresql import distinct_on
 from sqlalchemy.exc import InvalidRequestError
 from sqlalchemy.ext.hybrid import hybrid_property
 from sqlalchemy.orm import Mapped, aliased, contains_eager, mapped_column, relationship, selectinload
 
-from kwik.crud import AutoCRUD, Context, NoUserCtx
+from kwik.crud import ALL_FIELDS, AllFields, AutoCRUD, Context, NoUserCtx
 from kwik.exceptions import BadRequestError
 from kwik.models import Base
 from kwik.testing.query_counting import captured_statements
 from tests.crud.models_for_tests import Bookmark, Reader, Seat
 
 if TYPE_CHECKING:
-    from sqlalchemy import Select
+    from collections.abc import Mapping, Sequence
+
+    from sqlalchemy import Select, SQLColumnExpression
     from sqlalchemy.sql.base import ExecutableOption
 
     from kwik.database import KwikAsyncSession
@@ -73,6 +75,12 @@ class Remark(Base):
     painting_id: Mapped[int] = mapped_column(ForeignKey(Painting.id))
 
 
+PAINTER_NAME = select(Painter.name).where(Painter.id == Painting.painter_id).correlate(Painting).scalar_subquery()
+REMARK_COUNT = (
+    select(func.count(Remark.id)).where(Remark.painting_id == Painting.id).correlate(Painting).scalar_subquery()
+)
+
+
 class Nothing(BaseModel):
     """The data to write a row, which no list needs."""
 
@@ -87,6 +95,29 @@ class LoadedPaintingCRUD(PaintingCRUD):
     """CRUD for paintings that loads the remarks."""
 
     select_options: ClassVar[tuple[ExecutableOption, ...]] = (selectinload(Painting.remarks),)
+
+
+class DescribedPaintingCRUD(PaintingCRUD):
+    """CRUD for paintings whose lists have values that are no column, one of them not for clients."""
+
+    list_allowed_fields: ClassVar[set[str]] = {"title", "painter_name", "title_length"}
+    list_expressions: ClassVar[Mapping[str, SQLColumnExpression[Any]]] = {
+        "painter_name": PAINTER_NAME,
+        "title_length": func.length(Painting.title, type_=Integer),
+        "remark_count": REMARK_COUNT,
+    }
+
+
+class AnyColumnCRUD(DescribedPaintingCRUD):
+    """The same, with every column for clients."""
+
+    list_allowed_fields: ClassVar[AllFields] = ALL_FIELDS
+
+
+class OrderedPaintingCRUD(DescribedPaintingCRUD):
+    """CRUD for paintings that come by place, which clients cannot sort by, and then by painter."""
+
+    list_default_sort: ClassVar[Sequence[tuple[str, str]]] = (("place", "desc"), ("painter_name", "asc"))
 
 
 class SeatCRUD(AutoCRUD[NoUserCtx, Seat, Nothing, Nothing, tuple[int, int]]):
@@ -318,6 +349,105 @@ class TestFiltered:
         """As in a list."""
         with pytest.raises(BadRequestError, match=r"^Invalid filter field 'id'$"):
             PaintingCRUD().filtered(select(Painting.title), id="1")
+
+
+class TestExpressions:
+    """A name of `list_expressions` is a field like a column, for whoever may use it."""
+
+    async def test_a_list_is_sorted_and_filtered_by_them(self, context: NoUserCtx) -> None:
+        """The painting without a painter comes last, and first the other way round, as PostgreSQL has it."""
+        crud = DescribedPaintingCRUD()
+
+        by_painter = await crud.get_multi(sort=[("painter_name", "asc")], context=context)
+        backwards = await crud.get_multi(sort=[("painter_name", "desc"), ("title", "asc")], context=context)
+
+        assert titles(by_painter) == (4, ["Autumn", "Spring", "Winter", "Summer"])
+        assert titles(backwards) == (4, ["Summer", "Winter", "Autumn", "Spring"])
+        assert titles(await crud.get_multi(painter_name=ADA, context=context)) == (2, ["Autumn", "Spring"])
+
+    async def test_a_statement_can_be_sorted_and_filtered_by_them(self, context: NoUserCtx) -> None:
+        """Also one that joins the table which the expression reads."""
+        by_ada = select(Painting).join(Painting.painter).where(Painter.name == ADA)
+        crud = DescribedPaintingCRUD()
+
+        found = await crud.paginate(
+            by_ada, sort=[("painter_name", "asc"), ("title", "desc")], painter_name=ADA, context=context
+        )
+        titled = await context.session.scalars(crud.filtered(select(Painting.title), painter_name=BERTA))
+
+        assert titles(found) == (2, ["Spring", "Autumn"])
+        assert titled.all() == ["Winter"]
+
+    async def test_a_value_is_read_as_the_type_of_the_expression(self, context: NoUserCtx) -> None:
+        """As that of a column."""
+        crud = DescribedPaintingCRUD()
+
+        assert titles(await crud.get_multi(title_length="6", context=context)) == (4, list(PAINTINGS))
+        assert titles(await crud.get_multi(title_length="7", context=context)) == (0, [])
+        for wrong in ("long", str(2**31)):
+            with pytest.raises(BadRequestError, match=f"^Invalid filter value '{wrong}'"):
+                await crud.get_multi(title_length=wrong, context=context)
+
+    @pytest.mark.parametrize("crud", [DescribedPaintingCRUD(), AnyColumnCRUD()], ids=["named", "all fields"])
+    @pytest.mark.parametrize("query", [{"remark_count": "2"}, {"sort": [("remark_count", "asc")]}])
+    async def test_one_that_is_not_allowed_is_refused(
+        self, context: NoUserCtx, crud: PaintingCRUD, query: dict[str, Any]
+    ) -> None:
+        """`ALL_FIELDS` are the columns: an expression for the order of a list is no filter for everybody."""
+        with pytest.raises(BadRequestError, match=r"^Invalid \w+ field 'remark_count'$"):
+            await crud.get_multi(context=context, **query)
+
+    async def test_pages_have_each_row_once_where_the_value_is_missing(self, context: NoUserCtx) -> None:
+        """Two paintings have no painter, and pages of one row show both."""
+        context.session.add(Painting(title="Evening", place=OSLO))
+        await context.session.flush()
+        crud = DescribedPaintingCRUD()
+
+        for direction in ("asc", "desc"):
+            pages = [
+                await crud.get_multi(sort=[("painter_name", direction)], skip=skip, limit=1, context=context)
+                for skip in range(len(PAINTINGS) + 1)
+            ]
+
+            assert sorted(painting.title for _, page in pages for painting in page) == sorted([*PAINTINGS, "Evening"])
+
+
+class TestDefaultSort:
+    """`list_default_sort` is the order of a list that nobody has asked one for."""
+
+    async def test_it_counts_without_a_sort(self, context: NoUserCtx) -> None:
+        """Clients need not be allowed to sort by it, and what they ask for replaces it."""
+        crud = OrderedPaintingCRUD()
+
+        with captured_statements(context.session) as sent:
+            assert titles(await crud.get_multi(context=context)) == (4, ["Spring", "Winter", "Summer", "Autumn"])
+            by_title = await crud.get_multi(sort=[("title", "asc")], context=context)
+
+        assert titles(by_title) == (4, sorted(PAINTINGS))
+        table = Painting.__tablename__
+        assert order_of(sent[-1]) == f"{table}.title ASC, {table}.id ASC"
+        with pytest.raises(BadRequestError, match=r"^Invalid sort field 'place'$"):
+            await crud.get_multi(sort=[("place", "asc")], context=context)
+
+    async def test_the_order_of_a_statement_comes_before_it(self, context: NoUserCtx) -> None:
+        """Two titles end in the same letter, and the place and the painter put them in order."""
+        by_last_letter = select(Painting).order_by(func.right(Painting.title, 1))
+
+        found = await OrderedPaintingCRUD().paginate(by_last_letter, context=context)
+
+        assert titles(found) == (4, ["Spring", "Autumn", "Winter", "Summer"])
+
+    async def test_the_key_is_not_named_twice(self, context: NoUserCtx) -> None:
+        """An order by the key needs no other key behind it."""
+
+        class NewestPaintingCRUD(PaintingCRUD):
+            list_default_sort = (("id", "desc"),)
+
+        with captured_statements(context.session) as sent:
+            found = await NewestPaintingCRUD().get_multi(context=context)
+
+        assert titles(found) == (4, list(reversed(PAINTINGS)))
+        assert order_of(sent[-1]) == f"{Painting.__tablename__}.id DESC"
 
 
 @pytest.mark.parametrize(
