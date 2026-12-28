@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.7.0] - 2026-12-28
+
+A list with a statement of your own is one call and follows the same rules as `get_multi`, and lists can have a search, a default order, and fields that are no column. All of it is there to be asked for: an application that works with 2.6.0 needs no change, unless its clients filter by a column named `search`. Look at the points under "Changed".
+
 ### Added
 
 - **Lists of a statement of your own.** `paginate(select(Product).where(...), context=context, **q)` returns the total and a page of what the statement selects, by the rules of `get_multi`: the filters and the sort of the client are checked, and `select_options` are loaded. `filtered` gives a statement the same filters and sends nothing, for the ids of every match. ([A list of a statement of your own](https://davide.mezzogori.com/kwik/autocrud/#own-statement))
