@@ -264,7 +264,7 @@ You've built FastAPI applications before. You know the drill: define models, wri
 
 Kwik is opinionated because **you shouldn't have to make the same architectural decisions over and over again**.
 
-**Security**: bearer-token authentication, API keys, RBAC permissions, and sessions that can be refreshed and revoked once you add a [store](authentication.md#store).
+**Security**: bearer-token authentication, API keys, RBAC permissions, and sessions that can be refreshed and revoked once you declare a [table for them](authentication.md#session-table).
 
 **Database**: PostgreSQL with async SQLAlchemy 2.1 sessions over psycopg 3, connection pooling, model mixins - all integrated.
 

@@ -1249,6 +1249,32 @@ blocking = false
 note = "Counts wrong passwords in a table that all workers share; since 2.4"
 
 [[symbol]]
+name = "kwik.auth.sql_store.AuthSessionColumns"
+kind = "class"
+fate = "new"
+aliases = ["kwik.auth.AuthSessionColumns"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "The columns of a table for SqlAuthSessionStore, for a model of the application; since 2.6"
+
+[[symbol]]
+name = "kwik.auth.sql_store.SqlAuthSessionStore"
+kind = "class"
+fate = "new"
+aliases = ["kwik.auth.SqlAuthSessionStore"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "An auth session store on a table of the application, in the database session of the request; since 2.6"
+
+[[symbol]]
 name = "kwik.auth.store.AuthSession"
 kind = "class"
 fate = "unchanged"

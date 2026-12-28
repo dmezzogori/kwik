@@ -79,32 +79,36 @@ The tokens kwik's endpoints issue in this mode carry a fingerprint of the accoun
 
 ## Turning sessions on {#sessions-on}
 
-Pass a store to `Kwik`. The methods of a store are coroutines, see [the store contract](#store):
+Sessions need a store. The one of Kwik keeps them in a table that you declare, and works in the database session of each request:
 
 ```python
-from kwik import Kwik
+from datetime import timedelta
 
-kwik_app = Kwik(settings=settings, api_router=api_router, auth_session_store=MyStore())
-app = kwik_app.app
-```
-
-If the store needs the request's database session, pass a function that makes one for each request instead:
-
-```python
 from fastapi.requests import HTTPConnection
+from kwik import Kwik
+from kwik.auth import AuthSessionColumns, SqlAuthSessionStore
+from kwik.models import Base
 from kwik.settings import BaseKwikSettings
 from sqlalchemy.ext.asyncio import AsyncSession
 
 
-def make_store(request: HTTPConnection | None, session: AsyncSession, settings: BaseKwikSettings) -> SqlStore:
-    return SqlStore(session)
+class UserSession(AuthSessionColumns, Base):
+    __tablename__ = "user_sessions"
+
+
+def make_store(
+    request: HTTPConnection | None, session: AsyncSession, settings: BaseKwikSettings
+) -> SqlAuthSessionStore:
+    return SqlAuthSessionStore(session, UserSession, lifetime=timedelta(days=90))
 
 
 kwik_app = Kwik(settings=settings, api_router=api_router, auth_session_store_factory=make_store)
 app = kwik_app.app
 ```
 
-The factory gets the request or the WebSocket, its database session and the settings. It is a plain function, not `async def` and not a generator, and always returns a store. `Kwik` takes a store or a factory, not both. It refuses a store that lacks a method or has one that is not a coroutine function: when it is constructed or, for the store of a factory, at the first request that needs it.
+Make the migration of the table as for every model. More about it is [below](#session-table).
+
+The factory gets the request or the WebSocket, its database session and the settings, and None in place of the request [outside of both](#outside-fastapi). It is a plain function, not `async def` and not a generator, and always returns a store. A store that needs no database session goes to `Kwik` itself, with `auth_session_store=`: `InMemoryAuthSessionStore` for tests and for trying things out, or [one of your own](#store). `Kwik` takes a store or a factory, not both. It refuses a store that lacks a method or has one that is not a coroutine function: when it is constructed or, for the store of a factory, at the first request that needs it.
 
 With sessions the access token is short, and the refresh token carries the long lifetime. A client that never refreshes has to log in again after 15 minutes:
 
@@ -137,6 +141,100 @@ Content-Type: application/json
 ```
 
 `/login/refresh` is public: the access token may already have expired. The refresh token travels in the JSON body, or in a [cookie](#refresh-cookie), which is the better place for a frontend in a browser.
+
+### The table of the sessions {#session-table}
+
+`AuthSessionColumns` has the fields of [`AuthSession`](#store). `user_id` and `impersonator_user_id` point at `users`, and whoever deletes a user deletes the sessions with it. Your model can declare each column again, and have others:
+
+```python
+class UserSession(AuthSessionColumns, Base):
+    __tablename__ = "user_sessions"
+
+    address: Mapped[str | None] = mapped_column(String(45))
+    user_agent: Mapped[str | None] = mapped_column(String(255))
+
+
+def make_store(
+    request: HTTPConnection | None, session: AsyncSession, settings: BaseKwikSettings
+) -> SqlAuthSessionStore:
+    columns = {}
+    if request is not None and request.client is not None:
+        columns = {"address": request.client.host, "user_agent": request.headers.get("user-agent", "")[:255]}
+    return SqlAuthSessionStore(session, UserSession, lifetime=timedelta(days=90), columns=columns)
+```
+
+- **`columns`** are the values of your columns for a session that is opened with this store. They stay when it is refreshed.
+- **`lifetime`** ends a session so long after its login, however often it is refreshed. Without it a session goes on for as long as somebody refreshes it within `KWIK_REFRESH_TOKEN_EXPIRE_MINUTES`. If you turn it on later, sessions that are older end at their next refresh.
+- **The store commits nothing.** Under `Kwik` the request does, also when a refresh is refused and has [ended a session](#durable-revocation). In a script commit yourself.
+- **It is for `READ COMMITTED`**, the default of PostgreSQL. At `REPEATABLE READ` or `SERIALIZABLE` a change of the password does not see, and does not end, a session that is opened while it runs.
+- A base class of yours with `MappedAsDataclass` does not take `AuthSessionColumns`, which is no dataclass. Declare the ten columns in the model itself then, with the types that `AuthSessionColumns` has.
+
+A page on which people see their sessions needs nothing more from Kwik, and `revoke_session` ends one:
+
+```python
+from datetime import UTC, datetime
+
+from kwik.auth import revoke_session
+from kwik.exceptions import EntityNotFoundError
+
+
+@router.get("/me/sessions", dependencies=(signed_in_only(),))
+async def list_own_sessions(user: current_user, session: Session) -> list[SessionProfile]:
+    mine = select(UserSession).where(
+        UserSession.user_id == user.id,
+        UserSession.impersonator_user_id.is_(None),
+        UserSession.revoked_at.is_(None),
+        UserSession.expires_at > datetime.now(UTC),
+    )
+    return [SessionProfile.model_validate(row) for row in await session.scalars(mine)]
+
+
+@router.delete("/me/sessions/{session_id}", dependencies=(signed_in_only(),))
+async def end_own_session(session_id: str, user: current_user, session: Session, store: AuthSessions) -> None:
+    row = await session.get(UserSession, session_id)
+    if row is None or row.user_id != user.id or row.impersonator_user_id is not None:
+        raise EntityNotFoundError
+    await revoke_session(session_id=session_id, store=store)
+```
+
+Kwik deletes no row by itself, since the table may be your record of who has signed in. A [task](database.md#tasks-and-scripts) of yours does:
+
+```python
+async def _delete_old_sessions() -> int:
+    async with runner.transaction() as session:
+        return await SqlAuthSessionStore(session, UserSession).delete_ended(older_than=timedelta(days=30))
+```
+
+For a rule of your own derive a class and replace a method. This one has a column `kind`. It does not accept the sessions of a device at the routes of the browser, and lets a session of the support end when it was to end, however often it is refreshed:
+
+```python
+class BrowserStore(SqlAuthSessionStore[UserSession]):
+    async def get(self, session_id: str) -> AuthSession | None:
+        row = await self.session.get(self.model, session_id, populate_existing=True)
+        return None if row is None or row.kind == "device" else row.as_auth_session()
+
+    async def rotate(self, session_id: str, *, expires_at: datetime, **values: Any) -> AuthSession | None:
+        row = await self.session.get(self.model, session_id)
+        if row is not None and row.kind == "support":
+            expires_at = row.expires_at
+        return await super().rotate(session_id, expires_at=expires_at, **values)
+```
+
+Leave the statement of `rotate` to Kwik's: of two refreshes at the same moment only one may win. What belongs to a session and has to go with it, as a grant that you have given to a device, you end in `revoke` and `revoke_user`: `super()` returns the ids of the sessions that have ended, and all of it is one transaction. A [sign-in event](#sign-in-events) may be lost, so do not do it there.
+
+#### If you have the store of an earlier handbook {#session-table-before}
+
+Until 2.5 this handbook had a store to copy, with a table `auth_sessions`. You can keep it, or take Kwik's for the same table: `AuthSessionColumns` has the same columns, and nobody has to sign in again. Three things of the table are different, so your migration tool finds them:
+
+| | Without the migration |
+|---|---|
+| `user_id` deletes the sessions with the user (`ON DELETE CASCADE`) | a user with sessions cannot be deleted, as before |
+| `impersonator_user_id` has a foreign key too | the sessions in which somebody has impersonated others stay in the table when that account is deleted. Nobody can use them |
+| `impersonator_user_id` has an index | the deletion of a user reads the whole table |
+
+If there are sessions of impersonators who are gone, delete those rows before you add the foreign key.
+
+The `revoke` of that store committed by itself, and Kwik's does not. So commit in a script, and look for code of yours that catches a `SessionRevokedError` and raises another error: [the revocation is lost then](#durable-revocation).
 
 ### The logout {#logout}
 
@@ -569,7 +667,7 @@ They can share the table of the login limit, since an attempt has another `purpo
 
 ## The store contract {#store}
 
-kwik adds no table. You persist the record and implement the protocol, both in `kwik.auth`. Every method is a coroutine function.
+For sessions in a table take the [store of Kwik](#session-table). To keep them somewhere else you persist the record and implement the protocol, both in `kwik.auth`. Every method is a coroutine function.
 
 ```python
 @dataclass
@@ -601,7 +699,7 @@ kwik calls `revoke_user` when a password is changed or reset (`PUT /users/me/pas
 
 `create` runs at each login. Kwik compares the account before it and once more after it, then with the row of the user locked until the commit, so that no session is left that was opened with a password that is changed meanwhile. `POST /login/stop_impersonating` locks the impersonator in the same way, and so does `POST /login/impersonate`, which asks `get` then whether the impersonator's own session goes on. If the second comparison fails, kwik rolls back the session of the request, and calls `revoke` if `get` still finds the new session. For a store this means:
 
-- `create` returns only after it has saved the session, in the transaction of the request or in one of its own.
+- `create` returns only after it has saved the session, in the transaction of the request or in one of its own. The tokens are made from the record after it, so it may give the record a nearer `expires_at`, or another `id`.
 - While `create` runs, the login has locked nothing, and holds no database connection, unless a dependency of yours has begun a transaction or a replaced `authenticate` has sent a statement. So a store with a connection of its own may also write to the row of the user there.
 - A store on the session of the request that changes *other* sessions of the user in `create`, for example to limit their number, first locks the row of the user, with `select(User.id).where(User.id == session.user_id).with_for_update(key_share=True)`. A change of the password goes in this order too. Otherwise the two can wait for each other when they come at the same time, and PostgreSQL ends one of them with an error.
 - A login waits for a transaction that has written to the user, and holds a database connection meanwhile. A job that writes to many users in one long transaction can so take all connections of the pool: let it commit in small parts.
@@ -628,128 +726,15 @@ It returns the new record (the clamped one: kwik mints the refresh token's expir
 
 The hard cap on a session (for example 90 days from `created_at`, however often it refreshes) is the store's policy, not kwik's. Enforce it in `rotate`: clamp the new `expires_at`, as the `LEAST(...)` above does, because every rotation overwrites `expires_at`. Changing it through `update` would not last. Use `update` only to revoke. When the cap has passed already, as for old sessions after you have introduced it, `rotate` returns the record all the same, with the `expires_at` that has passed: kwik answers `401` then. `None` would say that the token was used before, and kwik would take it for a stolen one. `PUT /users/{id}` with `"is_active": false` revokes the sessions that the user signed in to, and `refresh_session` revokes the session of a user who is inactive or gone. Code of yours that deactivates a user in another way, or that calls the endpoint function `update_user` without its `store`, calls `revoke_user_sessions` itself: until the next refresh the access tokens of before work again when the account is activated again.
 
-!!! warning "Revocation must be durable"
-    When `refresh_session` detects reuse, or finds a child session whose parent is dead, it calls `store.revoke(...)` and then raises `SessionRevokedError`, a subclass of `InvalidBearerTokenError` with the same 401 and challenge. A request that raises normally rolls back kwik's request database session, which would discard a revocation the store wrote through it. kwik makes an exception for `SessionRevokedError`: it commits the request session, then lets the error answer the 401. A store bound to the request session therefore keeps its revocation, on kwik's `POST /login/refresh` and on any application route that calls `refresh_session` under a `Kwik` app, provided `SessionRevokedError` itself propagates out of the endpoint or the endpoint returns normally.
+### Revocation must be durable {#durable-revocation}
 
-    Do not catch `SessionRevokedError` and raise a different exception, for example an `HTTPException` that carries a `Set-Cookie` header to clear the refresh cookie: the request session is then rolled back and the revocation is lost. To add headers, copy them onto the caught instance and re-raise it with a bare `raise` (`exc.headers = {**(exc.headers or {}), "Set-Cookie": ...}`), or register an exception handler for `SessionRevokedError` (handlers run after the commit), or make `revoke` commit in its own transaction, as the store below does.
+When `refresh_session` detects reuse, or finds a child session whose parent is dead, it calls `store.revoke(...)` and then raises `SessionRevokedError`, a subclass of `InvalidBearerTokenError` with the same 401 and challenge. A request that raises normally rolls back kwik's request database session, which would discard a revocation the store wrote through it. kwik makes an exception for `SessionRevokedError`: it commits the request session, then lets the error answer the 401. A store bound to the request session therefore keeps its revocation, on kwik's `POST /login/refresh` and on any application route that calls `refresh_session` under a `Kwik` app, provided `SessionRevokedError` itself propagates out of the endpoint or the endpoint returns normally.
 
-    The commit covers everything pending in the request session. On `POST /login/refresh` the store's own writes are the only ones, but an application route that writes other data and then calls `refresh_session` has those writes committed too when the session is revoked.
+Do not catch `SessionRevokedError` and raise a different exception, for example an `HTTPException` that carries a `Set-Cookie` header to clear the refresh cookie: the request session is then rolled back and the revocation is lost. To add headers, copy them onto the caught instance and re-raise it with a bare `raise` (`exc.headers = {**(exc.headers or {}), "Set-Cookie": ...}`), or register an exception handler for `SessionRevokedError` (handlers run after the commit), or make `revoke` commit in its own transaction.
 
-    Outside a `Kwik` app (a worker, a script, a FastAPI app without kwik's commit dependency) nothing commits for you, and `revoke` must commit on its own: use a separate connection or session and commit immediately, as the store below does. That store also works under a `Kwik` app. Keep `rotate` and `get` on the request session.
+The commit covers everything pending in the request session. On `POST /login/refresh` the store's own writes are the only ones, but an application route that writes other data and then calls `refresh_session` has those writes committed too when the session is revoked.
 
-A store with SQLAlchemy, with columns you may add beyond the record (kind, client, user agent, IP, last used):
-
-```python
-from dataclasses import fields
-from datetime import datetime, timedelta
-
-from kwik.auth import AuthSession
-from kwik.models import Base  # or your own declarative base
-from sqlalchemy import DateTime, ForeignKey, String, func, select, update
-from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import Mapped, mapped_column
-
-HARD_CAP = timedelta(days=90)
-AUTH_SESSION_FIELDS = [f.name for f in fields(AuthSession)]
-
-
-class AuthSessionRow(Base):
-    __tablename__ = "auth_sessions"
-
-    id: Mapped[str] = mapped_column(String(64), primary_key=True)
-    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
-    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
-    refresh_token_id: Mapped[str] = mapped_column(String(64))
-    impersonator_user_id: Mapped[int | None]
-    parent_session_id: Mapped[str | None] = mapped_column(String(64), index=True)
-    previous_refresh_token_id: Mapped[str | None] = mapped_column(String(64))
-    rotated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-    # your own columns: user_agent, ip, last_used_at, ...
-
-    def as_auth_session(self) -> AuthSession:
-        return AuthSession(**{name: getattr(self, name) for name in AUTH_SESSION_FIELDS})
-
-
-class SqlStore:
-    def __init__(self, db: AsyncSession) -> None:
-        self.db = db  # the request's session; commit and rollback are kwik's
-
-    async def create(self, session: AuthSession) -> None:
-        self.db.add(AuthSessionRow(**vars(session)))
-        await self.db.flush()
-
-    async def get(self, session_id: str) -> AuthSession | None:
-        # Read again even if the session holds the row: another request may have rotated the token since.
-        row = await self.db.get(AuthSessionRow, session_id, populate_existing=True)
-        return None if row is None else row.as_auth_session()
-
-    async def update(self, session: AuthSession) -> None:
-        await self.db.merge(AuthSessionRow(**vars(session)))
-        await self.db.flush()
-
-    async def rotate(
-        self,
-        session_id: str,
-        *,
-        expected_token_id: str,
-        new_token_id: str,
-        expires_at: datetime,
-        rotated_at: datetime,
-    ) -> AuthSession | None:
-        rotated = await self.db.scalars(
-            update(AuthSessionRow)
-            .where(
-                AuthSessionRow.id == session_id,
-                AuthSessionRow.refresh_token_id == expected_token_id,
-                AuthSessionRow.revoked_at.is_(None),
-            )
-            .values(
-                previous_refresh_token_id=expected_token_id,
-                refresh_token_id=new_token_id,
-                # the hard cap lives here: every rotation overwrites expires_at
-                expires_at=func.least(expires_at, AuthSessionRow.created_at + HARD_CAP),
-                rotated_at=rotated_at,
-            )
-            .returning(AuthSessionRow)
-            # The row as the database returns it, not as the session would work it out.
-            .execution_options(synchronize_session=False, populate_existing=True)
-        )
-        row = rotated.one_or_none()
-        return None if row is None else row.as_auth_session()
-
-    async def revoke(self, session_id: str, *, at: datetime) -> None:
-        # Own transaction, so the revocation lasts even where nothing commits the request session
-        # (outside a Kwik app). Under a Kwik app, self.db would also do: kwik commits it on SessionRevokedError.
-        async with AsyncSession(self.db.bind) as own, own.begin():
-            await own.execute(
-                update(AuthSessionRow)
-                .where(
-                    (AuthSessionRow.id == session_id) | (AuthSessionRow.parent_session_id == session_id),
-                    AuthSessionRow.revoked_at.is_(None),
-                )
-                .values(revoked_at=at)
-            )
-
-    async def revoke_user(self, user_id: int, *, at: datetime, except_session_id: str | None = None) -> None:
-        # On the request's session: it is kept or undone together with the change of the password.
-        signed_in = select(AuthSessionRow.id).where(
-            AuthSessionRow.user_id == user_id,
-            AuthSessionRow.impersonator_user_id.is_(None),
-            AuthSessionRow.id != (except_session_id or ""),
-        )
-        await self.db.execute(
-            update(AuthSessionRow)
-            .where(
-                AuthSessionRow.id.in_(signed_in) | AuthSessionRow.parent_session_id.in_(signed_in),
-                AuthSessionRow.revoked_at.is_(None),
-            )
-            .values(revoked_at=at)
-        )
-```
-
-Wire the store in with the `make_store` factory shown above. `self.db.bind` is the engine of the session.
+Outside a `Kwik` app (a worker, a script, a FastAPI app without kwik's commit dependency) nothing commits for you: commit after a `SessionRevokedError` yourself, or let `revoke` of your store commit on its own, with a separate connection or session. Such a store works under a `Kwik` app too. Keep `rotate` and `get` on the request session.
 
 ## Impersonation {#impersonation}
 

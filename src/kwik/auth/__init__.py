@@ -2,8 +2,8 @@
 Session-aware authentication for kwik.
 
 kwik defines the session record, the store protocol an application implements to persist
-it, an in-memory store, and the service that opens, refreshes and revokes sessions. The
-application owns the session table; kwik adds none. Every store method and every service
+it, an in-memory store, a store with SQLAlchemy, and the service that opens, refreshes and
+revokes sessions. The application owns the session table; kwik adds none. Every store method and every service
 function is a coroutine.
 
 Cookie sessions are for people outside ``users``, on a table of the application.
@@ -32,11 +32,13 @@ from .service import (
 )
 from .sign_in_events import SignInEvent, emit_sign_in_event
 from .sql_limiter import LoginLimitColumns, SqlLoginLimiter
+from .sql_store import AuthSessionColumns, SqlAuthSessionStore
 from .store import AuthSession, AuthSessionStore, store_for
 from .token_cookie import delete_refresh_cookie, send_refresh_cookie
 
 __all__ = [
     "AuthSession",
+    "AuthSessionColumns",
     "AuthSessionStore",
     "CheckedAccount",
     "CookieSessionColumns",
@@ -50,6 +52,7 @@ __all__ = [
     "PasswordReset",
     "PasswordResetLimiters",
     "SignInEvent",
+    "SqlAuthSessionStore",
     "SqlLoginLimiter",
     "delete_refresh_cookie",
     "emit_sign_in_event",

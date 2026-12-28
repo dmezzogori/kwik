@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from dataclasses import asdict, fields
+from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from http import HTTPStatus
@@ -20,9 +20,9 @@ import bcrypt
 import pytest
 from fastapi import APIRouter, Depends, Request
 from fastapi.security import OAuth2PasswordRequestForm  # noqa: TC002 - FastAPI resolves annotations at runtime
-from sqlalchemy import DateTime, ForeignKey, String, delete, event, func, select, text, update
+from sqlalchemy import delete, event, func, select, text, update
 from sqlalchemy.ext.asyncio import async_sessionmaker
-from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
+from sqlalchemy.orm import DeclarativeBase, Session
 
 import kwik.api.endpoints.login as login_endpoints
 import kwik.api.endpoints.users as users_endpoints
@@ -32,8 +32,10 @@ from kwik.api.api import build_api_router
 from kwik.applications import Kwik
 from kwik.auth import (
     AuthSession,
+    AuthSessionColumns,
     CheckedAccount,
     InMemoryAuthSessionStore,
+    SqlAuthSessionStore,
     issue_session,
     open_checked_session,
     store_for,
@@ -91,76 +93,22 @@ class SessionBase(DeclarativeBase):
     """The base of the table of the sessions, which only the databases of these tests have."""
 
 
-class SessionRow(SessionBase):
+class SessionRow(AuthSessionColumns, SessionBase):
     """An auth session, as an application saves it."""
 
     __tablename__ = "kwik_test_login_session"
 
-    id: Mapped[str] = mapped_column(String(ID_LENGTH), primary_key=True)
-    user_id: Mapped[int] = mapped_column(ForeignKey(User.__table__.c.id))
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
-    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
-    refresh_token_id: Mapped[str] = mapped_column(String(ID_LENGTH))
-    impersonator_user_id: Mapped[int | None]
-    parent_session_id: Mapped[str | None] = mapped_column(String(ID_LENGTH))
-    previous_refresh_token_id: Mapped[str | None] = mapped_column(String(ID_LENGTH))
-    rotated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
-    def as_auth_session(self) -> AuthSession:
-        """Return the record that kwik knows."""
-        return AuthSession(**{field.name: getattr(self, field.name) for field in fields(AuthSession)})
-
-
-class RequestStore:
-    """A store on the database session that it is given, as that of the request."""
+class RequestStore(SqlAuthSessionStore[SessionRow]):
+    """The store of kwik, on the database session that it is given, as that of the request."""
 
     def __init__(self, db: AsyncSession) -> None:
-        """Keep the session."""
-        self.db = db
-
-    async def create(self, session: AuthSession) -> None:
-        """Add a row, which others see after the commit of the request."""
-        self.db.add(SessionRow(**vars(session)))
-        await self.db.flush()
-
-    async def get(self, session_id: str) -> AuthSession | None:
-        """Return the record."""
-        row = await self.db.get(SessionRow, session_id, populate_existing=True)
-        return None if row is None else row.as_auth_session()
-
-    async def update(self, session: AuthSession) -> None:
-        """Replace the row."""
-        await self.db.merge(SessionRow(**vars(session)))
-
-    async def rotate(self, session_id: str, **_: object) -> AuthSession | None:
-        """Do nothing: no test here refreshes a session."""
-        return await self.get(session_id)
-
-    async def revoke(self, session_id: str, *, at: datetime) -> None:
-        """Revoke the session and its children."""
-        await self._revoke((SessionRow.id == session_id) | (SessionRow.parent_session_id == session_id), at)
-
-    async def revoke_user(self, user_id: int, *, at: datetime, except_session_id: str | None = None) -> None:
-        """Revoke what the user has signed in to, and the children."""
-        own = select(SessionRow.id).where(
-            SessionRow.user_id == user_id,
-            SessionRow.impersonator_user_id.is_(None),
-            SessionRow.id != (except_session_id or ""),
-        )
-        await self._revoke(SessionRow.id.in_(own) | SessionRow.parent_session_id.in_(own), at)
-
-    async def _revoke(self, which: object, at: datetime) -> None:
-        await self.db.execute(
-            update(SessionRow)
-            .where(which, SessionRow.revoked_at.is_(None))
-            .values(revoked_at=at)
-            .execution_options(synchronize_session=False)
-        )
+        """Take the table above."""
+        super().__init__(db, SessionRow)
 
     async def everything(self) -> list[AuthSession]:
         """Return all records."""
-        return [row.as_auth_session() for row in await self.db.scalars(select(SessionRow))]
+        return [row.as_auth_session() for row in await self.session.scalars(select(SessionRow))]
 
 
 class OwnConnectionStore:
@@ -191,7 +139,7 @@ class OwnConnectionStore:
             await RequestStore(db).update(session)
 
     async def rotate(self, session_id: str, **_: object) -> AuthSession | None:
-        """Do nothing, as `RequestStore`."""
+        """Do nothing: no test here refreshes a session."""
         return await self.get(session_id)
 
     async def revoke(self, session_id: str, *, at: datetime) -> None:

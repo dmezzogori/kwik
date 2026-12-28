@@ -11,11 +11,20 @@ from fastapi import APIRouter, Depends, Request, Response
 from sqlalchemy import select
 from sqlalchemy.orm import Mapped
 
+from fastapi.requests import HTTPConnection
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from kwik.applications import Kwik
 from kwik.auth import (
+    AuthSession,
+    AuthSessionColumns,
     AuthSessionStore,
     CookieSessionColumns,
     CookieSessions,
     InMemoryAuthSessionStore,
+    SignInEvent,
+    SqlAuthSessionStore,
+    emit_sign_in_event,
     revoke_session,
 )
 from kwik.crud import crud_users, sort_query
@@ -23,6 +32,7 @@ from kwik.dependencies import Session, Settings, UserContext
 from kwik.security import authenticate_from_token, check_password
 from kwik.exceptions import AccessDeniedError
 from kwik.models import Base, User
+from kwik.settings import BaseKwikSettings
 
 router = APIRouter()
 
@@ -84,3 +94,43 @@ async def end(session_id: str) -> tuple[str, ...]:
     store: AuthSessionStore = QuietStore()
     revoke_session(session_id=session_id, store=store)  # missed
     return await revoke_session(session_id=session_id, store=store)
+
+
+class UserSession(AuthSessionColumns, Base):
+    """The sessions of the users."""
+
+    __tablename__ = "user_sessions"
+
+    kind: Mapped[str]
+
+
+class KindStore(SqlAuthSessionStore[UserSession]):
+    """A store with a rule about a column of the application."""
+
+    async def get(self, session_id: str) -> AuthSession | None:
+        """Refuse one kind."""
+        row = await self.session.get(self.model, session_id, populate_existing=True)
+        return None if row is None or row.kind == "refused" else row.as_auth_session()
+
+
+def make_store(request: HTTPConnection | None, session: AsyncSession, settings: BaseKwikSettings) -> KindStore:
+    """Return the store of a request."""
+    return KindStore(session, UserSession, lifetime=timedelta(days=90), columns={"kind": "browser"})
+
+
+async def tell(event: SignInEvent, session: AsyncSession) -> None:
+    """Get the sign-in events."""
+    assert_type(event.user_id, int | None)
+
+
+async def clean_up(request: Request, session: AsyncSession) -> int:
+    """Delete old rows."""
+    store = SqlAuthSessionStore(session, UserSession)
+    store.delete_ended(older_than=timedelta(days=30))  # missed
+    emit_sign_in_event(request, "cleaned_up")  # missed
+    return await store.delete_ended(older_than=timedelta(days=30))
+
+
+kwik_app = Kwik(
+    settings=BaseKwikSettings(), api_router=router, auth_session_store_factory=make_store, on_sign_in_event=tell
+)

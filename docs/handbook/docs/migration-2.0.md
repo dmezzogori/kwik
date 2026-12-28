@@ -824,7 +824,7 @@ async with AsyncSession(self.db.bind) as own, own.begin():
     await own.execute(update(AuthSessionRow).where(AuthSessionRow.id == session_id).values(revoked_at=at))
 ```
 
-[Authentication](authentication.md#store) has a complete store.
+Since 2.6 kwik has a complete store for the same table, [`SqlAuthSessionStore`](authentication.md#session-table-before).
 
 ### Dependency overrides in production {#overrides}
 
@@ -1473,6 +1473,8 @@ after a request of this client, so the test calls `await session.refresh(x)` bef
 | `kwik.auth.sign_in_events.emit_sign_in_event` | function | new | Tells the on_sign_in_event of the application of something that kwik cannot know; since 2.6. Also importable as `kwik.auth.emit_sign_in_event`. |
 | `kwik.auth.sql_limiter.LoginLimitColumns` | class | new | The columns of the table of SqlLoginLimiter, for a model of the application; since 2.4. Also importable as `kwik.auth.LoginLimitColumns`. |
 | `kwik.auth.sql_limiter.SqlLoginLimiter` | class | new | Counts wrong passwords in a table that all workers share; since 2.4. Also importable as `kwik.auth.SqlLoginLimiter`. |
+| `kwik.auth.sql_store.AuthSessionColumns` | class | new | The columns of a table for SqlAuthSessionStore, for a model of the application; since 2.6. Also importable as `kwik.auth.AuthSessionColumns`. |
+| `kwik.auth.sql_store.SqlAuthSessionStore` | class | new | An auth session store on a table of the application, in the database session of the request; since 2.6. Also importable as `kwik.auth.SqlAuthSessionStore`. |
 | `kwik.auth.store.AuthSession` | class | unchanged | Also importable as `kwik.auth.AuthSession`. |
 | `kwik.auth.store.AuthSessionStore` | class | unchanged | Every method is a coroutine; the protocol table lists them. Also importable as `kwik.auth.AuthSessionStore`. |
 | `kwik.auth.store.store_for` | function | new | The app's store instance, else one its auth_session_store_factory builds for a database session; None without either. Also importable as `kwik.auth.store_for`. |
