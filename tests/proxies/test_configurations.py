@@ -354,6 +354,13 @@ async def test_another_name_does_not_reach_the_application(ports: tuple[int, int
             assert OTHER_NAME not in response.text
 
 
+async def test_another_name_beside_that_of_the_address(client: httpx2.AsyncClient) -> None:
+    """A request may have the whole address in its first line. The proxy goes by that, and so must the application."""
+    whole = f"https://{PUBLIC_NAME}{PREFIX}/seen".encode()
+    response = await client.get("/seen", headers={"Host": OTHER_NAME}, extensions={"target": whole})
+    assert OTHER_NAME not in response.text
+
+
 async def test_two_proxies_in_a_row(tmp_path: Path, certificate: tuple[Path, Path]) -> None:
     """Traefik in front of nginx: the client is the one that Traefik has seen, and so is the scheme."""
     inner_port = free_port()
@@ -370,6 +377,7 @@ async def test_two_proxies_in_a_row(tmp_path: Path, certificate: tuple[Path, Pat
                 await until_it_serves(client)
                 assert (await client.get("/seen", headers=headers)).json() == [CLIENT, "https", PUBLIC_NAME]
                 await test_the_port_of_the_public_name(client)
+                await test_another_name_beside_that_of_the_address(client)
                 await test_a_websocket(client)
                 await test_the_first_line_of_a_stream(client, "application/jsonl")
                 await test_an_upload(client)

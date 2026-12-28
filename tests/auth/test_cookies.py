@@ -128,6 +128,10 @@ class TestCookie:
         request = request_with({"Cookie": f"session={TOKEN}"})
         assert _read_cookie(request, f"{prefix}session", settings) == TOKEN
 
+    def test_only_the_beginning_of_a_name_is_a_prefix(self) -> None:
+        """What stands further in belongs to the name."""
+        assert _cookie_name("my__Secure-session", settings_with(COOKIE_SECURE=False)) == "my__Secure-session"
+
     def test_a_prefix_stays_with_secure(self) -> None:
         """It is what keeps another host from setting the cookie."""
         assert _cookie_name("__Host-session", settings_with()) == "__Host-session"

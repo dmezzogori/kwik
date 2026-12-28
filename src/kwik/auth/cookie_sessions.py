@@ -11,12 +11,15 @@ import secrets
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Final, cast
 
-from sqlalchemy import ColumnElement, DateTime, String, and_, delete, or_, select, update
+from sqlalchemy import ColumnElement, DateTime, Engine, String, and_, delete, or_, select, update
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Mapped, mapped_column
 
 from kwik._routes import AccessRule, with_rule
-from kwik.database import _commit_own_transaction, _session_itself
+from kwik._sqlalchemy_private import has_free_connection
+from kwik.database import _commit_own_transaction, _session_itself, async_session_scope
 from kwik.exceptions import NotSignedInError
+from kwik.logging import logger
 from kwik.settings import _check_cookie_name
 
 from ._cookies import _deletion, _read_cookie, _refuse_other_sites, _write_cookie
@@ -28,8 +31,6 @@ if TYPE_CHECKING:
     from fastapi import Request, Response
     from sqlalchemy import CursorResult, Update
     from sqlalchemy.ext.asyncio import AsyncSession
-
-    from kwik.settings import BaseKwikSettings
 
 __all__ = ["CookieSessionColumns", "CookieSessions"]
 
@@ -111,15 +112,15 @@ class CookieSessions[Row: CookieSessionColumns]:
     ``Depends(member_sessions.current)`` gives a route the row of the session of the request.
     """
 
-    current: Callable[[Request, AsyncSession, BaseKwikSettings], Coroutine[Any, Any, Row]]
+    current: Callable[[Request, AsyncSession], Coroutine[Any, Any, Row]]
     """
     A dependency that returns the row of the session of the request, or raises `NotSignedInError`, a 401.
 
-    A route may call it itself, with the request, the database session and the settings. The transaction that has read
-    the row is committed, so the route begins outside of one, and the time of the use is written and committed before
-    that too: it counts also if the route fails, and nobody waits for a slow one. A database session that is in a
-    transaction already is not committed: the time is written in that transaction then. The row that it returns has the
-    time of the use before.
+    A route may call it itself, with the request and the database session. The transaction that has read the row is
+    committed, so the route begins outside of one, and the time of the use is written and committed before that too: it
+    counts also if the route fails, and nobody waits for a slow one. A database session that is in a transaction already
+    is not committed: the time is written on a second connection then, or by a later request when none is free. The row
+    that it returns has the time of the use before.
     """
 
     def __init__(
@@ -140,7 +141,7 @@ class CookieSessions[Row: CookieSessionColumns]:
                 or the name begins with ``__Host-`` and the path is not ``/``.
 
         """
-        _mapper_of(model, CookieSessionColumns, _COLUMNS)
+        self._mapper = _mapper_of(model, CookieSessionColumns, _COLUMNS)
         _check_cookie(cookie, path)
         _check_limits(idle, lifetime)
         self._model = model
@@ -157,6 +158,9 @@ class CookieSessions[Row: CookieSessionColumns]:
         Call it once you know who it is. The session that the browser had ends, whoever it belongs to. `response` is the
         one that the client gets: the parameter of the route, or the response that the route returns itself. All of it
         is in the transaction of the request, so a route that fails afterwards has opened no session and ended none.
+
+        Every further argument is a column of yours. For a session that ends sooner than the others, set ``expires_at``
+        on the row.
 
         Raises:
             OtherOriginError: If a page of another origin has caused the request.
@@ -262,27 +266,26 @@ class CookieSessions[Row: CookieSessionColumns]:
             return True
         return self._idle is not None and row.last_seen_at <= now - self._idle
 
-    def _make_dependency(self) -> Callable[[Request, AsyncSession, BaseKwikSettings], Coroutine[Any, Any, Row]]:
+    def _make_dependency(self) -> Callable[[Request, AsyncSession], Coroutine[Any, Any, Row]]:
         """Return `current`. It is a function, since a bound method cannot have the rule that `route_access` reads."""
         # These modules import `kwik.auth` themselves.
         from fastapi import Depends  # noqa: PLC0415
 
         from kwik.dependencies.session import _get_session  # noqa: PLC0415
-        from kwik.dependencies.settings import _get_settings  # noqa: PLC0415
         from kwik.dependencies.token import _http_request  # noqa: PLC0415
 
         # Defaults, and no annotations: FastAPI could not resolve the names of this function in one.
         async def current(
             request: Any = Depends(_http_request),  # noqa: ANN401, B008
             session: Any = Depends(_get_session),  # noqa: ANN401, B008
-            settings: Any = Depends(_get_settings),  # noqa: ANN401, B008
         ) -> Any:  # noqa: ANN401
-            return await self._find(request, session, settings)
+            return await self._find(request, session)
 
         return with_rule(current, AccessRule("own"))
 
-    async def _find(self, request: Request, session: AsyncSession, settings: BaseKwikSettings) -> Row:
+    async def _find(self, request: Request, session: AsyncSession) -> Row:
         """Return the row of the session of the request, and write the time of its use."""
+        settings = request.app.state.settings
         _refuse_other_sites(request, settings)
         token = _read_cookie(request, self._cookie, settings)
         if token is None:
@@ -296,10 +299,33 @@ class CookieSessions[Row: CookieSessionColumns]:
         if not has_begun:
             await _commit_own_transaction(session)
         if self._idle is not None and row.last_seen_at <= now - self._idle / _PART_OF_IDLE:
-            await session.execute(self._write_of_use(row.key, now, self._idle))
-            if not has_begun:
+            write = self._write_of_use(row.key, now, self._idle)
+            if has_begun:
+                await self._execute_apart(write, request.app.state.SessionLocal)
+            else:
+                await session.execute(write)
                 await _commit_own_transaction(session)
         return row
+
+    async def _execute_apart(self, write: Update, sessions: Callable[[], AsyncSession]) -> None:
+        """
+        Write the use in a session of its own, since the transaction of the request goes on.
+
+        In that one the row would stay locked until the request ends, and a logout of the same person would wait for it.
+        The request holds a connection already, so it does not wait for a second one: a later request writes the use
+        then, as it does after an error.
+        """
+        try:
+            async with async_session_scope(session=sessions(), commit=True) as session:
+                bind = session.sync_session.get_bind(mapper=self._mapper)
+                if not isinstance(bind, Engine) or has_free_connection(bind.pool):
+                    await session.execute(write)
+        except SQLAlchemyError as error:
+            logger.warning(
+                "The last use of a {} could not be written: {}",
+                self._model.__name__,
+                type(error).__name__,
+            )
 
     def _write_of_use(self, key: str, now: datetime, idle: timedelta) -> Update:
         """

@@ -56,11 +56,10 @@ async def leave(
     request: Request,
     response: Response,
     session: Session,
-    settings: Settings,
 ) -> int:
     """End all sessions of the member, with the types of the application's own table."""
     member_sessions.close_all(session, MemberSession.member_id == row.member_id)  # missed
-    member_sessions.current(request, session, settings)  # missed
-    assert_type(await member_sessions.current(request, session, settings), MemberSession)
+    member_sessions.current(request, session)  # missed
+    assert_type(await member_sessions.current(request, session), MemberSession)
     ended = await member_sessions.close(request, response, session)
     return 0 if ended is None else ended.member_id

@@ -71,8 +71,9 @@ http {
             proxy_pass http://app:8080;
             # The default since nginx 1.29.7. WebSockets need it.
             proxy_http_version 1.1;
-            # With the port, if there is one. $host has none, and Kwik compares it with the Origin of a page.
-            proxy_set_header Host $http_host;
+            # The name that nginx has checked, with the port, which Kwik compares with the Origin of a page.
+            # nginx before 1.29.3 does not start with the last two: write $host alone there.
+            proxy_set_header Host $host$is_request_port$request_port;
             # The address of the client, and whether it came over https.
             proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
             proxy_set_header X-Forwarded-Proto $scheme;

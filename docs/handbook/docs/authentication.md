@@ -151,7 +151,7 @@ Content-Type: application/json
 
 Send the refresh token along: after a quarter of an hour without a request the access token has expired, and the session would live on for weeks. Any other body counts as none, and is no error.
 
-With the cookie turned on, the answer always deletes it, so a page can sign out whatever state it is in. And a logout during an [impersonation](#impersonation) then ends the administrator's session too, since nobody holds its refresh token any more. Without the cookie the impersonation ends alone.
+With the cookie turned on, every answer that is no error deletes it, so a page can sign out whatever state it is in. And a logout during an [impersonation](#impersonation) then ends the administrator's session too, since nobody holds its refresh token any more. Without the cookie the impersonation ends alone.
 
 ### The refresh token in a cookie {#refresh-cookie}
 
@@ -171,11 +171,13 @@ KWIK_REFRESH_TOKEN_COOKIE=myapp_refresh
 
 The cookie is `HttpOnly`, `Secure` and `SameSite=Strict`. It has the path `/api/v1/login`, so the browser sends it to these routes only, and it lasts as long as the session. The access token stays in the body: the frontend keeps it in memory, and asks for a new one after a reload with a refresh.
 
-The name is yours, and kwik refuses one that begins with `__Host-`, which a browser takes for the path `/` only.
+The name is yours, and kwik refuses one that begins with `__Host-`, which a browser takes for the path `/` only. **Take a name that your application has not used for a cookie before.** A browser keeps an older cookie beside kwik's when its path or its `Domain` is another one, as for `response.set_cookie("refresh_token", ...)`, whose path is `/`. It then sends both, kwik uses neither, and nobody stays signed in.
+
+A new name costs one more login only where the refresh token was in a cookie of yours. Where it was in the body, nobody has to sign in again: the first refresh takes the token from there, and sets the cookie. Turn the setting on for all workers at once, since an old one answers `422` to a refresh without a body.
 
 **In the frontend:**
 
-- Send no body to `/login/refresh`. `{"refresh_token": null}` answers `422`. A token in the body counts when there is no cookie, so whoever was signed in before you turned the setting on stays signed in: the first refresh sets the cookie.
+- Send no body to `/login/refresh`, but for the one time when you still have a token from before the cookie. `{"refresh_token": null}` answers `422`.
 - All tabs of a browser share the cookie. Whoever signs in as somebody else in one tab, or impersonates somebody there, does so in the other tabs after their next refresh. Compare the `sub` of the new access token with the one before, and load the page again when it is another user.
 - For a frontend on another host than the API, as `app.example.com` with `api.example.com`, put its origin into [`KWIK_BACKEND_CORS_ORIGINS`](writing-endpoints.md#cors), and send the requests to `/login` with `credentials: "include"`. Both hosts have to belong to one domain: a browser does not send this cookie from another site.
 
@@ -188,7 +190,7 @@ The name is yours, and kwik refuses one that begins with `__Host-`, which a brow
 | Setting | Default | Meaning |
 |---------|---------|---------|
 | `KWIK_REFRESH_TOKEN_COOKIE` | not set | The name of the cookie. Without it the refresh token is in the body. |
-| `KWIK_COOKIE_SECURE` | true | Off, the cookies of kwik go over plain `http` too. Browsers take a `Secure` cookie on `http://localhost`, but Safari does not, and none does for an address of your network. For the development only: in production kwik warns. |
+| `KWIK_COOKIE_SECURE` | true | Off, the cookies of kwik go over plain `http` too. Chrome takes a `Secure` cookie on `http://localhost`, Safari is reported not to, and no browser does for an address of your network. A name then loses `__Secure-` or `__Host-` in front, which a browser takes only with `Secure`. For the development only: in production kwik warns. |
 
 If you turn the setting off again, or change the name, everybody has to sign in again, and the sessions of the old cookies go on for up to `KWIK_REFRESH_TOKEN_EXPIRE_MINUTES`. To end them, revoke them in your store.
 
@@ -259,6 +261,8 @@ return send_refresh_cookie(request, response, issued.token, settings=settings)
 ```
 
 `send_refresh_cookie` puts the refresh token into the [cookie](#refresh-cookie) and returns the body without it, and raises `OtherOriginError` for a page of another origin. Without the setting it returns the tokens as they are, so the route works either way. `delete_refresh_cookie(request, response, settings=settings)` is for a logout of your own. If your route returns a `Response` that it makes itself, give the two that one: FastAPI drops the headers of the parameter then.
+
+The browser sends the cookie to the routes under `/api/v1/login` only. So a refresh or a logout of your own that needs it has to stay there, and best calls `refresh` or `logout` of `kwik.api.endpoints.login`, with the `request` and the `response`.
 
 Do not call `open_session` there: it compares nothing, so a login that overlaps a change of the password would leave a session open.
 

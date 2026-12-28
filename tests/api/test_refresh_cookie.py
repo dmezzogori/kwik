@@ -63,8 +63,6 @@ INVALID_TOKEN = 'Bearer error="invalid_token"'
 NO_GRACE_SECONDS = 0
 LONG_AGO = timedelta(days=80)
 SOON = timedelta(hours=1)
-# How much later than the token the test may look at it.
-SLACK_SECONDS = 30
 
 own_router = APIRouter(prefix="/own")
 
@@ -248,13 +246,17 @@ class TestCookie:
     ) -> None:
         """It lasts as long as the session, and goes to the routes of the login only."""
         form = {"username": cookie_settings.FIRST_SUPERUSER, "password": cookie_settings.FIRST_SUPERUSER_PASSWORD}
+        before = datetime.now(UTC)
         response = await client.post(LOGIN_URL, data=form)
+        after = datetime.now(UTC)
         (header,) = set_cookies(response)
         attributes = dict(part.partition("=")[::2] for part in header.split("; ")[1:])
         age = int(attributes.pop("Max-Age"))
         assert attributes == {"Path": LOGIN, "SameSite": "strict", "HttpOnly": "", "Secure": ""}
         record = await session_of(client.cookies[COOKIE], cookie_settings, auth_store)
-        assert 0 <= (record.expires_at - datetime.now(UTC)).total_seconds() - age + 1 <= SLACK_SECONDS
+        # The cookie counts whole seconds.
+        shortest, longest = ((record.expires_at - moment).total_seconds() for moment in (after, before))
+        assert shortest - 1 <= age <= longest
 
         sent = [(await client.post(url)).request.headers.get("cookie") for url in (REFRESH_URL, ME_URL)]
         assert sent[0] is not None

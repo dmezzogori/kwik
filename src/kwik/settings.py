@@ -122,7 +122,7 @@ _KWIK_SETTINGS_CONFIG: Final = SettingsConfigDict(
 
 
 # A browser keeps a cookie with one of these in front of its name only if it is `Secure`, among other things.
-_COOKIE_PREFIX: Final = re.compile(r"__(?:Host|Secure|Http)-", re.IGNORECASE)
+_COOKIE_PREFIX: Final = re.compile(r"^__(?:Host|Secure|Http)-", re.IGNORECASE)
 
 
 def _check_cookie_name(name: str) -> None:

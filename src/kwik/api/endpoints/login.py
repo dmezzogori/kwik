@@ -230,6 +230,14 @@ def _session_named_by(refresh_token: str, settings: BaseKwikSettings) -> str | N
         return None
 
 
+def _settings_of(request: Request | None) -> BaseKwikSettings:
+    """Return the settings for a route of an application that calls the logout without them, as it could once."""
+    if request is None:
+        msg = "logout needs the settings, or the request, to read a refresh token"
+        raise TypeError(msg)
+    return request.app.state.settings
+
+
 async def _sign_out(session_id: str, *, with_impersonator: bool, store: AuthSessionStore) -> None:
     """End a session, and for an impersonation that of the impersonator where asked. What has ended keeps its time."""
     record = await store.get(session_id)
@@ -258,7 +266,7 @@ async def logout(  # noqa: PLR0913, PLR0917
     store: AuthSessions = None,
     body: Annotated[RefreshRequest | None, Depends(_refresh_token_if_given)] = None,
     settings: Settings = None,  # type: ignore[assignment]
-    # With both the refresh token comes from the cookie too, and the cookie goes.
+    # With both the refresh token comes from the cookie too, and the cookie goes. With the first the settings are known.
     request: Request = None,  # type: ignore[assignment]
     response: Response = None,  # type: ignore[assignment]
 ) -> dict:
@@ -276,6 +284,8 @@ async def logout(  # noqa: PLR0913, PLR0917
             no cookie; or if the access token carries no session id.
 
     """
+    if settings is None and (request is not None or body is not None):
+        settings = _settings_of(request)
     refresh_tokens = [] if body is None else [body.refresh_token]
     cookie = _cookie_of(request, response, settings)
     if cookie is not None:
@@ -392,7 +402,8 @@ async def stop_impersonating(  # noqa: PLR0913, PLR0917
 
     With an auth session store, this revokes the impersonation session and opens a fresh session
     for the impersonator, which is as old as the impersonator's own session and expires no later;
-    that one, which may be in use elsewhere, is left alone. Otherwise it returns a plain access
+    that one, which may be in use elsewhere, is left alone, unless the application keeps the
+    refresh token in a cookie, where the browser has lost the one of that session. Otherwise it returns a plain access
     token for the impersonator, which expires when the impersonation token would have. Either way,
     impersonating and stopping does not renew a token. An impersonator who may not go on
     impersonating can stop all the same.

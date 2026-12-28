@@ -16,13 +16,13 @@ from typing import TYPE_CHECKING, Annotated, Any
 import pytest
 from fastapi import APIRouter, Depends, Request, Response, WebSocket
 from fastapi.responses import JSONResponse
-from sqlalchemy import ForeignKey, func, select, update
+from sqlalchemy import ForeignKey, func, select, text, update
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 from starlette.testclient import TestClient
 
 from kwik.applications import Kwik
 from kwik.auth import CookieSessionColumns, CookieSessions, cookie_sessions
-from kwik.dependencies import Session, Settings  # noqa: TC001 - FastAPI resolves annotations at runtime
+from kwik.dependencies import Session  # noqa: TC001 - FastAPI resolves annotations at runtime
 from kwik.exceptions import DuplicatedEntityError
 from kwik.models import User
 from kwik.routers import RouteAccess, route_access
@@ -162,10 +162,22 @@ async def after_a_query(_row: CurrentMember, session: Session) -> bool:
     return session.in_transaction()
 
 
+@members_router.get("/query-first-and-slow", dependencies=[Depends(query_first)])
+async def slow_after_a_query(request: Request, row: CurrentMember) -> int:
+    """Wait inside the transaction."""
+    return await slow(request, row)
+
+
+@members_router.get("/query-first-and-fail", dependencies=[Depends(query_first)])
+async def fail_after_a_query(_row: CurrentMember) -> None:
+    """Refuse the request inside the transaction."""
+    raise DuplicatedEntityError
+
+
 @members_router.get("/by-hand")
-async def by_hand(request: Request, session: Session, settings: Settings) -> int:
+async def by_hand(request: Request, session: Session) -> int:
     """Ask for the session without the dependency."""
-    return (await member_sessions.current(request, session, settings)).member_id
+    return (await member_sessions.current(request, session)).member_id
 
 
 @members_router.post("/logout")
@@ -409,6 +421,17 @@ class TestCurrent:
             clock.pass_by(time)
             assert await answer(client, f"{prefix}/me") == status
 
+    async def test_a_session_that_ends_sooner(
+        self, client: KwikClient, sessions: async_sessionmaker[AsyncSession], clock: Clock
+    ) -> None:
+        """An application can set an end for one session, also where the others have none."""
+        await client.post(f"{API}/idle/login")
+        async with sessions.begin() as session:
+            await session.execute(update(IdleSession).values(expires_at=clock.now + SECOND))
+        assert await answer(client, "/idle/me") == HTTPStatus.OK
+        clock.pass_by(SECOND)
+        assert await answer(client, "/idle/me") == HTTPStatus.UNAUTHORIZED
+
     @pytest.mark.parametrize(("prefix", "ends"), [("/members", True), ("/idle", False)])
     @pytest.mark.usefixtures("sessions")
     async def test_a_session_in_use(self, client: KwikClient, clock: Clock, prefix: str, *, ends: bool) -> None:
@@ -481,25 +504,62 @@ class TestCurrent:
         await sign_in(client)
         assert (await client.get(f"{API}/members/by-hand")).json() == SOMEBODY
 
-    async def test_nobody_waits_for_a_slow_route(self, concurrent_client: KwikClient, clock: Clock) -> None:
+    @pytest.mark.parametrize("path", ["slow", "query-first-and-slow"])
+    async def test_nobody_waits_for_a_slow_route(self, concurrent_client: KwikClient, clock: Clock, path: str) -> None:
         """The use is written and committed before the route runs, so the other requests of the person go on."""
         sessions = await prepare(concurrent_client)
         key = await sign_in(concurrent_client)
         clock.pass_by(INTERVAL)
         state = concurrent_client.app.state
         state.slow_is_here, state.go_on = asyncio.Event(), asyncio.Event()
-        waiting = asyncio.create_task(concurrent_client.get(f"{API}/members/slow"))
+        waiting = asyncio.create_task(concurrent_client.get(f"{API}/members/{path}"))
         try:
             async with asyncio.timeout(WAIT_LIMIT / 3):
                 await state.slow_is_here.wait()
                 assert (await row_of(sessions, key)).last_seen_at == clock.now
                 clock.pass_by(INTERVAL)
                 fast = await asyncio.gather(*(answer(concurrent_client) for _ in range(FAST_REQUESTS)))
+                used = (await row_of(sessions, key)).last_seen_at
+                assert (await concurrent_client.post(f"{API}/members/logout")).json() == SOMEBODY
         finally:
             state.go_on.set()
             slow_response = await waiting
         assert fast == [HTTPStatus.OK] * FAST_REQUESTS
         assert slow_response.json() == SOMEBODY
+        assert used == clock.now
+
+    async def test_a_transaction_that_goes_on(self, concurrent_client: KwikClient, clock: Clock) -> None:
+        """The use is written apart from it, and counts also when it is rolled back."""
+        sessions = await prepare(concurrent_client)
+        key = await sign_in(concurrent_client)
+        clock.pass_by(INTERVAL)
+        assert await answer(concurrent_client, "/members/query-first-and-fail") == HTTPStatus.CONFLICT
+        assert (await row_of(sessions, key)).last_seen_at == clock.now
+
+    @pytest.mark.parametrize("trouble", ["no connection", "an error"])
+    async def test_a_use_that_cannot_be_written(
+        self,
+        concurrent_client: KwikClient,
+        clock: Clock,
+        monkeypatch: pytest.MonkeyPatch,
+        loguru_messages: list[str],
+        trouble: str,
+    ) -> None:
+        """The request goes on, and waits for no second connection. A later one writes it."""
+        sessions = await prepare(concurrent_client)
+        key = await sign_in(concurrent_client)
+        opened = clock.now
+        clock.pass_by(INTERVAL)
+        with monkeypatch.context() as patch:
+            if trouble == "no connection":
+                patch.setattr(cookie_sessions, "has_free_connection", lambda _pool: False)
+            else:
+                patch.setattr(member_sessions, "_write_of_use", lambda *_: text("SELECT 1 / 0"))
+            assert await answer(concurrent_client, "/members/query-first") == HTTPStatus.OK
+        assert (await row_of(sessions, key)).last_seen_at == opened
+        lines = [message for message in loguru_messages if "last use" in message]
+        assert len(lines) == (trouble == "an error")
+        assert await answer(concurrent_client, "/members/query-first") == HTTPStatus.OK
         assert (await row_of(sessions, key)).last_seen_at == clock.now
 
     async def test_nobody_waits_for_whoever_holds_the_row(self, concurrent_client: KwikClient, clock: Clock) -> None:

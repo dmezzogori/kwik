@@ -152,7 +152,7 @@ added_params = []
 replacement = ""
 context_manager = false
 blocking = false
-note = "The body of a logout, if it is a refresh token; since 2.5"
+note = "Private; the body of a logout, if it is a refresh token; since 2.5"
 
 [[symbol]]
 name = "kwik.api.endpoints.login.impersonate"

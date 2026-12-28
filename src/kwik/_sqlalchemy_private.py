@@ -4,8 +4,8 @@ What kwik needs of SQLAlchemy and nothing public gives, each in one function, wh
 A release of SQLAlchemy can change these names, also one that kwik's requirement allows. A function that does not find
 what it knows raises `RuntimeError`, which names the versions and says what to do. It never goes on with a guess.
 
-`is_flushing` is for `kwik.bridge`, `connection_of_a_flush` for the login, `has_free_connection` for the login limiter,
-and the others are for the testing plugin.
+`is_flushing` is for `kwik.bridge`, `connection_of_a_flush` for the login, `has_free_connection` for the login limiter
+and the cookie sessions, and the others are for the testing plugin.
 """
 
 from __future__ import annotations

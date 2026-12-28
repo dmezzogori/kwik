@@ -122,7 +122,7 @@ def _read_cookie(request: Request, name: str, settings: BaseKwikSettings) -> str
         _seen_twice.add(name)
         logger.warning(
             "A browser has sent two cookies with the name {}, and kwik uses neither: another host of the domain may "
-            "have set one, or the cookie has had another path before. Kwik says this once. See {}",
+            "have set one, or the application itself, as with another path before. Kwik says this once. See {}",
             name,
             _HANDBOOK_SECTION,
         )

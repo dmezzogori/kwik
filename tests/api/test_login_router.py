@@ -18,11 +18,12 @@ from typing import TYPE_CHECKING
 
 import jwt
 import pytest
+from fastapi import Request, Response
 
 from kwik.api.endpoints.login import logout
-from kwik.auth import InMemoryAuthSessionStore, revoke_session
+from kwik.auth import InMemoryAuthSessionStore, open_session, revoke_session
 from kwik.exceptions import InvalidBearerTokenError
-from kwik.schemas import TokenPayload
+from kwik.schemas import RefreshRequest, TokenPayload
 from kwik.security import (
     create_refresh_token,
     create_token,
@@ -581,6 +582,21 @@ class TestLoginRouter:
 
         with pytest.raises(InvalidBearerTokenError):
             await logout(token=token, store=InMemoryAuthSessionStore())
+
+    async def test_logout_called_with_some_of_the_arguments(
+        self, client: KwikClient, settings: BaseKwikSettings, auth_store: InMemoryAuthSessionStore
+    ) -> None:
+        """A route of an application needs no settings with a request, and hears of them without one."""
+        request = Request({"type": "http", "method": "POST", "app": client.app, "headers": [], "path": LOGOUT_URL})
+        for arguments in ({"request": request, "response": Response()}, {"request": request}, {"settings": settings}):
+            issued = await open_session(user_id=USER_ID_WITHOUT_SESSION, settings=settings, store=auth_store)
+            body = RefreshRequest(refresh_token=issued.refresh_token)
+            assert await logout(None, auth_store, body, **arguments) == {"msg": "Session revoked"}
+            record = await auth_store.get(decode_token(token=issued.access_token, settings=settings).sid)
+            assert record is not None
+            assert record.revoked_at is not None
+        with pytest.raises(TypeError, match="settings"):
+            await logout(None, auth_store, body)
 
     async def test_logout_without_store_is_501(self, legacy_client: KwikClient, settings: BaseKwikSettings) -> None:
         """An application with no session store answers 501 on logout."""
