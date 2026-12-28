@@ -167,6 +167,7 @@ async def read_sessions(q: ListQuery, search: Search, context: UserContext) -> l
     assert_type(rows, list[UserSession])
     await crud.paginate(select(UserSession), search=search, context=context, **q)
     await crud.get_multi(context=context, **q)
+    await crud.paginate(crud.filtered(select(UserSession), terms=None), terms=None, context=context)
     return list(await context.session.scalars(crud.filtered(select(UserSession.id), search=search, terms=1)))
 
 

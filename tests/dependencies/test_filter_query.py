@@ -6,6 +6,7 @@ import pytest
 from fastapi.exceptions import RequestValidationError
 
 from kwik.dependencies.filter_query import _filters
+from kwik.exceptions import BadRequestError
 
 
 class TestFilters:
@@ -79,6 +80,12 @@ class TestFilters:
 
         (error,) = caught.value.errors()
         assert (error["type"], error["loc"]) == ("missing", ("query", missing))
+
+    @pytest.mark.parametrize("reserved", ["skip", "limit", "sort", "search", "context", "self"])
+    async def test_the_name_of_a_parameter_of_a_list_is_no_filter(self, reserved: str) -> None:
+        """A route hands the filters on as keywords, where it would be a second value for the parameter."""
+        with pytest.raises(BadRequestError, match=f"^Invalid filter field '{reserved}'$"):
+            await _filters(filter_key=reserved, value="1")
 
     async def test_filters_special_characters_in_values(self) -> None:
         """Test filter_key and value with special characters."""

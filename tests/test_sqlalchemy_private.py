@@ -379,6 +379,22 @@ def test_a_statement_that_does_not_say_so_is_refused(name: str) -> None:
         private.cuts_or_merges_rows(SimpleNamespace(**flags))
 
 
+def test_a_statement_that_locks_its_rows() -> None:
+    """In whichever mode; a lock in a condition is none of its own."""
+    locked = select(Item.id).with_for_update()
+
+    assert private.locks_rows(select(Item).with_for_update())
+    assert private.locks_rows(select(Item).with_for_update(read=True, skip_locked=True))
+    assert not private.locks_rows(select(Item).where(Item.id.in_(locked)))
+
+
+@pytest.mark.parametrize("statement", [SimpleNamespace(), SimpleNamespace(_for_update_arg=False)])
+def test_a_statement_that_does_not_say_whether_it_locks_is_refused(statement: SimpleNamespace) -> None:
+    """A name that is gone is no lock that is missing."""
+    with pytest.raises(RuntimeError, match=has_changed("Select._for_update_arg")):
+        private.locks_rows(statement)
+
+
 class TestFreeConnection:
     """Whether a checkout has to wait for somebody else."""
 

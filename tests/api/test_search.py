@@ -12,7 +12,7 @@ from sqlalchemy import select
 
 from kwik.applications import Kwik
 from kwik.crud import AutoCRUD, NoUserCtx
-from kwik.dependencies import ListQuery, NoUserContext, Search  # noqa: TC001 - FastAPI reads the annotations
+from kwik.dependencies import Filters, ListQuery, NoUserContext, Search  # noqa: TC001 - FastAPI reads the annotations
 from kwik.schemas import Page, Paginated
 from kwik.testing.fixtures.app_client import bound_client
 from tests.crud.models_for_tests import Parent
@@ -87,6 +87,13 @@ async def read_earlier(q: ListQuery, context: NoUserContext) -> Page[Parent]:
     """List the parents as before there was a search."""
     total, data = await EarlierParentCRUD().get_multi(context=context, **q)
     return {"total": total, "data": data}
+
+
+@router.get("/every-name")
+async def read_every_name(filters: Filters, search: Search, context: NoUserContext) -> list[str]:
+    """Return the names of all that match, without a page, as the handbook does it with the ids."""
+    matching = SearchedParentCRUD().filtered(select(Parent.name).order_by(Parent.id), search=search, **filters)
+    return list(await context.session.scalars(matching))
 
 
 @router.get("/text")
@@ -178,6 +185,8 @@ def test_the_document_shows_the_bound(listing_app: Kwik) -> None:
         ("/searched", {"search": "a\0"}, "Invalid search"),
         ("/searched", {"filter_key": "search", "value": "a"}, "Invalid filter field 'search'"),
         ("/searched", {"filter_key": "self", "value": "a"}, "Invalid filter field 'self'"),
+        ("/every-name", {"filter_key": "search", "value": "a"}, "Invalid filter field 'search'"),
+        ("/every-name", {"filter_key": "limit", "value": "1"}, "Invalid filter field 'limit'"),
         ("/unsearched", {"search": "a"}, "This list has no search"),
     ],
 )
@@ -188,6 +197,15 @@ async def test_a_search_that_cannot_be_done_is_refused(
     response = await listing_client.get(path, params=params)
 
     assert (response.status_code, response.json()) == (HTTPStatus.BAD_REQUEST, {"detail": detail})
+
+
+async def test_every_match_without_a_page(listing_client: KwikClient) -> None:
+    """The filter and the search of the same request."""
+    found = await listing_client.get("/every-name", params={"search": "ANNA"})
+    filtered = await listing_client.get("/every-name", params={"search": "a", "filter_key": "name", "value": "Anna"})
+
+    assert found.json() == ["Anna", "Hannah"]
+    assert filtered.json() == ["Anna"]
 
 
 async def test_a_class_that_overrides_get_multi_as_before(listing_client: KwikClient) -> None:

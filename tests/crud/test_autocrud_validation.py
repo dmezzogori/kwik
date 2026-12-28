@@ -471,6 +471,18 @@ def test_a_search_in_an_unknown_field_is_refused(name: str) -> None:
         _crud_with_lists(list_search_fields=("name", name))
 
 
+def test_the_fields_to_search_in_are_no_text() -> None:
+    """The comma of a tuple with one field is easy to forget."""
+    with pytest.raises(ValueError, match=r"ListedCRUD\.list_search_fields is the text 'name'.*\('name',\)"):
+        _crud_with_lists(list_search_fields="name")
+
+
+def test_the_expressions_of_a_class_that_has_none_cannot_be_changed() -> None:
+    """They are those of every other class too."""
+    with pytest.raises(TypeError):
+        AutoCRUD.list_expressions["size"] = _LENGTH  # type: ignore[index]
+
+
 @pytest.mark.parametrize("name", ["id", "size", "kind", "moment"])
 def test_a_search_in_what_is_no_text_is_refused(name: str) -> None:
     """PostgreSQL has no such search in a number or an enum, and the error says how to get a text."""

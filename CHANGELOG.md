@@ -17,7 +17,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - **`search` is no name of a filter any more**: `?filter_key=search` answers `400` in a route with `ListQuery`, also where a model has a column `search`. If clients filter by such a column, give it another name in `list_expressions`. `?filter_key=self` answers `400` too, where it was a `500`.
-- **A client can sort by a hybrid property or a synonym** that `list_allowed_fields` names. It could only filter by it, and sorting answered `400`.
+- **`Filters` refuses the same names as `ListQuery`**: `skip`, `limit`, `sort`, `search`, `context` and `self`. In a route that hands the filters on to `get_multi` most of them were a `500`. If a route of yours reads a filter with such a name itself, give it another one.
+- **A client can sort by a hybrid property or a synonym** that `list_allowed_fields` names. It could only filter by it, and sorting answered `400`. It still does for a hybrid property that has no order, such as one with a comparator that only compares.
 - **A filter value with a NUL character answers `400`**, where PostgreSQL refused the statement and the answer was `500`.
 - **A CRUD class of yours that has a `paginate` or a `filtered` of its own keeps it**, and its lists work as before, since `get_multi` calls neither. A type checker may say that its parameters are not those of kwik's.
 

@@ -5,8 +5,8 @@ A release of SQLAlchemy can change these names, also one that kwik's requirement
 what it knows raises `RuntimeError`, which names the versions and says what to do. It never goes on with a guess.
 
 `is_flushing` is for `kwik.bridge`, `connection_of_a_flush` for the login, `has_free_connection` for the login limiter
-and the cookie sessions, `cuts_or_merges_rows` for the lists of the CRUD classes, and the others are for the testing
-plugin.
+and the cookie sessions, `cuts_or_merges_rows` and `locks_rows` for the lists of the CRUD classes, and the others are
+for the testing plugin.
 """
 
 from __future__ import annotations
@@ -18,6 +18,7 @@ import sqlalchemy
 from sqlalchemy import Transaction, event, null
 from sqlalchemy.orm import SessionTransaction, column_property, query_expression
 from sqlalchemy.pool import QueuePool
+from sqlalchemy.sql.selectable import ForUpdateArg
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -112,6 +113,19 @@ def cuts_or_merges_rows(statement: Select[Any]) -> bool:
         if not isinstance(flag, bool):
             _fail_changed(f"Select.{name}")
     return any(flags.values())
+
+
+def locks_rows(statement: Select[Any]) -> bool:
+    """
+    Return whether `statement` has a ``FOR UPDATE``, or another lock of `Select.with_for_update`.
+
+    Reads `Select._for_update_arg`, None without a lock. Nothing public tells whether a statement has one.
+    """
+    name = "_for_update_arg"
+    lock = getattr(statement, name, False)
+    if lock is not None and not isinstance(lock, ForUpdateArg):
+        _fail_changed(f"Select.{name}")
+    return lock is not None
 
 
 class _GuardedCalls:

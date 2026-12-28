@@ -365,7 +365,7 @@ Write the names as Kwik stores them, in lower case and without spaces around the
 
 - Pagination: `skip`, `limit`
 - Sorting: `?sorting=id:desc,created_at` → `[('id', 'desc'), ('created_at', 'asc')]`. Anything else, such as `-id` or `id:DESC`, answers 400.
-- Filters: key/value pair, e.g. `?filter_key=name&value=alpha`. One of the two without the other answers 422, so do not give a route with `ListQuery` a parameter `value` or `filter_key` of its own. The names of the parameters of a list, such as `limit` or `search`, are no names of a filter.
+- Filters: key/value pair, e.g. `?filter_key=name&value=alpha`. One of the two without the other answers 422, so do not give a route with `ListQuery` a parameter `value` or `filter_key` of its own. The names of the parameters of a list, such as `limit` or `search`, are no names of a filter and answer 400.
 
 A search is a dependency of its own, `Search`, which reads `?search=lamp`: see [Search](autocrud.md#search).
 

@@ -6,9 +6,6 @@ from typing import TYPE_CHECKING, Annotated, TypedDict
 
 from fastapi import Depends
 
-from kwik.crud._query import LIST_PARAMETERS
-from kwik.exceptions import BadRequestError
-
 from .filter_query import Filters  # noqa: TC001
 from .pagination import Pagination  # noqa: TC001
 from .sorting_query import Sorting  # noqa: TC001
@@ -30,18 +27,7 @@ async def _list_query(
     sort: Sorting,
     filters: Filters,
 ) -> _ListQueryParameters:
-    """
-    Compose pagination, sorting, and filters into a single dict.
-
-    Raises:
-        BadRequestError: If a filter key is the name of another list parameter, which would
-            replace it (``?filter_key=limit&value=...``).
-
-    """
-    for key in filters:
-        if key in LIST_PARAMETERS:
-            msg = f"Invalid filter field '{key}'"
-            raise BadRequestError(msg)
+    """Compose pagination, sorting, and filters into a single dict. `Filters` refuses the names of the others."""
     return {**pagination, "sort": sort, **filters}  # type: ignore[return-value]
 
 

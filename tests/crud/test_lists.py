@@ -11,10 +11,10 @@ from typing import TYPE_CHECKING, Any, ClassVar
 
 import pytest
 from pydantic import BaseModel
-from sqlalchemy import ForeignKey, Integer, String, func, inspect, select
+from sqlalchemy import ForeignKey, Integer, String, TypeDecorator, func, inspect, select
 from sqlalchemy.dialects.postgresql import distinct_on
 from sqlalchemy.exc import InvalidRequestError
-from sqlalchemy.ext.hybrid import hybrid_property
+from sqlalchemy.ext.hybrid import Comparator, hybrid_property
 from sqlalchemy.orm import Mapped, aliased, contains_eager, mapped_column, relationship, selectinload
 
 from kwik.crud import ALL_FIELDS, AllFields, AutoCRUD, Context, NoUserCtx
@@ -26,7 +26,7 @@ from tests.crud.models_for_tests import Bookmark, Reader, Seat
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
-    from sqlalchemy import Select, SQLColumnExpression
+    from sqlalchemy import ColumnElement, Dialect, Select, SQLColumnExpression
     from sqlalchemy.sql.base import ExecutableOption
 
     from kwik.database import KwikAsyncSession
@@ -37,6 +37,27 @@ OSLO, BERGEN = "Oslo", "Bergen"
 PAINTINGS = {"Winter": (OSLO, BERTA), "Autumn": (BERGEN, ADA), "Spring": (OSLO, ADA), "Summer": (OSLO, None)}
 IN_OSLO = ["Winter", "Spring", "Summer"]
 UNKNOWN_NAME = "unknown"
+
+
+class AnyCase(Comparator[str]):
+    """Compares a text whatever its case, and does nothing else: it has no order and no search."""
+
+    def __eq__(self, other: object) -> ColumnElement[bool]:  # type: ignore[override]
+        """Compare both in small letters."""
+        return func.lower(self.__clause_element__()) == func.lower(other)
+
+    __hash__ = None  # type: ignore[assignment]
+
+
+class Bracketed(TypeDecorator[str]):
+    """A text that is stored in brackets."""
+
+    impl = String
+    cache_ok = True
+
+    def process_bind_param(self, value: str | None, _dialect: Dialect) -> str | None:
+        """Put the brackets around it."""
+        return None if value is None else f"[{value}]"
 
 
 class Painter(Base):
@@ -58,12 +79,34 @@ class Painting(Base):
     place: Mapped[str] = mapped_column("kept_in", String(100))
     painter_id: Mapped[int | None] = mapped_column(ForeignKey(Painter.id))
     painter: Mapped[Painter | None] = relationship()
+    mark: Mapped[str | None] = mapped_column(Bracketed)
     remarks: Mapped[list[Remark]] = relationship(order_by="Remark.id")
 
     @hybrid_property
     def caption(self) -> str:
         """Return the place and the title in one."""
         return self.place + ": " + self.title
+
+    @hybrid_property
+    def folded_title(self) -> str:
+        """Return the title in small letters."""
+        return self.title.lower()
+
+    @folded_title.inplace.comparator
+    @classmethod
+    def _folded_title(cls) -> AnyCase:
+        """Compare the title whatever its case."""
+        return AnyCase(cls.title)
+
+    @hybrid_property
+    def signature(self) -> str:
+        """Return the name of the painter, which only an object can read over its relationship."""
+        return self.painter.name if self.painter else ""
+
+    @hybrid_property
+    def is_old(self) -> bool:
+        """Return the same for every painting, so that the class has no expression for it."""
+        return True
 
 
 class Remark(Base):
@@ -295,6 +338,20 @@ class TestPaginate:
         with pytest.raises(TypeError, match=r"Painting\.id\.in_\("):
             await PaintingCRUD().paginate(statement, context=context)
 
+    async def test_a_statement_that_locks_rows_is_refused(self, context: NoUserCtx) -> None:
+        """The count would lock every row that matches, whatever is on the page."""
+        free = select(Painting).with_for_update(skip_locked=True)
+
+        with captured_statements(context.session) as sent, pytest.raises(TypeError, match=r"^paginate .* lock"):
+            await PaintingCRUD().paginate(free, limit=1, context=context)
+
+        assert sent == []
+
+    async def test_the_error_names_the_key_of_the_model(self, context: NoUserCtx) -> None:
+        """Which is not always `id`."""
+        with pytest.raises(TypeError, match=r"Seat\.row\.in_\("):
+            await SeatCRUD().paginate(select(Seat).limit(1), context=context)
+
     async def test_the_bound_goes_into_a_condition(self, context: NoUserCtx) -> None:
         """As the error says: the last two paintings, and a client can sort them."""
         last = select(Painting.id).order_by(Painting.id.desc()).limit(2)
@@ -523,6 +580,19 @@ class TestSearch:
         assert titles(await crud.paginate(select(Painting), search="oslo: w", context=context)) == (1, ["Winter"])
         assert titles(await crud.paginate(select(Painting), search="retn", context=context)) == (1, ["Winter"])
 
+    async def test_a_text_of_a_type_of_ones_own_is_searched_as_it_is_stored(self, context: NoUserCtx) -> None:
+        """The type would put its brackets around the text to look for, and only whole values would be found."""
+
+        class MarkedPaintingCRUD(PaintingCRUD):
+            list_search_fields: ClassVar[Sequence[str]] = ("mark",)
+
+        context.session.add(Painting(title="Evening", place=OSLO, mark="A-17"))
+        await context.session.flush()
+
+        for text in ("-1", "a-17", "[a"):
+            found = await MarkedPaintingCRUD().paginate(select(Painting), search=text, context=context)
+            assert titles(found) == (1, ["Evening"])
+
     @pytest.mark.parametrize("crud", [SearchedPaintingCRUD(), PaintingCRUD()], ids=["search", "no search"])
     @pytest.mark.parametrize("search", [None, "", "  ", "\t\n"])
     async def test_nothing_to_look_for_is_no_search(
@@ -565,14 +635,39 @@ async def test_a_client_can_sort_by_a_hybrid_property(context: NoUserCtx, direct
     assert titles(await PaintingCRUD().get_multi(sort=[("caption", direction)], context=context)) == (4, expected)
 
 
+@pytest.mark.parametrize("name", ["folded_title", "signature", "is_old"])
+async def test_a_hybrid_property_without_an_order_is_refused(context: NoUserCtx, name: str) -> None:
+    """One that can only be compared, and those without an expression: a client may still filter by the first."""
+
+    class ComparedPaintingCRUD(PaintingCRUD):
+        list_allowed_fields: ClassVar[set[str]] = {"folded_title", "signature", "is_old"}
+
+    crud = ComparedPaintingCRUD()
+
+    for direction in ("asc", "desc"):
+        with pytest.raises(BadRequestError, match=rf"^Invalid sort field '{name}'$"):
+            await crud.get_multi(sort=[(name, direction)], context=context)
+    assert titles(await crud.get_multi(folded_title="WINTER", context=context)) == (1, ["Winter"])
+
+
 async def test_a_class_with_methods_of_these_names_keeps_its_lists(context: NoUserCtx) -> None:
-    """`get_multi` calls neither of them, so an application that had them before kwik goes on working."""
+    """`get_multi` calls none of them, so an application that had them before kwik goes on working."""
 
     class OwnPaintingCRUD(PaintingCRUD):
+        def _page(self, number: int) -> int:
+            return number
+
+        def _narrow(self) -> None:
+            return None
+
+        def _value_of(self) -> None:
+            return None
+
         def paginate(self, page: int) -> int:  # type: ignore[override]
             return page
 
         def filtered(self) -> None:  # type: ignore[override]
             return None
 
-    assert titles(await OwnPaintingCRUD().get_multi(place=OSLO, context=context)) == (3, IN_OSLO)
+    found = await OwnPaintingCRUD().get_multi(place=OSLO, sort=[("title", "asc")], context=context)
+    assert titles(found) == (3, sorted(IN_OSLO))
