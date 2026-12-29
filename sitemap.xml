@@ -2,46 +2,50 @@
 <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
     <url>
          <loc>https://davide.mezzogori.com/kwik/</loc>
-         <lastmod>2026-12-28</lastmod>
+         <lastmod>2026-12-29</lastmod>
     </url>
     <url>
          <loc>https://davide.mezzogori.com/kwik/authentication/</loc>
-         <lastmod>2026-12-28</lastmod>
+         <lastmod>2026-12-29</lastmod>
     </url>
     <url>
          <loc>https://davide.mezzogori.com/kwik/autocrud/</loc>
-         <lastmod>2026-12-28</lastmod>
+         <lastmod>2026-12-29</lastmod>
     </url>
     <url>
          <loc>https://davide.mezzogori.com/kwik/cookie-sessions/</loc>
-         <lastmod>2026-12-28</lastmod>
+         <lastmod>2026-12-29</lastmod>
     </url>
     <url>
          <loc>https://davide.mezzogori.com/kwik/database/</loc>
-         <lastmod>2026-12-28</lastmod>
+         <lastmod>2026-12-29</lastmod>
     </url>
     <url>
          <loc>https://davide.mezzogori.com/kwik/mail/</loc>
-         <lastmod>2026-12-28</lastmod>
+         <lastmod>2026-12-29</lastmod>
     </url>
     <url>
          <loc>https://davide.mezzogori.com/kwik/migration-2.0/</loc>
-         <lastmod>2026-12-28</lastmod>
+         <lastmod>2026-12-29</lastmod>
+    </url>
+    <url>
+         <loc>https://davide.mezzogori.com/kwik/operations/</loc>
+         <lastmod>2026-12-29</lastmod>
     </url>
     <url>
          <loc>https://davide.mezzogori.com/kwik/proxy/</loc>
-         <lastmod>2026-12-28</lastmod>
+         <lastmod>2026-12-29</lastmod>
     </url>
     <url>
          <loc>https://davide.mezzogori.com/kwik/testing-fixtures/</loc>
-         <lastmod>2026-12-28</lastmod>
+         <lastmod>2026-12-29</lastmod>
     </url>
     <url>
          <loc>https://davide.mezzogori.com/kwik/testing/</loc>
-         <lastmod>2026-12-28</lastmod>
+         <lastmod>2026-12-29</lastmod>
     </url>
     <url>
          <loc>https://davide.mezzogori.com/kwik/writing-endpoints/</loc>
-         <lastmod>2026-12-28</lastmod>
+         <lastmod>2026-12-29</lastmod>
     </url>
 </urlset>
