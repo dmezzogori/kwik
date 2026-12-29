@@ -125,6 +125,9 @@ def test_the_code_of_an_error_of_kwik_is_its_name(name: str) -> None:
         # One argument is the detail, also a number.
         (EntityNotFoundError(A_NUMBER), (HTTPStatus.NOT_FOUND, A_NUMBER, "entity_not_found", None)),
         (BadRequestError(code=OTHER_CODE), (HTTPStatus.BAD_REQUEST, "Bad request", OTHER_CODE, None)),
+        # Nothing to say is allowed, as before there were classes that say it.
+        (KwikError(TEAPOT, None), (TEAPOT, None, None, None)),  # type: ignore[arg-type] - as an old call
+        (KwikError(status_code=TEAPOT), (TEAPOT, None, None, None)),
     ],
 )
 def test_an_error_takes_what_is_given_and_the_rest_from_its_class(error: KwikError, expected: tuple[object]) -> None:
@@ -137,11 +140,10 @@ def test_an_error_takes_what_is_given_and_the_rest_from_its_class(error: KwikErr
     [
         ((), {}, "KwikError has no status_code"),
         ((TEXT,), {}, "KwikError has no status_code"),
-        ((), {"status_code": TEAPOT}, "KwikError has no detail"),
         ((TEAPOT, TEXT), {"kode": "x"}, "kode"),
     ],
 )
-def test_an_error_without_a_status_or_a_detail_fails_where_it_is_raised(
+def test_an_error_without_a_status_fails_where_it_is_raised(
     arguments: tuple[object], given: dict[str, object], says: str
 ) -> None:
     """The text names the class and what it lacks."""

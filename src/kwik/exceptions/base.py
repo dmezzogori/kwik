@@ -32,7 +32,8 @@ class KwikError(Exception):
 
     status_code: int
     detail: Any
-    code: str | None = None
+    # A text. An application may have given its errors a code of another type before kwik had one, and may keep it.
+    code: Any = None
     headers: dict[str, str] | None = None
 
     @overload
@@ -60,7 +61,7 @@ class KwikError(Exception):
         Set what is given, and the rest as the class has it.
 
         Raises:
-            TypeError: If neither the class nor the raise has a status, or a detail.
+            TypeError: If neither the class nor the raise has a status.
 
         """
         super().__init__()
@@ -78,12 +79,13 @@ class KwikError(Exception):
         code: str | None = None,
     ) -> None:
         """Set the four attributes on the error itself, each from its class where it is None."""
-        for name, value in {"status_code": status_code, "detail": detail}.items():
-            said = getattr(self, name, None) if value is None else value
-            if said is None:
-                msg = f"{type(self).__name__} has no {name}: give the class one, or the raise"
-                raise TypeError(msg)
-            setattr(self, name, said)
+        status_code = getattr(self, "status_code", None) if status_code is None else status_code
+        if status_code is None:
+            msg = f"{type(self).__name__} has no status_code: give the class one, or the raise"
+            raise TypeError(msg)
+        self.status_code = status_code
+        # None too, if nobody has anything to say.
+        self.detail = getattr(self, "detail", None) if detail is None else detail
         self.code = self.code if code is None else code
         headers = self.headers if headers is None else headers
         # A copy: whoever catches the error may add one, and the class is for all of them.

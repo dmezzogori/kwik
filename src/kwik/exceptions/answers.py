@@ -45,7 +45,7 @@ def answer_for(error: BaseException) -> ErrorAnswer | None:
             answer = answer_for(error)
             if answer is None:
                 raise
-            await websocket.close(code=1008, reason=str(answer.detail))
+            await websocket.close(code=1008, reason=answer.code or f"error {answer.status_code}")
 
     It knows a `KwikError`, an ``HTTPException``, a violated foreign key, a row that has changed meanwhile, and a
     database without a free connection. It logs nothing.

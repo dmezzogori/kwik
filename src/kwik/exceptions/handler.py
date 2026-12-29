@@ -61,7 +61,9 @@ def _respond(request: Request | None, answer: ErrorAnswer) -> JSONResponse:
 
 async def kwik_exception_handler(request: Request, exc: KwikError) -> JSONResponse:
     """Handle KwikException by returning JSON response with error details."""
-    return _respond(request, cast("ErrorAnswer", answer_for(exc)))
+    # An application may have registered this for a class of its own that only looks like a `KwikError`.
+    answer = answer_for(exc) or ErrorAnswer(exc.status_code, exc.detail, headers=exc.headers)
+    return _respond(request, answer)
 
 
 async def value_error_handler(request: Request, exc: ValueError) -> JSONResponse:

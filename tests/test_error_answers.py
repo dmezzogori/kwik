@@ -80,7 +80,7 @@ class PlainError(KwikError):
 class NumberedError(PlainError):
     """One whose code an application used for something else before."""
 
-    code = Number.SEVEN  # type: ignore[assignment] - what a checker says of such a class
+    code = Number.SEVEN
 
 
 class OldError(KwikError):
@@ -306,6 +306,31 @@ def test_the_responses_of_a_route(router_class: type[APIRouter]) -> None:
     assert responses["410"]["content"]["application/json"]["examples"] == {"PlainError": {"value": {"detail": "Gone"}}}
     for example in content["examples"].values():
         ErrorResponse.model_validate(example["value"])
+
+
+async def test_the_handler_of_kwik_for_another_class() -> None:
+    """An application may have registered it for an error that has the attributes and another base."""
+
+    class OtherError(Exception):
+        status_code = HTTPStatus.IM_A_TEAPOT
+        detail = "Tea"
+        headers = None
+
+    response = await kwik_exception_handler(None, OtherError())  # type: ignore[arg-type] - as said
+
+    assert (response.status_code, response.body) == (HTTPStatus.IM_A_TEAPOT, b'{"detail":"Tea"}')
+
+
+def test_the_headers_of_an_answer_are_a_copy() -> None:
+    """Whoever changes them does not change the error."""
+    error = HTTPException(HTTPStatus.IM_A_TEAPOT, headers={"X-Tea": "green"})
+    answer = answer_for(error)
+    assert answer is not None
+    assert answer.headers is not None
+
+    answer.headers["X-Tea"] = "black"
+
+    assert error.headers == {"X-Tea": "green"}
 
 
 def test_a_code_that_is_no_text_is_not_in_the_document() -> None:
