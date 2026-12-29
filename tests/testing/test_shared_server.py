@@ -1,8 +1,9 @@
 """
 Tests for `kwik_shared_postgres`: one PostgreSQL server for a run with pytest-xdist, and a database for each worker.
 
-Each of them is a run in a process of its own. Its tests write down which database they have and on which container, and
-the test outside looks at that when the run has ended.
+Most of them are a run in a process of its own. Its tests write down which database they have and on which container,
+and the test outside looks at that when the run has ended. The last ones call the hooks with a container that does
+nothing.
 """
 
 from __future__ import annotations
@@ -19,6 +20,7 @@ import docker
 import pytest
 from docker.errors import NotFound
 
+from kwik.testing import shared_server
 from tests.testing.inner_run import INI, LIMIT_SECONDS
 
 if TYPE_CHECKING:
@@ -269,3 +271,55 @@ def test_a_server_that_does_not_start_ends_the_run_with_one_error(
     assert result.ret == pytest.ExitCode.USAGE_ERROR
     result.stderr.fnmatch_lines([f"ERROR: kwik_shared_postgres*{DEFAULT_IMAGE}*Docker*"])
     result.stderr.no_fnmatch_line("*Traceback*")
+
+
+class Configuration:
+    """What the hooks use of the configuration of a run."""
+
+    def __init__(self, *, is_shared: bool) -> None:
+        """Set what the setting says."""
+        self.stash = pytest.Stash()
+        self._values = {"kwik_shared_postgres": is_shared, IMAGE_SETTING: DEFAULT_IMAGE}
+
+    def getini(self, name: str) -> object:
+        """Return the value of a setting."""
+        return self._values[name]
+
+
+class Container:
+    """A container that does not start, and notes what is asked of it."""
+
+    def __init__(self) -> None:
+        """Note nothing yet."""
+        self.calls: list[str] = []
+
+    def start(self) -> None:
+        """Fail, as when PostgreSQL does not answer in time."""
+        self.calls.append("start")
+        msg = "no answer"
+        raise TimeoutError(msg)
+
+    def stop(self) -> None:
+        """Remove the container."""
+        self.calls.append("stop")
+
+
+@pytest.mark.parametrize("is_shared", [True, False])
+def test_a_container_whose_start_fails_is_removed(monkeypatch: pytest.MonkeyPatch, *, is_shared: bool) -> None:
+    """It may be there although PostgreSQL has not answered. Without the setting there is none."""
+    container, config = Container(), Configuration(is_shared=is_shared)
+    monkeypatch.setattr(shared_server, "new_container", lambda _config, *, workers: container)  # noqa: ARG005
+
+    if is_shared:
+        with pytest.raises(pytest.UsageError, match=r"kwik_shared_postgres.*Docker.*TimeoutError: no answer"):
+            shared_server.pytest_xdist_setupnodes(config, ["popen"])  # type: ignore[arg-type] - all that it uses
+    else:
+        shared_server.pytest_xdist_setupnodes(config, ["popen"])  # type: ignore[arg-type] - all that it uses
+    shared_server.pytest_unconfigure(config)  # type: ignore[arg-type] - all that it uses
+
+    assert container.calls == (["start", "stop"] if is_shared else [])
+
+
+def test_a_worker_without_a_shared_server_makes_no_database() -> None:
+    """The fixture starts a container then."""
+    assert shared_server.worker_database(Configuration(is_shared=True)) is None  # type: ignore[arg-type] - as above

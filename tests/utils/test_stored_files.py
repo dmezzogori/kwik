@@ -29,7 +29,7 @@ from kwik.utils import delete_file, file_response, find_file, store_file
 from tests.support import running
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator
+    from collections.abc import AsyncGenerator, Awaitable, Callable
 
     from httpx2 import Response
 
@@ -232,6 +232,24 @@ async def test_a_file_that_the_process_may_not_read(uploads: UploadSettings) -> 
 
     with pytest.raises(PermissionError, match=name):
         await file_response(name, filename="a.txt", settings=uploads)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root may do everything")
+@pytest.mark.parametrize(("function", "mode"), [(find_file, 0o600), (delete_file, 0o500)])
+async def test_a_directory_that_is_closed_to_the_process(
+    uploads: UploadSettings, function: Callable[..., Awaitable[object]], mode: int
+) -> None:
+    """Only a file that is gone is taken for one: another error of the file system is an error."""
+    name = await store(uploads)
+    directory = Path(uploads.UPLOADS_DIR) / DIRECTORY
+    directory.chmod(mode)
+    try:
+        with pytest.raises(PermissionError):
+            await function(name, settings=uploads)
+    finally:
+        directory.chmod(0o700)
+
+    assert files_in(uploads) == [name]
 
 
 async def test_a_part_and_the_headers_of_a_file(uploads: UploadSettings) -> None:
