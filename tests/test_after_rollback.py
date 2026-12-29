@@ -29,7 +29,7 @@ from kwik.dependencies import Session  # noqa: TC001 - FastAPI resolves endpoint
 from kwik.exceptions import AccessDeniedError
 from kwik.testing.client import KwikClient
 from kwik.testing.fixtures.transactions import rolled_back_session
-from tests.support import running
+from tests.support import POLL_SECONDS, WAIT_LIMIT, running
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Awaitable, Callable
@@ -46,7 +46,7 @@ FAILURE = "something else went wrong"
 UNKNOWN_END = "nobody knows whether it took effect"
 SILENT_ROLLBACK = "PostgreSQL has rolled back"
 # What a commit does, and the statements that defer it to there.
-SLEEP = "PERFORM pg_sleep(1)"
+SLEEP = "PERFORM pg_sleep(20)"
 SHUTDOWN = "RAISE 'terminating connection due to administrator command' USING ERRCODE = '57P01'"
 DEFERRED = """
     CREATE FUNCTION pg_temp.at_the_commit() RETURNS trigger LANGUAGE plpgsql AS
@@ -59,7 +59,7 @@ DEFERRED = """
     --
     INSERT INTO deferred VALUES (1)
 """
-BEFORE_IT_ENDS = 0.3
+ASLEEP = text("SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event = 'PgSleep'")
 DEADLINE_SECONDS = 0.05
 BLOCKING_SECONDS = 0.2
 
@@ -363,6 +363,7 @@ UNSEEN = [_commit_the_transaction, _commit_the_transaction_in_run_sync, _leave_t
 )
 async def test_how_a_commit_ends(  # noqa: PLR0913, PLR0917 - the fixtures and what differs
     kwik_session: KwikAsyncSession,
+    own_engine: AsyncEngine,
     loguru_messages: list[str],
     way: Callable[[KwikAsyncSession, Work], Awaitable[None]],
     work: Work,
@@ -382,7 +383,11 @@ async def test_how_a_commit_ends(  # noqa: PLR0913, PLR0917 - the fixtures and w
 
     commit = asyncio.create_task(way(kwik_session, register_and_work))
     if work is DEFER_SOMETHING_SLOW:
-        await asyncio.sleep(BEFORE_IT_ENDS)
+        # The statement before the commit does not sleep, so the commit has begun.
+        async with own_engine.connect() as other, asyncio.timeout(WAIT_LIMIT):
+            while not await other.scalar(ASLEEP):
+                await other.rollback()
+                await asyncio.sleep(POLL_SECONDS)
         commit.cancel()
     with suppress(DBAPIError, asyncio.CancelledError):
         await commit
@@ -396,6 +401,94 @@ async def test_how_a_commit_ends(  # noqa: PLR0913, PLR0917 - the fixtures and w
     assert calls == ran
     for text_of_it in (UNKNOWN_END, SILENT_ROLLBACK):
         assert len(warnings(loguru_messages, text_of_it)) == (text_of_it == warning)
+
+
+@pytest.mark.parametrize("end", [AsyncSession.commit, AsyncSession.rollback])
+async def test_a_block_whose_transaction_has_ended_in_it(
+    kwik_session: KwikAsyncSession, loguru_messages: list[str], end: Callable[[AsyncSession], Awaitable[None]]
+) -> None:
+    """Nothing is left to commit when the block ends, and the next transaction has an end of its own."""
+    calls: list[str] = []
+    async with kwik_session.begin():
+        await kwik_session.execute(text("SELECT 1"))
+        await end(kwik_session)
+
+    note(kwik_session, calls)
+    await kwik_session.execute(text("SELECT 1"))
+    await kwik_session.rollback()
+
+    assert calls == [UNDONE]
+    assert warnings(loguru_messages, UNKNOWN_END) == []
+
+
+@pytest.mark.parametrize(
+    ("failing", "ran", "warning"),
+    [([], [KEPT], None), (["second"], [], UNKNOWN_END), (["first", "second"], [UNDONE], SILENT_ROLLBACK)],
+)
+async def test_a_failed_statement_on_two_engines(  # noqa: PLR0913, PLR0917 - the fixtures and what differs
+    settings: BaseKwikSettings,
+    own_engine: AsyncEngine,
+    loguru_messages: list[str],
+    failing: list[str],
+    ran: list[str],
+    warning: str | None,
+) -> None:
+    """PostgreSQL keeps what is on the other connection, so neither callback is right when only one has failed."""
+    calls: list[str] = []
+    other = create_async_engine(settings, poolclass=NullPool)
+    engines = {"first": own_engine, "second": other}
+    try:
+        async with create_async_session(own_engine) as session:
+            note(session, calls)
+            for name, engine in engines.items():
+                bound = {"bind": engine.sync_engine}
+                await session.execute(text("SELECT 1"), bind_arguments=bound)
+                if name in failing:
+                    with pytest.raises(DBAPIError):
+                        await session.execute(text("SELECT 1 / 0"), bind_arguments=bound)
+            await session.commit()
+    finally:
+        await other.dispose()
+
+    assert calls == ran
+    for text_of_it in (UNKNOWN_END, SILENT_ROLLBACK):
+        assert len(warnings(loguru_messages, text_of_it)) == (text_of_it == warning)
+
+
+async def test_a_cancellation_while_the_callbacks_run(
+    kwik_session: KwikAsyncSession, loguru_messages: list[str]
+) -> None:
+    """One of asyncio ends them, unlike one of AnyIO, and the log says which have not run to their end."""
+    calls: list[str] = []
+    has_begun = asyncio.Event()
+
+    async def wait() -> None:
+        has_begun.set()
+        await asyncio.Event().wait()
+
+    class Removal:
+        subject = "manuals/one"
+
+        def __call__(self) -> None:
+            calls.append(self.subject)
+
+    async def work() -> None:
+        after_rollback(kwik_session, calls.append, OTHER)
+        after_rollback(kwik_session, wait)
+        after_rollback(kwik_session, Removal())
+        await kwik_session.execute(text("SELECT 1"))
+        await kwik_session.rollback()
+
+    task = asyncio.create_task(work())
+    await has_begun.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert calls == [OTHER]
+    [warning] = warnings(loguru_messages, "after-rollback callbacks")
+    assert "2 of 3" in warning
+    assert Removal.subject in warning
 
 
 async def test_a_commit_that_fails_in_its_flush(kwik_session: KwikAsyncSession) -> None:

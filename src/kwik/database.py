@@ -52,6 +52,7 @@ if TYPE_CHECKING:
     from types import TracebackType
 
     from psycopg.errors import Diagnostic
+    from sqlalchemy import Connection
     from sqlalchemy.engine import Engine, ExceptionContext
     from sqlalchemy.ext.asyncio import AsyncConnection
     from sqlalchemy.pool import Pool
@@ -88,6 +89,7 @@ _SENT = "sent"
 _WITHOUT_ANSWER = "without an answer"
 _REFUSED = "refused"
 _ANSWERED_WITH_ROLLBACK = "answered with a rollback"
+_KEPT_IN_PART = "kept in part"
 # What psycopg calls the state of a transaction in which a statement has failed.
 _IN_ERROR = "INERROR"
 _QUEUE_KEYS = (_PENDING_KEY, _READY_KEY, _END_KEY, _SAVEPOINTS_KEY, _UNDONE_KEY, _UNKNOWN_KEY, _COMMIT_KEY)
@@ -594,20 +596,28 @@ def _end_without_commit(session: Session) -> None:
         _undo_pending(session, None)
 
 
-def _has_failed_statement(session: Session) -> bool:
+def _expected_answer(session: Session) -> str:
     """
-    Return whether PostgreSQL will answer the commit of the transaction with a rollback, which is no error.
+    Return what PostgreSQL will make of the commit of the transaction, if it goes well.
 
-    It does that after a statement that has failed, when nobody has rolled back.
+    After a statement that has failed, when nobody has rolled back, it answers with a rollback, which is no error. Each
+    connection of the session has an answer of its own.
     """
     transaction = session.get_transaction()
-    for connection in transaction.connections if transaction is not None else ():
-        if connection.closed or connection.invalidated:
-            continue
-        info = getattr(connection.connection.driver_connection, "info", None)
-        if getattr(getattr(info, "transaction_status", None), "name", None) == _IN_ERROR:
-            return True
-    return False
+    failed = [
+        _is_in_error(connection)
+        for connection in (transaction.connections if transaction is not None else ())
+        if not connection.closed and not connection.invalidated
+    ]
+    if not any(failed):
+        return _SENT
+    return _ANSWERED_WITH_ROLLBACK if all(failed) else _KEPT_IN_PART
+
+
+def _is_in_error(connection: Connection) -> bool:
+    """Return whether a statement has failed in the transaction of the connection."""
+    info = getattr(connection.connection.driver_connection, "info", None)
+    return getattr(getattr(info, "transaction_status", None), "name", None) == _IN_ERROR
 
 
 @event.listens_for(_KwikSession, "after_transaction_create", insert=True)
@@ -621,14 +631,20 @@ def _queue_at_begin(session: Session, transaction: SessionTransaction) -> None:
 def _queue_before_commit(session: Session) -> None:
     """Note that the outermost transaction is about to be committed, and what will come of it."""
     if not session.in_nested_transaction():
-        session.info[_COMMIT_KEY] = _ANSWERED_WITH_ROLLBACK if _has_failed_statement(session) else _SENT
+        session.info[_COMMIT_KEY] = _expected_answer(session)
 
 
 @event.listens_for(_KwikSession, "after_commit", insert=True)
 def _queue_at_commit(session: Session) -> None:
     """Settle the queue when the outermost transaction has committed; the release of a savepoint leaves it."""
     if not session.in_nested_transaction():
-        if session.info.pop(_COMMIT_KEY, None) == _ANSWERED_WITH_ROLLBACK:
+        answer = session.info.pop(_COMMIT_KEY, None)
+        if answer == _KEPT_IN_PART:
+            # Neither callback is right. What later handlers queue goes the same way at the end of the transaction.
+            session.info[_COMMIT_KEY] = _WITHOUT_ANSWER
+            _end_without_commit(session)
+            return
+        if answer == _ANSWERED_WITH_ROLLBACK:
             if waiting := len(session.info.get(_PENDING_KEY, ())):
                 logger.warning(
                     "PostgreSQL has rolled back a transaction that was to be committed: one of its statements had "
@@ -720,8 +736,13 @@ def _committing(session: AsyncSession) -> Generator[None, None, None]:
     sync_session = session.sync_session
     # The event of a commit cannot tell this one from that of the savepoint.
     sync_session.info.setdefault(_COMMIT_KEY, _SENT)
-    with _looking_at_the_commit(sync_session):
-        yield
+    try:
+        with _looking_at_the_commit(sync_session):
+            yield
+    finally:
+        # Nothing was committed if the transaction had ended before, and then no event has taken the mark away.
+        if not sync_session.in_transaction():
+            sync_session.info.pop(_COMMIT_KEY, None)
 
 
 @asynccontextmanager
@@ -1110,14 +1131,20 @@ async def _run_undone(session: Session, *, has_ended: bool = False) -> None:
     if session.in_transaction() and not has_ended:
         return
     if unknown := session.info.pop(_UNKNOWN_KEY, None):
-        subjects = [callback.subject for callback in unknown if callback.subject is not None]
         logger.warning(
-            "A commit was interrupted or got no answer, so nobody knows whether it took effect. {} callbacks of "
-            "after_commit and after_rollback do not run{}",
+            "A commit was interrupted, got no answer, or was kept on some connections of the session and rolled back "
+            "on others, so nobody knows whether it took effect as a whole. {} callbacks of after_commit and "
+            "after_rollback do not run{}",
             len(unknown),
-            f", for {', '.join(subjects)}" if subjects else "",
+            _named(unknown),
         )
     await _run("after-rollback", session.info.pop(_UNDONE_KEY, ()))
+
+
+def _named(callbacks: Iterable[_Callback]) -> str:
+    """Return the end of a sentence about callbacks: what they are about, as far as they say it."""
+    subjects = [callback.subject for callback in callbacks if callback.subject is not None]
+    return f", for {', '.join(subjects)}" if subjects else ""
 
 
 async def _run(kind: str, callbacks: Sequence[_Callback]) -> None:
@@ -1125,7 +1152,7 @@ async def _run(kind: str, callbacks: Sequence[_Callback]) -> None:
     if not callbacks:
         return
     with anyio.CancelScope(shield=True):
-        for callback in callbacks:
+        for position, callback in enumerate(callbacks):
             fn, args, kwargs = callback.fn, callback.args, callback.kwargs
             try:
                 if is_coroutine_callable(fn):
@@ -1136,6 +1163,16 @@ async def _run(kind: str, callbacks: Sequence[_Callback]) -> None:
                         await result
             except Exception:  # noqa: BLE001 - the transaction has ended; one callback must not stop the others
                 logger.exception("{} callback {} failed", kind, getattr(fn, "__qualname__", repr(fn)))
+            except BaseException:
+                left = callbacks[position:]
+                logger.warning(
+                    "The {} callbacks were interrupted. {} of {} have not run to their end{}",
+                    kind,
+                    len(left),
+                    len(callbacks),
+                    _named(left),
+                )
+                raise
 
 
 def create_async_session_factory(engine: AsyncEngine) -> async_sessionmaker[KwikAsyncSession]:
