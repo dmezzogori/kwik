@@ -155,7 +155,9 @@ class _CRUDApiKeys:
         # Only the keys are locked: their user comes with an outer join, for which PostgreSQL has no lock. The order
         # keeps two calls from waiting for each other.
         locked = select(ApiKey).where(*conditions).order_by(ApiKey.id).with_for_update(of=ApiKey)
-        # What the session has read before may be older than the lock.
+        # What the session has read before may be older than the lock. What it has changed is written first, or the
+        # statement would overwrite it, also on the user of a key.
+        await context.session.flush()
         keys = (await context.session.scalars(locked.execution_options(populate_existing=True))).all()
         now = datetime.now(UTC)
         for key in keys:

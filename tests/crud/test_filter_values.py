@@ -9,16 +9,18 @@ import pytest
 from pydantic import BaseModel
 from sqlalchemy import JSON, Enum, Numeric, String, Uuid, func, select
 from sqlalchemy.dialects import postgresql
+from sqlalchemy.exc import DataError
 from sqlalchemy.orm import Mapped, mapped_column, with_loader_criteria
 
 from kwik.crud import ALL_FIELDS, AutoCRUD, Context, NoUserCtx
+from kwik.database import KwikAsyncSession, create_async_engine
 from kwik.exceptions import BadRequestError
 from kwik.models import Base
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from kwik.database import KwikAsyncSession
+    from kwik.settings import BaseKwikSettings
 
 ID = "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"
 DIGITS = ID.replace("-", "")
@@ -181,6 +183,34 @@ async def test_a_column_that_is_not_compared_with_a_text(context: NoUserCtx, fie
 async def test_code_can_give_a_value_of_the_type(context: NoUserCtx) -> None:
     """Only a client has nothing but texts."""
     assert await found(context, "binary_document", {"a": 1}) == [1]
+
+
+@pytest.mark.parametrize("isolation_level", ["READ COMMITTED", "AUTOCOMMIT"])
+async def test_an_address_on_an_engine_of_the_model(
+    settings: BaseKwikSettings,
+    kwik_schema: None,  # noqa: ARG001 - the tables
+    isolation_level: str,
+) -> None:
+    """Also when each statement is a transaction of its own, where PostgreSQL has no savepoints."""
+    engine = create_async_engine(settings)
+    try:
+        bound = engine.execution_options(isolation_level=isolation_level)
+        async with KwikAsyncSession(binds={Host: bound}) as session:
+            context = Context(session=session, user=None)
+            for _ in range(2):
+                with pytest.raises(BadRequestError, match="Invalid filter value 'x'"):
+                    await found(context, "address", "x")
+                assert await found(context, "address", "10.0.0.1") == []
+    finally:
+        await engine.dispose()
+
+
+async def test_an_error_of_what_waits_in_the_session_is_not_one_of_the_filter(context: NoUserCtx) -> None:
+    """The list writes it first, and its error is that of the application."""
+    context.session.add(Host(id=3, address="no address"))
+
+    with pytest.raises(DataError, match="no address"):
+        await found(context, "address", "10.0.0.1")
 
 
 async def test_what_can_be_sorted(context: NoUserCtx) -> None:

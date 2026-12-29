@@ -18,7 +18,7 @@ from kwik.applications import Kwik
 from kwik.crud import Context, NewApiKey, crud_api_keys
 from kwik.dependencies import ApiKeyContext, Session  # noqa: TC001 - FastAPI resolves endpoint annotations at runtime
 from kwik.exceptions import BadRequestError, EntityNotFoundError
-from kwik.models import ApiKey
+from kwik.models import ApiKey, User
 from kwik.routers import ApiKeyRouter
 from kwik.schemas import ApiKeyDefinition, ApiKeyIssued, ApiKeyProfile
 from kwik.security import hash_api_key
@@ -27,7 +27,6 @@ from kwik.testing.fixtures import bind_app_sessions
 
 if TYPE_CHECKING:
     from kwik.database import KwikAsyncSession
-    from kwik.models import User
     from kwik.settings import BaseKwikSettings
     from kwik.testing.fixtures.factories import UserFactory
 
@@ -172,6 +171,18 @@ async def test_all_keys_of_a_user(admin_context: Context, admin_user: User, regu
     assert [key.revoked_at is None for key in keys] == [False, False, False, True]
     assert await crud_api_keys.revoke_all_of(user_id=regular_user.id, context=admin_context) == 0
     assert await crud_api_keys.revoke_all_of(user_id=NO_ID, context=admin_context) == 0
+
+
+async def test_a_change_of_the_user_that_waits_is_kept(session: KwikAsyncSession, regular_user: User) -> None:
+    """The statement that locks the keys reads their user again, over what the session has not written."""
+    context = Context(session=session, user=None)
+    key = (await issue(context, regular_user)).api_key
+    user = await session.get_one(User, regular_user.id)
+    with session.no_autoflush:
+        user.surname = NAME
+        await crud_api_keys.revoke(key_id=key.id, user_id=user.id, context=context)
+
+    assert user.surname == NAME
 
 
 async def test_a_rollback_leaves_no_key(admin_context: Context, regular_user: User, session: KwikAsyncSession) -> None:

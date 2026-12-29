@@ -9,7 +9,7 @@ they eager-load) and the database-generated columns are readable without another
 from __future__ import annotations
 
 import re
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from types import MappingProxyType, get_original_bases
 from typing import TYPE_CHECKING, Any, ClassVar, NoReturn, TypeVar, get_args, get_origin
 
@@ -488,13 +488,25 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
             BadRequestError: If one is none
 
         """
-        for name, value in filters.items():
-            column_type = getattr(self._list_value_of(name), "type", NULLTYPE)
-            if not isinstance(value, str) or not is_address(column_type):
-                continue
+        types = {name: getattr(self._list_value_of(name), "type", NULLTYPE) for name in filters}
+        addresses = [
+            (column_type, filters[name])
+            for name, column_type in types.items()
+            if isinstance(filters[name], str) and is_address(column_type)
+        ]
+        if not addresses:
+            return
+        session, bound = context.session, {"mapper": inspect(self.model)}
+        # Not in the `try`: what waits in the session may have an error of its own.
+        await session.flush()
+        connection = await (await session.connection(bind_arguments=bound)).get_raw_connection()
+        # Then an error ends nothing, and PostgreSQL has no savepoints.
+        is_in_autocommit = getattr(connection.driver_connection, "autocommit", False)
+        for column_type, value in addresses:
+            question = select(cast(null(), column_type) == value)
             try:
-                async with context.session.begin_nested():
-                    await context.session.execute(select(cast(null(), column_type) == value))
+                async with nullcontext() if is_in_autocommit else session.begin_nested():
+                    await session.execute(question, bind_arguments=bound)
             except DataError:
                 msg = f"Invalid filter value {value!r}"
                 raise BadRequestError(msg) from None
