@@ -6,13 +6,16 @@ Query helpers of the CRUD classes: filter coercion, ranges of integers, secret-c
 
 from __future__ import annotations
 
+import re
+from decimal import Decimal
 from enum import Enum
 from typing import TYPE_CHECKING, Final
 
 from pydantic import TypeAdapter, ValidationError
-from sqlalchemy import BigInteger, Integer, SmallInteger, String, TypeDecorator, inspect
+from sqlalchemy import JSON, BigInteger, Integer, Numeric, SmallInteger, String, TypeDecorator, Uuid, inspect
 from sqlalchemy import Enum as SqlEnum
 from sqlalchemy.dialects import postgresql
+from sqlalchemy.dialects.postgresql.ranges import AbstractRange
 from sqlalchemy.types import NullType
 
 from kwik.exceptions import BadRequestError
@@ -56,6 +59,26 @@ _LARGEST_INTEGERS: Final[tuple[tuple[type[Integer], int], ...]] = (
     (BigInteger, _LARGEST_BIGINT),
     (Integer, 2**31 - 1),
 )
+# How many digits a number of PostgreSQL has at most before and after the point, whatever the precision of the column.
+_MOST_DIGITS_BEFORE: Final[int] = 131072
+_MOST_DIGITS_AFTER: Final[int] = 16383
+# An UUID as PostgreSQL reads it: with a hyphen after any four digits or without, and with both braces or none.
+_UUID: Final = re.compile(r"(\{)?[0-9a-fA-F]{4}(-?[0-9a-fA-F]{4}){7}(?(1)\})")
+# The types whose texts PostgreSQL reads in more forms than a rule here could name.
+_ADDRESSES: Final = (postgresql.INET, postgresql.CIDR, postgresql.MACADDR, postgresql.MACADDR8)
+# The types that PostgreSQL does not compare with a text.
+_NOT_COMPARED_WITH_TEXT: Final = (
+    JSON,
+    AbstractRange,
+    postgresql.BIT,
+    postgresql.HSTORE,
+    postgresql.MONEY,
+    postgresql.OID,
+    postgresql.REGCLASS,
+    postgresql.REGCONFIG,
+    postgresql.TSQUERY,
+    postgresql.TSVECTOR,
+)
 
 
 def _is_sensitive_column(name: str) -> bool:
@@ -66,19 +89,44 @@ def _is_sensitive_column(name: str) -> bool:
 
 def is_out_of_range(value: object, column_type: TypeEngine) -> bool:
     """
-    Return whether `value` is an integer that a column of `column_type` cannot hold, and that no row can have.
+    Return whether `value` is a number that a column of `column_type` cannot hold, and that no row can have.
 
     PostgreSQL has an error for a statement that compares the column with it, where any other value finds no rows. The
     type that the column has on PostgreSQL counts, if it has variants. One that converts its values itself, a
     `TypeDecorator`, has no known range.
     """
-    if not isinstance(value, int):
+    if not isinstance(value, (int, Decimal)):
         return False
     on_postgresql = column_type.dialect_impl(_POSTGRESQL)
+    if isinstance(value, Decimal):
+        return isinstance(on_postgresql, Numeric) and _has_too_many_digits(value)
     for integer_type, largest in _LARGEST_INTEGERS:
         if isinstance(on_postgresql, integer_type):
             return not -largest - 1 <= value <= largest
     return False
+
+
+def _has_too_many_digits(value: Decimal) -> bool:
+    """Return whether PostgreSQL has no number like this, be the column as it may."""
+    exponent = value.as_tuple().exponent
+    # The infinite ones and NaN have a letter there, and PostgreSQL has them.
+    return isinstance(exponent, int) and (value.adjusted() >= _MOST_DIGITS_BEFORE or exponent < -_MOST_DIGITS_AFTER)
+
+
+def is_compared_with_text(column_type: TypeEngine) -> bool:
+    """Return whether a filter with a text can be about a column of this type: False for JSON, ranges and the like."""
+    return not isinstance(column_type.dialect_impl(_POSTGRESQL), _NOT_COMPARED_WITH_TEXT)
+
+
+def is_address(column_type: TypeEngine) -> bool:
+    """Return whether only PostgreSQL can say which texts are a value of the type: one of a network or a device."""
+    return isinstance(column_type.dialect_impl(_POSTGRESQL), _ADDRESSES)
+
+
+def has_no_order(column_type: TypeEngine) -> bool:
+    """Return whether PostgreSQL cannot sort by a column of the type, which is so for JSON and not for JSONB."""
+    on_postgresql = column_type.dialect_impl(_POSTGRESQL)
+    return isinstance(on_postgresql, JSON) and not isinstance(on_postgresql, postgresql.JSONB)
 
 
 def is_no_text(column_type: TypeEngine) -> bool:
@@ -109,8 +157,8 @@ def _coerce_filter_value(attribute: object, value: object) -> object:
     type has no known Python type, are returned unchanged.
 
     Raises:
-        BadRequestError: If the string cannot be read as the column's type, or if the value is an
-            integer that the column cannot hold, or a text with a NUL, which PostgreSQL has none of.
+        BadRequestError: If the string cannot be read as the column's type, or if the value is a
+            number that the column cannot hold, or a text with a NUL, which PostgreSQL has none of.
 
     """
     column_type = getattr(attribute, "type", None)
@@ -120,10 +168,22 @@ def _coerce_filter_value(attribute: object, value: object) -> object:
     if is_out_of_range(read, column_type):
         msg = f"Invalid filter value {value!r}: out of range"
         raise BadRequestError(msg)
-    if isinstance(read, str) and "\0" in read:
+    if isinstance(read, str) and ("\0" in read or not _can_be_a_value(read, column_type)):
         msg = f"Invalid filter value {value!r}"
         raise BadRequestError(msg)
     return read
+
+
+def _can_be_a_value(value: str, column_type: TypeEngine) -> bool:
+    """
+    Return whether PostgreSQL reads a text as a value of a type whose values are texts here and not there.
+
+    An `Enum` that is no type of the database, but a text with a check, takes any text and finds no row.
+    """
+    on_postgresql = column_type.dialect_impl(_POSTGRESQL)
+    if isinstance(on_postgresql, postgresql.ENUM):
+        return value in on_postgresql.enums
+    return not isinstance(on_postgresql, Uuid) or _UUID.fullmatch(value) is not None
 
 
 def _read_as(column_type: TypeEngine, value: str) -> object:

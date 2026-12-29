@@ -68,7 +68,8 @@ count, rows = await crud.get_multi(
 Notes:
 
 - Sorting uses a list of `(field, direction)` pairs. Rows with equal values come in the order of the primary key(s), so that pages neither repeat nor leave out a row. When no sort is given, that is the order, after the one of [`list_default_sort`](#expressions).
-- Filters are passed as keyword arguments. AutoCRUD validates both sort and filter fields; invalid ones raise `BadRequestError`, a 400 for the client. So does a value that the column cannot hold: a text for a number, a number out of its range, or a text with a NUL character.
+- Filters are passed as keyword arguments. AutoCRUD validates both sort and filter fields; invalid ones raise `BadRequestError`, a 400 for the client. So does a value that the column cannot hold: a text for a number, a number out of its range, a word that an enum does not have, or a text with a NUL character. For a network or MAC address (`INET`, `CIDR`, `MACADDR`) the list asks PostgreSQL with a small statement before; `filtered()` sends nothing, so there such a value is an error of your statement.
+- Columns of JSON, ranges, `MONEY`, `TSVECTOR`, `HSTORE`, `OID` and `BIT` cannot be filtered by the texts of a query, nor can a list be sorted by a `JSON` column. A client gets the same `400` as for a field that is not allowed, also with `ALL_FIELDS`.
 - In routes, prefer the `ListQuery` dependency to build these parameters consistently:
 
 ```python
@@ -131,7 +132,7 @@ async def read_products(store_id: int, q: ListQuery, context: UserContext) -> Pa
 - **It has no `LIMIT`, `OFFSET` or `DISTINCT`**: these go into the `in_(...)` too. `paginate()` raises `TypeError` for them, and for a select of anything else than the model, such as an alias of it.
 - **It locks no rows.** A `with_for_update()` raises `TypeError`, since the count would lock every row that matches. Lock the rows of the page after you have read them.
 - **An order of the statement** counts when the client asks for none, before [`list_default_sort`](#expressions). The primary key comes last in any case.
-- **Loader options of the statement** stay beside `select_options`, so a list can load more than `get()` does. It cannot load the same relationship in another way: SQLAlchemy raises an error for that. A condition goes into `where()`: the total does not see a `with_loader_criteria()`.
+- **Loader options of the statement** stay beside `select_options`, so a list can load more than `get()` does. It cannot load the same relationship in another way: SQLAlchemy raises an error for that. A condition goes into `where()`: the total does not see a `with_loader_criteria()` of the statement, only one in `select_options`.
 - **Parameters of your method** come before a `/`, as `store_id` here. Without it a client could send `?filter_key=store_id`, and the request would end with an error 500.
 - **To leave a filter out, do not give it.** `status=None` finds the rows that have no status.
 - **`limit=None`** gives all rows, as for an export.

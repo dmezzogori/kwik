@@ -19,15 +19,17 @@ from sqlalchemy import (
     Select,
     SQLColumnExpression,
     String,
+    cast,
     func,
     inspect,
     literal,
+    null,
     or_,
     select,
     type_coerce,
 )
-from sqlalchemy.exc import NoResultFound
-from sqlalchemy.orm import RelationshipProperty
+from sqlalchemy.exc import DataError, NoResultFound
+from sqlalchemy.orm import LoaderCriteriaOption, RelationshipProperty
 from sqlalchemy.types import NULLTYPE, NullType
 
 from kwik._removed_names import removed_names
@@ -43,6 +45,9 @@ from kwik.crud._query import (  # noqa: F401
     _coerce_filter_value,
     _is_sensitive_column,
     cap_rows,
+    has_no_order,
+    is_address,
+    is_compared_with_text,
     is_no_text,
     is_out_of_range,
     sort_query,
@@ -394,8 +399,8 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
 
         An order of the statement counts when there is no `sort`, before `list_default_sort`; the primary key comes
         after either. Its loader options stay beside `select_options`, and can load what these do not. SQLAlchemy
-        refuses to load a relationship in two ways. The total does not see a ``with_loader_criteria``: a condition goes
-        into ``where``. Without a `limit` the page has every row.
+        refuses to load a relationship in two ways. The total does not see a ``with_loader_criteria`` of the statement,
+        only one of `select_options`: a condition goes into ``where``. Without a `limit` the page has every row.
 
         With a `search` the rows have its text in one of the `list_search_fields`, whatever the case. The spaces around
         it do not count, and when nothing is left there is no search. No character is a wildcard.
@@ -466,8 +471,33 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
         # Rows with the same values have an order too, or a page could repeat or leave out one of them
         ordered = ordered.order_by(*self._rest_of_the_key(sort or self.list_default_sort))
 
-        count = await context.session.execute(select(func.count()).select_from(matching.order_by(None).subquery()))
+        await self._check_addresses(filters, context)
+        total = select(func.count()).select_from(matching.order_by(None).subquery())
+        # Of the options, only these change which rows there are, and a statement gives none to the one around it.
+        criteria = (option for option in self.select_options if isinstance(option, LoaderCriteriaOption))
+        count = await context.session.execute(total.options(*criteria))
         return count.scalar() or 0, await self._all(ordered.offset(cap_rows(skip)).limit(cap_rows(limit)), context)
+
+    async def _check_addresses(self, filters: Mapping[str, object], context: Ctx) -> None:
+        """
+        Ask PostgreSQL whether the texts for columns of network addresses are any, each with a small statement.
+
+        An error of the list itself could be one of the application's own statement, and would end the transaction.
+
+        Raises:
+            BadRequestError: If one is none
+
+        """
+        for name, value in filters.items():
+            column_type = getattr(self._list_value_of(name), "type", NULLTYPE)
+            if not isinstance(value, str) or not is_address(column_type):
+                continue
+            try:
+                async with context.session.begin_nested():
+                    await context.session.execute(select(cast(null(), column_type) == value))
+            except DataError:
+                msg = f"Invalid filter value {value!r}"
+                raise BadRequestError(msg) from None
 
     def _list_term(self, name: str, direction: str) -> ColumnElement[Any]:
         """Return the order by a field of a list."""
@@ -479,16 +509,20 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
         Return the order by a field that a client has named.
 
         Raises:
-            BadRequestError: If the field is not allowed, or if it is a hybrid property that has no order: one whose
-                comparator does not define it, or one that gives no expression for the class
+            BadRequestError: If the field is not allowed, or if it has no order: a column of JSON, or a hybrid property
+                whose comparator does not define it or that gives no expression for the class
 
         """
         self._check_field("sort", name)
+        msg = f"Invalid sort field '{name}'"
         try:
-            return self._list_term(name, direction)
+            column_type = getattr(self._list_value_of(name), "type", NULLTYPE)
+            term = self._list_term(name, direction)
         except (AttributeError, NotImplementedError):
-            msg = f"Invalid sort field '{name}'"
             raise BadRequestError(msg) from None
+        if has_no_order(column_type):
+            raise BadRequestError(msg)
+        return term
 
     def _list_narrow[*Selected](
         self, statement: Select[*Selected], filters: Mapping[str, object], search: str | None
@@ -497,6 +531,9 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
         for name, value in filters.items():
             self._check_field("filter", name)
             field = self._list_value_of(name)
+            if isinstance(value, str) and not is_compared_with_text(getattr(field, "type", NULLTYPE)):
+                msg = f"Invalid filter field '{name}'"
+                raise BadRequestError(msg)
             statement = statement.where(field == _coerce_filter_value(field, value))
         text = (search or "").strip()
         return statement.where(self._list_has_text(text)) if text else statement

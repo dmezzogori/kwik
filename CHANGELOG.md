@@ -21,6 +21,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`ERROR_CODES` and `RECORD_AUDIT_USER` are names of settings of kwik now.** If your class of settings has a field with one of these names, its value turns on the part of kwik. Give yours another name if you do not want that.
 - **Class attributes of an error count now.** If a class of yours is derived from one of kwik's errors, as `EntityNotFoundError`, and has an attribute `status_code`, `detail` or `headers`, it had no effect, and is in the answer from now on. The errors of kwik have an attribute `code`, which a handler of yours may look for. And an error that is raised with `detail=None` has the text of its class.
 
+### Fixed
+
+- **A filter value that the column cannot have answers `400`** where it was a `500`: for an `Enum` of texts, `Uuid(as_uuid=False)`, `INET`, `CIDR`, `MACADDR` and `MACADDR8`, and for a `Numeric` with more digits than PostgreSQL has. A text for a column of JSON, a range, `MONEY`, `TSVECTOR`, `HSTORE`, `OID` or `BIT`, and a sort by a `JSON` column, answer `400` as a field that is not allowed; each of them was a `500` for every value. What has found rows until now finds them still. ([Lists](https://davide.mezzogori.com/kwik/autocrud/#listing))
+- **The total of a list sees a `with_loader_criteria` in `select_options`**, as the page does. It counted the rows that the option leaves out.
+
 ## [2.8.0] - 2026-12-29
 
 Four settings and three calls make an application ready for production: an id for each request, one log, routes for health checks, a wait for the database, a limit for request bodies, and a warning when something blocks the event loop. All of it is there to be asked for, and [In production](https://davide.mezzogori.com/kwik/operations/) has the lines to add. An application that works with 2.7.0 needs no change, unless its class of settings has a field with one of the four names under "Changed".
