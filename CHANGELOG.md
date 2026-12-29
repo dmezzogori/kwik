@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **A request id.** With `KWIK_REQUEST_ID_HEADER=X-Request-ID` each request has an id, which is in each line that it logs, in the header of the answer, and in the answer to an error that nobody caught. That one is JSON then and has the CORS headers, where it was a text that a page of another origin could not read, and the log has a line with the class of the error and the route. `current_request_id` and `bind_request_id` carry the id into tasks, and `RequestIdFilter` into the log of the standard library. ([A request id](https://davide.mezzogori.com/kwik/operations/#request-id))
+
 ## [2.7.0] - 2026-12-28
 
 A list with a statement of your own is one call and follows the same rules as `get_multi`, and lists can have a search, a default order, and fields that are no column. All of it is there to be asked for: an application that works with 2.6.0 needs no change, unless its clients filter by a column named `search`. Look at the points under "Changed".

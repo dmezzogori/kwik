@@ -34,6 +34,7 @@ nav:
     - Cookie sessions: cookie-sessions.md
     - Mail: mail.md
     - Behind a proxy: proxy.md
+    - In production: operations.md
   - Testing:
       - Overview: testing.md
       - Fixtures: testing-fixtures.md

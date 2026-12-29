@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 from contextlib import asynccontextmanager
 from pprint import pformat
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import anyio
 from fastapi import APIRouter, Depends, FastAPI
@@ -21,6 +21,7 @@ from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 from kwik._callables import describe_callable, is_coroutine_callable, is_sync_function
 from kwik._proxy import ProxyCountMiddleware, UnknownProxyMiddleware
 from kwik._removed_names import MIGRATION_GUIDE
+from kwik._request_id import RequestIdentityMiddleware, make_error_handler
 from kwik._routes import _iter_routes, iter_all_routes, with_dependencies
 from kwik._streams import StreamHintMiddleware
 from kwik.api.endpoints.password_reset import password_reset_router
@@ -459,13 +460,28 @@ class Kwik:
         """Get the FastAPI application instance."""
         return self._app
 
+    def _cors_arguments(self) -> dict[str, Any]:
+        """Return the arguments of `CORSMiddleware`. The header with the id of a request is always exposed."""
+        exposed = self.settings.BACKEND_CORS_EXPOSE_HEADERS
+        header = self.settings.REQUEST_ID_HEADER
+        if header is not None and header.lower() not in {each.lower() for each in exposed}:
+            exposed = [*exposed, header]
+        return {
+            # str(AnyHttpUrl) ends in "/", which no browser Origin header does.
+            "allow_origins": tuple(str(origin).rstrip("/") for origin in self.settings.BACKEND_CORS_ORIGINS),
+            "allow_credentials": True,
+            "allow_methods": self.settings.BACKEND_CORS_ALLOW_METHODS,
+            "allow_headers": self.settings.BACKEND_CORS_ALLOW_HEADERS,
+            "expose_headers": exposed,
+        }
+
     def _init_fastapi_app(self, *, api_router: APIRouter) -> FastAPI:
         """
         Initialize the FastAPI application.
 
         Set the lifespan and the app-wide commit of every route's session.
         Hold on the app state the auth session store, its factory, what limits logins and resets, and who hears of them.
-        Add the middlewares, CORS only when origins are configured.
+        Add the middlewares, CORS only when origins are configured, and the ids of requests when a header is named.
         Register the api_router, and the routes for a forgotten password where the application sends a link.
         Register the handlers of `KwikError`, of `ValueError` and of the errors of the database that have an answer.
         """
@@ -504,16 +520,13 @@ class Kwik:
         if self.settings.RESPONSE_COMPRESSION:
             app.add_middleware(GZipMiddleware)
 
-        if self.settings.BACKEND_CORS_ORIGINS:
-            app.add_middleware(
-                CORSMiddleware,
-                # str(AnyHttpUrl) ends in "/", which no browser Origin header does.
-                allow_origins=tuple(str(origin).rstrip("/") for origin in self.settings.BACKEND_CORS_ORIGINS),
-                allow_credentials=True,
-                allow_methods=self.settings.BACKEND_CORS_ALLOW_METHODS,
-                allow_headers=self.settings.BACKEND_CORS_ALLOW_HEADERS,
-                expose_headers=self.settings.BACKEND_CORS_EXPOSE_HEADERS,
-            )
+        cors = self._cors_arguments() if self.settings.BACKEND_CORS_ORIGINS else None
+        header = self.settings.REQUEST_ID_HEADER
+        if header is not None:
+            app.add_middleware(RequestIdentityMiddleware, header=header)
+            app.exception_handler(Exception)(make_error_handler(header, cors))
+        if cors is not None:
+            app.add_middleware(CORSMiddleware, **cors)
 
         app.include_router(api_router, prefix=self.settings.API_V1_STR)
         if self._send_password_reset is not None:

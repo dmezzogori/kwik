@@ -496,6 +496,8 @@ logger.exception("The export of project {} failed", project.id)  # with the trac
 
 `KWIK_LOG_LEVEL` sets the level, `INFO` unless given, and `configure_logging` the level, the format and the rest of the handler of Kwik; handlers of your own stay. The output has colours where loguru finds that they can be shown, as on a terminal; `configure_logging(colorize=True)` gives them everywhere. Started with `kwik.run`, the server logs at `LOG_LEVEL` of the settings too, which that variable sets as well.
 
+With `KWIK_REQUEST_ID_HEADER` each request has [an id](operations.md#request-id), which is in all its lines and in the answer.
+
 ## Complete Walkthrough: Projects {#example-projects}
 
 Below is a complete “Projects” walkthrough you can adapt in your app. It shows permissions, schemas, the CRUD class, and the router.
@@ -703,7 +705,7 @@ A page that is served from another origin can call the application when `KWIK_BA
 | `KWIK_BACKEND_CORS_ORIGINS` | none | The origins, as `https://app.example.com`. |
 | `KWIK_BACKEND_CORS_ALLOW_METHODS` | `*` | The methods that a page may use. |
 | `KWIK_BACKEND_CORS_ALLOW_HEADERS` | `*` | The headers that a page may send. |
-| `KWIK_BACKEND_CORS_EXPOSE_HEADERS` | `content-disposition,retry-after,www-authenticate` | The headers of a response that a page can read, besides those that every page can. A list of yours takes the place of these three. |
+| `KWIK_BACKEND_CORS_EXPOSE_HEADERS` | `content-disposition,retry-after,www-authenticate` | The headers of a response that a page can read, besides those that every page can. A list of yours takes the place of these three. The header with the [request id](operations.md#request-id) is always exposed. |
 
 
 ## Streaming Responses {#streaming}

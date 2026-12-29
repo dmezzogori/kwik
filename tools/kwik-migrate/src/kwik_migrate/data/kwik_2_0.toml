@@ -3459,6 +3459,32 @@ blocking = false
 note = ""
 
 [[symbol]]
+name = "kwik.logging.RequestIdFilter"
+kind = "class"
+fate = "new"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "The id for the format of a handler of the standard library; since 2.8"
+
+[[symbol]]
+name = "kwik.logging.bind_request_id"
+kind = "function"
+fate = "new"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Around a block, with `with`: gives a task the id of its request; since 2.8"
+
+[[symbol]]
 name = "kwik.logging.configure_logging"
 kind = "function"
 fate = "unchanged"
@@ -3470,6 +3496,19 @@ replacement = ""
 context_manager = false
 blocking = false
 note = ""
+
+[[symbol]]
+name = "kwik.logging.current_request_id"
+kind = "function"
+fate = "new"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "The id of the request that is being answered; since 2.8"
 
 [[symbol]]
 name = "kwik.mail.Attachment"

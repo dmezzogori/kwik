@@ -124,6 +124,8 @@ _KWIK_SETTINGS_CONFIG: Final = SettingsConfigDict(
 # A browser keeps a cookie with one of these in front of its name only if it is `Secure`, among other things.
 _COOKIE_PREFIX: Final = re.compile(r"^__(?:Host|Secure|Http)-", re.IGNORECASE)
 
+_HEADER_NAME: Final = re.compile(r"[A-Za-z0-9-]+")
+
 
 def _check_cookie_name(name: str) -> None:
     """Raise `ValueError` for a name that a cookie cannot have, with its prefix or without."""
@@ -212,6 +214,8 @@ class BaseKwikSettings(ServerSettings, UploadSettings):
     PROTOCOL: str = "http"
     # Off, a proxy in front has to compress the responses. Kwik does it on the processor of the worker.
     RESPONSE_COMPRESSION: bool = True
+    # The header with the id of a request, as `X-Request-ID`. Without it, or with `off`, requests have no id.
+    REQUEST_ID_HEADER: str | None = None
 
     # Security settings
     # Required in production, at least SECRET_KEY_MIN_BYTES bytes; generated per process otherwise.
@@ -330,6 +334,21 @@ class BaseKwikSettings(ServerSettings, UploadSettings):
         if isinstance(v, list):
             return v
         raise ValueError(v)
+
+    @field_validator("REQUEST_ID_HEADER", mode="before")
+    @classmethod
+    def switch_off(cls, v: object) -> object:
+        """Take `off` and an empty text for None. An empty variable is the default, which may be on in a class."""
+        return None if isinstance(v, str) and v.lower() in {"", "off"} else v
+
+    @field_validator("REQUEST_ID_HEADER")
+    @classmethod
+    def check_request_id_header(cls, v: str | None) -> str | None:
+        """Refuse what is no name of a header."""
+        if v is not None and _HEADER_NAME.fullmatch(v) is None:
+            msg = "the name of a header has letters, digits and hyphens"
+            raise ValueError(msg)
+        return v
 
     @field_validator("REFRESH_TOKEN_COOKIE")
     @classmethod

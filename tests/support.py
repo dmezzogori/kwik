@@ -33,7 +33,7 @@ if TYPE_CHECKING:
 
     from fastapi import FastAPI
     from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
-    from starlette.types import Message
+    from starlette.types import ASGIApp, Message
 
     from kwik.database import KwikAsyncSession
     from kwik.testing.client import KwikClient
@@ -66,7 +66,9 @@ async def running(app: FastAPI) -> AsyncGenerator[None, None]:
         await lifespan.stop()
 
 
-async def converse(app: FastAPI, path: str, *texts: str) -> list[Message]:
+async def converse(
+    app: ASGIApp, path: str, *texts: str, query: str = "", headers: Mapping[str, str] | None = None
+) -> list[Message]:
     """Open a WebSocket at `path`, send each of `texts` and leave; return what the application sent."""
     incoming: list[Message] = [
         {"type": "websocket.connect"},
@@ -88,9 +90,12 @@ async def converse(app: FastAPI, path: str, *texts: str) -> list[Message]:
         "scheme": "ws",
         "path": path,
         "raw_path": path.encode(),
-        "query_string": b"",
+        "query_string": query.encode(),
         "root_path": "",
-        "headers": [(b"host", b"testserver")],
+        "headers": [
+            (b"host", b"testserver"),
+            *((name.encode(), value.encode()) for name, value in (headers or {}).items()),
+        ],
         "client": ("testclient", 50000),
         "server": ("testserver", 80),
         "subprotocols": [],

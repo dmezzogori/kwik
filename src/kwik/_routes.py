@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final, Literal
 
 from fastapi.routing import iter_route_contexts
+from starlette.routing import compile_path
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Sequence
@@ -14,6 +16,7 @@ if TYPE_CHECKING:
     from fastapi.dependencies.models import Dependant
     from fastapi.routing import RouteContext
     from starlette.routing import BaseRoute
+    from starlette.types import Scope
 
 _RULE_ATTRIBUTE: Final = "__kwik_access__"
 
@@ -70,3 +73,27 @@ def _iter_routes(
         mounted = getattr(route, "routes", None)
         if isinstance(mounted, list):
             yield from _iter_routes(mounted, prefix=path, around=(*around, routes))
+
+
+def path_of_route(scope: Scope) -> str | None:
+    """
+    Return the template of the route that a request has been given to, as ``/api/v1/projects/{project_id}``, or None.
+
+    It has the prefixes of the routers around the route, which ``scope["route"]`` does not know. For a request to an
+    application that is mounted in another one it is the template within the inner one.
+    """
+    routes = getattr(scope.get("app"), "routes", None)
+    if not isinstance(routes, list):
+        return None
+    endpoint = scope.get("endpoint")
+    if endpoint is None:
+        return None
+    # By the endpoint, since ``scope["route"]`` is not always one of these: FastAPI makes copies for some.
+    paths = [path for path, route in _iter_routes(routes) if route.endpoint is endpoint]
+    if len(paths) > 1:
+        # A function of several routes, or a router that is included more than once. The path of the request may begin
+        # with a root path.
+        path = scope["path"]
+        paths = [each for each in paths if re.search(compile_path(each)[0].pattern.removeprefix("^"), path)]
+    # The longest one: a prefix that has a parameter may match a root path too.
+    return max(paths, key=len, default=None)
