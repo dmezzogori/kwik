@@ -42,6 +42,7 @@ WRONG = "a-wrong-password"
 NEW = "another-password"
 # One byte more than bcrypt takes.
 TOO_LONG = "x" * 73
+HALF_A_CHARACTER = "\ud800"
 
 FAILURES = 2
 WAIT = 30
@@ -243,20 +244,19 @@ class TestRoutes:
         assert (await guess(TOO_LONG)).status_code == refusal
         assert noting.told == []
 
-    async def test_a_password_that_is_no_text_does_not_count(self, client: KwikClient, user: User) -> None:
-        """A form in UTF-7 can have half a character, which no hash is made of: such guesses would cost nothing."""
+    async def test_a_password_that_is_no_text_does_not_count(
+        self, client: KwikClient, user: User, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """
+        It can have half a character, which no hash is made of: such guesses would cost nothing.
+
+        Before Starlette 1.11 a form in UTF-7 gives one. The form here is made by the test, so that it is there with
+        every version.
+        """
         client.app.state.login_limiter = noting = NotingLimiter()
-        fields = {"username": user.email.encode(), "password": b"+2AA-"}
-        parts = [
-            b'--x\r\nContent-Disposition: form-data; name="%b"\r\n\r\n%b\r\n' % (name.encode(), value)
-            for name, value in fields.items()
-        ]
-        response = await client.post(
-            f"{PREFIX}/login/access-token",
-            content=b"".join([*parts, b"--x--\r\n"]),
-            headers={"Content-Type": "multipart/form-data; boundary=x; charset=utf-7"},
-        )
-        assert response.status_code == UNAUTHORIZED
+        form = OAuth2PasswordRequestForm(username=user.email, password=HALF_A_CHARACTER)
+        monkeypatch.setitem(client.app.dependency_overrides, OAuth2PasswordRequestForm, lambda: form)
+        assert (await log_in(client, RIGHT)).status_code == UNAUTHORIZED
         assert noting.told == []
 
     @every_route

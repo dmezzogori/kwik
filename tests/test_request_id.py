@@ -638,7 +638,8 @@ async def test_a_group_of_errors(settings: BaseKwikSettings, lines: list[Line], 
 
 async def test_an_error_after_the_answer_has_begun(settings: BaseKwikSettings, lines: list[Line]) -> None:
     """The client has a part of the answer and the header, and the log the line."""
-    response = await get(build(settings), "/late", {HEADER: OWN})
+    # Without compression, since httpx2 refuses a compressed answer that is not whole.
+    response = await get(build(settings), "/late", {HEADER: OWN, "Accept-Encoding": "identity"})
     assert (response.status_code, response.text) == (HTTPStatus.OK, "a part")
     assert response.headers.get_list(HEADER) == [OWN]
     assert errors(lines) == [Line(OWN, "ERROR", "Unhandled RuntimeError in GET /api/v1/late")]
