@@ -318,7 +318,7 @@ async def _try_database(engine: AsyncEngine, limit: float, before: str | None) -
             async with engine.connect() as connection:
                 await connection.execute(text(_PING))
     except TimeoutError:
-        return before if before and limit < _TELLING_SECONDS else f"no answer within {limit:.3g} seconds"
+        return before if before and limit < _TELLING_SECONDS else "the server does not answer"
     except OperationalError as error:
         # Also when the server went down between the two: PostgreSQL does so when it starts for the first time.
         if not (_is_not_connected(error) or error.connection_invalidated):
@@ -383,8 +383,8 @@ async def wait_for_database(
                 msg = f"the database {server} has not answered within {timeout} seconds: {reason}"
                 raise TimeoutError(msg)
     finally:
-        with anyio.CancelScope(shield=True):
-            await engine.dispose()
+        # Without a pool there is nothing to wait for.
+        await engine.dispose()
     if reason is not None:
         logger.info("The database {} answers after {:.1f} seconds", server, anyio.current_time() - started)
 

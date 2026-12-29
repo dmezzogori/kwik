@@ -226,6 +226,59 @@ def test_lines_are_there_when_the_application_silences_kwik(library: logging.Log
     assert [record["message"] for record in records] == ["a fact"]
 
 
+SINK_THAT_LOGS = """
+import logging
+import os
+import sys
+import threading
+
+from kwik.logging import capture_stdlib, logger
+
+capture_stdlib()
+sending, over = threading.Event(), threading.Event()
+
+
+def send_away(message):
+    if threading.current_thread() is first:
+        sending.set()
+        # The other thread has the time to come as far as this sink.
+        over.wait(0.3)
+        logging.getLogger("a_client").info("sent")
+
+
+logger.add(send_away, level="ERROR")
+first = threading.Thread(target=lambda: logger.error("by loguru"), daemon=True)
+second = threading.Thread(target=lambda: (sending.wait(), logging.error("by logging")), daemon=True)
+for thread in (first, second):
+    thread.start()
+for thread in (first, second):
+    thread.join(10)
+sys.stdout.flush()
+os._exit(first.is_alive() or second.is_alive())
+"""
+
+
+def test_two_threads_do_not_wait_for_each_other(tmp_path: Path) -> None:
+    """One is in a sink that logs with the standard library, as httpx does, and the other in the standard library."""
+    result = subprocess.run(  # noqa: S603 - this interpreter, and a script of this module
+        [sys.executable, "-c", SINK_THAT_LOGS], capture_output=True, text=True, check=False, cwd=tmp_path
+    )
+    assert result.returncode == 0, result.stderr
+    assert "| by loguru" in result.stderr
+    assert "| by logging" in result.stderr
+
+
+def test_the_filters_of_the_handler_count(library: logging.Logger, records: list[Record]) -> None:
+    """An application may add one, which may also replace the record."""
+    capture_stdlib()
+    (handler,) = [each for each in logging.getLogger().handlers if type(each).__module__ == "kwik.logging"]
+    handler.addFilter(lambda record: record.msg != "secret")
+    handler.addFilter(lambda _: logging.makeLogRecord({"msg": "another", "levelname": "INFO"}))
+    library.info("secret")
+    library.info("a fact")
+    assert [record["message"] for record in records] == ["another"]
+
+
 # --- forward_to_stdlib ------------------------------------------------------------------------------------------------
 
 

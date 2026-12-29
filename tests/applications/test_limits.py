@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Annotated
 
@@ -27,7 +28,7 @@ if TYPE_CHECKING:
 
     from starlette.middleware.base import RequestResponseEndpoint
     from starlette.responses import Response
-    from starlette.types import ASGIApp, Receive, Scope, Send
+    from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 ORIGIN = "https://app.example.com"
 HEADER = "X-Request-ID"
@@ -93,6 +94,12 @@ async def json_lines_without_the_body() -> AsyncIterable[int]:
     yield 1
 
 
+@router.post("/echo-stream")
+async def read_in_the_stream(request: Request) -> StreamingResponse:
+    """Send back what comes, as a conversion does."""
+    return StreamingResponse(request.stream())
+
+
 @router.websocket("/socket")
 async def echo(websocket: WebSocket) -> None:
     """Send back what comes."""
@@ -144,12 +151,17 @@ async def chunks(size: int) -> AsyncGenerator[bytes, None]:
         yield b"x" * min(CHUNK, size - start)
 
 
+async def one_chunk(size: int) -> AsyncGenerator[bytes, None]:
+    """Give a body at once whose length no header says."""
+    yield b"x" * size
+
+
 def check_refused(response: httpx2.Response, messages: list[str]) -> None:
     """Check that the client is told, also on another origin, and that nobody takes it for an error of the server."""
     assert response.status_code == HTTPStatus.REQUEST_ENTITY_TOO_LARGE
     assert response.headers["access-control-allow-origin"] == ORIGIN
     assert response.headers.get_list(HEADER) == [OWN]
-    assert not [message for message in messages if "ERROR" in message]
+    assert not [message for message in messages if "ERROR" in message or "larger than the limit" in message]
 
 
 # --- the body of a request --------------------------------------------------------------------------------------------
@@ -179,6 +191,7 @@ async def test_the_limit(
         ("/unread-stream", {"content": b"x" * (LIMIT + 1)}),
         ("/unread-json-lines", {"content": b"x" * (LIMIT + 1)}),
         ("/nowhere", {"content": b"x" * (LIMIT + 1)}),
+        ("/echo-stream", {"content": b"x" * (LIMIT + 1)}),
     ],
 )
 @pytest.mark.parametrize("with_middleware", [False, True])
@@ -205,6 +218,76 @@ async def test_the_limit_holds_for_an_application_inside(
     app.mount("/api/v1/inside", build(settings))
     refused = await ask(app, "POST", f"/inside/api/v1{path}", content=b"x" * (LIMIT + 1))
     check_refused(refused, loguru_messages)
+
+
+@pytest.mark.parametrize(
+    ("ids", "limits"), [(HEADER, {"REQUEST_MAX_BYTES": LIMIT}), (None, {"REQUEST_MAX_BYTES": LIMIT}), (HEADER, {})]
+)
+async def test_a_stream_that_reads_too_much_before_it_answers(
+    settings: BaseKwikSettings, loguru_messages: list[str], ids: str | None, limits: dict[str, int]
+) -> None:
+    """
+    The compression holds the beginning of the answer back, so there is still time for the right one.
+
+    Whether the limit is that of the application or that of a route.
+    """
+    limited = APIRouter()
+    limited.include_router(router, max_body_size=None if limits else LIMIT)
+    app = build(settings, limited, REQUEST_ID_HEADER=ids, **limits)
+    refused = await ask(app, "POST", "/echo-stream", content=one_chunk(LIMIT + 1))
+    assert refused.status_code == HTTPStatus.REQUEST_ENTITY_TOO_LARGE
+    assert refused.headers["access-control-allow-origin"] == ORIGIN
+    assert refused.json() == {"detail": "Content Too Large"}
+    assert not [message for message in loguru_messages if "ERROR" in message]
+
+
+@pytest.mark.parametrize("path", ["/unread-stream", "/echo-stream"])
+async def test_a_body_that_is_too_large_when_the_answer_has_begun(
+    settings: BaseKwikSettings, loguru_messages: list[str], path: str
+) -> None:
+    """Nobody can take the answer back. It is cut, and the log has one line that no client can make an error of."""
+    app = build(settings, REQUEST_MAX_BYTES=LIMIT, RESPONSE_COMPRESSION=False)
+    incoming = [{"type": "http.request", "body": b"x" * LIMIT, "more_body": True} for _ in range(3)]
+    sent: list[Message] = []
+
+    async def receive() -> Message:
+        # The answer begins meanwhile.
+        await asyncio.sleep(0.05)
+        return incoming.pop(0)
+
+    async def send(message: Message) -> None:
+        sent.append(message)
+
+    async def lines() -> AsyncGenerator[str, None]:
+        for _ in range(LIMIT):
+            yield "a line"
+            await asyncio.sleep(0.05)
+
+    @app.post("/api/v1/unread-stream-that-lasts")
+    async def last() -> StreamingResponse:
+        return StreamingResponse(lines())
+
+    path = "/unread-stream-that-lasts" if path == "/unread-stream" else path
+    scope: Scope = {
+        "type": "http",
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": f"/api/v1{path}",
+        "root_path": "",
+        "query_string": b"",
+        "headers": [(HEADER.lower().encode(), OWN.encode())],
+        "client": ("127.0.0.1", 1),
+        "server": ("app", 80),
+    }
+    await app(scope, receive, send)
+
+    assert sent[0]["status"] == HTTPStatus.OK
+    assert not [message for message in sent if message["type"] == "http.response.body" and not message["more_body"]]
+    told = [message for message in loguru_messages if "WARNING" in message or "ERROR" in message]
+    assert len(told) == 1
+    assert "WARNING" in told[0]
+    assert f"The body of POST /api/v1{path} was larger than the limit after the answer had begun" in told[0]
 
 
 async def test_an_answer_that_begins_before_the_body_is_read(

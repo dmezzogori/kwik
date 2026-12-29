@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import ctypes
+import gc
 import importlib
 import os
 import re
@@ -12,6 +13,7 @@ import subprocess
 import sys
 import threading
 import time
+import weakref
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -304,6 +306,50 @@ async def test_only_libraries_are_running(warnings: list[tuple[str | None, str]]
     assert " at " not in text
 
 
+async def one_of_many() -> None:
+    """Take a little time again and again, and give way, as many requests at once do."""
+    for _ in range(3):
+        block(0.003)
+        await asyncio.sleep(0)
+
+
+async def test_a_loop_with_too_much_to_do_is_not_blocked(
+    warnings: list[tuple[str | None, str]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No line is to blame, and a thread would not help. It is said once in a while, and not for each time."""
+    async with watch_loop(stall_seconds=STALL):
+        for _ in range(2):
+            await asyncio.sleep(2 * BEAT)
+            await asyncio.gather(*(one_of_many() for _ in range(150)))
+        await asyncio.sleep(2 * BEAT)
+        ((_, text),) = warnings
+        assert "no single call blocks it" in text
+        assert " at " not in text
+        assert ADVICE not in text
+
+        monkeypatch.setattr("kwik._loop_watch._BUSY_SECONDS", 0)
+        await asyncio.gather(*(one_of_many() for _ in range(150)))
+        await asyncio.sleep(2 * BEAT)
+        assert len(warnings) > 1
+
+        warnings.clear()
+        block()
+        await asyncio.sleep(2 * BEAT)
+        assert f" at {__name__}.block:" in warnings[0][1]
+
+
+async def test_many_short_callbacks_do_not_block_it_either(warnings: list[tuple[str | None, str]]) -> None:
+    """They belong to no task."""
+    loop = asyncio.get_running_loop()
+    async with watch_loop(stall_seconds=STALL):
+        await asyncio.sleep(2 * BEAT)
+        for _ in range(300):
+            loop.call_soon(block, 0.003)
+        await asyncio.sleep(2 * BEAT)
+    ((_, text),) = warnings
+    assert "no single call blocks it" in text
+
+
 # --- when -------------------------------------------------------------------------------------------------------------
 
 
@@ -445,6 +491,33 @@ def test_arguments_that_cannot_be(arguments: dict[str, Any], error: type[Excepti
     """The call says so, and not the block."""
     with pytest.raises(error, match=message):
         watch_loop(**arguments)
+
+
+class Large:
+    """Something that is to go with its request, as a large body."""
+
+
+def block_with(large: Large) -> weakref.ref[Large]:
+    """Block with a value at hand."""
+    block()
+    return weakref.ref(large)
+
+
+async def test_no_value_of_a_request_is_kept(warnings: list[tuple[str | None, str]]) -> None:
+    """The thread has looked at the functions that had it."""
+    async with watch_loop(stall_seconds=STALL):
+        await asyncio.sleep(0)
+        large = await asyncio.create_task(run_in_a_task())
+        await asyncio.sleep(2 * BEAT)
+        assert len(warnings) == 1
+        gc.collect()
+        assert large() is None
+
+
+async def run_in_a_task() -> weakref.ref[Large]:
+    """Block as a request does."""
+    large = Large()
+    return block_with(large)
 
 
 # --- the setting ------------------------------------------------------------------------------------------------------

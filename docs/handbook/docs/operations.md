@@ -78,10 +78,10 @@ When nobody catches an error, the client gets the id in the body too, so that a 
 
 Without the setting this answer is the text `Internal Server Error`, without CORS headers, so a page of [another origin](writing-endpoints.md#cors) cannot even read that it was an error. With it the answer has them, and the header with the id is exposed to the page without another setting.
 
-The log gets a line with the class of the error, the method and the template of the route, and not the path, which may have something in it that is nobody's business. The traceback that the server logs ends with `request id: ...`.
+The log gets a line with the class of the error, the method and the template of the route, and not the path, which may have something in it that is nobody's business. The traceback that the server logs ends with `request id: ...`. When the error only says that the client has left, the line is at `INFO`.
 
 ```
-2026-12-29 08:53:00.232 | ERROR    | kwik._request_id [_request_id.py:131] | d1700bdb6b7f4f1e8c0c5a3a7e1d2f90 | Unhandled RuntimeError in GET /api/v1/projects/{project_id}
+2026-12-29 08:53:00.232 | ERROR    | kwik._request_id [_request_id.py:133] | d1700bdb6b7f4f1e8c0c5a3a7e1d2f90 | Unhandled RuntimeError in GET /api/v1/projects/{project_id}
 ```
 
 If the proxy or the client sends the header, Kwik takes that id, so that the log of the proxy has the same one. It has to be 1 to 128 letters, digits and `-_.`; in the place of another one there is a new id. Anybody can choose the id of their requests. So use it to find lines, and not to decide anything.
@@ -118,8 +118,9 @@ Without an id, as in a task that a timetable starts, `bind_request_id()` makes o
 ### What has no id {#without-request-id}
 
 - **A middleware that you add yourself** runs around the ids. Its lines have none, and it finds the id in `request.state` when `call_next` has returned. An error in it still gets the JSON above, with a new id if there was none.
-- **Your own handler for `Exception`** answers in the place of Kwik’s, as before. It runs outside too: take the id from `request.state.request_id`, not from `current_request_id()`, and add the header and the CORS headers yourself. The line in the log is there in any case.
+- **Your own handler for `Exception`** answers in the place of Kwik’s, as before. It runs outside too: take the id from `getattr(request.state, "request_id", None)`, not from `current_request_id()`, and add the header and the CORS headers yourself. The line in the log is there, unless a middleware of yours has failed before the request got an id.
 - **With `KWIK_DEBUG=true`** the answer to an error is the page with the traceback.
+- **The answer to a preflight**, the `OPTIONS` request that a browser sends before a request to [another origin](writing-endpoints.md#cors), has no id, nor has its line in the access log.
 
 If a tracing hook or another middleware settles an id before Kwik does, put it into `scope["state"]["request_id"]`. Kwik takes it from there first, if it is well formed.
 
@@ -156,7 +157,9 @@ What the standard library gets then goes through the log of Kwik, with its forma
 2026-12-29 09:12:44.391 | INFO     | uvicorn.access [httptools_impl.py:493] | d1700bdb6b7f4f1e8c0c5a3a7e1d2f90 | 10.0.0.7:51514 - "POST /api/v1/refunds HTTP/1.1" 200
 ```
 
-Without a level it takes what the handler of Kwik takes; `capture_stdlib(level="WARNING")` takes less. A library that is too talkative gets a level of its own, as always: `logging.getLogger("httpx").setLevel("WARNING")`. The handlers that you have on the root logger stay, and get lines of that level too. If you configure `logging` yourself, do it before the call.
+Without a level it takes what the handler of Kwik takes; `capture_stdlib(level="WARNING")` takes less. A library that is too talkative gets a level of its own, as always: `logging.getLogger("httpx").setLevel("WARNING")`. The handlers that you have on the root logger stay. The root logger lets through what Kwik takes, `INFO` and above unless you say otherwise, where it was `WARNING`. So httpx, for one, logs each request that you send, with its whole address. If you configure `logging` yourself, do it before the call.
+
+If you have added a sink to loguru that sends lines away, keep the library that it sends with from logging, as with `logging.getLogger("httpx").setLevel("WARNING")`. Otherwise each line that goes out makes a new one for the same sink.
 
 The servers keep nothing for themselves: neither uvicorn nor the workers of gunicorn. The master of gunicorn logs what it does with its workers in its own format, except with `--preload`, where it has imported the application. So does the process that watches the files in development.
 
@@ -254,7 +257,7 @@ A wrong password, or a database that does not exist, looks like a server that is
 KWIK_REQUEST_MAX_BYTES=10000000
 ```
 
-A request with a larger body is answered with `413 Content Too Large`, and Kwik reads no more of it than that. Without the setting there is no limit but that of your proxy.
+A request with a larger body is answered with `413 Content Too Large`, and Kwik reads no more of it than that. A client that sends on without reading the answer, as `urllib` of Python does, may see a closed connection instead. Without the setting there is no limit but that of your proxy.
 
 A route or a router may take more than the application, or less:
 
@@ -270,6 +273,7 @@ async def add_note(project_id: int, note: Note, context: UserContext) -> None: .
 
 - The limit counts the whole body, so a form with files needs a little more than the files have. [`store_file`](https://github.com/dmezzogori/kwik/blob/main/src/kwik/utils/files.py) has a limit of its own for each file, `KWIK_UPLOADS_MAX_BYTES`, 100 MiB unless you change it: a limit for all requests that is lower than that comes first, so give the routes that take files a `max_body_size`.
 - A route that does not read its body has run when the `413` goes out, and what it has written is committed.
+- A route that begins its answer before it has the whole body, as a stream may do, cannot take the answer back when the body gets too large. The answer is cut then, and the log has a warning. A client that says the length of its body gets the `413` here too.
 - The messages of a WebSocket are not limited by it. The server does that, uvicorn at 16 MiB.
 
 ### Who keeps an answer {#cache-control}
@@ -291,14 +295,16 @@ KWIK_EVENT_LOOP_STALL_SECONDS=1
 Kwik says so when the loop has not answered for that long, while it is still blocked:
 
 ```
-2026-12-29 10:02:17.554 | WARNING  | kwik._loop_watch [_loop_watch.py:246] | d1700bdb6b7f4f1e8c0c5a3a7e1d2f90 | The event loop has been blocked for more than 1.0 s at myapp.reports.build:42, and everything else in this process waits. Give the call to kwik.concurrency.run_blocking. See https://davide.mezzogori.com/kwik/operations/#blocked-loop
+2026-12-29 10:02:17.554 | WARNING  | kwik._loop_watch [_loop_watch.py:304] | d1700bdb6b7f4f1e8c0c5a3a7e1d2f90 | The event loop has been blocked for more than 1.0 s at myapp.reports.build:42, and everything else in this process waits. Give the call to kwik.concurrency.run_blocking. See https://davide.mezzogori.com/kwik/operations/#blocked-loop
 ```
 
-The line is the innermost one of your own code: of the packages in which your endpoints are, and if none of them is running, the innermost one that is not of Python, Kwik or the server. There is one warning for each time that the loop is blocked, however long it takes, and it has the [request id](#request-id).
+A block that is a quarter of a second longer than the setting is seen for certain, and a shorter one often. The line is the innermost one of your own code: of the packages in which your endpoints are, and if none of them is running, the innermost one that is not of Python, Kwik or the server. There is one warning for each time that the loop is blocked, however long it takes, and it has the [request id](#request-id).
 
 **When the text says that no other thread could run**, a thread does not help, and so `run_blocking` does not either. Something kept the lock of the interpreter all the time, as a slow regular expression does, on the loop or in a thread. It belongs in another process or in a task queue. The warning comes when the lock is free again, and has a line only if the code was on the loop. A container that gets no processor time looks the same.
 
-It costs a task and a thread in each worker, which look four times a second.
+**When the text says that no single call blocks the loop**, there is no line to correct. The worker has more to do than it can: many requests at once, each of which takes a little time. More workers help. This warning comes at most once a minute.
+
+It costs a task and a thread in each worker, which look about four times a second.
 
 For a worker of tasks, or for metrics, the same is a context manager:
 

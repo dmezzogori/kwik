@@ -82,11 +82,11 @@ DEFAULT_FORMAT = "{time:YYYY-MM-DD HH:mm:ss.SSS} | {level: <8} | {name} [{file.n
 
 # What a line has in the place of an id when it belongs to no request.
 _NO_REQUEST_ID: Final = "-"
-_REQUEST_ID: Final = re.compile(r"[A-Za-z0-9._-]{1,128}")
+_ID_PATTERN: Final = re.compile(r"[A-Za-z0-9._-]{1,128}")
 _bound_id: ContextVar[str | None] = ContextVar("kwik_request_id", default=None)
 
 # The id as a field of a format, with its conversion and its format specification.
-_REQUEST_ID_FIELD: Final = re.compile(r"\{extra\[request_id\](?:![ars])?(?::([^{}]*))?\}")
+_ID_FIELD: Final = re.compile(r"\{extra\[request_id\](?:![ars])?(?::([^{}]*))?\}")
 _FORMAT_WITH_ID: Final = DEFAULT_FORMAT.replace("{message}", "{extra[request_id]} | {message}")
 # What loguru adds to a format that is a text, and not to what a function returns.
 _END_OF_LINE: Final = "\n{exception}"
@@ -108,7 +108,7 @@ def _remove_handler(handler_id: int) -> None:
 
 def _is_request_id(value: object) -> TypeGuard[str]:
     """Return whether a value can be the id of a request: it goes into the log and into a header as it is."""
-    return isinstance(value, str) and _REQUEST_ID.fullmatch(value) is not None
+    return isinstance(value, str) and _ID_PATTERN.fullmatch(value) is not None
 
 
 def current_request_id() -> str | None:
@@ -185,7 +185,7 @@ def _make_format(text: str | None) -> str | Callable[[Record], str]:
     """
     if not text:
         return _default_format
-    outside = _REQUEST_ID_FIELD.sub(lambda field: format(_NO_REQUEST_ID, field[1] or ""), text)
+    outside = _ID_FIELD.sub(lambda field: format(_NO_REQUEST_ID, field[1] or ""), text)
     if outside == text:
         return text
     return lambda record: (text if "request_id" in record["extra"] else outside) + _END_OF_LINE
@@ -262,6 +262,19 @@ class _CaptureHandler(logging.Handler):
 
     # None stands for the level of kwik's own handler.
     wanted_level: LOG_LEVELS | None = None
+
+    def handle(self, record: logging.LogRecord) -> bool:
+        """
+        Filter a record and log it, without the lock that a handler holds meanwhile.
+
+        loguru locks each of its handlers itself. A sink of the application that logs with the standard library, as one
+        that sends lines with httpx, would hold its lock and wait for this one, while another thread holds this one and
+        waits for the sink.
+        """
+        kept = self.filter(record)
+        if kept:
+            self.emit(kept if isinstance(kept, logging.LogRecord) else record)
+        return bool(kept)
 
     def emit(self, record: logging.LogRecord) -> None:
         """Log a record. What goes wrong is no error of whoever logs, as with every handler."""

@@ -125,7 +125,7 @@ async def test_a_server_that_hangs(
             await asyncio.sleep(INTERVAL)
         forwarder.flows.set()
         await waiting
-    assert f"no answer within {SHORT} seconds" in lines(loguru_messages)[0]
+    assert "the server does not answer" in lines(loguru_messages)[0]
 
 
 async def test_a_wrong_password(settings: BaseKwikSettings, loguru_messages: list[str]) -> None:

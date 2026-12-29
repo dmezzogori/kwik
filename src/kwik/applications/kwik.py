@@ -19,8 +19,8 @@ from sqlalchemy.orm.exc import StaleDataError
 from starlette.middleware.cors import CORSMiddleware
 from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
-from kwik._body_limit import BodyLimitMiddleware
-from kwik._cache_control import CacheControlMiddleware
+from kwik._body_limit import BodyLimitAnswerMiddleware, BodyLimitMiddleware
+from kwik._cache_header import CacheControlMiddleware
 from kwik._callables import describe_callable, is_coroutine_callable, is_sync_function
 from kwik._loop_watch import FRAMEWORKS, watch_loop
 from kwik._proxy import ProxyCountMiddleware, UnknownProxyMiddleware
@@ -500,14 +500,50 @@ class Kwik:
             "expose_headers": exposed,
         }
 
+    def _add_middlewares(self, app: FastAPI) -> None:
+        """
+        Add the middlewares, each one around those before it.
+
+        CORS comes only when origins are configured, and the ids of requests with the answer to an unhandled error, the
+        limit for the bodies and the Cache-Control of the answers when the settings ask for them.
+        """
+        if self.settings.REQUEST_MAX_BYTES is not None:
+            # Inside the others. `FastAPI(max_body_size=...)` would answer outside CORS and without the request id.
+            app.add_middleware(BodyLimitMiddleware, max_body_size=self.settings.REQUEST_MAX_BYTES)
+        if self.settings.PROXY_HEADERS:
+            trusted = self.settings.FORWARDED_ALLOW_IPS
+            if self.settings.PROXY_COUNT is None:
+                known = _THIS_HOST if trusted is None else trusted
+                app.add_middleware(ProxyHeadersMiddleware, trusted_hosts=known)
+                app.add_middleware(UnknownProxyMiddleware, trusted=known)
+            else:
+                app.add_middleware(ProxyCountMiddleware, count=self.settings.PROXY_COUNT, trusted=trusted)
+        app.add_middleware(StreamHintMiddleware)
+        if self.settings.RESPONSE_COMPRESSION:
+            app.add_middleware(GZipMiddleware)
+
+        cors = self._cors_arguments() if self.settings.BACKEND_CORS_ORIGINS else None
+        header = self.settings.REQUEST_ID_HEADER
+        if header is not None or self.settings.REQUEST_MAX_BYTES is not None:
+            # With the ids alone for the limit of a route, whose error would be an unhandled one otherwise.
+            app.add_middleware(BodyLimitAnswerMiddleware)
+        if header is not None:
+            app.add_middleware(RequestIdentityMiddleware, header=header)
+            app.exception_handler(Exception)(make_error_handler(header, cors))
+        if self.settings.API_CACHE_CONTROL is not None:
+            app.add_middleware(
+                CacheControlMiddleware, path=self.settings.API_V1_STR, value=self.settings.API_CACHE_CONTROL
+            )
+        if cors is not None:
+            app.add_middleware(CORSMiddleware, **cors)
+
     def _init_fastapi_app(self, *, api_router: APIRouter) -> FastAPI:
         """
         Initialize the FastAPI application.
 
         Set the lifespan and the app-wide commit of every route's session.
         Hold on the app state the auth session store, its factory, what limits logins and resets, and who hears of them.
-        Add the middlewares, CORS only when origins are configured, and the ids of requests, the limit
-        for their bodies and the Cache-Control of the answers when the settings ask for them.
+        Add the middlewares.
         Register the api_router, and the routes for a forgotten password where the application sends a link.
         Register the handlers of `KwikError`, of `ValueError` and of the errors of the database that have an answer.
         """
@@ -534,32 +570,7 @@ class Kwik:
         if self._send_password_reset is not None and self._password_reset_limiters is None:
             app.state.password_reset_limiters = PasswordResetLimiters()
 
-        if self.settings.REQUEST_MAX_BYTES is not None:
-            # Inside the others. `FastAPI(max_body_size=...)` would answer outside CORS and without the request id.
-            app.add_middleware(BodyLimitMiddleware, max_body_size=self.settings.REQUEST_MAX_BYTES)
-        if self.settings.PROXY_HEADERS:
-            trusted = self.settings.FORWARDED_ALLOW_IPS
-            if self.settings.PROXY_COUNT is None:
-                known = _THIS_HOST if trusted is None else trusted
-                app.add_middleware(ProxyHeadersMiddleware, trusted_hosts=known)
-                app.add_middleware(UnknownProxyMiddleware, trusted=known)
-            else:
-                app.add_middleware(ProxyCountMiddleware, count=self.settings.PROXY_COUNT, trusted=trusted)
-        app.add_middleware(StreamHintMiddleware)
-        if self.settings.RESPONSE_COMPRESSION:
-            app.add_middleware(GZipMiddleware)
-
-        cors = self._cors_arguments() if self.settings.BACKEND_CORS_ORIGINS else None
-        header = self.settings.REQUEST_ID_HEADER
-        if header is not None:
-            app.add_middleware(RequestIdentityMiddleware, header=header)
-            app.exception_handler(Exception)(make_error_handler(header, cors))
-        if self.settings.API_CACHE_CONTROL is not None:
-            app.add_middleware(
-                CacheControlMiddleware, path=self.settings.API_V1_STR, value=self.settings.API_CACHE_CONTROL
-            )
-        if cors is not None:
-            app.add_middleware(CORSMiddleware, **cors)
+        self._add_middlewares(app)
 
         app.include_router(api_router, prefix=self.settings.API_V1_STR)
         if self._send_password_reset is not None:

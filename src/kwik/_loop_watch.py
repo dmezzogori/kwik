@@ -4,6 +4,9 @@ What looks whether the event loop answers, and says which line keeps it from tha
 A task on the loop notes when it is due again. A thread looks at that note: when the task is late, something blocks the
 loop, and the thread can still see what, in the frames of the loop's thread. Only code that keeps the lock of the
 interpreter stops both. Then whoever comes first afterwards says so.
+
+The task is late too when the loop only has very much to do. So the thread looks twice, and names a line only when the
+same call runs both times.
 """
 
 from __future__ import annotations
@@ -26,7 +29,11 @@ if TYPE_CHECKING:
     from types import FrameType
 
 # How often the task runs, and at least how often the thread looks.
-_BEAT_SECONDS: Final = 0.25
+_LOOK_SECONDS: Final = 0.25
+# A look is this much later than the moment that it is for, or it would come too early by a hair.
+_LATER_SECONDS: Final = 0.005
+# How often the log says at most that the loop has too much to do.
+_BUSY_SECONDS = 60.0
 # How long the end waits for the thread, which may be writing a warning.
 _END_SECONDS: Final = 1.0
 
@@ -53,6 +60,9 @@ def watch_loop(
     Nothing else runs on the loop meanwhile: no other request, no task. The warning comes while the loop is still
     blocked, once for each time, with the line that blocks and the id of the request. An application has this with the
     setting ``EVENT_LOOP_STALL_SECONDS``; this function is for a worker of tasks, and for metrics.
+
+    A loop that is late because it has more to do than it can, without a single call that is long, has another warning,
+    without a line and at most once a minute.
 
     Code that keeps the lock of the interpreter, as a slow regular expression does, stops the thread that looks too. The
     warning comes afterwards then, and says so.
@@ -127,12 +137,15 @@ class _Watch:
         self._stall = stall_seconds
         self._packages = packages
         self._on_lag = on_lag
-        self._due = time.monotonic() + _BEAT_SECONDS
+        self._due = time.monotonic() + _LOOK_SECONDS
         # The time for which nothing is left to say. Both the task and the thread look at it and set it.
         self._settled: float | None = None
         # The time that has passed while the loop did not run, so that the task was not late.
         self._passed: float | None = None
         self._lock = threading.Lock()
+        # What ran when the task was half as late as it may be: one frame, or none when the loop only waited.
+        self._ran: list[FrameType] | None = None
+        self._told_busy_at: float | None = None
 
     def _settle(self, due: float) -> bool:
         """Return whether nobody has said anything yet about the task that was due then, and note that it is done."""
@@ -144,11 +157,11 @@ class _Watch:
     async def beat(self) -> None:
         """Note when this is due again, over and over, and tell how late it was."""
         while True:
-            self._due = due = time.monotonic() + _BEAT_SECONDS
-            await asyncio.sleep(_BEAT_SECONDS)
+            self._due = due = time.monotonic() + _LOOK_SECONDS
+            await asyncio.sleep(_LOOK_SECONDS)
             late = max(time.monotonic() - due, 0.0)
             # The thread looks as soon as the time is over. If it has not come to that by now, nothing let it run.
-            if late > self._stall + _BEAT_SECONDS and self._settle(due):
+            if late > self._stall + _LOOK_SECONDS and self._settle(due):
                 _warn(late, None, is_locked=True)
             if self._passed != due:
                 self._tell(late)
@@ -169,34 +182,79 @@ class _Watch:
         while not self._loop.is_closed():
             due = self._due
             now = time.monotonic()
+            late = now - due
             if not self._loop.is_running():
                 # As the loop of a test session between two tests: whoever waits for it is not blocked.
                 self._passed = due
                 self._settle(due)
-            elif now - due > self._stall and self._settle(due):
-                self._warn_with_line(now - due, is_locked=overslept > self._stall / 2)
-            # Until the task is too late, but not for long: the loop may be closed.
-            pause = min(max(due + self._stall - now, 0.01), _BEAT_SECONDS)
+            elif late > self._stall:
+                if self._settle(due):
+                    self._say_why(late, is_locked=overslept > self._stall / 2)
+            elif late > self._stall / 2:
+                if self._ran is None:
+                    self._ran = self._frames()[-1:]
+            else:
+                # A frame keeps the values of its function.
+                self._ran = None
+            pause = self._pause(due, now)
             if self.ended.wait(pause):
                 return
             overslept = time.monotonic() - now - pause
 
-    def _warn_with_line(self, late: float, *, is_locked: bool) -> None:
-        """Log what the thread of the loop does at this moment, with the id of the request."""
+    def _say_why(self, late: float, *, is_locked: bool) -> None:
+        """Log what blocks the loop, or that nothing does."""
+        frames = self._frames()
+        if self._ran is None or frames[-1:] == self._ran:
+            self._warn_with_line(late, frames, is_locked=is_locked)
+        else:
+            self._warn_of_much_to_do(late)
+
+    def _pause(self, due: float, now: float) -> float:
+        """Return how long to sleep: until the next look at the task, but not for long, since the loop may be closed."""
+        if self._settled == due:
+            return _LOOK_SECONDS
+        # Half of the time first, and then the whole.
+        limit = self._stall / 2 if now - due <= self._stall / 2 else self._stall
+        return min(max(due + limit - now, 0) + _LATER_SECONDS, _LOOK_SECONDS)
+
+    def _frames(self) -> list[FrameType]:
+        """
+        Return the frames of what the loop runs at this moment, from the innermost one.
+
+        The last one is that of the coroutine of a task, or of a callback. It is the same one as long as this runs.
+        """
+        # There is no other way to look at another thread.
+        return list(_frames_in_loop(sys._current_frames().get(self._loop_thread)))  # noqa: SLF001
+
+    def _warn_with_line(self, late: float, frames: list[FrameType], *, is_locked: bool) -> None:
+        """Log what blocks the loop, with the id of the request."""
         task = asyncio.current_task(self._loop)
         request_id = None if task is None else task.get_context().get(_bound_id)
-        place = self._find_place(sys._current_frames().get(self._loop_thread))  # noqa: SLF001 - there is no other way
+        place = self._find_place(frames)
         if request_id is None:
             _warn(late, place, is_locked=is_locked)
             return
         with bind_request_id(request_id):
             _warn(late, place, is_locked=is_locked)
 
-    def _find_place(self, innermost: FrameType | None) -> str | None:
+    def _warn_of_much_to_do(self, late: float) -> None:
+        """Log that the loop is late although nothing blocks it, but not each time: it may be so for hours."""
+        now = time.monotonic()
+        if self._told_busy_at is not None and now - self._told_busy_at < _BUSY_SECONDS:
+            return
+        self._told_busy_at = now
+        logger.warning(
+            "The event loop is more than {:.1f} s late, and no single call blocks it: this process has more to do than "
+            "it can. See {}",
+            late,
+            _HANDBOOK_SECTION,
+        )
+
+    def _find_place(self, frames: list[FrameType]) -> str | None:
         """Return the line of the application that blocks, or None when there is none."""
         others = FRAMEWORKS | sys.stdlib_module_names
         fallback: FrameType | None = None
-        for frame in _frames_in_loop(innermost):
+        for frame in frames:
             package = _module_of(frame).partition(".")[0]
             if package in self._packages:
                 return _describe_frame(frame)

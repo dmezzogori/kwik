@@ -26,7 +26,9 @@ from opentelemetry.trace import SpanKind
 from pydantic import ValidationError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from sqlalchemy.ext.asyncio import async_sessionmaker
+from starlette.requests import ClientDisconnect
 from starlette.routing import Mount, Route
+from starlette.websockets import WebSocketDisconnect
 
 import kwik.logging
 from kwik._request_id import _REPORTED_KEY
@@ -405,6 +407,13 @@ async def socket(websocket: WebSocket, fails: str = "") -> None:
     await websocket.close()
 
 
+@router.websocket("/waiting")
+async def wait_for_a_text(websocket: WebSocket) -> None:
+    """Accept, and wait for a text."""
+    await websocket.accept()
+    await websocket.receive_text()
+
+
 @router.websocket("/refusal")
 async def refuse(websocket: WebSocket) -> None:
     """Answer in the place of accepting."""
@@ -714,6 +723,67 @@ class Replacing:
         raise RuntimeError(msg)
 
 
+@router.get("/disconnect")
+async def meet_nobody() -> None:
+    """Fail as `await request.body()` does when the client leaves meanwhile."""
+    raise ClientDisconnect
+
+
+async def test_a_client_that_leaves_is_no_error_of_the_application(
+    settings: BaseKwikSettings, lines: list[Line]
+) -> None:
+    """Anybody can leave at any time. The line is there, for whoever looks for the id of the traceback."""
+    app = build(settings)
+    await get(app, "/disconnect", {HEADER: OWN})
+    # Its route waits for a text, and does not expect the end.
+    with pytest.raises(WebSocketDisconnect):
+        await converse(app, "/api/v1/waiting", headers={HEADER.lower(): OWN})
+    assert not errors(lines)
+    assert [line for line in lines if line.text.startswith("Unhandled")] == [
+        Line(OWN, "INFO", "Unhandled ClientDisconnect in GET /api/v1/disconnect"),
+        Line(OWN, "INFO", "Unhandled WebSocketDisconnect in WebSocket /api/v1/waiting"),
+    ]
+
+
+class OddNotesError(Exception):
+    """An error whose notes are no list."""
+
+    __notes__ = 7
+
+
+class NoNotesError(Exception):
+    """An error that takes no note."""
+
+    @property
+    def __notes__(self) -> list[str]:
+        """Give none, and let nobody set them."""
+        return []
+
+
+@pytest.mark.parametrize("error", [OddNotesError, NoNotesError])
+async def test_an_error_with_odd_notes(settings: BaseKwikSettings, lines: list[Line], error: type[Exception]) -> None:
+    """The client and the log hear of the error, and not of one about its notes, once."""
+    failing = APIRouter()
+
+    @failing.get("/odd")
+    async def fail() -> None:
+        raise error
+
+    response = await get(build(settings, failing), "/odd", {HEADER: OWN})
+    assert response.json() == {"detail": PLAIN_500, "request_id": OWN}
+    assert [line.text for line in errors(lines)] == [f"Unhandled {error.__name__} in GET /api/v1/odd"]
+
+
+async def test_an_error_whose_route_cannot_be_named(
+    settings: BaseKwikSettings, lines: list[Line], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Whatever goes wrong with that, the line is there."""
+    monkeypatch.setattr("kwik._routes.path_of_route", lambda _: 1 / 0)
+    response = await get(build(settings), "/boom/7", {HEADER: OWN})
+    assert response.json() == {"detail": PLAIN_500, "request_id": OWN}
+    assert errors(lines) == [Line(OWN, "ERROR", "Unhandled RuntimeError in GET -")]
+
+
 async def test_two_errors_in_one_request(settings: BaseKwikSettings, lines: list[Line]) -> None:
     """Each has a line, and both have the id."""
     app = build(settings)
@@ -729,7 +799,7 @@ async def test_an_error_at_the_address_of_an_earlier_one(settings: BaseKwikSetti
     SHARED.__notes__ = []
 
     async def around(scope: Scope, receive: Receive, send: Send) -> None:
-        await app(scope | {"state": {_REPORTED_KEY: id(SHARED)}}, receive, send)
+        await app(scope | {"state": {_REPORTED_KEY: (id(SHARED), True)}}, receive, send)
 
     await get(around, "/shared")
     assert len(errors(lines)) == 1
@@ -953,6 +1023,24 @@ async def test_the_template_below_a_root_path() -> None:
         await client.get("/a/things/1")
         await client.get("/root/b/things/1")
     assert found == ["/a/things/{number}", "/b/things/{number}"]
+
+
+async def test_the_longest_template_is_the_one() -> None:
+    """A prefix with a parameter matches a root path too. A template that Starlette cannot read again is passed over."""
+    found: list[str | None] = []
+
+    async def note(request: Request) -> PlainTextResponse:
+        found.append(path_of_route(request.scope))
+        return PlainTextResponse("")
+
+    app = FastAPI()
+    app.add_route("/things", note)
+    app.add_route("/{owner}/things", note)
+    app.routes.append(Mount("/{tenant}", routes=[Route("/{tenant}", note)]))
+    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://app") as client:
+        for path in ("/me/things", "/things"):
+            await client.get(path)
+    assert found == ["/{owner}/things", "/things"]
 
 
 @pytest.mark.parametrize("scope", [{}, {"app": object(), "route": object()}, {"app": FastAPI(), "endpoint": object()}])

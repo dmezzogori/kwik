@@ -8,17 +8,19 @@ telemetry of FastAPI has seen the error, and only if the application has no hand
 
 from __future__ import annotations
 
-import re
+import contextlib
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Any, Final
 
 from starlette.datastructures import MutableHeaders
 from starlette.middleware.cors import CORSMiddleware
+from starlette.requests import ClientDisconnect
 from starlette.responses import JSONResponse
+from starlette.websockets import WebSocketDisconnect
 
-from kwik._body_limit import errors_in, has_answered
-from kwik._cache_control import cache_headers
-from kwik._routes import path_of_route
+from kwik._body_limit import errors_in
+from kwik._cache_header import cache_headers
+from kwik._routes import describe_request
 from kwik.logging import _is_request_id, bind_request_id, logger
 
 if TYPE_CHECKING:
@@ -33,8 +35,9 @@ _STATE_KEY: Final = "request_id"
 _REPORTED_KEY: Final = "_kwik_reported"
 
 _NOTE: Final = "request id: "
-# A method that may go into the log. The client chooses it, and there are servers that take any.
-_METHOD: Final = re.compile(r"[A-Z]{1,20}")
+
+# What a route gets that waits for a client who is gone. That is no error of the application.
+_CLIENT_HAS_LEFT: Final = (ClientDisconnect, WebSocketDisconnect)
 
 # The messages that begin an answer: also that of a WebSocket, which is accepted or refused with an answer.
 _FIRST_MESSAGES: Final = {"http.response.start", "websocket.accept", "websocket.http.response.start"}
@@ -113,30 +116,48 @@ def make_error_handler(header: str, cors: Mapping[str, Any] | None) -> Callable[
 
 
 def _report(scope: Scope, exc: Exception, request_id: str) -> None:
-    """Log an error that nobody caught, and note the id on it for the traceback, once for each request."""
-    if has_answered(exc):
-        return
-    notes = [note for note in getattr(exc, "__notes__", ()) if isinstance(note, str)]
-    has_id = any(note.startswith(_NOTE) for note in notes)
+    """
+    Log an error that nobody caught, and note the id on it for the traceback, once for each request.
+
+    Nothing that goes wrong here may take the place of that error.
+    """
     state = scope.setdefault("state", {})
     # The error itself would refer to its traceback, whose frames refer to the state, so nothing of it would be freed
-    # for a while. Its number may be that of an earlier one that is gone, but then it has no note.
-    if has_id and state.get(_REPORTED_KEY) == id(exc):
+    # for a while. Its number may be that of an earlier one that is gone, but then it does not have the same notes.
+    if state.get(_REPORTED_KEY) == (id(exc), _has_note(exc)):
         return
-    state[_REPORTED_KEY] = id(exc)
-    # The id of another request is there when several requests get the same object, as from a failure that is cached.
-    # Set in the way of `object`, since a frozen dataclass refuses it.
-    kept = [note for note in notes if not note.startswith(_NOTE)]
+    with contextlib.suppress(Exception):
+        _put_note(exc, request_id)
+    state[_REPORTED_KEY] = (id(exc), _has_note(exc))
+    has_left = all(isinstance(each, _CLIENT_HAS_LEFT) for each in errors_in(exc))
+    logger.log(
+        "INFO" if has_left else "ERROR",
+        "Unhandled {} in {}",
+        _name_error(exc),
+        describe_request(scope),
+    )
+
+
+def _notes_of(exc: Exception) -> list[str]:
+    """Return the notes of an error."""
+    notes = getattr(exc, "__notes__", None)
+    return [note for note in notes if isinstance(note, str)] if isinstance(notes, list) else []
+
+
+def _has_note(exc: Exception) -> bool:
+    """Return whether an error has the note with an id, of whichever request."""
+    return any(note.startswith(_NOTE) for note in _notes_of(exc))
+
+
+def _put_note(exc: Exception, request_id: str) -> None:
+    """
+    Note the id on an error.
+
+    That of another request is there already when several requests get the same object, as from a failure that is
+    cached. It is set in the way of `object`, since a frozen dataclass refuses it.
+    """
+    kept = [note for note in _notes_of(exc) if not note.startswith(_NOTE)]
     object.__setattr__(exc, "__notes__", [*kept, f"{_NOTE}{request_id}"])
-    logger.error("Unhandled {} in {} {}", _name_error(exc), _describe_method(scope), path_of_route(scope) or "-")
-
-
-def _describe_method(scope: Scope) -> str:
-    """Return the method of a request, if it may go into the log."""
-    if scope["type"] == "websocket":
-        return "WebSocket"
-    method = scope["method"]
-    return method if _METHOD.fullmatch(method) else "-"
 
 
 def _name_error(exc: Exception) -> str:

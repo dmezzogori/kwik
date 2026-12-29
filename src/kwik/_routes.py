@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final, Literal
@@ -19,6 +20,9 @@ if TYPE_CHECKING:
     from starlette.types import Scope
 
 _RULE_ATTRIBUTE: Final = "__kwik_access__"
+
+# A method that may go into the log. The client chooses it, and there are servers that take any.
+_METHOD: Final = re.compile(r"[A-Z]{1,20}")
 
 
 @dataclass(frozen=True)
@@ -93,7 +97,32 @@ def path_of_route(scope: Scope) -> str | None:
     if len(paths) > 1:
         # A function of several routes, or a router that is included more than once. The path of the request may begin
         # with a root path.
-        path = scope["path"]
-        paths = [each for each in paths if re.search(compile_path(each)[0].pattern.removeprefix("^"), path)]
+        paths = [each for each in paths if _ends_with(scope["path"], each)]
     # The longest one: a prefix that has a parameter may match a root path too.
     return max(paths, key=len, default=None)
+
+
+def _ends_with(path: str, template: str) -> bool:
+    """Return whether the end of a path has the form of a template."""
+    try:
+        pattern = compile_path(template)[0].pattern
+    except ValueError:
+        # A mount and a route in it may have a parameter of the same name, which one template cannot have.
+        return False
+    return re.search(pattern.removeprefix("^"), path) is not None
+
+
+def describe_request(scope: Scope) -> str:
+    """
+    Return the method and the template of the route of a request, for a line about an error.
+
+    Neither is a text that the client has chosen. What is not known is ``-``, and nothing is raised: whoever asks has
+    another error in hand.
+    """
+    method = "WebSocket" if scope["type"] == "websocket" else str(scope.get("method", ""))
+    if method != "WebSocket" and _METHOD.fullmatch(method) is None:
+        method = "-"
+    template = None
+    with contextlib.suppress(Exception):
+        template = path_of_route(scope)
+    return f"{method} {template or '-'}"
