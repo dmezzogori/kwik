@@ -50,7 +50,7 @@ from kwik.exceptions import (
     value_error_handler,
 )
 from kwik.exceptions.handler import _invalid_request_handler
-from kwik.logging import logger
+from kwik.logging import _take_servers_again, logger
 from kwik.routers import route_access
 from kwik.settings import redacted_settings_dump
 
@@ -273,6 +273,8 @@ def _make_lifespan(
 
     @asynccontextmanager
     async def _lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
+        # First, so that whatever fails is in the log.
+        _take_servers_again()
         _refuse_sync_functions(app)
         if require_declared_access:
             _refuse_undeclared_access(app)

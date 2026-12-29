@@ -84,3 +84,55 @@ sentry_sdk.init(dsn=..., integrations=[LoguruIntegration(event_level=None)])
 ```
 
 Your own lines at `ERROR` are no events any more then either.
+
+## One log {#one-log}
+
+Kwik logs with [loguru](writing-endpoints.md#logging). The server and most libraries log with `logging` of the standard library, so an application has two logs with two formats. One call makes one of them:
+
+```python
+# myapp/main.py
+from kwik.logging import capture_stdlib
+
+capture_stdlib()
+
+kwik_app = Kwik(settings=settings, api_router=api_router)
+```
+
+What the standard library gets then goes through the log of Kwik, with its format, its level and the [request id](#request-id):
+
+```
+2026-12-29 09:12:44.120 | INFO     | stripe [http_client.py:204] | d1700bdb6b7f4f1e8c0c5a3a7e1d2f90 | Request to /v1/refunds
+2026-12-29 09:12:44.391 | INFO     | uvicorn.access [httptools_impl.py:493] | d1700bdb6b7f4f1e8c0c5a3a7e1d2f90 | 10.0.0.7:51514 - "POST /api/v1/refunds HTTP/1.1" 200
+```
+
+Without a level it takes what the handler of Kwik takes; `capture_stdlib(level="WARNING")` takes less. A library that is too talkative gets a level of its own, as always: `logging.getLogger("httpx").setLevel("WARNING")`. The handlers that you have on the root logger stay, and get lines of that level too. If you configure `logging` yourself, do it before the call.
+
+The servers keep nothing for themselves: neither uvicorn nor the workers of gunicorn. The master of gunicorn logs what it does with its workers in its own format, except with `--preload`, where it has imported the application. So does the process that watches the files in development.
+
+**The access log.** Gunicorn has none unless it is asked for one, and with `capture_stdlib` there is one, also where uvicorn was started with `--no-access-log`. A filter leaves out what you do not want, here the health checks:
+
+```python
+import logging
+
+logging.getLogger("uvicorn.access").addFilter(lambda record: "/health" not in record.getMessage())
+```
+
+With `lambda record: False` there is no access log.
+
+### The other direction {#forward-to-stdlib}
+
+If the handlers of your application are in `logging`, as those of an error tracker or of telemetry, let the lines of Kwik go there:
+
+```python
+from kwik.logging import forward_to_stdlib
+
+forward_to_stdlib()
+```
+
+Each line goes to the logger with the name of its module, as `kwik.exceptions.handler` or `myapp.projects`, and the level of that logger decides. Kwik writes nothing by itself any more: without a handler of yours nothing below a warning is shown. For the request id in your format, add `kwik.logging.RequestIdFilter()` to the handler.
+
+Take this direction in a worker of Celery too, which puts its own handlers in the place of all others when it starts.
+
+The two directions exclude each other: the second call raises `RuntimeError`.
+
+With sentry-sdk 2, which watches both logs, a line at `ERROR` that goes through both is two events. [Switch off](#request-id-sentry) those of one integration.

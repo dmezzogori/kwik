@@ -94,11 +94,17 @@ def make_error_handler(header: str, cors: Mapping[str, Any] | None) -> Callable[
         with bind_request_id(settled) as request_id:
             _report(request.scope, exc, request_id)
         content = {"detail": HTTPStatus.INTERNAL_SERVER_ERROR.phrase, "request_id": request_id}
-        response = JSONResponse(content, HTTPStatus.INTERNAL_SERVER_ERROR, headers={header: request_id})
+        response: ASGIApp = JSONResponse(content, HTTPStatus.INTERNAL_SERVER_ERROR, headers={header: request_id})
         # The middleware would answer a preflight itself, and say that all is well.
-        if cors is None or "access-control-request-method" in request.headers:
-            return response
-        return CORSMiddleware(response, **cors)
+        if cors is not None and "access-control-request-method" not in request.headers:
+            response = CORSMiddleware(response, **cors)
+
+        async def respond(scope: Scope, receive: Receive, send: Send) -> None:
+            # The server writes the line of its access log while the answer goes out.
+            with bind_request_id(request_id):
+                await response(scope, receive, send)
+
+        return respond
 
     return answer_unhandled_error
 

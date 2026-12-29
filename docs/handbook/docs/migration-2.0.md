@@ -1645,8 +1645,10 @@ after a request of this client, so the test calls `await session.refresh(x)` bef
 | `kwik.exceptions.users.UserNotFoundError` | class | unchanged | Bases: `kwik.exceptions.base.KwikError`. Also importable as `kwik.exceptions.UserNotFoundError`. |
 | `kwik.logging.RequestIdFilter` | class | new | The id for the format of a handler of the standard library; since 2.8. |
 | `kwik.logging.bind_request_id` | function | new | Around a block, with `with`: gives a task the id of its request; since 2.8. |
+| `kwik.logging.capture_stdlib` | function | new | The log of the standard library goes through kwik's; since 2.8. |
 | `kwik.logging.configure_logging` | function | unchanged |  |
 | `kwik.logging.current_request_id` | function | new | The id of the request that is being answered; since 2.8. |
+| `kwik.logging.forward_to_stdlib` | function | new | The log of kwik goes to the standard library's; since 2.8. |
 | `kwik.mail.Attachment` | class | new | A file that goes with an e-mail; since 2.3. |
 | `kwik.mail.Email` | class | new | What to send, and to whom; since 2.3. |
 | `kwik.mail.MailError` | class | new | An e-mail that was not sent, or not to everybody; since 2.3. |

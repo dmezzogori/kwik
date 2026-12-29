@@ -3485,6 +3485,19 @@ blocking = false
 note = "Around a block, with `with`: gives a task the id of its request; since 2.8"
 
 [[symbol]]
+name = "kwik.logging.capture_stdlib"
+kind = "function"
+fate = "new"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "The log of the standard library goes through kwik's; since 2.8"
+
+[[symbol]]
 name = "kwik.logging.configure_logging"
 kind = "function"
 fate = "unchanged"
@@ -3509,6 +3522,19 @@ replacement = ""
 context_manager = false
 blocking = false
 note = "The id of the request that is being answered; since 2.8"
+
+[[symbol]]
+name = "kwik.logging.forward_to_stdlib"
+kind = "function"
+fate = "new"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "The log of kwik goes to the standard library's; since 2.8"
 
 [[symbol]]
 name = "kwik.mail.Attachment"

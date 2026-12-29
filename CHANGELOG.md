@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - **A request id.** With `KWIK_REQUEST_ID_HEADER=X-Request-ID` each request has an id, which is in each line that it logs, in the header of the answer, and in the answer to an error that nobody caught. That one is JSON then and has the CORS headers, where it was a text that a page of another origin could not read, and the log has a line with the class of the error and the route. `current_request_id` and `bind_request_id` carry the id into tasks, and `RequestIdFilter` into the log of the standard library. ([A request id](https://davide.mezzogori.com/kwik/operations/#request-id))
+- **One log.** After `capture_stdlib()` what uvicorn, the workers of gunicorn and libraries log goes through the log of kwik, with its format and the request id. `forward_to_stdlib()` is the other direction, for an application that has its handlers in `logging`. ([One log](https://davide.mezzogori.com/kwik/operations/#one-log))
 
 ## [2.7.0] - 2026-12-28
 

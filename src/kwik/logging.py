@@ -48,6 +48,12 @@ Examples:
         with bind_request_id(request_id):
             logger.info("Export done")
 
+    One log, instead of one of kwik and one of the standard library:
+        from kwik.logging import capture_stdlib
+
+        # What libraries and the server log goes through kwik's log; `forward_to_stdlib` is the other direction
+        capture_stdlib()
+
 """
 
 from __future__ import annotations
@@ -66,7 +72,7 @@ from loguru import logger as _logger
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator
 
-    from loguru import Record
+    from loguru import Message, Record
 
 # Valid log levels
 LOG_LEVELS = Literal["TRACE", "DEBUG", "INFO", "SUCCESS", "WARNING", "ERROR", "CRITICAL"]
@@ -199,6 +205,9 @@ _handler_id = _logger.add(
     diagnose=False,
 )
 
+# Its level, which `capture_stdlib` goes by.
+_level: int | str = DEFAULT_LEVEL
+
 # Export the configured logger
 logger = _logger
 
@@ -225,7 +234,7 @@ def configure_logging(
         **kwargs: Additional arguments passed to logger.add()
 
     """
-    global _handler_id  # noqa: PLW0603 - the one handler of the process that is kwik's
+    global _handler_id, _level, _forwards  # noqa: PLW0603 - the one handler of the process that is kwik's
     _remove_handler(_handler_id)
 
     _handler_id = _logger.add(
@@ -237,3 +246,177 @@ def configure_logging(
         diagnose=diagnose,
         **kwargs,
     )
+    _level, _forwards = level, False
+    if _is_capturing():
+        _set_capture_level()
+
+
+# The loggers to which the servers give handlers of their own.
+_SERVER_LOGGERS: Final = ("uvicorn", "uvicorn.access", "uvicorn.error", "gunicorn.access", "gunicorn.error")
+# The levels that loguru has and the standard library does not.
+_LEVELS_OF_LOGURU: Final = ("TRACE", "SUCCESS")
+
+
+class _CaptureHandler(logging.Handler):
+    """Give what the standard library logs to loguru."""
+
+    # None stands for the level of kwik's own handler.
+    wanted_level: LOG_LEVELS | None = None
+
+    def emit(self, record: logging.LogRecord) -> None:
+        """Log a record. What goes wrong is no error of whoever logs, as with every handler."""
+        try:
+            _log_record(record)
+        except Exception:  # noqa: BLE001 - the standard library says it on stderr
+            self.handleError(record)
+
+
+# The handler of `capture_stdlib`, once that was called.
+_capture: _CaptureHandler | None = None
+# Whether kwik's handler gives its lines to the standard library.
+_forwards = False
+
+
+def _log_record(record: logging.LogRecord) -> None:
+    """Log a record of the standard library with loguru, as a line of the place that it comes from."""
+
+    def set_origin(line: Record) -> None:
+        line["name"], line["module"] = record.name, record.module
+        line["function"], line["line"] = record.funcName or "", record.lineno
+        line["file"].name, line["file"].path = record.filename, record.pathname
+
+    level: str | int = record.levelno
+    with contextlib.suppress(ValueError):
+        level = _logger.level(record.levelname).name
+    text = record.getMessage()
+    if record.stack_info:
+        text = f"{text}\n{record.stack_info}"
+    # `logger.disable("a_library")` goes by the module of the caller, which is behind the frames of `logging`.
+    depth, frame = 0, sys._getframe()  # noqa: SLF001 - as loguru and the standard library find their callers
+    while frame.f_back is not None and frame.f_globals.get("__name__") in {__name__, logging.__name__}:
+        depth, frame = depth + 1, frame.f_back
+    _logger.patch(set_origin).opt(depth=depth, exception=record.exc_info).log(level, "{}", text)
+
+
+def _is_capturing() -> bool:
+    """Return whether the handler of `capture_stdlib` is in place. A configuration of `logging` may have removed it."""
+    return _capture is not None and _capture in logging.getLogger().handlers
+
+
+def _set_capture_level() -> None:
+    """Give the handler of `capture_stdlib` its level, and let the root logger give it what it wants."""
+    if _capture is None:
+        return
+    level = _capture.wanted_level or _level
+    number = level if isinstance(level, int) else _logger.level(level).no
+    _capture.setLevel(number)
+    root = logging.getLogger()
+    root.setLevel(min(root.level, number))
+
+
+def _take_servers() -> None:
+    """Let the lines of the servers go to the root logger, and nowhere else."""
+    for name in _SERVER_LOGGERS:
+        server = logging.getLogger(name)
+        # A new list, since gunicorn and its workers may share the old one.
+        server.handlers = []
+        server.propagate = True
+
+
+def _take_servers_again() -> None:
+    """
+    Do for the servers what `capture_stdlib` did, at the start of the application.
+
+    A server that gets the application as an object, and a worker of gunicorn that is started with ``--preload``, set
+    their handlers after the application was imported.
+    """
+    if _is_capturing():
+        _take_servers()
+
+
+def capture_stdlib(level: LOG_LEVELS | None = None) -> None:
+    """
+    Let everything that is logged with `logging` of the standard library go through kwik's log.
+
+    So the lines of libraries, of uvicorn with its access log and of the workers of gunicorn have the format of kwik's
+    and the id of the request, and there is one log. Call it once, where the application is made, and after a
+    configuration of `logging` of your own.
+
+    The root logger gets a handler, beside those that it has. The loggers of uvicorn and gunicorn lose theirs. Under
+    gunicorn, which has no access log unless it is asked for one, this turns the access log on.
+
+    Parameters
+    ----------
+    level : str, optional
+        The lowest level that is taken. Unless given, it is that of kwik's own handler, also when `configure_logging`
+        changes it later. A logger with a level of its own keeps that.
+
+    Raises
+    ------
+    RuntimeError
+        When `forward_to_stdlib` was called: each line would go round for ever.
+
+    """
+    global _capture  # noqa: PLW0603 - the one handler of the process
+    if _forwards:
+        msg = "capture_stdlib and forward_to_stdlib are the two directions, and forward_to_stdlib was called already"
+        raise RuntimeError(msg)
+    if _capture is None:
+        _capture = _CaptureHandler()
+    _capture.wanted_level = level
+    # Adds it once.
+    logging.getLogger().addHandler(_capture)
+    _set_capture_level()
+    _take_servers()
+
+
+def _give_to_stdlib(message: Message) -> None:
+    """Give a line of loguru to the logger of the standard library that has the name of its module."""
+    line = message.record
+    target = logging.getLogger(line["name"])
+    level = line["level"]
+    if not target.isEnabledFor(level.no):
+        return
+    error, exc_info = line["exception"], None
+    # `logger.exception` outside an `except` block has an empty one.
+    if error is not None and error.type is not None and error.value is not None:
+        exc_info = (error.type, error.value, error.traceback)
+    record = target.makeRecord(
+        line["name"] or target.name,
+        level.no,
+        line["file"].path,
+        line["line"],
+        # Without arguments it is taken as it is.
+        line["message"],
+        (),
+        exc_info,
+        line["function"],
+    )
+    record.levelname = level.name
+    target.handle(record)
+
+
+def forward_to_stdlib() -> None:
+    """
+    Let everything that kwik logs go to `logging` of the standard library, and nowhere else.
+
+    This is for an application that has its handlers there, as those of an error tracker or of telemetry. Each line goes
+    to the logger with the name of its module, whose level decides. kwik writes nothing by itself any more, until
+    `configure_logging` makes a handler of kwik again. The handlers that the application has added to loguru stay.
+
+    Raises
+    ------
+    RuntimeError
+        When `capture_stdlib` was called: each line would go round for ever.
+
+    """
+    global _handler_id, _forwards  # noqa: PLW0603 - the one handler of the process that is kwik's
+    if _is_capturing():
+        msg = "capture_stdlib and forward_to_stdlib are the two directions, and capture_stdlib was called already"
+        raise RuntimeError(msg)
+    for name in _LEVELS_OF_LOGURU:
+        logging.addLevelName(_logger.level(name).no, name)
+    _remove_handler(_handler_id)
+    # The text that loguru makes is not used.
+    _handler_id = _logger.add(_give_to_stdlib, level=0, format=lambda _: "")
+    _forwards = True

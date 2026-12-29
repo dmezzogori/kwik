@@ -496,7 +496,7 @@ logger.exception("The export of project {} failed", project.id)  # with the trac
 
 `KWIK_LOG_LEVEL` sets the level, `INFO` unless given, and `configure_logging` the level, the format and the rest of the handler of Kwik; handlers of your own stay. The output has colours where loguru finds that they can be shown, as on a terminal; `configure_logging(colorize=True)` gives them everywhere. Started with `kwik.run`, the server logs at `LOG_LEVEL` of the settings too, which that variable sets as well.
 
-With `KWIK_REQUEST_ID_HEADER` each request has [an id](operations.md#request-id), which is in all its lines and in the answer.
+With `KWIK_REQUEST_ID_HEADER` each request has [an id](operations.md#request-id), which is in all its lines and in the answer. With `capture_stdlib()` the lines of the server and of libraries are in [the same log](operations.md#one-log).
 
 ## Complete Walkthrough: Projects {#example-projects}
 
