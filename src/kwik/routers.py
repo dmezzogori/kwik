@@ -147,16 +147,23 @@ class AuthenticatedRouter(_WarnsAboutRoutes, APIRouter):
             ``has_permission("posts:read")``. Give it here: FastAPI copies the dependencies of a router when a route is
             declared, so one that is added to ``router.dependencies`` later does not run for the routes above it.
         tags: The OpenAPI tags of the routes. Without them the prefix is the tag.
+        max_body_size: The largest body of a request, in bytes, in the place of ``REQUEST_MAX_BYTES`` of the settings.
 
     """
 
     def __init__(
-        self, prefix: str, *, dependencies: Sequence[params.Depends] = (), tags: list[str | Enum] | None = None
+        self,
+        prefix: str,
+        *,
+        dependencies: Sequence[params.Depends] = (),
+        tags: list[str | Enum] | None = None,
+        max_body_size: int | None = None,
     ) -> None:
         """Initialize router with mandatory user authentication."""
         super().__init__(
             prefix=prefix,
             tags=[prefix.strip("/")] if tags is None else tags,
+            max_body_size=max_body_size,
             # The second needs no result of the first. That one stays so that an override of it, such as one that
             # refuses more tokens, still runs on each route; it does not take the place of the second.
             dependencies=[Depends(get_token), Depends(_get_current_user), *dependencies],
@@ -182,16 +189,23 @@ class ApiKeyRouter(_WarnsAboutRoutes, APIRouter):
         prefix: URL prefix for all routes on this router.
         dependencies: What else runs for every route, after the authentication, as for ``AuthenticatedRouter``.
         tags: The OpenAPI tags of the routes. Without them the prefix is the tag.
+        max_body_size: The largest body of a request, in bytes, in the place of ``REQUEST_MAX_BYTES`` of the settings.
 
     """
 
     def __init__(
-        self, prefix: str, *, dependencies: Sequence[params.Depends] = (), tags: list[str | Enum] | None = None
+        self,
+        prefix: str,
+        *,
+        dependencies: Sequence[params.Depends] = (),
+        tags: list[str | Enum] | None = None,
+        max_body_size: int | None = None,
     ) -> None:
         """Initialize router with mandatory API key authentication."""
         super().__init__(
             prefix=prefix,
             tags=[prefix.strip("/")] if tags is None else tags,
+            max_body_size=max_body_size,
             dependencies=[Depends(verify_api_key), *dependencies],
         )
 

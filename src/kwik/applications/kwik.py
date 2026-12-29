@@ -18,6 +18,8 @@ from sqlalchemy.orm.exc import StaleDataError
 from starlette.middleware.cors import CORSMiddleware
 from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
+from kwik._body_limit import BodyLimitMiddleware
+from kwik._cache_control import CacheControlMiddleware
 from kwik._callables import describe_callable, is_coroutine_callable, is_sync_function
 from kwik._proxy import ProxyCountMiddleware, UnknownProxyMiddleware
 from kwik._removed_names import MIGRATION_GUIDE
@@ -483,7 +485,8 @@ class Kwik:
 
         Set the lifespan and the app-wide commit of every route's session.
         Hold on the app state the auth session store, its factory, what limits logins and resets, and who hears of them.
-        Add the middlewares, CORS only when origins are configured, and the ids of requests when a header is named.
+        Add the middlewares, CORS only when origins are configured, and the ids of requests, the limit
+        for their bodies and the Cache-Control of the answers when the settings ask for them.
         Register the api_router, and the routes for a forgotten password where the application sends a link.
         Register the handlers of `KwikError`, of `ValueError` and of the errors of the database that have an answer.
         """
@@ -510,6 +513,9 @@ class Kwik:
         if self._send_password_reset is not None and self._password_reset_limiters is None:
             app.state.password_reset_limiters = PasswordResetLimiters()
 
+        if self.settings.REQUEST_MAX_BYTES is not None:
+            # Inside the others. `FastAPI(max_body_size=...)` would answer outside CORS and without the request id.
+            app.add_middleware(BodyLimitMiddleware, max_body_size=self.settings.REQUEST_MAX_BYTES)
         if self.settings.PROXY_HEADERS:
             trusted = self.settings.FORWARDED_ALLOW_IPS
             if self.settings.PROXY_COUNT is None:
@@ -527,6 +533,10 @@ class Kwik:
         if header is not None:
             app.add_middleware(RequestIdentityMiddleware, header=header)
             app.exception_handler(Exception)(make_error_handler(header, cors))
+        if self.settings.API_CACHE_CONTROL is not None:
+            app.add_middleware(
+                CacheControlMiddleware, path=self.settings.API_V1_STR, value=self.settings.API_CACHE_CONTROL
+            )
         if cors is not None:
             app.add_middleware(CORSMiddleware, **cors)
 

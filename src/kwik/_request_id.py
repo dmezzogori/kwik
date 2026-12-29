@@ -16,11 +16,13 @@ from starlette.datastructures import MutableHeaders
 from starlette.middleware.cors import CORSMiddleware
 from starlette.responses import JSONResponse
 
+from kwik._body_limit import errors_in, has_answered
+from kwik._cache_control import cache_headers
 from kwik._routes import path_of_route
 from kwik.logging import _is_request_id, bind_request_id, logger
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Iterator, Mapping
+    from collections.abc import Awaitable, Callable, Mapping
 
     from fastapi import Request
     from starlette.types import ASGIApp, Message, Receive, Scope, Send
@@ -94,7 +96,8 @@ def make_error_handler(header: str, cors: Mapping[str, Any] | None) -> Callable[
         with bind_request_id(settled) as request_id:
             _report(request.scope, exc, request_id)
         content = {"detail": HTTPStatus.INTERNAL_SERVER_ERROR.phrase, "request_id": request_id}
-        response: ASGIApp = JSONResponse(content, HTTPStatus.INTERNAL_SERVER_ERROR, headers={header: request_id})
+        headers = {header: request_id, **cache_headers(request.scope)}
+        response: ASGIApp = JSONResponse(content, HTTPStatus.INTERNAL_SERVER_ERROR, headers=headers)
         # The middleware would answer a preflight itself, and say that all is well.
         if cors is not None and "access-control-request-method" not in request.headers:
             response = CORSMiddleware(response, **cors)
@@ -111,6 +114,8 @@ def make_error_handler(header: str, cors: Mapping[str, Any] | None) -> Callable[
 
 def _report(scope: Scope, exc: Exception, request_id: str) -> None:
     """Log an error that nobody caught, and note the id on it for the traceback, once for each request."""
+    if has_answered(exc):
+        return
     notes = [note for note in getattr(exc, "__notes__", ()) if isinstance(note, str)]
     has_id = any(note.startswith(_NOTE) for note in notes)
     state = scope.setdefault("state", {})
@@ -136,14 +141,5 @@ def _describe_method(scope: Scope) -> str:
 
 def _name_error(exc: Exception) -> str:
     """Return the class of an error, or that of the errors in a group if they have one class."""
-    names = {type(each).__name__ for each in _errors_in(exc)}
+    names = {type(each).__name__ for each in errors_in(exc)}
     return names.pop() if len(names) == 1 else type(exc).__name__
-
-
-def _errors_in(exc: BaseException) -> Iterator[BaseException]:
-    """Return an error, or those in a group, at any depth."""
-    if not isinstance(exc, BaseExceptionGroup):
-        yield exc
-        return
-    for each in exc.exceptions:
-        yield from _errors_in(each)

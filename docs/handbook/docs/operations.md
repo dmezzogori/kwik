@@ -208,3 +208,37 @@ python -m myapp.wait && alembic upgrade head && kwik myapp.main:kwik_app
 ```
 
 A wrong password, or a database that does not exist, looks like a server that is not up yet, and is tried again until the time is up. Look at the line: it has what PostgreSQL says.
+
+## Two limits {#limits}
+
+### The body of a request {#max-body-size}
+
+```bash
+KWIK_REQUEST_MAX_BYTES=10000000
+```
+
+A request with a larger body is answered with `413 Content Too Large`, and Kwik reads no more of it than that. Without the setting there is no limit but that of your proxy.
+
+A route or a router may take more than the application, or less:
+
+```python
+from kwik.routers import AuthenticatedRouter
+
+imports_router = AuthenticatedRouter(prefix="/imports", max_body_size=200_000_000)
+
+
+@projects_router.post("/{project_id}/note", max_body_size=20_000)
+async def add_note(project_id: int, note: Note, context: UserContext) -> None: ...
+```
+
+- The limit counts the whole body, so a form with files needs a little more than the files have. [`store_file`](https://github.com/dmezzogori/kwik/blob/main/src/kwik/utils/files.py) has a limit of its own for each file, `KWIK_UPLOADS_MAX_BYTES`, 100 MiB unless you change it: a limit for all requests that is lower than that comes first, so give the routes that take files a `max_body_size`.
+- A route that does not read its body has run when the `413` goes out, and what it has written is committed.
+- The messages of a WebSocket are not limited by it. The server does that, uvicorn at 16 MiB.
+
+### Who keeps an answer {#cache-control}
+
+```bash
+KWIK_API_CACHE_CONTROL=no-store
+```
+
+Each answer below `KWIK_API_V1_STR` has this `Cache-Control` then, unless the route sets one itself. So no browser keeps data of somebody who has signed out, and shows it after a click on the back button. Files that you serve beside the API are not touched.

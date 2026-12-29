@@ -125,6 +125,7 @@ _KWIK_SETTINGS_CONFIG: Final = SettingsConfigDict(
 _COOKIE_PREFIX: Final = re.compile(r"^__(?:Host|Secure|Http)-", re.IGNORECASE)
 
 _HEADER_NAME: Final = re.compile(r"[A-Za-z0-9-]+")
+_HEADER_VALUE: Final = re.compile(r"[ -~]+")
 
 
 def _check_cookie_name(name: str) -> None:
@@ -216,6 +217,12 @@ class BaseKwikSettings(ServerSettings, UploadSettings):
     RESPONSE_COMPRESSION: bool = True
     # The header with the id of a request, as `X-Request-ID`. Without it, or with `off`, requests have no id.
     REQUEST_ID_HEADER: str | None = None
+    # The largest body of a request, in bytes; a route or a router may have a `max_body_size` of its own. Without it, or
+    # with `off`, there is no limit but those of the proxy and of `store_file`.
+    REQUEST_MAX_BYTES: PositiveInt | None = None
+    # The `Cache-Control` of each answer below `API_V1_STR` that has none, as `no-store`. Without it, or with `off`,
+    # there is none.
+    API_CACHE_CONTROL: str | None = None
 
     # Security settings
     # Required in production, at least SECRET_KEY_MIN_BYTES bytes; generated per process otherwise.
@@ -335,7 +342,7 @@ class BaseKwikSettings(ServerSettings, UploadSettings):
             return v
         raise ValueError(v)
 
-    @field_validator("REQUEST_ID_HEADER", mode="before")
+    @field_validator("REQUEST_ID_HEADER", "REQUEST_MAX_BYTES", "API_CACHE_CONTROL", mode="before")
     @classmethod
     def switch_off(cls, v: object) -> object:
         """Take `off` and an empty text for None. An empty variable is the default, which may be on in a class."""
@@ -347,6 +354,15 @@ class BaseKwikSettings(ServerSettings, UploadSettings):
         """Refuse what is no name of a header."""
         if v is not None and _HEADER_NAME.fullmatch(v) is None:
             msg = "the name of a header has letters, digits and hyphens"
+            raise ValueError(msg)
+        return v
+
+    @field_validator("API_CACHE_CONTROL")
+    @classmethod
+    def check_api_cache_control(cls, v: str | None) -> str | None:
+        """Refuse what no header can have."""
+        if v is not None and _HEADER_VALUE.fullmatch(v) is None:
+            msg = "the value of this header is printable ASCII"
             raise ValueError(msg)
         return v
 
