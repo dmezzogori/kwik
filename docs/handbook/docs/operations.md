@@ -30,7 +30,7 @@ Without the setting this answer is the text `Internal Server Error`, without COR
 The log gets a line with the class of the error, the method and the template of the route, and not the path, which may have something in it that is nobody's business. The traceback that the server logs ends with `request id: ...`.
 
 ```
-2026-12-29 08:53:00.232 | ERROR    | kwik._request_id [_request_id.py:120] | d1700bdb6b7f4f1e8c0c5a3a7e1d2f90 | Unhandled RuntimeError in GET /api/v1/projects/{project_id}
+2026-12-29 08:53:00.232 | ERROR    | kwik._request_id [_request_id.py:131] | d1700bdb6b7f4f1e8c0c5a3a7e1d2f90 | Unhandled RuntimeError in GET /api/v1/projects/{project_id}
 ```
 
 If the proxy or the client sends the header, Kwik takes that id, so that the log of the proxy has the same one. It has to be 1 to 128 letters, digits and `-_.`; in the place of another one there is a new id. Anybody can choose the id of their requests. So use it to find lines, and not to decide anything.
@@ -204,7 +204,7 @@ python -m myapp.wait && alembic upgrade head && kwik myapp.main:kwik_app
 
 ```
 2026-12-29 08:12:01.402 | WARNING  | kwik.database [database.py:376] | Waiting for the database postgresql://db:5432/myapp: OperationalError: connection failed: connection to server at "172.18.0.2", port 5432 failed: Connection refused Is the server running on that host and accepting TCP/IP connections?
-2026-12-29 08:12:04.417 | INFO     | kwik.database [database.py:387] | The database postgresql://db:5432/myapp answers after 3.0 seconds
+2026-12-29 08:12:04.417 | INFO     | kwik.database [database.py:389] | The database postgresql://db:5432/myapp answers after 3.0 seconds
 ```
 
 A wrong password, or a database that does not exist, looks like a server that is not up yet, and is tried again until the time is up. Look at the line: it has what PostgreSQL says.
@@ -242,3 +242,34 @@ KWIK_API_CACHE_CONTROL=no-store
 ```
 
 Each answer below `KWIK_API_V1_STR` has this `Cache-Control` then, unless the route sets one itself. So no browser keeps data of somebody who has signed out, and shows it after a click on the back button. Files that you serve beside the API are not touched.
+
+## A blocked event loop {#blocked-loop}
+
+While something [blocks the event loop](writing-endpoints.md#async), every other request of the worker waits. The request that does it answers as always, so nobody sees who it was. With
+
+```bash
+KWIK_EVENT_LOOP_STALL_SECONDS=1
+```
+
+Kwik says so when the loop has not answered for that long, while it is still blocked:
+
+```
+2026-12-29 10:02:17.554 | WARNING  | kwik._loop_watch [_loop_watch.py:246] | d1700bdb6b7f4f1e8c0c5a3a7e1d2f90 | The event loop has been blocked for more than 1.0 s at myapp.reports.build:42, and everything else in this process waits. Give the call to kwik.concurrency.run_blocking. See https://davide.mezzogori.com/kwik/operations/#blocked-loop
+```
+
+The line is the innermost one of your own code: of the packages in which your endpoints are, and if none of them is running, the innermost one that is not of Python, Kwik or the server. There is one warning for each time that the loop is blocked, however long it takes, and it has the [request id](#request-id).
+
+**When the text says that no other thread could run**, a thread does not help, and so `run_blocking` does not either. Something kept the lock of the interpreter all the time, as a slow regular expression does, on the loop or in a thread. It belongs in another process or in a task queue. The warning comes when the lock is free again, and has a line only if the code was on the loop. A container that gets no processor time looks the same.
+
+It costs a task and a thread in each worker, which look four times a second.
+
+For a worker of tasks, or for metrics, the same is a context manager:
+
+```python
+from kwik.concurrency import watch_loop
+
+async with watch_loop(stall_seconds=1, packages={"myapp"}, on_lag=loop_lag.observe):
+    await work()
+```
+
+`on_lag` is a plain function that gets four times a second how many seconds the loop was late, here a histogram of Prometheus.

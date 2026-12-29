@@ -1405,6 +1405,19 @@ blocking = false
 note = "Coroutine; runs a blocking callable in a worker thread and returns its result"
 
 [[symbol]]
+name = "kwik.concurrency.watch_loop"
+kind = "function"
+fate = "new"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "For a block with `async with`: says which line blocks the event loop; since 2.8"
+
+[[symbol]]
 name = "kwik.core.BCRYPT_MAX_PASSWORD_BYTES"
 kind = "attribute"
 fate = "unchanged"

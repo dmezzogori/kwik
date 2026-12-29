@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import os
-from contextlib import asynccontextmanager
+import sys
+from contextlib import asynccontextmanager, nullcontext
 from pprint import pformat
 from typing import TYPE_CHECKING, Any
 
@@ -21,6 +22,7 @@ from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 from kwik._body_limit import BodyLimitMiddleware
 from kwik._cache_control import CacheControlMiddleware
 from kwik._callables import describe_callable, is_coroutine_callable, is_sync_function
+from kwik._loop_watch import FRAMEWORKS, watch_loop
 from kwik._proxy import ProxyCountMiddleware, UnknownProxyMiddleware
 from kwik._removed_names import MIGRATION_GUIDE
 from kwik._request_id import RequestIdentityMiddleware, make_error_handler
@@ -237,6 +239,24 @@ def _refuse_undeclared_access(app: FastAPI) -> None:
         raise TypeError(msg)
 
 
+def _packages_of(app: FastAPI) -> set[str]:
+    """
+    Return the packages in which the endpoints of an application are.
+
+    Those of kwik and FastAPI, which has the routes for the documentation, are left out, or the line that blocks would
+    be one of theirs.
+    """
+    modules = {str(getattr(route.endpoint, "__module__", "")) for _, route in iter_all_routes(app)}
+    return {name.partition(".")[0] for name in modules} - FRAMEWORKS - sys.stdlib_module_names - {""}
+
+
+def _watch(app: FastAPI, settings: BaseKwikSettings) -> AbstractAsyncContextManager[None]:
+    """Return what looks at the event loop while the application runs, if the settings ask for it."""
+    if settings.EVENT_LOOP_STALL_SECONDS is None:
+        return nullcontext()
+    return watch_loop(stall_seconds=settings.EVENT_LOOP_STALL_SECONDS, packages=_packages_of(app))
+
+
 def _make_lifespan(
     settings: BaseKwikSettings,
     seed_db: SeedDb | None = None,
@@ -301,7 +321,8 @@ def _make_lifespan(
                 "Initializing Kwik application with settings: {}",
                 lambda: pformat(redacted_settings_dump(settings)),
             )
-            yield
+            async with _watch(app, settings):
+                yield
         finally:
             for name in _LIFESPAN_STATE:
                 if hasattr(app.state, name):

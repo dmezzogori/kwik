@@ -220,6 +220,9 @@ class BaseKwikSettings(ServerSettings, UploadSettings):
     # The largest body of a request, in bytes; a route or a router may have a `max_body_size` of its own. Without it, or
     # with `off`, there is no limit but those of the proxy and of `store_file`.
     REQUEST_MAX_BYTES: PositiveInt | None = None
+    # After how many seconds without an answer of the event loop the log says which line blocks it. Without it, or with
+    # `off`, nobody looks.
+    EVENT_LOOP_STALL_SECONDS: PositiveFloat | None = None
     # The `Cache-Control` of each answer below `API_V1_STR` that has none, as `no-store`. Without it, or with `off`,
     # there is none.
     API_CACHE_CONTROL: str | None = None
@@ -342,7 +345,9 @@ class BaseKwikSettings(ServerSettings, UploadSettings):
             return v
         raise ValueError(v)
 
-    @field_validator("REQUEST_ID_HEADER", "REQUEST_MAX_BYTES", "API_CACHE_CONTROL", mode="before")
+    @field_validator(
+        "REQUEST_ID_HEADER", "REQUEST_MAX_BYTES", "API_CACHE_CONTROL", "EVENT_LOOP_STALL_SECONDS", mode="before"
+    )
     @classmethod
     def switch_off(cls, v: object) -> object:
         """Take `off` and an empty text for None. An empty variable is the default, which may be on in a class."""

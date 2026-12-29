@@ -3,6 +3,7 @@ Helpers that keep blocking work off the event loop.
 
 Functions:
     run_blocking: Runs a blocking callable in a worker thread and awaits its result.
+    watch_loop: Logs a warning, with the line, when something blocks the event loop.
 """
 
 from __future__ import annotations
@@ -16,6 +17,7 @@ import anyio.to_thread
 from anyio.lowlevel import RunVar
 
 from kwik._callables import describe_callable, is_coroutine_callable
+from kwik._loop_watch import watch_loop
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -90,4 +92,4 @@ async def _run_password_function[**P, T](fn: Callable[P, T], /, *args: P.args, *
     return await anyio.to_thread.run_sync(partial(fn, *args, **kwargs), limiter=limiter)
 
 
-__all__ = ["run_blocking"]
+__all__ = ["run_blocking", "watch_loop"]

@@ -1485,6 +1485,7 @@ after a request of this client, so the test calls `await session.refresh(x)` bef
 | `kwik.bridge.session` | function | new | Not awaited; the sync view of the session given to call_sync. |
 | `kwik.bridge.wait` | function | new | Not awaited; runs a coroutine to its end from the sync code that call_sync runs. |
 | `kwik.concurrency.run_blocking` | function | new | Coroutine; runs a blocking callable in a worker thread and returns its result. |
+| `kwik.concurrency.watch_loop` | function | new | For a block with `async with`: says which line blocks the event loop; since 2.8. |
 | `kwik.core.BCRYPT_MAX_PASSWORD_BYTES` | attribute | unchanged |  |
 | `kwik.core.enum.PermissionNamesBase` | class | unchanged | Bases: `enum.StrEnum`. |
 | `kwik.core.enum.Permissions` | class | unchanged | Bases: `enum.StrEnum`. |
