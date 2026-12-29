@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import errno
+import os
 import re
 import stat
 from dataclasses import dataclass
@@ -22,8 +23,6 @@ from kwik.logging import logger
 from kwik.settings import UploadSettings
 
 if TYPE_CHECKING:
-    import os
-
     from fastapi import UploadFile
     from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -34,11 +33,14 @@ _NO_FILE: Final = frozenset({errno.ENOENT, errno.ENOTDIR, errno.ELOOP, errno.ENA
 # A media type with its parameters, in the characters that a header can have (RFC 9110).
 _MEDIA_TYPE: Final = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+/[!#$%&'*+.^_`|~0-9A-Za-z-]+[ \t]*(;[ -~]*)?")
 _UNKNOWN_TYPE: Final = "application/octet-stream"
+# The longest name of a download, in characters: a proxy refuses an answer whose headers are too long.
+_LONGEST_NAME: Final = 255
+_LONGEST_SUFFIX: Final = 20
 # What a browser shows without running a script of the file, or loading what it names.
 _SHOWN: Final = frozenset(
     {
         *(f"image/{kind}" for kind in ("avif", "gif", "jpeg", "png", "webp")),
-        *(f"audio/{kind}" for kind in ("aac", "flac", "mp4", "mpeg", "ogg", "wav", "webm")),
+        *(f"audio/{kind}" for kind in ("aac", "flac", "mp4", "mpeg", "ogg", "wav", "webm", "x-wav")),
         *(f"video/{kind}" for kind in ("mp4", "ogg", "quicktime", "webm")),
         "application/pdf",
         "text/plain",
@@ -54,7 +56,7 @@ class _Removal:
     subject: str
 
     def __call__(self) -> None:
-        """Remove the file, or the link of that name. One that is gone and a directory are left alone."""
+        """Remove the file, or the link to one. What is gone, a directory and a link to one are left alone."""
         try:
             if not self.path.is_dir():
                 self.path.unlink()
@@ -189,6 +191,7 @@ async def find_file(name: str, *, settings: UploadSettings | None = None) -> Pat
     Raises:
         BadRequestError: If the name is empty or leads out of the uploads directory
         StoredFileNotFoundError: If there is no such file (HTTP 404); a directory is none
+        PermissionError: If the process may not read it
 
     """
     path, _ = await run_blocking(_look_up, settings or UploadSettings(), name)
@@ -219,7 +222,7 @@ async def file_response(
     Args:
         name: The name that `store_file` returned
         filename: What the file is called for the client. It may be the name that the uploader gave: the part after the
-            last slash counts.
+            last slash counts, up to 255 characters with its ending.
         media_type: The type of the file, by default the one that `filename` suggests. It may be what the uploader said:
             one that is no media type becomes ``application/octet-stream``.
         inline: Let the browser show the file, if it is an image, a PDF, a plain text, a sound or a video. A file that
@@ -238,6 +241,11 @@ async def file_response(
         raise
     # A lone surrogate, which no header can have, becomes a question mark.
     filename = re.split(r"[/\\]", filename)[-1].encode(errors="replace").decode() or "file"
+    if len(filename) > _LONGEST_NAME:
+        suffix = PurePath(filename).suffix
+        # The ending says what the file is. A longer one is none, but a point in the name.
+        suffix = suffix if len(suffix) <= _LONGEST_SUFFIX else ""
+        filename = filename[: _LONGEST_NAME - len(suffix)] + suffix
     if media_type is None:
         media_type = guess_type(filename)[0] or _UNKNOWN_TYPE
     if _MEDIA_TYPE.fullmatch(media_type) is None:
@@ -314,6 +322,7 @@ def _look_up(settings: UploadSettings, name: str) -> tuple[Path, os.stat_result]
     Raises:
         BadRequestError: As `_path_of`
         StoredFileNotFoundError: If there is no file
+        PermissionError: If the process may not read it, for whoever runs the application to put right
 
     """
     path = _path_of(settings, name)
@@ -325,4 +334,7 @@ def _look_up(settings: UploadSettings, name: str) -> tuple[Path, os.stat_result]
         raise StoredFileNotFoundError from None
     if not stat.S_ISREG(status.st_mode):
         raise StoredFileNotFoundError
+    if not os.access(path, os.R_OK):
+        # Now, and not when a response has begun: the client would take a part of it for the file.
+        raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(path))
     return path, status

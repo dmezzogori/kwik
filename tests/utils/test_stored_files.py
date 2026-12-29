@@ -224,6 +224,16 @@ async def test_a_download(uploads: UploadSettings) -> None:
     assert response.headers["content-length"] == str(len(CONTENT))
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="root may read every file")
+async def test_a_file_that_the_process_may_not_read(uploads: UploadSettings) -> None:
+    """The error comes before the response has begun, so the client gets no 200 with a part of the file."""
+    name = await store(uploads)
+    (Path(uploads.UPLOADS_DIR) / name).chmod(0)
+
+    with pytest.raises(PermissionError, match=name):
+        await file_response(name, filename="a.txt", settings=uploads)
+
+
 async def test_a_part_and_the_headers_of_a_file(uploads: UploadSettings) -> None:
     """As Starlette's response has them."""
     part = await served(uploads, headers={"Range": "bytes=2-4"}, filename="a.mp4")
@@ -243,6 +253,7 @@ async def test_a_part_and_the_headers_of_a_file(uploads: UploadSettings) -> None
         ("text/plain; charset=latin-1", "text/plain; charset=latin-1", True),
         ("video/mp4", "video/mp4", True),
         ("audio/mpeg", "audio/mpeg", True),
+        ("audio/x-wav", "audio/x-wav", True),
         (None, "image/webp", True),
         ("text/html", "text/html; charset=utf-8", False),
         ("text/html; charset=x", "text/html; charset=x", False),
@@ -284,6 +295,8 @@ async def test_what_a_browser_may_show(
         ("a\r\nSet-Cookie: a=b", "filename*=utf-8''a%0D%0ASet-Cookie%3A%20a%3Db"),
         ("报告.pdf", "filename*=utf-8''%E6%8A%A5%E5%91%8A.pdf"),
         ("a\ud800.pdf", "filename*=utf-8''a%3F.pdf"),
+        (300 * "a" + ".pdf", f'filename="{251 * "a"}.pdf"'),
+        ("a." + 300 * "b", f'filename="a.{253 * "b"}"'),
     ],
 )
 async def test_the_name_of_a_download(uploads: UploadSettings, filename: str, sent: str) -> None:
@@ -418,8 +431,9 @@ async def test_a_request_that_is_cancelled(uploads: UploadSettings, real_session
     assert files_in(uploads) == []
 
 
+@pytest.mark.parametrize("has_session", [True, False])
 async def test_a_cancellation_while_the_file_gets_its_name(
-    uploads: UploadSettings, real_session: KwikAsyncSession, monkeypatch: pytest.MonkeyPatch
+    uploads: UploadSettings, real_session: KwikAsyncSession, monkeypatch: pytest.MonkeyPatch, *, has_session: bool
 ) -> None:
     """The thread that renames it goes on, and nobody has the name."""
     request: asyncio.Task[str]
@@ -435,7 +449,7 @@ async def test_a_cancellation_while_the_file_gets_its_name(
 
     async def work() -> str:
         async with async_session_scope(session=real_session) as session:
-            return await store(uploads, session)
+            return await store(uploads, session if has_session else None)
 
     request = asyncio.create_task(work())
     with suppress(asyncio.CancelledError):
