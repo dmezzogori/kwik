@@ -76,10 +76,12 @@ DROP_DATABASE = "DROP DATABASE"
 RUNNING_CREATE = text("SELECT count(*) FROM pg_stat_activity WHERE state = 'active' AND starts_with(query, :prefix)")
 # PostgreSQL cuts longer names. A clone has eleven bytes after the name of its source.
 NAME_BYTES = 63
-FULL_NAME = "full_name_".ljust(NAME_BYTES, "x")
-LONGER_NAME = "longer_name_".ljust(NAME_BYTES + 7, "x")
+# The workers share a server, on which each needs databases with names of its own.
+OF_THE_WORKER = uuid4().hex
+FULL_NAME = f"full_name_{OF_THE_WORKER}_".ljust(NAME_BYTES, "x")
+LONGER_NAME = f"longer_name_{OF_THE_WORKER}_".ljust(NAME_BYTES + 7, "x")
 # The two bytes of the first accented letter are the 52nd and the 53rd, where the name of the clone is cut.
-ACCENTED_NAME = "accented_name_".ljust(51, "x") + 6 * "è"
+ACCENTED_NAME = f"accented_name_{OF_THE_WORKER}_".ljust(51, "x") + 6 * "è"
 FIXED_ID = UUID("0123456789abcdef0123456789abcdef")
 FIXED_SUFFIX = "_c_01234567"
 INNER_DATABASE_VARIABLE = "KWIK_POSTGRES_DB"

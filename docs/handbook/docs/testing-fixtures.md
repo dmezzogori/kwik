@@ -20,7 +20,7 @@ asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "session"
 ```
 
-`kwik.testing.fixtures` is the single plugin entry: it registers the core fixtures, the factories, the HTTP clients and the bcrypt memo, and the `real_bcrypt` marker. Load this name, not one of its submodules. Nothing starts until a test requests it: the PostgreSQL container, the schema and the seeded users are created by the first test that asks for `session`, `client`, a factory or a context, so a run of tests that do not use the database never starts Docker.
+`kwik.testing.fixtures` is the single plugin entry: it registers the core fixtures, the factories, the HTTP clients and the bcrypt memo, and the `real_bcrypt` marker. Load this name, not one of its submodules. Nothing starts until a test requests it: the PostgreSQL container, the schema and the seeded users are created by the first test that asks for `session`, `client`, a factory or a context, so a run of tests that do not use the database never starts Docker. Only with [`kwik_shared_postgres`](#shared-server) the container starts before the first test.
 
 Fixtures are designed to be safe defaults you can override locally. Use your own `conftest.py` to replace or tweak any fixture documented here. Override `postgres`, `settings`, `engine` and `kwik_schema` in the root `conftest.py` only: a pytest worker has one database, and with several versions it would depend on the order of the tests which one they get.
 
@@ -30,9 +30,18 @@ Fixtures are designed to be safe defaults you can override locally. Use your own
 
 Starts a disposable PostgreSQL 15 container with Testcontainers. It exposes host/port and credentials for other fixtures. Lifecycle: container lives for the whole pytest session and is cleaned up automatically.
 
-- Image: `postgres:15-alpine`
+- Image: `postgres:15-alpine`, or that of the pytest setting `kwik_postgres_image`
 - Credentials: user `postgres`, password `root`, db `kwik_test`
 - Purpose: provide a clean, isolated DB for each test session
+
+The server does not wait for the disk (`fsync=off`), since nothing in it outlives the run.
+
+```toml
+[tool.pytest.ini_options]
+kwik_postgres_image = "postgres:18-alpine"
+```
+
+Take the major version that you have in production. An image with extensions works if it starts as the official one does: with the same variables for the user, the password and the database, and with `postgres` and its options as the command.
 
 Override: if you don’t want a container, override `settings` in your project to point to a running DB, without requesting `postgres`.
 
@@ -44,7 +53,7 @@ Provided values:
 
 - `POSTGRES_SERVER`
 - `POSTGRES_PORT`
-- `POSTGRES_DB = "kwik_test"`
+- `POSTGRES_DB = "kwik_test"`, or the `dbname` of the fixture `postgres`
 - `POSTGRES_USER = "postgres"`
 - `POSTGRES_PASSWORD = "root"`
 - `FIRST_SUPERUSER`, set to its default so that the environment cannot change it
@@ -384,9 +393,45 @@ async def admin_user(admin_user: User, engine: AsyncEngine) -> User:
 
 These rows are committed, so every test of the worker sees them.
 
+## One server for all workers {#shared-server}
+
+With `pytest -n auto` each worker of pytest-xdist has fixtures of its own, and so a PostgreSQL container of its own. One setting makes that a single container:
+
+```toml
+[tool.pytest.ini_options]
+kwik_shared_postgres = true
+```
+
+The container starts before the workers, and each of them gets an empty database on it, `kwik_test_gw0`, `kwik_test_gw1` and so on, in which `kwik_schema` creates the tables. The start of a run is faster the more workers and tables there are: with 10 workers and 150 tables it took 5 seconds in place of 11.
+
+What belongs to the server and not to a database is shared then, and a test must not change it in a way that another worker notices:
+
+- Roles, databases and tablespaces: give those that a test creates a name of their own, for example with `uuid4().hex`. Two tests that create the same role at the same time are in each other's way.
+- Settings of the server or of a role, as with `ALTER SYSTEM` or `ALTER ROLE ... SET`. With `ALTER ROLE ... IN DATABASE ...` they hold for one database.
+- `pg_stat_activity` and `pg_locks` show the connections of all workers: compare `datname` with `current_database()`.
+
+Further points:
+
+- The container starts with every run that has workers, so such a run needs Docker, also when no test uses the database or `settings` name another one. When it cannot start, the run ends with an error that says why.
+- The server takes 100 connections for each worker.
+- In a run without workers, as with `-n 0`, the setting has no effect: the fixture `postgres` starts a container when the first test needs it.
+- In a worker `postgres` is no container. It has `get_container_host_ip()`, `get_exposed_port(5432)`, `dbname`, `username` and `password`, as the container has. If you override `settings` and use `postgres`, take the name of the database from `postgres.dbname`:
+
+```python
+@pytest.fixture(scope="session")
+def settings(postgres):
+    return AppSettings(
+        POSTGRES_SERVER=postgres.get_container_host_ip(),
+        POSTGRES_PORT=str(postgres.get_exposed_port(5432)),
+        POSTGRES_DB=postgres.dbname,
+        POSTGRES_USER=postgres.username,
+        POSTGRES_PASSWORD=postgres.password,
+    )
+```
+
 ## Concurrency and performance
 
-Running tests in parallel (e.g., `pytest -n auto`) will create session-scoped fixtures per worker process. That can mean multiple PostgreSQL containers in parallel. This is typically fine; just consider resource usage. If you need a single container, disable parallelization.
+Running tests in parallel (e.g., `pytest -n auto`) creates session-scoped fixtures per worker process. Without `kwik_shared_postgres` that means a PostgreSQL container for each worker.
 
 The `session` fixture isolates test data with a rolled-back outer transaction, so tests can call `commit()` freely and still leave nothing behind. A test that needs data to be really committed and visible to another connection uses `concurrent_client`, or its own session with a clean-up in teardown.
 
@@ -408,4 +453,5 @@ The IdentityAwareTestClient mints a token for the user you pass, so these fixtur
 - `MissingGreenlet`, or “is not available due to lazy='raise'”, when a test reads a relationship: it is not loaded, or a request has unloaded it; `await session.refresh(project, ["creator"])` loads it.
 - “the database ... already has tables ...”, or types or sequences: the run would drop them at its end, so it stops; see [Use an existing database](#use-an-existing-database-no-container).
 - “cannot drop the tables, which connections still use”: a test or fixture left a session of its own open.
-- Excess containers with xdist: reduce workers, or override `settings` to use one server, with a database for each worker.
+- Many containers with pytest-xdist: set [`kwik_shared_postgres`](#shared-server).
+- “kwik_shared_postgres starts a PostgreSQL server ... which has failed”: Docker does not run, or the image of `kwik_postgres_image` is not there or does not start as the official one does.

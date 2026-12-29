@@ -13,7 +13,9 @@ it can rely on:
 
 | Fixture | Scope | Contract |
 |---|---|---|
-| `postgres` | session | Needs `get_container_host_ip()` and `get_exposed_port(5432)`, which `settings` reads. |
+| `postgres` | session | Needs `get_container_host_ip()` and `get_exposed_port(5432)`, which `settings` reads, and may \
+have a `dbname`. With the pytest setting `kwik_shared_postgres` it is no container in a worker of pytest-xdist, but \
+the worker's database on the server that all of them share. |
 | `settings` | session | Settings of the test database. An override without `postgres` starts no container; with \
 pytest-xdist it has to name another database for each worker. |
 | `engine` | session | A pooled `AsyncEngine` on the worker's database. |
@@ -112,6 +114,12 @@ from kwik.testing.fixtures.runner_fixture import task_runner
 from kwik.testing.fixtures.transactions import bind_app_sessions, rolled_back_session
 from kwik.testing.plugin import pytest_collection_modifyitems, pytest_configure  # noqa: F401
 from kwik.testing.seed import seed_admin_user
+from kwik.testing.shared_server import (  # noqa: F401
+    pytest_addoption,
+    pytest_configure_node,
+    pytest_unconfigure,
+    pytest_xdist_setupnodes,
+)
 
 __all__ = [
     "DEFAULT_ALLOWED_THREAD_PREFIXES",

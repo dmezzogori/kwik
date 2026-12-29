@@ -14,12 +14,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **API keys can be issued and revoked.** `crud_api_keys` makes a key for a user and gives it out once, lists the keys of a user, and revokes one or all of them. `kwik.schemas` has `ApiKeyDefinition`, `ApiKeyProfile` and `ApiKeyIssued` for the routes, which stay with your application, and `kwik.security.hash_api_key` is the hash. ([Issuing and revoking keys](https://davide.mezzogori.com/kwik/authentication/#issuing-api-keys))
 - **Who created and changed a row is noted without `AutoCRUD` too.** With `KWIK_RECORD_AUDIT_USER=on` each row that a request writes gets the user who is signed in, as `creator_user_id` or `last_modifier_user_id`, if the model has the column and your code has not set it. `set_audit_user` does the same for a task. ([Who created and changed a row](https://davide.mezzogori.com/kwik/database/#audit-user))
 - **`after_rollback`** runs a callback when a transaction ends without a commit, for what a rollback does not undo. It is the counterpart of `after_commit`. ([What a rollback does not undo](https://davide.mezzogori.com/kwik/database/#after-rollback))
+- **One PostgreSQL server for a test run with pytest-xdist.** With `kwik_shared_postgres = true` in the pytest configuration the workers share one container, and each has a database of its own on it, where each had a container until now. `kwik_postgres_image` picks the image, with or without that. ([One server for all workers](https://davide.mezzogori.com/kwik/testing-fixtures/#shared-server))
 
 ### Changed
 
 - **`after_commit` callbacks no longer run after a commit that PostgreSQL has answered with a rollback.** That happens when a statement has failed, the code has caught the error, and nobody has rolled back: the commit raises nothing, and all writes are lost. Until now the callbacks ran all the same, for example to send a mail about a row that does not exist. Now the log has a warning. After a commit that is cancelled or loses its connection they do not run, as before, and the log says so.
 - **`ERROR_CODES` and `RECORD_AUDIT_USER` are names of settings of kwik now.** If your class of settings has a field with one of these names, its value turns on the part of kwik. Give yours another name if you do not want that.
 - **Class attributes of an error count now.** If a class of yours is derived from one of kwik's errors, as `EntityNotFoundError`, and has an attribute `status_code`, `detail` or `headers`, it had no effect, and is in the answer from now on. The errors of kwik have an attribute `code`, which a handler of yours may look for. And an error that is raised with `detail=None` has the text of its class.
+- **The PostgreSQL server of the tests runs without `fsync`**, since nothing in it outlives the run.
 
 ### Fixed
 

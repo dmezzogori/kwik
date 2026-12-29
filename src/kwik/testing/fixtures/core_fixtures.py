@@ -1,7 +1,8 @@
 """
 Database fixtures of the kwik testing plugin.
 
-- `postgres`: a PostgreSQL container, started with Testcontainers.
+- `postgres`: a PostgreSQL container, started with Testcontainers, or with `kwik_shared_postgres` the database of the
+  worker on a server that all workers of pytest-xdist share.
 - `settings`: `BaseKwikSettings` for that container.
 - `engine`: a pooled `AsyncEngine` over `settings`, disposed at the end of the test session.
 - `kwik_schema`: creates the tables on `engine` and drops them at the end; override it to skip or change that. In a
@@ -29,7 +30,6 @@ from sqlalchemy import Sequence, func, inspect, select, text
 from sqlalchemy.dialects.postgresql import NamedType
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.types import SchemaType
-from testcontainers.community.postgres import PostgresContainer
 
 from kwik.crud import Context
 from kwik.database import async_session_scope, create_async_engine, create_async_session, on_engine_created
@@ -39,6 +39,7 @@ from kwik.testing.fixtures.transactions import LOCK_TIMEOUT, rolled_back_session
 from kwik.testing.leaks import TaskCheck
 from kwik.testing.open_connections import describe_connections, open_connections
 from kwik.testing.seed import seed_admin_user, seed_regular_user
+from kwik.testing.shared_server import DATABASE, PASSWORD, POSTGRES_PORT, USER, new_container, worker_database
 from kwik.testing.shared_users import put_back
 
 if TYPE_CHECKING:
@@ -47,16 +48,13 @@ if TYPE_CHECKING:
     from sqlalchemy import Connection, Table
     from sqlalchemy.engine import Engine
     from sqlalchemy.ext.asyncio import AsyncEngine
+    from testcontainers.community.postgres import PostgresContainer
 
     from kwik.crud import NoUserCtx, UserCtx
     from kwik.database import KwikAsyncSession
     from kwik.models import User
+    from kwik.testing.shared_server import SharedPostgres
 
-_POSTGRES_IMAGE = "postgres:15-alpine"
-_POSTGRES_PORT = 5432
-_DATABASE = "kwik_test"
-_USER = "postgres"
-_PASSWORD = "root"  # noqa: S105 - the throwaway test container's password
 _REGULAR_EMAIL = "regular@example.com"
 # The fixtures whose users all tests of a worker share.
 _SHARED_USERS = ("admin_user", "regular_user")
@@ -68,23 +66,26 @@ _ADMIN_EMAIL = BaseKwikSettings.model_fields["FIRST_SUPERUSER"].default
 
 
 @pytest.fixture(scope="session")
-def postgres() -> Generator[PostgresContainer, None, None]:
-    """Start a PostgreSQL container for the test session."""
-    with PostgresContainer(_POSTGRES_IMAGE, driver="psycopg", dbname=_DATABASE, username=_USER, password=_PASSWORD) as (
-        container
-    ):
+def postgres(pytestconfig: pytest.Config) -> Generator[PostgresContainer | SharedPostgres, None, None]:
+    """Start a PostgreSQL container for the test session, or make a database on the one that the workers share."""
+    shared = worker_database(pytestconfig)
+    if shared is not None:
+        yield shared
+        return
+    with new_container(pytestconfig) as container:
         yield container
 
 
 @pytest.fixture(scope="session")
-def settings(postgres: PostgresContainer) -> BaseKwikSettings:
-    """Return settings for the test container; the errors of its database show the parameters of the statement."""
+def settings(postgres: PostgresContainer | SharedPostgres) -> BaseKwikSettings:
+    """Return settings for the test database; its errors show the parameters of the statement."""
     return BaseKwikSettings(
         POSTGRES_SERVER=postgres.get_container_host_ip(),
-        POSTGRES_PORT=str(postgres.get_exposed_port(_POSTGRES_PORT)),
-        POSTGRES_DB=_DATABASE,
-        POSTGRES_USER=_USER,
-        POSTGRES_PASSWORD=_PASSWORD,
+        POSTGRES_PORT=str(postgres.get_exposed_port(POSTGRES_PORT)),
+        # An override of `postgres` may have nothing but the two methods.
+        POSTGRES_DB=getattr(postgres, "dbname", DATABASE),
+        POSTGRES_USER=USER,
+        POSTGRES_PASSWORD=PASSWORD,
         POSTGRES_HIDE_PARAMETERS=False,
         FIRST_SUPERUSER=_ADMIN_EMAIL,
     )

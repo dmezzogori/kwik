@@ -5,6 +5,7 @@ from __future__ import annotations
 # The environment variables that tell an inner run where the outer run's PostgreSQL is.
 HOST_VARIABLE = "KWIK_TEST_OUTER_POSTGRES_HOST"
 PORT_VARIABLE = "KWIK_TEST_OUTER_POSTGRES_PORT"
+DATABASE_VARIABLE = "KWIK_TEST_OUTER_POSTGRES_DATABASE"
 # An inner run takes a few seconds; past this many it is a hang.
 LIMIT_SECONDS = 120
 
@@ -33,6 +34,10 @@ class OuterContainer:
     def get_exposed_port(self, port: int) -> int:
         assert port == 5432
         return int(os.environ["{PORT_VARIABLE}"])
+
+    @property
+    def dbname(self) -> str:
+        return os.environ["{DATABASE_VARIABLE}"]
 
 
 @pytest.fixture(scope="session")

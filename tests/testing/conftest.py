@@ -11,7 +11,7 @@ from sqlalchemy.orm import selectinload
 from kwik.models import Role, RolePermission
 from kwik.testing.seed import ADMIN_ROLE
 from tests.support import admin_headers_for
-from tests.testing.inner_run import CONFTEST, HOST_VARIABLE, INI, PORT_VARIABLE
+from tests.testing.inner_run import CONFTEST, DATABASE_VARIABLE, HOST_VARIABLE, INI, PORT_VARIABLE
 from tests.testing.role_app import role_application
 
 if TYPE_CHECKING:
@@ -94,6 +94,7 @@ def inner_project(
     """Return a pytest project whose tests run, in a process of their own, on this run's database."""
     monkeypatch.setenv(HOST_VARIABLE, settings.POSTGRES_SERVER)
     monkeypatch.setenv(PORT_VARIABLE, str(settings.POSTGRES_PORT))
+    monkeypatch.setenv(DATABASE_VARIABLE, settings.POSTGRES_DB)
     pytester.makeini(INI)
     pytester.makeconftest(CONFTEST)
     return pytester

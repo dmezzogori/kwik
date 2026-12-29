@@ -92,7 +92,10 @@ WAIT_LIMIT = 30.0
 SLOW_STATEMENT = f"SELECT pg_sleep({WAIT_LIMIT})"
 # Ends long before the statement would by itself.
 END_LIMIT = WAIT_LIMIT / 3
-RUNNING = text("SELECT count(*) FROM pg_stat_activity WHERE state = 'active' AND query = :statement")
+RUNNING = text(
+    "SELECT count(*) FROM pg_stat_activity "
+    "WHERE datname = current_database() AND state = 'active' AND query = :statement"
+)
 SHORT_CHECK = 0.1
 CHECK_INTERVAL = text("SELECT current_setting('client_connection_check_interval')")
 KWIK_INTERVAL = "10s"
@@ -643,18 +646,20 @@ def test_a_rollback_keeps_the_check(runner: AsyncRunner) -> None:
     assert runner.run(body) == KWIK_INTERVAL
 
 
-def test_an_interval_of_the_database_stays(runner: AsyncRunner) -> None:
+def test_an_interval_of_the_database_stays(runner: AsyncRunner, settings: BaseKwikSettings) -> None:
     """A role, a database or the server may have a value of its own, which kwik does not replace."""
+    # Not for the role everywhere: the other workers have it too.
+    role = f'ALTER ROLE CURRENT_USER IN DATABASE "{settings.POSTGRES_DB}"'
 
     async def execute(statement: str) -> None:
         async with runner.transaction() as session:
             await session.execute(text(statement))
 
-    runner.run(execute, f"ALTER ROLE CURRENT_USER SET client_connection_check_interval = '{OWN_INTERVAL}'")
+    runner.run(execute, f"{role} SET client_connection_check_interval = '{OWN_INTERVAL}'")
     try:
         assert runner.run(check_interval, runner) == OWN_INTERVAL
     finally:
-        runner.run(execute, "ALTER ROLE CURRENT_USER RESET client_connection_check_interval")
+        runner.run(execute, f"{role} RESET client_connection_check_interval")
 
 
 def test_a_listener_of_the_application_can_turn_the_check_off(runner: AsyncRunner) -> None:

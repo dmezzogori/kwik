@@ -78,7 +78,7 @@ uv run pytest --no-cov --disable-warnings --tb=short
 
 #### Test Database
 - **PostgreSQL Test Database**: Automatically managed by testcontainers
-- **Database Name**: kwik_test
+- **One server for all workers** (`kwik_shared_postgres`), with a database for each: `kwik_test_gw0` and so on, and `kwik_test` with `-n 0`. What a test creates on the server, as a role or a database, needs a name of its own
 - **Credentials**: postgres/root (test-only, safe to use)
 - **Container Management**: Automatic startup, readiness checks, and cleanup
 
