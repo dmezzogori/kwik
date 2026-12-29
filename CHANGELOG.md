@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.8.0] - 2026-12-29
+
+Four settings and three calls make an application ready for production: an id for each request, one log, routes for health checks, a wait for the database, a limit for request bodies, and a warning when something blocks the event loop. All of it is there to be asked for, and [In production](https://davide.mezzogori.com/kwik/operations/) has the lines to add. An application that works with 2.7.0 needs no change, unless its class of settings has a field with one of the four names under "Changed".
+
 ### Added
 
 - **A request id.** With `KWIK_REQUEST_ID_HEADER=X-Request-ID` each request has an id, which is in each line that it logs, in the header of the answer, and in the answer to an error that nobody caught. That one is JSON then and has the CORS headers, where it was a text that a page of another origin could not read, and the log has a line with the class of the error and the route. `current_request_id` and `bind_request_id` carry the id into tasks, and `RequestIdFilter` into the log of the standard library. ([A request id](https://davide.mezzogori.com/kwik/operations/#request-id))
