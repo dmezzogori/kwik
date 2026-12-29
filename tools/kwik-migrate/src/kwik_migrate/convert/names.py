@@ -438,6 +438,7 @@ KWIK_REQUESTS = {
         *("engine_registry", "kwik_allowed_thread_prefixes"),
     ),
     "engine": ("settings", "engine_registry"),
+    "identity_aware_client": ("client",),
     "kwik_app": ("settings", "auth_store"),
     "kwik_schema": ("engine",),
     "no_user_context": ("session",),

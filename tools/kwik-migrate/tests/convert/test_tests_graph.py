@@ -550,7 +550,7 @@ def test_which_overrides_are_reported(tmp_path: Path, conftest: str, expected: l
         ("def engine():\n    return object()\n", f"{GIVE_ASYNC}, and {AGAIN}"),
         # None of them requests a factory.
         ("def user_factory():\n    def _make():\n        return 1\n    return _make\n", CHECK_CONVERTED),
-        ("def client(client):\n    return client\n", CHECK_CONVERTED),
+        ("def client(client):\n    return client\n", f"{CHECK_CONVERTED}: {USED_BY_KWIK}"),
     ],
 )
 def test_what_to_do_with_an_override(tmp_path: Path, conftest: str, fix: str) -> None:
