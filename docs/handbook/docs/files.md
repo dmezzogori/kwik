@@ -7,6 +7,8 @@ Kwik stores the files that clients upload in a directory, and gives you a name f
 | `KWIK_UPLOADS_DIR` | `./uploads` | The directory. In a container it belongs on a volume. |
 | `KWIK_UPLOADS_MAX_BYTES` | 104857600 | The largest file, 100 MiB. A larger one is answered with `413`. `0` accepts any size. |
 
+The functions read the two from the environment and not from the settings of your application. Where those say something else, give each function `settings=`. In a test, `monkeypatch.setenv("KWIK_UPLOADS_DIR", str(tmp_path))` keeps the files out of your directory.
+
 ## From the upload to the deletion {#files}
 
 A manual of this example is a row with a `title` and a `path`:
