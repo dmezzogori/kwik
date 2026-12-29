@@ -29,6 +29,7 @@ from kwik.exceptions import (
     error_responses,
     kwik_exception_handler,
 )
+from kwik.routers import ApiKeyRouter, AuthenticatedRouter
 from kwik.schemas import ErrorResponse
 from kwik.testing.client import KwikClient
 from tests.crud.models_for_tests import Parent
@@ -276,9 +277,10 @@ def test_the_reason_of_a_refusal_is_not_in_the_code() -> None:
     assert revoked.code == "invalid_bearer_token"
 
 
-def test_the_responses_of_a_route() -> None:
+@pytest.mark.parametrize("router_class", [APIRouter, AuthenticatedRouter, ApiKeyRouter])
+def test_the_responses_of_a_route(router_class: type[APIRouter]) -> None:
     """One entry for each status, with an example for each error, and those of the route in place of the router's."""
-    router = APIRouter(responses=error_responses(EntityNotFoundError, DuplicatedEntityError))
+    router = router_class(prefix="/api", responses=error_responses(EntityNotFoundError, DuplicatedEntityError))
 
     @router.get("/orders", responses=error_responses(OrderClosedError, StockTooLowError, PlainError))
     async def orders() -> None:
@@ -288,9 +290,10 @@ def test_the_responses_of_a_route() -> None:
     app.include_router(router)
 
     document = app.openapi()
-    responses = document["paths"]["/orders"]["get"]["responses"]
+    responses = document["paths"]["/api/orders"]["get"]["responses"]
 
-    assert set(responses) == {"200", "404", "409", "410"}
+    # FastAPI adds the 422 of a request that does not match, for the header of an API key.
+    assert set(responses) - {"422"} == {"200", "404", "409", "410"}
     conflict = responses["409"]
     assert conflict["description"] == f"`{CLOSED_CODE}`: {CLOSED}; `{LOW_CODE}`: Not enough in stock"
     content = conflict["content"]["application/json"]

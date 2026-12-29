@@ -45,7 +45,7 @@ projects_router = AuthenticatedRouter(
 )
 ```
 
-Do not append to `projects_router.dependencies` for that: FastAPI copies the list when a route is declared, so a dependency that is added below a route does not run for it. Without `tags` the prefix is the tag in the OpenAPI document. `ApiKeyRouter` takes the same arguments.
+Do not append to `projects_router.dependencies` for that: FastAPI copies the list when a route is declared, so a dependency that is added below a route does not run for it. Without `tags` the prefix is the tag in the OpenAPI document. `responses` says there which [errors](errors.md#responses) the routes answer. `ApiKeyRouter` takes the same arguments.
 
 Under the hood, this attaches dependencies to all routes that check the token and its account. If the token is missing or invalid, or the account inactive, requests are rejected before hitting your handler.
 

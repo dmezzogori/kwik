@@ -148,6 +148,8 @@ class AuthenticatedRouter(_WarnsAboutRoutes, APIRouter):
             declared, so one that is added to ``router.dependencies`` later does not run for the routes above it.
         tags: The OpenAPI tags of the routes. Without them the prefix is the tag.
         max_body_size: The largest body of a request, in bytes, in the place of ``REQUEST_MAX_BYTES`` of the settings.
+        responses: What the OpenAPI document says of other answers of the routes, as from
+            ``kwik.exceptions.error_responses``.
 
     """
 
@@ -158,12 +160,14 @@ class AuthenticatedRouter(_WarnsAboutRoutes, APIRouter):
         dependencies: Sequence[params.Depends] = (),
         tags: list[str | Enum] | None = None,
         max_body_size: int | None = None,
+        responses: dict[int | str, dict[str, Any]] | None = None,
     ) -> None:
         """Initialize router with mandatory user authentication."""
         super().__init__(
             prefix=prefix,
             tags=[prefix.strip("/")] if tags is None else tags,
             max_body_size=max_body_size,
+            responses=responses,
             # The second needs no result of the first. That one stays so that an override of it, such as one that
             # refuses more tokens, still runs on each route; it does not take the place of the second.
             dependencies=[Depends(get_token), Depends(_get_current_user), *dependencies],
@@ -190,6 +194,8 @@ class ApiKeyRouter(_WarnsAboutRoutes, APIRouter):
         dependencies: What else runs for every route, after the authentication, as for ``AuthenticatedRouter``.
         tags: The OpenAPI tags of the routes. Without them the prefix is the tag.
         max_body_size: The largest body of a request, in bytes, in the place of ``REQUEST_MAX_BYTES`` of the settings.
+        responses: What the OpenAPI document says of other answers of the routes, as from
+            ``kwik.exceptions.error_responses``.
 
     """
 
@@ -200,12 +206,14 @@ class ApiKeyRouter(_WarnsAboutRoutes, APIRouter):
         dependencies: Sequence[params.Depends] = (),
         tags: list[str | Enum] | None = None,
         max_body_size: int | None = None,
+        responses: dict[int | str, dict[str, Any]] | None = None,
     ) -> None:
         """Initialize router with mandatory API key authentication."""
         super().__init__(
             prefix=prefix,
             tags=[prefix.strip("/")] if tags is None else tags,
             max_body_size=max_body_size,
+            responses=responses,
             dependencies=[Depends(verify_api_key), *dependencies],
         )
 
