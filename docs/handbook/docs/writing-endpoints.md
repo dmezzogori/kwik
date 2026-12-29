@@ -431,6 +431,8 @@ Common ones:
 - `InactiveUserError` → 400 Bad Request
 - `TokenValidationError` → 400 Bad Request (invalid token)
 
+Errors of your own, a code that a client can go by, and the errors of a route in the OpenAPI document are on a [page of their own](errors.md).
+
 Example – conflict on creation:
 
 ```python
@@ -771,7 +773,7 @@ On an `AuthenticatedRouter` or an `ApiKeyRouter`, or on a router that one of the
 
 The socket has one session for as long as it is open. Commit or roll back before you wait for the client, or each open socket holds a connection of the pool.
 
-Kwik’s exception handler answers with an HTTP response, which a socket can take only before `accept()`. So catch a `KwikError` after it and close the socket yourself, as above; otherwise the client loses the connection without a reason.
+Kwik’s exception handler answers with an HTTP response, which a socket can take only before `accept()`. So catch a `KwikError` after it and close the socket yourself, as above; otherwise the client loses the connection without a reason. [`answer_for`](errors.md#answer-for) says what Kwik would answer any other error with.
 
 
 ## Overriding built-in routes {#overriding-built-in-routes}

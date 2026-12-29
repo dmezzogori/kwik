@@ -1,6 +1,8 @@
 """Exception classes for users functionality."""
 
-from typing import Literal
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Literal
 
 from fastapi import status
 
@@ -8,13 +10,17 @@ from kwik.core import BCRYPT_MAX_PASSWORD_BYTES
 
 from .base import KwikError
 
+if TYPE_CHECKING:
+    from .base import _Detail
+
 
 class AuthenticationFailedError(KwikError):
     """
     Exception raised when user provides incorrect login credentials.
 
     ``reason`` and ``user_id`` are for the application, to record a failed login or to count them for an account. The
-    client gets the same answer for every reason: neither of the two is in the response or in the text of the error.
+    client gets the same answer for every reason, with the same code: neither of the two is in the response or in the
+    text of the error.
 
     - ``"unknown"``: nobody has the email, so ``user_id`` is None.
     - ``"password"``: the password is wrong, whether the account is active or not.
@@ -24,15 +30,19 @@ class AuthenticationFailedError(KwikError):
     - None: whoever raised the error did not say, as a class of the application that replaces ``authenticate``.
     """
 
+    status_code = status.HTTP_401_UNAUTHORIZED
+    detail = "Incorrect credentials"
+    code = "authentication_failed"
+
     def __init__(
         self,
-        detail: str = "Incorrect credentials",
+        detail: _Detail | None = None,
         *,
         reason: Literal["unknown", "password", "inactive", "changed"] | None = None,
         user_id: int | None = None,
     ) -> None:
         """Initialize incorrect credentials exception with custom detail message, and what the client is not told."""
-        super().__init__(status_code=status.HTTP_401_UNAUTHORIZED, detail=detail)
+        super().__init__(detail)
         self.reason = reason
         self.user_id = user_id
 
@@ -40,25 +50,26 @@ class AuthenticationFailedError(KwikError):
 class UserNotFoundError(KwikError):
     """Exception raised when requested user does not exist."""
 
-    def __init__(self, detail: str = "User not found") -> None:
-        """Initialize user not found exception with custom detail message."""
-        super().__init__(status_code=status.HTTP_404_NOT_FOUND, detail=detail)
+    status_code = status.HTTP_404_NOT_FOUND
+    detail = "User not found"
+    code = "user_not_found"
 
 
 class InactiveUserError(KwikError):
     """Exception raised when attempting to authenticate inactive user."""
 
-    def __init__(self, detail: str = "Inactive user") -> None:
-        """Initialize inactive user exception with custom detail message."""
-        super().__init__(status_code=status.HTTP_400_BAD_REQUEST, detail=detail)
+    status_code = status.HTTP_400_BAD_REQUEST
+    detail = "Inactive user"
+    code = "inactive_user"
 
 
 class PasswordTooLongError(KwikError):
     """Exception raised when a password exceeds the byte length bcrypt accepts."""
 
+    status_code = status.HTTP_422_UNPROCESSABLE_CONTENT
+    detail = f"Password must not exceed {BCRYPT_MAX_PASSWORD_BYTES} bytes when UTF-8 encoded"
+    code = "password_too_long"
+
     def __init__(self, actual_bytes: int | None = None) -> None:
         """Initialize password-too-long exception, optionally reporting the actual size."""
-        detail = f"Password must not exceed {BCRYPT_MAX_PASSWORD_BYTES} bytes when UTF-8 encoded"
-        if actual_bytes is not None:
-            detail = f"{detail} (got {actual_bytes})"
-        super().__init__(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=detail)
+        super().__init__(None if actual_bytes is None else f"{type(self).detail} (got {actual_bytes})")

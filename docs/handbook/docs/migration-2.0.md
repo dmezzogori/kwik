@@ -1620,6 +1620,9 @@ after a request of this client, so the test calls `await session.refresh(x)` bef
 | `kwik.dependencies.users._resolve_current_user` | function | coroutine | Same identity; now an async def dependency. No longer takes raw_token, settings, session and store: it takes the request and the user loaded from the bearer token, so a direct call with the 1.x arguments fails. |
 | `kwik.dependencies.users.current_user` | attribute | unchanged | On a request an API key authenticated, a bearer token sent with it is now ignored: 401, where 1.x returned the token's user; use resolved_user or ApiKeyContext there. This needs verify_api_key to run first, as a router or route dependency (ApiKeyRouter) does: a current_user parameter declared before an ApiKeyContext parameter still gets the bearer token's user. Also importable as `kwik.dependencies.current_user`. |
 | `kwik.dependencies.users.resolved_user` | attribute | unchanged | Also importable as `kwik.dependencies.resolved_user`. |
+| `kwik.exceptions.answers.ErrorAnswer` | class | new | What an error is answered with: status, detail, code and headers; since 2.9. Also importable as `kwik.exceptions.ErrorAnswer`. |
+| `kwik.exceptions.answers.answer_for` | function | new | Returns an ErrorAnswer, or None for an error that nobody answers; since 2.9. Also importable as `kwik.exceptions.answer_for`. |
+| `kwik.exceptions.answers.error_responses` | function | new | The responses of a route that raises these errors, for the OpenAPI document; since 2.9. Also importable as `kwik.exceptions.error_responses`. |
 | `kwik.exceptions.auth.AuthSessionsNotConfiguredError` | class | unchanged | Bases: `kwik.exceptions.base.KwikError`. Also importable as `kwik.exceptions.AuthSessionsNotConfiguredError`. |
 | `kwik.exceptions.auth.InvalidBearerTokenError` | class | unchanged | Bases: `kwik.exceptions.base.KwikError`. Also importable as `kwik.exceptions.InvalidBearerTokenError`. |
 | `kwik.exceptions.auth.MissingBearerTokenError` | class | unchanged | Bases: `kwik.exceptions.base.KwikError`. Also importable as `kwik.exceptions.MissingBearerTokenError`. |
@@ -1680,6 +1683,7 @@ after a request of this client, so the test calls `await session.refresh(x)` bef
 | `kwik.schemas.auth.PasswordResetRequest` | class | new | The body of POST /login/request-password-reset; since 2.4. Also importable as `kwik.schemas.PasswordResetRequest`. |
 | `kwik.schemas.auth.RefreshRequest` | class | unchanged | Bases: `pydantic.main.BaseModel`. Also importable as `kwik.schemas.RefreshRequest`. |
 | `kwik.schemas.auth.ResetTokenCheck` | class | new | The body of POST /login/check-reset-token; since 2.4. Also importable as `kwik.schemas.ResetTokenCheck`. |
+| `kwik.schemas.error.ErrorResponse` | class | new | The schema of an error, with its detail and its code; since 2.9. Also importable as `kwik.schemas.ErrorResponse`. |
 | `kwik.schemas.mixins.AtLeastOneFieldMixin` | class | unchanged | Bases: `pydantic.main.BaseModel`. |
 | `kwik.schemas.mixins.ORMMixin` | class | unchanged | Bases: `pydantic.main.BaseModel`. Also importable as `kwik.schemas.ORMMixin`. |
 | `kwik.schemas.mixins.RecordInfoMixin` | class | unchanged | Bases: `kwik.schemas.mixins.ORMMixin`. Also importable as `kwik.schemas.RecordInfoMixin`. |

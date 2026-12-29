@@ -3,19 +3,91 @@
 from __future__ import annotations
 
 import math
+from typing import Any, overload
 
 from fastapi import HTTPException, status
 
+type _Detail = str | dict[str, Any] | list[Any]
+"""What an error says to the client: a text, or a value that JSON has."""
+
 
 class KwikError(Exception):
-    """Base class for all Kwik exceptions."""
+    """
+    Base class for all Kwik exceptions, and for those of an application.
 
-    def __init__(self, status_code: int, detail: str, headers: dict[str, str] | None = None) -> None:
-        """Initialize Kwik exception with status code, detail message and optional response headers."""
-        self.status_code = status_code
-        self.detail = detail
-        self.headers = headers
+    A class says what it is answered with, and each raise can say something else::
+
+        class OrderClosedError(KwikError):
+            status_code = 409
+            detail = "The order is closed"
+            code = "order_closed"
+
+        raise OrderClosedError("Closed since May")
+
+    One positional argument is the detail, and two are the status and the detail. The class says what is not given.
+
+    ``code`` is for a client that has to tell one error from another without reading its text. It is in the answer
+    beside the detail when the setting ``ERROR_CODES`` is on.
+    """
+
+    status_code: int
+    detail: Any
+    code: str | None = None
+    headers: dict[str, str] | None = None
+
+    @overload
+    def __init__(
+        self,
+        status_code: int,
+        detail: _Detail,
+        headers: dict[str, str] | None = None,
+        *,
+        code: str | None = None,
+    ) -> None: ...
+
+    @overload
+    def __init__(
+        self,
+        detail: _Detail | None = None,
+        *,
+        status_code: int | None = None,
+        headers: dict[str, str] | None = None,
+        code: str | None = None,
+    ) -> None: ...
+
+    def __init__(self, *arguments: Any, **given: Any) -> None:
+        """
+        Set what is given, and the rest as the class has it.
+
+        Raises:
+            TypeError: If neither the class nor the raise has a status, or a detail.
+
+        """
         super().__init__()
+        if len(arguments) == 1 and "detail" not in given:
+            given["detail"] = arguments[0]
+            arguments = ()
+        self._say(*arguments, **given)
+
+    def _say(
+        self,
+        status_code: int | None = None,
+        detail: _Detail | None = None,
+        headers: dict[str, str] | None = None,
+        *,
+        code: str | None = None,
+    ) -> None:
+        """Set the four attributes on the error itself, each from its class where it is None."""
+        for name, value in {"status_code": status_code, "detail": detail}.items():
+            said = getattr(self, name, None) if value is None else value
+            if said is None:
+                msg = f"{type(self).__name__} has no {name}: give the class one, or the raise"
+                raise TypeError(msg)
+            setattr(self, name, said)
+        self.code = self.code if code is None else code
+        headers = self.headers if headers is None else headers
+        # A copy: whoever catches the error may add one, and the class is for all of them.
+        self.headers = None if headers is None else dict(headers)
 
     def __str__(self) -> str:
         """Return the detail: a log, a traceback and a task have nothing else to say what happened."""
@@ -23,7 +95,7 @@ class KwikError(Exception):
 
     @property
     def http_exc(self) -> HTTPException:
-        """Convert Kwik exception to FastAPI HTTPException."""
+        """Convert Kwik exception to FastAPI HTTPException, which has no code."""
         return HTTPException(status_code=self.status_code, detail=self.detail, headers=self.headers)
 
 
@@ -34,11 +106,22 @@ class BadRequestError(KwikError, ValueError):
     It is a `ValueError` as well, so code that catches one catches this too.
     """
 
-    def __init__(self, detail: str = "Bad request") -> None:
+    status_code = status.HTTP_400_BAD_REQUEST
+    detail = "Bad request"
+    code = "bad_request"
+
+    def __init__(
+        self,
+        detail: _Detail | None = None,
+        *,
+        status_code: int | None = None,
+        headers: dict[str, str] | None = None,
+        code: str | None = None,
+    ) -> None:
         """Initialize bad request exception with the message for the client."""
-        super().__init__(status_code=status.HTTP_400_BAD_REQUEST, detail=detail)
+        super().__init__(detail, status_code=status_code, headers=headers, code=code)
         # The text of a `ValueError` is its argument.
-        self.args = (detail,)
+        self.args = (self.detail,)
 
 
 class DuplicatedEntityError(KwikError):
@@ -49,18 +132,22 @@ class DuplicatedEntityError(KwikError):
     said so, for an application with more than one: it is neither in the response nor in the text of the error.
     """
 
-    def __init__(self, detail: str = "Entity already exists", *, constraint: str | None = None) -> None:
+    status_code = status.HTTP_409_CONFLICT
+    detail = "Entity already exists"
+    code = "duplicated_entity"
+
+    def __init__(self, detail: _Detail | None = None, *, constraint: str | None = None) -> None:
         """Initialize duplicated entity exception with custom detail message, and the name of the constraint."""
-        super().__init__(status_code=status.HTTP_409_CONFLICT, detail=detail)
+        super().__init__(detail)
         self.constraint = constraint
 
 
 class AccessDeniedError(KwikError):
     """Exception raised when user lacks required privileges for an operation."""
 
-    def __init__(self, detail: str = "Not enough privileges") -> None:
-        """Initialize forbidden access exception with custom detail message."""
-        super().__init__(status_code=status.HTTP_403_FORBIDDEN, detail=detail)
+    status_code = status.HTTP_403_FORBIDDEN
+    detail = "Not enough privileges"
+    code = "access_denied"
 
 
 class NoAdministratorLeftError(KwikError):
@@ -70,33 +157,33 @@ class NoAdministratorLeftError(KwikError):
     That is a user who holds ``role_update`` and ``permission_update``. The routes of kwik do not make such a change.
     """
 
-    def __init__(self, detail: str = "The change would leave nobody who can administer access control") -> None:
-        """Initialize the exception with custom detail message."""
-        super().__init__(status_code=status.HTTP_409_CONFLICT, detail=detail)
+    status_code = status.HTTP_409_CONFLICT
+    detail = "The change would leave nobody who can administer access control"
+    code = "no_administrator_left"
 
 
 class EntityNotFoundError(KwikError):
     """Exception raised when requested entity is not found."""
 
-    def __init__(self, detail: str = "Entity not found") -> None:
-        """Initialize not found exception with custom detail message."""
-        super().__init__(status_code=status.HTTP_404_NOT_FOUND, detail=detail)
+    status_code = status.HTTP_404_NOT_FOUND
+    detail = "Entity not found"
+    code = "entity_not_found"
 
 
 class TokenValidationError(KwikError):
     """Exception raised when authentication token is invalid or expired."""
 
-    def __init__(self, detail: str = "Invalid token") -> None:
-        """Initialize invalid token exception with custom detail message."""
-        super().__init__(status_code=status.HTTP_400_BAD_REQUEST, detail=detail)
+    status_code = status.HTTP_400_BAD_REQUEST
+    detail = "Invalid token"
+    code = "token_validation"
 
 
 class FileTooLargeError(KwikError):
     """Exception raised when an uploaded file exceeds the size limit."""
 
-    def __init__(self, detail: str = "File too large") -> None:
-        """Initialize file-too-large exception with custom detail message."""
-        super().__init__(status_code=status.HTTP_413_CONTENT_TOO_LARGE, detail=detail)
+    status_code = status.HTTP_413_CONTENT_TOO_LARGE
+    detail = "File too large"
+    code = "file_too_large"
 
 
 class TooManyRequestsError(KwikError):
@@ -106,8 +193,11 @@ class TooManyRequestsError(KwikError):
     The answer has the seconds in ``Retry-After``, as a whole number that is at least 1.
     """
 
-    def __init__(self, retry_after: float, detail: str = "Too many requests") -> None:
+    status_code = status.HTTP_429_TOO_MANY_REQUESTS
+    detail = "Too many requests"
+    code = "too_many_requests"
+
+    def __init__(self, retry_after: float, detail: _Detail | None = None) -> None:
         """Initialize the exception with the seconds to wait and the message for the client."""
         # Rounded up: a client that waits as long as it was told is not to be refused again.
-        headers = {"Retry-After": str(max(1, math.ceil(retry_after)))}
-        super().__init__(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=detail, headers=headers)
+        super().__init__(detail, headers={"Retry-After": str(max(1, math.ceil(retry_after)))})

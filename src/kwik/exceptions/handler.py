@@ -14,9 +14,9 @@ from starlette.responses import JSONResponse
 
 from kwik._callables import is_coroutine_callable
 from kwik.concurrency import run_blocking
-from kwik.database import _is_not_connected
 from kwik.logging import logger
 
+from .answers import ErrorAnswer, answer_for
 from .base import KwikError
 
 if TYPE_CHECKING:
@@ -30,13 +30,8 @@ if TYPE_CHECKING:
 
     type AsyncHandler = Callable[[Request, Any], Awaitable[Response]]
 
-RETRY_AFTER_SECONDS: Final[int] = 5
-"""After how long a client that got no database connection is asked to come back."""
-
 # The key in the scope of a request that says that a handler of the application answers it now.
 _HANDED_OVER: Final = "_kwik_handed_over"
-# The SQLSTATE codes of a violated foreign key. Since PostgreSQL 18 one with RESTRICT has a code of its own.
-_FOREIGN_KEY_CODES: Final = frozenset({"23503", "23001"})
 
 
 def _describe_request(request: Request) -> str:
@@ -44,13 +39,25 @@ def _describe_request(request: Request) -> str:
     return f"{request.scope.get('method', 'WebSocket')} {request.url.path}"
 
 
-async def kwik_exception_handler(request: Request, exc: KwikError) -> JSONResponse:  # noqa: ARG001
+def _sends_codes(request: Request | None) -> bool:
+    """Return whether the application has asked for the codes of errors. One without the settings of kwik has not."""
+    # A test of an application may call a handler without a request.
+    app = request.scope.get("app") if request is not None else None
+    settings = getattr(getattr(app, "state", None), "settings", None)
+    return bool(getattr(settings, "ERROR_CODES", False))
+
+
+def _respond(request: Request | None, answer: ErrorAnswer) -> JSONResponse:
+    """Return the response of an answer, with its code if there is one and the application has asked for it."""
+    content = {"detail": answer.detail}
+    if answer.code is not None and _sends_codes(request):
+        content["code"] = answer.code
+    return JSONResponse(content, status_code=answer.status_code, headers=answer.headers)
+
+
+async def kwik_exception_handler(request: Request, exc: KwikError) -> JSONResponse:
     """Handle KwikException by returning JSON response with error details."""
-    return JSONResponse(
-        status_code=exc.status_code,
-        content={"detail": exc.detail},
-        headers=exc.headers,
-    )
+    return _respond(request, cast("ErrorAnswer", answer_for(exc)))
 
 
 async def value_error_handler(request: Request, exc: ValueError) -> JSONResponse:
@@ -140,14 +147,10 @@ async def _answer[Error: SQLAlchemyError](
     return response
 
 
-def _answer_no_connection(request: Request, reason: str) -> JSONResponse:
-    """Answer 503 with ``Retry-After`` to a request that got no database connection, and log one line."""
+def _answer_no_connection(request: Request, answer: ErrorAnswer, reason: str) -> JSONResponse:
+    """Answer a request that got no database connection, and log one line."""
     logger.error("No database connection for {}: {}. Answered with 503", _describe_request(request), reason)
-    return JSONResponse(
-        status_code=503,
-        content={"detail": "The server is busy, try again later"},
-        headers={"Retry-After": str(RETRY_AFTER_SECONDS)},
-    )
+    return _respond(request, answer)
 
 
 async def pool_timeout_handler(request: Request, exc: PoolTimeoutError) -> JSONResponse:
@@ -156,12 +159,13 @@ async def pool_timeout_handler(request: Request, exc: PoolTimeoutError) -> JSONR
 
     The server is not broken, so a client or a proxy may try again. The line gives the size of the pool and its timeout.
     """
-    return _answer_no_connection(request, exc.args[0])
+    return _answer_no_connection(request, cast("ErrorAnswer", answer_for(exc)), exc.args[0])
 
 
 def _answer_operational_error(request: Request, exc: OperationalError) -> Response | None:
     """Answer an error of opening a connection; the text of libpq has several lines, and the log gets one."""
-    return _answer_no_connection(request, " ".join(str(exc.orig).split())) if _is_not_connected(exc) else None
+    answer = answer_for(exc)
+    return None if answer is None else _answer_no_connection(request, answer, " ".join(str(exc.orig).split()))
 
 
 async def operational_error_handler(request: Request, exc: OperationalError) -> Response:
@@ -182,11 +186,12 @@ async def operational_error_handler(request: Request, exc: OperationalError) -> 
 
 def _answer_integrity_error(request: Request, exc: IntegrityError) -> Response | None:
     """Answer a violated foreign key, and no other constraint."""
-    if getattr(exc.orig, "sqlstate", None) not in _FOREIGN_KEY_CODES:
+    answer = answer_for(exc)
+    if answer is None:
         return None
     constraint = getattr(getattr(exc.orig, "diag", None), "constraint_name", None)
     logger.warning("{} violates the foreign key {}. Answered with 409", _describe_request(request), constraint)
-    return JSONResponse(status_code=409, content={"detail": "The request conflicts with other data"})
+    return _respond(request, answer)
 
 
 async def integrity_error_handler(request: Request, exc: IntegrityError) -> Response:
@@ -206,7 +211,7 @@ async def integrity_error_handler(request: Request, exc: IntegrityError) -> Resp
 def _answer_stale_data(request: Request, exc: StaleDataError) -> Response:
     """Answer a change of a row that is gone."""
     logger.warning("Stale data in {}: {} Answered with 409", _describe_request(request), exc)
-    return JSONResponse(status_code=409, content={"detail": "The data has changed meanwhile, read it again"})
+    return _respond(request, cast("ErrorAnswer", answer_for(exc)))
 
 
 async def stale_data_error_handler(request: Request, exc: StaleDataError) -> Response:

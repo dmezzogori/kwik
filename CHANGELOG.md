@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Errors with a code.** A class derived from `KwikError` says its `status_code`, `detail`, `code` and `headers` as class attributes, without an `__init__`, and a raise can give any of them. With `KWIK_ERROR_CODES=on` the answer has the code beside the detail, for the errors of kwik and those of the database too, so a client need not compare texts. `error_responses` puts the errors of a route into the OpenAPI document, with the schema `kwik.schemas.ErrorResponse`, and `answer_for` says what an error is answered with, for a WebSocket or a task. ([Errors](https://davide.mezzogori.com/kwik/errors/))
+
+### Changed
+
+- **`ERROR_CODES` is the name of a setting of kwik now.** If your class of settings has a field with this name, its value turns on the codes. Give yours another name if you do not want that.
+- **Class attributes of an error count now.** If a class of yours is derived from one of kwik's errors, as `EntityNotFoundError`, and has an attribute `status_code`, `detail` or `headers`, it had no effect, and is in the answer from now on. The errors of kwik have an attribute `code`, which a handler of yours may look for. And an error that is raised with `detail=None` has the text of its class.
+
 ## [2.8.0] - 2026-12-29
 
 Four settings and three calls make an application ready for production: an id for each request, one log, routes for health checks, a wait for the database, a limit for request bodies, and a warning when something blocks the event loop. All of it is there to be asked for, and [In production](https://davide.mezzogori.com/kwik/operations/) has the lines to add. An application that works with 2.7.0 needs no change, unless its class of settings has a field with one of the four names under "Changed".

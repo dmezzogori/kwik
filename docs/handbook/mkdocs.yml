@@ -30,6 +30,7 @@ nav:
     - Endpoints: writing-endpoints.md
     - AutoCRUD: autocrud.md
     - Database: database.md
+    - Errors: errors.md
     - Authentication: authentication.md
     - Cookie sessions: cookie-sessions.md
     - Mail: mail.md

@@ -1,0 +1,254 @@
+{
+ "AccessDeniedError": [
+  403,
+  "Not enough privileges",
+  null,
+  "Not enough privileges",
+  [],
+  403,
+  "x",
+  null,
+  "x",
+  []
+ ],
+ "AuthSessionsNotConfiguredError": [
+  501,
+  "Auth sessions are not configured",
+  null,
+  "Auth sessions are not configured",
+  [],
+  501,
+  "x",
+  null,
+  "x",
+  []
+ ],
+ "AuthenticationFailedError": [
+  401,
+  "Incorrect credentials",
+  null,
+  "Incorrect credentials",
+  [],
+  401,
+  "x",
+  null,
+  "x",
+  []
+ ],
+ "BadRequestError": [
+  400,
+  "Bad request",
+  null,
+  "Bad request",
+  [
+   "Bad request"
+  ],
+  400,
+  "x",
+  null,
+  "x",
+  [
+   "x"
+  ]
+ ],
+ "DuplicatedEntityError": [
+  409,
+  "Entity already exists",
+  null,
+  "Entity already exists",
+  [],
+  409,
+  "x",
+  null,
+  "x",
+  []
+ ],
+ "EntityNotFoundError": [
+  404,
+  "Entity not found",
+  null,
+  "Entity not found",
+  [],
+  404,
+  "x",
+  null,
+  "x",
+  []
+ ],
+ "FileTooLargeError": [
+  413,
+  "File too large",
+  null,
+  "File too large",
+  [],
+  413,
+  "x",
+  null,
+  "x",
+  []
+ ],
+ "InactiveUserError": [
+  400,
+  "Inactive user",
+  null,
+  "Inactive user",
+  [],
+  400,
+  "x",
+  null,
+  "x",
+  []
+ ],
+ "InvalidBearerTokenError": [
+  401,
+  "Invalid or expired token",
+  {
+   "WWW-Authenticate": "Bearer error=\"invalid_token\""
+  },
+  "Invalid or expired token",
+  [],
+  401,
+  "x",
+  {
+   "WWW-Authenticate": "Bearer error=\"invalid_token\""
+  },
+  "x",
+  []
+ ],
+ "MissingBearerTokenError": [
+  401,
+  "Not authenticated",
+  {
+   "WWW-Authenticate": "Bearer"
+  },
+  "Not authenticated",
+  [],
+  401,
+  "x",
+  {
+   "WWW-Authenticate": "Bearer"
+  },
+  "x",
+  []
+ ],
+ "NoAdministratorLeftError": [
+  409,
+  "The change would leave nobody who can administer access control",
+  null,
+  "The change would leave nobody who can administer access control",
+  [],
+  409,
+  "x",
+  null,
+  "x",
+  []
+ ],
+ "NotSignedInError": [
+  401,
+  "Not signed in",
+  null,
+  "Not signed in",
+  [],
+  401,
+  "x",
+  null,
+  "x",
+  []
+ ],
+ "OtherOriginError": [
+  403,
+  "Request from another origin refused",
+  null,
+  "Request from another origin refused",
+  [],
+  403,
+  "x",
+  null,
+  "x",
+  []
+ ],
+ "PasswordTooLongError": [
+  422,
+  "Password must not exceed 72 bytes when UTF-8 encoded",
+  null,
+  "Password must not exceed 72 bytes when UTF-8 encoded",
+  [],
+  422,
+  "Password must not exceed 72 bytes when UTF-8 encoded (got x)",
+  null,
+  "Password must not exceed 72 bytes when UTF-8 encoded (got x)",
+  []
+ ],
+ "RefreshTokenReusedError": [
+  401,
+  "Refresh token reused; session revoked",
+  {
+   "WWW-Authenticate": "Bearer error=\"invalid_token\""
+  },
+  "Refresh token reused; session revoked",
+  [],
+  401,
+  "x",
+  {
+   "WWW-Authenticate": "Bearer error=\"invalid_token\""
+  },
+  "x",
+  []
+ ],
+ "SessionRevokedError": [
+  401,
+  "Invalid or expired token",
+  {
+   "WWW-Authenticate": "Bearer error=\"invalid_token\""
+  },
+  "Invalid or expired token",
+  [],
+  401,
+  "x",
+  {
+   "WWW-Authenticate": "Bearer error=\"invalid_token\""
+  },
+  "x",
+  []
+ ],
+ "TokenValidationError": [
+  400,
+  "Invalid token",
+  null,
+  "Invalid token",
+  [],
+  400,
+  "x",
+  null,
+  "x",
+  []
+ ],
+ "TooManyRequestsError": [
+  429,
+  "Too many requests",
+  {
+   "Retry-After": "3"
+  },
+  "Too many requests",
+  [],
+  429,
+  "x",
+  {
+   "Retry-After": "3"
+  },
+  "x",
+  []
+ ],
+ "UserNotFoundError": [
+  404,
+  "User not found",
+  null,
+  "User not found",
+  [],
+  404,
+  "x",
+  null,
+  "x",
+  []
+ ]
+}

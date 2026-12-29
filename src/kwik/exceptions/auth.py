@@ -11,6 +11,8 @@ from .base import KwikError
 if TYPE_CHECKING:
     from kwik.auth import AuthSession
 
+    from .base import _Detail
+
 
 class InvalidBearerTokenError(KwikError):
     """
@@ -19,13 +21,10 @@ class InvalidBearerTokenError(KwikError):
     The response carries the RFC 6750 challenge so clients know to refresh or sign in again.
     """
 
-    def __init__(self, detail: str = "Invalid or expired token") -> None:
-        """Initialize the invalid bearer token exception with a 401 status and the challenge header."""
-        super().__init__(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail=detail,
-            headers={"WWW-Authenticate": 'Bearer error="invalid_token"'},
-        )
+    status_code = status.HTTP_401_UNAUTHORIZED
+    detail = "Invalid or expired token"
+    code = "invalid_bearer_token"
+    headers = {"WWW-Authenticate": 'Bearer error="invalid_token"'}  # noqa: RUF012 - each error gets a copy
 
 
 class SessionRevokedError(InvalidBearerTokenError):
@@ -46,12 +45,12 @@ class SessionRevokedError(InvalidBearerTokenError):
     ``record`` is the record of the session, as it was before it was revoked. It is None when whoever raised the error
     did not give it. ``ended_session_ids`` are the ids of the sessions that have ended, those of the impersonations
     opened from it included, and empty when the store does not say. Both are for the application, and not in the
-    response.
+    response. The code is that of :class:`InvalidBearerTokenError`, as the detail is.
     """
 
     def __init__(
         self,
-        detail: str = "Invalid or expired token",
+        detail: _Detail | None = None,
         *,
         record: AuthSession | None = None,
         ended_session_ids: tuple[str, ...] = (),
@@ -70,35 +69,25 @@ class RefreshTokenReusedError(SessionRevokedError):
     says holds for it.
     """
 
-    def __init__(
-        self,
-        detail: str = "Refresh token reused; session revoked",
-        *,
-        record: AuthSession | None = None,
-        ended_session_ids: tuple[str, ...] = (),
-    ) -> None:
-        """Initialize the exception with what is known of the sessions that have ended."""
-        super().__init__(detail, record=record, ended_session_ids=ended_session_ids)
+    detail = "Refresh token reused; session revoked"
+    code = "refresh_token_reused"
 
 
 class MissingBearerTokenError(KwikError):
     """Exception raised when a request that needs a bearer token carries none."""
 
-    def __init__(self, detail: str = "Not authenticated") -> None:
-        """Initialize the missing bearer token exception with a 401 status and the challenge header."""
-        super().__init__(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail=detail,
-            headers={"WWW-Authenticate": "Bearer"},
-        )
+    status_code = status.HTTP_401_UNAUTHORIZED
+    detail = "Not authenticated"
+    code = "missing_bearer_token"
+    headers = {"WWW-Authenticate": "Bearer"}  # noqa: RUF012 - each error gets a copy
 
 
 class AuthSessionsNotConfiguredError(KwikError):
     """Exception raised when a session endpoint is called but the application configured no session store."""
 
-    def __init__(self, detail: str = "Auth sessions are not configured") -> None:
-        """Initialize the not-configured exception with a 501 status."""
-        super().__init__(status_code=status.HTTP_501_NOT_IMPLEMENTED, detail=detail)
+    status_code = status.HTTP_501_NOT_IMPLEMENTED
+    detail = "Auth sessions are not configured"
+    code = "auth_sessions_not_configured"
 
 
 class NotSignedInError(KwikError):
@@ -108,9 +97,9 @@ class NotSignedInError(KwikError):
     The response has no ``WWW-Authenticate`` header, since there is no other header with which a client could sign in.
     """
 
-    def __init__(self, detail: str = "Not signed in") -> None:
-        """Initialize the not-signed-in exception with a 401 status."""
-        super().__init__(status_code=status.HTTP_401_UNAUTHORIZED, detail=detail)
+    status_code = status.HTTP_401_UNAUTHORIZED
+    detail = "Not signed in"
+    code = "not_signed_in"
 
 
 class OtherOriginError(KwikError):
@@ -120,6 +109,6 @@ class OtherOriginError(KwikError):
     A page of an origin in ``BACKEND_CORS_ORIGINS`` may do so.
     """
 
-    def __init__(self, detail: str = "Request from another origin refused") -> None:
-        """Initialize the other-origin exception with a 403 status."""
-        super().__init__(status_code=status.HTTP_403_FORBIDDEN, detail=detail)
+    status_code = status.HTTP_403_FORBIDDEN
+    detail = "Request from another origin refused"
+    code = "other_origin"

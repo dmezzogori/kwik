@@ -226,6 +226,8 @@ class BaseKwikSettings(ServerSettings, UploadSettings):
     # The `Cache-Control` of each answer below `API_V1_STR` that has none, as `no-store`. Without it, or with `off`,
     # there is none.
     API_CACHE_CONTROL: str | None = None
+    # Whether the answer to an error has its `code` beside the `detail`.
+    ERROR_CODES: bool = False
 
     # Security settings
     # Required in production, at least SECRET_KEY_MIN_BYTES bytes; generated per process otherwise.

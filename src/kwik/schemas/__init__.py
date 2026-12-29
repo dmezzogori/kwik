@@ -8,6 +8,7 @@ and API schema definitions across the kwik web framework.
 from __future__ import annotations
 
 from .auth import PasswordResetRequest, RefreshRequest, ResetTokenCheck
+from .error import ErrorResponse
 from .mixins import ORMMixin, RecordInfoMixin
 from .pagination import Page, Paginated
 from .permission import PermissionDefinition, PermissionProfile, PermissionUpdate
@@ -25,6 +26,7 @@ from .user import (
 
 __all__ = [
     "AdminPasswordReset",
+    "ErrorResponse",
     "NewPassword",
     "ORMMixin",
     "Page",

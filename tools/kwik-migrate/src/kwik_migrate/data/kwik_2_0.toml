@@ -3160,6 +3160,45 @@ blocking = false
 note = ""
 
 [[symbol]]
+name = "kwik.exceptions.answers.ErrorAnswer"
+kind = "class"
+fate = "new"
+aliases = ["kwik.exceptions.ErrorAnswer"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "What an error is answered with: status, detail, code and headers; since 2.9"
+
+[[symbol]]
+name = "kwik.exceptions.answers.answer_for"
+kind = "function"
+fate = "new"
+aliases = ["kwik.exceptions.answer_for"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Returns an ErrorAnswer, or None for an error that nobody answers; since 2.9"
+
+[[symbol]]
+name = "kwik.exceptions.answers.error_responses"
+kind = "function"
+fate = "new"
+aliases = ["kwik.exceptions.error_responses"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "The responses of a route that raises these errors, for the OpenAPI document; since 2.9"
+
+[[symbol]]
 name = "kwik.exceptions.auth.AuthSessionsNotConfiguredError"
 kind = "class"
 fate = "unchanged"
@@ -3938,6 +3977,19 @@ replacement = ""
 context_manager = false
 blocking = false
 note = "The body of POST /login/check-reset-token; since 2.4"
+
+[[symbol]]
+name = "kwik.schemas.error.ErrorResponse"
+kind = "class"
+fate = "new"
+aliases = ["kwik.schemas.ErrorResponse"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "The schema of an error, with its detail and its code; since 2.9"
 
 [[symbol]]
 name = "kwik.schemas.mixins.AtLeastOneFieldMixin"
