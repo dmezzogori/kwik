@@ -57,8 +57,7 @@ def answer_for(error: BaseException) -> ErrorAnswer | None:
     answer = None
     match error:
         case KwikError():
-            code = error.code if isinstance(error.code, str) else None
-            answer = ErrorAnswer(error.status_code, error.detail, code, error.headers)
+            answer = ErrorAnswer(error.status_code, error.detail, _code_of(error), error.headers)
         case HTTPException():
             headers = None if error.headers is None else dict(error.headers)
             answer = ErrorAnswer(error.status_code, error.detail, headers=headers)
@@ -71,6 +70,11 @@ def answer_for(error: BaseException) -> ErrorAnswer | None:
         case StaleDataError():
             answer = ErrorAnswer(409, "The data has changed meanwhile, read it again", "data_changed")
     return answer
+
+
+def _code_of(error: KwikError | type[KwikError]) -> str | None:
+    """Return the code that the answer has: one that is no text is in none."""
+    return error.code if isinstance(error.code, str) else None
 
 
 def _busy() -> ErrorAnswer:
@@ -106,16 +110,15 @@ def error_responses(*errors: type[KwikError]) -> dict[int | str, dict[str, Any]]
 
 def _response(errors: Sequence[type[KwikError]]) -> dict[str, Any]:
     """Return the entry of the errors with one status."""
+    with_codes = [(error, _code_of(error)) for error in errors]
     examples = {
-        error.code or error.__name__: {
-            "value": {"detail": error.detail} | ({"code": error.code} if error.code is not None else {})
-        }
-        for error in errors
+        code or error.__name__: {"value": {"detail": error.detail} | ({"code": code} if code is not None else {})}
+        for error, code in with_codes
     }
     return {
         "model": ErrorResponse,
         "description": "; ".join(
-            f"{error.detail}" if error.code is None else f"`{error.code}`: {error.detail}" for error in errors
+            f"{error.detail}" if code is None else f"`{code}`: {error.detail}" for error, code in with_codes
         ),
         "content": {"application/json": {"examples": examples}},
     }

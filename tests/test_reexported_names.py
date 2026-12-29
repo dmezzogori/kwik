@@ -12,6 +12,8 @@ import kwik.auth.service
 import kwik.auth.store
 import kwik.crud._query
 import kwik.crud.autocrud
+import kwik.exceptions.answers
+import kwik.exceptions.handler
 import kwik.security
 import kwik.testing._threads
 import kwik.testing.fixtures
@@ -48,6 +50,7 @@ REEXPORTED_NAMES = {
             "verify_password",
         ),
     },
+    kwik.exceptions.answers: {kwik.exceptions.handler: ("RETRY_AFTER_SECONDS",)},
     kwik.testing._threads: {kwik.testing.fixtures: ("DEFAULT_ALLOWED_THREAD_PREFIXES",)},
 }
 

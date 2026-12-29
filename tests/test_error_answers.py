@@ -308,6 +308,17 @@ def test_the_responses_of_a_route(router_class: type[APIRouter]) -> None:
         ErrorResponse.model_validate(example["value"])
 
 
+def test_a_code_that_is_no_text_is_not_in_the_document() -> None:
+    """It is in no answer either."""
+
+    class NumberedError(PlainError):
+        code = Number.SEVEN
+
+    assert error_responses(NumberedError)[410]["content"] == {
+        "application/json": {"examples": {"NumberedError": {"value": {"detail": "Gone"}}}}
+    }
+
+
 @pytest.mark.parametrize("error", [OldError, KwikError])
 def test_a_class_without_a_status_has_no_response(error: type[KwikError]) -> None:
     """What only `__init__` knows cannot be read from the class."""

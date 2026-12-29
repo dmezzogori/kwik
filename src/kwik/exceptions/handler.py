@@ -16,7 +16,11 @@ from kwik._callables import is_coroutine_callable
 from kwik.concurrency import run_blocking
 from kwik.logging import logger
 
-from .answers import ErrorAnswer, answer_for
+from .answers import (
+    RETRY_AFTER_SECONDS,  # noqa: F401 - it was here until 2.8
+    ErrorAnswer,
+    answer_for,
+)
 from .base import KwikError
 
 if TYPE_CHECKING:
