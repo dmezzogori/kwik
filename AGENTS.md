@@ -27,9 +27,9 @@ src/kwik/
 ├── utils/         # Utility functions
 ├── applications/  # Application factory and runners (uvicorn, gunicorn)
 ├── bridge.py      # Async API for libraries that call back synchronously
-├── concurrency.py # run_blocking: blocking calls in a worker thread
+├── concurrency.py # run_blocking: blocking calls in a worker thread; watch_loop: what blocks the event loop
 ├── database.py    # Engines, sessions and after_commit
-├── logging.py     # Logging configuration
+├── logging.py     # Logging configuration, request ids, one log with the standard library
 ├── mail.py        # E-mail over SMTP
 ├── routers.py     # API route class definitions
 ├── runner.py      # AsyncRunner: tasks and scripts

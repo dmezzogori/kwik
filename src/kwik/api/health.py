@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import time
+from functools import partial
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Any, Final, Literal
 from weakref import WeakKeyDictionary
@@ -61,10 +62,9 @@ class _Checks:
     second time, and the log has a line when a check changes, not for each call.
     """
 
-    def __init__(self, app: FastAPI, checks: Mapping[str, Check], timeout: float) -> None:
-        """Take the checks, to which that of the database belongs."""
-        self._app = app
-        self._checks: dict[str, Check] = {_DATABASE: self._check_database, **checks}
+    def __init__(self, checks: Mapping[str, Check], timeout: float) -> None:
+        """Take the checks of the application, to which that of the database is added."""
+        self._checks = checks
         self._timeout = timeout
         self._run: asyncio.Task[Verdicts] | None = None
         # Those that a run has given up, until they end.
@@ -72,23 +72,25 @@ class _Checks:
         self._failed: set[str] = set()
         self._database_answered_at: float | None = None
 
-    async def run(self) -> Verdicts:
-        """Run the checks, or wait for the run that is going on."""
+    async def run(self, app: FastAPI) -> Verdicts:
+        """Run the checks, or wait for the run that is going on. The application is not kept, which keeps this."""
         if self._run is None or self._run.done():
-            self._run = asyncio.create_task(self._run_all())
+            self._run = asyncio.create_task(
+                self._run_all({_DATABASE: partial(self._check_database, app), **self._checks})
+            )
         # A caller who leaves must not take the run from the others.
         return await asyncio.shield(self._run)
 
-    async def _run_all(self) -> Verdicts:
+    async def _run_all(self, checks: Mapping[str, Check]) -> Verdicts:
         """Run all checks at once, and return in time, whatever they do."""
         started = {
             name: asyncio.create_task(self._call(check))
-            for name, check in self._checks.items()
+            for name, check in checks.items()
             if name not in self._abandoned
         }
         if started:
             await asyncio.wait(started.values(), timeout=self._timeout)
-        reasons = {name: self._reason_of(name, started.get(name)) for name in self._checks}
+        reasons = {name: self._reason_of(name, started.get(name)) for name in checks}
         for name, reason in reasons.items():
             self._note(name, reason)
         return {name: "ok" if reason is None else "failed" for name, reason in reasons.items()}
@@ -131,14 +133,14 @@ class _Checks:
             self._failed.discard(name)
             logger.info("The check of {} is good again", name)
 
-    async def _check_database(self) -> None:
+    async def _check_database(self, app: FastAPI) -> None:
         """
         Send a statement, unless no connection is free and the last answer is not long ago.
 
         A busy moment must not take the only server out of its proxy. After that while the check waits for a connection
         as everybody does: a pool that is only busy has one soon, and one whose database hangs has none.
         """
-        async with self._app.state.SessionLocal() as session:
+        async with app.state.SessionLocal() as session:
             if self._is_busy(session):
                 return
             await session.execute(text(_PING))
@@ -206,8 +208,8 @@ def build_health_router(
         """Say whether the application can work."""
         app: FastAPI = request.app
         if app not in states:
-            states[app] = _Checks(app, given, timeout)
-        verdicts = await states[app].run()
+            states[app] = _Checks(given, timeout)
+        verdicts = await states[app].run(app)
         if "failed" in verdicts.values():
             return _answer(Readiness(status="failed", checks=verdicts), HTTPStatus.SERVICE_UNAVAILABLE)
         return _answer(Readiness(status="ok", checks=verdicts), HTTPStatus.OK)

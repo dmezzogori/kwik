@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import gc
 import time
+import weakref
 from contextlib import asynccontextmanager
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Any
@@ -380,6 +381,18 @@ async def test_each_application_has_a_state_of_its_own(settings: BaseKwikSetting
         for client in (one, two, one, two):
             await client.get(READY)
     assert len(about_the_checks(loguru_messages)) == 1 + 1
+
+
+async def test_a_router_does_not_keep_the_applications(settings: BaseKwikSettings) -> None:
+    """A test suite may include one router into an application for each test."""
+    router = build_health_router(timeout=TIMEOUT)
+    app = application(settings, router)
+    async with serving(app) as client:
+        assert (await client.get(READY)).json() == ALL_OK
+    gone = weakref.ref(app)
+    del app, client
+    gc.collect()
+    assert gone() is None
 
 
 def test_an_application_without_the_sessions_of_kwik(loguru_messages: list[str]) -> None:
