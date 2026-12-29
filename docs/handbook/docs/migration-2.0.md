@@ -1492,6 +1492,8 @@ after a request of this client, so the test calls `await session.refresh(x)` bef
 | `kwik.core.password_policy.DEFAULT_PASSWORD_MIN_LENGTH` | attribute | unchanged | Also importable as `kwik.core.DEFAULT_PASSWORD_MIN_LENGTH`. |
 | `kwik.core.password_policy.configure_password_policy` | function | unchanged | Also importable as `kwik.security.configure_password_policy`. |
 | `kwik.core.password_policy.password_min_length` | function | unchanged | Also importable as `kwik.security.password_min_length`. |
+| `kwik.crud.api_keys.NewApiKey` | class | new | A key that was just issued, with its row; since 2.9. Also importable as `kwik.crud.NewApiKey`. |
+| `kwik.crud.api_keys.crud_api_keys` | instance | new | Issues, lists and revokes API keys; since 2.9. Instance of `kwik.crud.api_keys._CRUDApiKeys`. Also importable as `kwik.crud.crud_api_keys`. |
 | `kwik.crud.autocrud.ALL_FIELDS` | attribute | new | The value of list_allowed_fields that allows every column whose name does not look like a secret. Also importable as `kwik.crud.ALL_FIELDS`. |
 | `kwik.crud.autocrud.AllFields` | class | new | The type of ALL_FIELDS, for an annotation of list_allowed_fields. Bases: `enum.Enum`. Also importable as `kwik.crud.AllFields`. |
 | `kwik.crud.autocrud.AutoCRUD` | class | unchanged | Without list_allowed_fields clients filter and sort lists by no field. Also importable as `kwik.crud.AutoCRUD`. |
@@ -1682,6 +1684,9 @@ after a request of this client, so the test calls `await session.refresh(x)` bef
 | `kwik.runner.AsyncRunner.run` | method | new | Sync; runs a coroutine function on a new event loop and returns its result; raises RuntimeError where an event loop is running. |
 | `kwik.runner.AsyncRunner.script` | method | new | Sync; runs a coroutine function and exits the process with the status it returns. |
 | `kwik.runner.AsyncRunner.transaction` | method | new | Gives the coroutine that run drives a KwikAsyncSession, committed when the block completes unless commit is false. Used with `async with`. |
+| `kwik.schemas.api_key.ApiKeyDefinition` | class | new | The name and the expiry of a key to issue; since 2.9. Also importable as `kwik.schemas.ApiKeyDefinition`. |
+| `kwik.schemas.api_key.ApiKeyIssued` | class | new | The answer that has the key itself; since 2.9. Also importable as `kwik.schemas.ApiKeyIssued`. |
+| `kwik.schemas.api_key.ApiKeyProfile` | class | new | A key without itself and without its hash; since 2.9. Also importable as `kwik.schemas.ApiKeyProfile`. |
 | `kwik.schemas.auth.PasswordResetRequest` | class | new | The body of POST /login/request-password-reset; since 2.4. Also importable as `kwik.schemas.PasswordResetRequest`. |
 | `kwik.schemas.auth.RefreshRequest` | class | unchanged | Bases: `pydantic.main.BaseModel`. Also importable as `kwik.schemas.RefreshRequest`. |
 | `kwik.schemas.auth.ResetTokenCheck` | class | new | The body of POST /login/check-reset-token; since 2.4. Also importable as `kwik.schemas.ResetTokenCheck`. |
@@ -1721,6 +1726,7 @@ after a request of this client, so the test calls `await session.refresh(x)` bef
 | `kwik.security.decode_token` | function | unchanged |  |
 | `kwik.security.generate_password_reset_token` | function | unchanged |  |
 | `kwik.security.get_password_hash` | function | unchanged | Sync and blocking; hash_password is the coroutine. Blocks the calling thread. |
+| `kwik.security.hash_api_key` | function | new | Not awaited; the hash of an API key, as the table has it; since 2.9. |
 | `kwik.security.hash_password` | function | new | Coroutine; get_password_hash in a worker thread. |
 | `kwik.security.password_fingerprint` | function | unchanged |  |
 | `kwik.security.verify_password` | function | unchanged | Sync and blocking; check_password is the coroutine. Blocks the calling thread. |

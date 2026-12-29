@@ -238,6 +238,16 @@ async def burn_password_check_async(plain_password: str) -> None:
     await _run_password_function(burn_password_check, plain_password)
 
 
+def hash_api_key(key: str) -> str:
+    """
+    Return the hash of an API key as `kwik.models.ApiKey` stores it: SHA-256, in hexadecimal digits.
+
+    A password needs a slow hash with a salt. A key that `kwik.crud.crud_api_keys` has issued needs neither, since it
+    has 256 random bits; one of your own should have at least 128.
+    """
+    return hashlib.sha256(key.encode()).hexdigest()
+
+
 def _make_password_reset_token(*, email: str, settings: BaseKwikSettings, password_hash: str) -> tuple[str, datetime]:
     """Return the token that `generate_password_reset_token` makes, and the time until which it works."""
     now = datetime.now(tz=UTC)

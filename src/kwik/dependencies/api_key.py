@@ -15,13 +15,13 @@ user without triggering the JWT dependency chain.
 
 from __future__ import annotations
 
-import hashlib
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Annotated, Final
 
 from fastapi import Depends, Header, HTTPException, status
 from sqlalchemy import or_, select, update
 
+from kwik._security_core import hash_api_key
 from kwik.crud import Context, UserCtx
 from kwik.database import _commit_own_transaction, _session_itself
 from kwik.models.api_key import ApiKey
@@ -103,7 +103,7 @@ async def _verify_api_key(
             detail="Missing API key",
         )
 
-    key_hash = hashlib.sha256(x_api_key.encode()).hexdigest()
+    key_hash = hash_api_key(x_api_key)
 
     has_begun = _session_itself(session).in_transaction()
     api_key = (await session.execute(select(ApiKey).where(ApiKey.key_hash == key_hash))).scalar_one_or_none()

@@ -650,6 +650,7 @@ The text, the language and the address of the page are yours, and so is the way 
 - The function runs after the answer has been sent, so that the time does not tell whether there is an account. An error in it is logged with the id of the user, and the client learns nothing. In a test with `client` or `concurrent_client` the function has ended when the request returns.
 - An account that is not active gets no link. The email is looked up as it was typed, with its domain in lower case.
 - The link works for 48 hours, or for as long as `KWIK_PASSWORD_RESET_TOKEN_EXPIRE_MINUTES` says, and until the password changes.
+- The new password ends the sessions of the account, and not its [API keys](#issuing-api-keys).
 - A route of yours at one of the two new paths stays in the place of Kwik's.
 
 ### The limits on asking {#reset-limits}
@@ -780,7 +781,61 @@ Your own endpoints can apply the rule with `await kwik.dependencies.forbid_privi
 
 `kwik.routers.ApiKeyRouter` authenticates with an `X-API-Key` header instead of a bearer token, against the hashed keys in the table of `kwik.models.ApiKey`. An endpoint on it gets its context from `ApiKeyContext` and the user from `resolved_user`; `has_permission` works as on an `AuthenticatedRouter`. The key alone decides who makes the request: a bearer token sent with it is not looked at, and `current_user`, `current_token` and `UserContext` answer `401` there.
 
-Your application makes the key and adds the row, with the `user_id` and a `name`: `key_hash` is `hashlib.sha256(key.encode()).hexdigest()`, and `key_suffix` the last four characters of the key. `prefix` is what your keys begin with, so that people recognise them; it is `kwik_` unless you give another one. The key itself is not stored.
+### Issuing and revoking keys {#issuing-api-keys}
+
+`crud_api_keys`, of `kwik.crud`, makes the keys. Who may ask for one is a question for your application, so Kwik has no routes for it. These three let users manage their own:
+
+```python
+from fastapi import Response
+
+from kwik.crud import NewApiKey, crud_api_keys
+from kwik.dependencies import UserContext, current_token
+from kwik.exceptions import AccessDeniedError
+from kwik.models import ApiKey
+from kwik.routers import AuthenticatedRouter
+from kwik.schemas import ApiKeyDefinition, ApiKeyIssued, ApiKeyProfile
+
+keys_router = AuthenticatedRouter(prefix="/api-keys")
+
+
+def refuse_impersonation(token: current_token) -> None:
+    if token.kwik_impersonate:
+        raise AccessDeniedError("Not during an impersonation")
+
+
+@keys_router.post("/", response_model=ApiKeyIssued, status_code=201)
+async def issue_key(
+    key_in: ApiKeyDefinition, context: UserContext, token: current_token, response: Response
+) -> NewApiKey:
+    refuse_impersonation(token)
+    response.headers["Cache-Control"] = "no-store"
+    return await crud_api_keys.issue(
+        name=key_in.name, expires_at=key_in.expires_at, user_id=context.user.id, context=context
+    )
+
+
+@keys_router.get("/", response_model=list[ApiKeyProfile])
+async def list_keys(context: UserContext) -> list[ApiKey]:
+    return await crud_api_keys.keys_of(user_id=context.user.id, context=context)
+
+
+@keys_router.delete("/{key_id}", response_model=ApiKeyProfile)
+async def revoke_key(key_id: int, context: UserContext, token: current_token) -> ApiKey:
+    refuse_impersonation(token)
+    return await crud_api_keys.revoke(key_id=key_id, user_id=context.user.id, context=context)
+```
+
+- The answer to the first route is the only one that has the key: `{"api_key": {...}, "key": "kwik_..."}`. The table has its hash and its last four characters.
+- The routes are on an `AuthenticatedRouter`, which needs a bearer token. With an `ApiKeyRouter` a key could make another one, and revoking it would not end that.
+- A key that is made during an [impersonation](#impersonation) would outlive it, so the routes refuse that.
+- `revoke` finds only a key of the user that you name, and answers `404` otherwise. `revoke_any` is for an administrator, and `revoke_all_of` revokes all keys of a user.
+
+`issue` takes a `prefix` of at most 8 characters, `kwik_` unless you give another one, by which people and scanners for secrets recognise your keys. A key that has expired or was revoked is refused, and so is one of a user who is not active.
+
+!!! warning "A new password ends no key"
+    When a password is changed or reset, the [sessions](#sessions-on) of the user end, and the API keys go on. If somebody else has had the account, call `revoke_all_of` too.
+
+For keys that you import from another system, `kwik.security.hash_api_key` is the hash that belongs in `key_hash`.
 
 ## Outside FastAPI {#outside-fastapi}
 

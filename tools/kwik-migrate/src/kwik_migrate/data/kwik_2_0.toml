@@ -1496,6 +1496,32 @@ blocking = false
 note = ""
 
 [[symbol]]
+name = "kwik.crud.api_keys.NewApiKey"
+kind = "class"
+fate = "new"
+aliases = ["kwik.crud.NewApiKey"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "A key that was just issued, with its row; since 2.9"
+
+[[symbol]]
+name = "kwik.crud.api_keys.crud_api_keys"
+kind = "instance"
+fate = "new"
+aliases = ["kwik.crud.crud_api_keys"]
+instance_of = "kwik.crud.api_keys._CRUDApiKeys"
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Issues, lists and revokes API keys; since 2.9"
+
+[[symbol]]
 name = "kwik.crud.users.CRUDUsers"
 kind = "class"
 fate = "new"
@@ -3966,6 +3992,45 @@ blocking = false
 note = "Gives the coroutine that run drives a KwikAsyncSession, committed when the block completes unless commit is false"
 
 [[symbol]]
+name = "kwik.schemas.api_key.ApiKeyDefinition"
+kind = "class"
+fate = "new"
+aliases = ["kwik.schemas.ApiKeyDefinition"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "The name and the expiry of a key to issue; since 2.9"
+
+[[symbol]]
+name = "kwik.schemas.api_key.ApiKeyIssued"
+kind = "class"
+fate = "new"
+aliases = ["kwik.schemas.ApiKeyIssued"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "The answer that has the key itself; since 2.9"
+
+[[symbol]]
+name = "kwik.schemas.api_key.ApiKeyProfile"
+kind = "class"
+fate = "new"
+aliases = ["kwik.schemas.ApiKeyProfile"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "A key without itself and without its hash; since 2.9"
+
+[[symbol]]
 name = "kwik.schemas.auth.PasswordResetRequest"
 kind = "class"
 fate = "new"
@@ -4315,6 +4380,19 @@ replacement = ""
 context_manager = false
 blocking = false
 note = "Awaited; since 2.2, checks the payload of a decoded token again, without its expiry, on a connection that stays open"
+
+[[symbol]]
+name = "kwik.security.hash_api_key"
+kind = "function"
+fate = "new"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Not awaited; the hash of an API key, as the table has it; since 2.9"
 
 [[symbol]]
 name = "kwik.seed.ADMIN_ROLE"

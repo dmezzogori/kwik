@@ -7,6 +7,7 @@ and API schema definitions across the kwik web framework.
 
 from __future__ import annotations
 
+from .api_key import ApiKeyDefinition, ApiKeyIssued, ApiKeyProfile
 from .auth import PasswordResetRequest, RefreshRequest, ResetTokenCheck
 from .error import ErrorResponse
 from .mixins import ORMMixin, RecordInfoMixin
@@ -26,6 +27,9 @@ from .user import (
 
 __all__ = [
     "AdminPasswordReset",
+    "ApiKeyDefinition",
+    "ApiKeyIssued",
+    "ApiKeyProfile",
     "ErrorResponse",
     "NewPassword",
     "ORMMixin",
