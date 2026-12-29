@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - **Errors with a code.** A class derived from `KwikError` says its `status_code`, `detail`, `code` and `headers` as class attributes, without an `__init__`, and a raise can give any of them. With `KWIK_ERROR_CODES=on` the answer has the code beside the detail, for the errors of kwik and those of the database too, so a client need not compare texts. `error_responses` puts the errors of a route into the OpenAPI document, with the schema `kwik.schemas.ErrorResponse`, and `answer_for` says what an error is answered with, for a WebSocket or a task. ([Errors](https://davide.mezzogori.com/kwik/errors/))
+- **Stored files can be found, served and deleted.** `file_response` sends what `store_file` has written, as a download that no browser takes for something else, `delete_file` deletes it, and `find_file` returns its path. With `session=` a file goes the way of its row: one that was stored is removed when the request fails, and one that is deleted goes when the transaction has committed. ([Files](https://davide.mezzogori.com/kwik/files/))
 - **`after_rollback`** runs a callback when a transaction ends without a commit, for what a rollback does not undo. It is the counterpart of `after_commit`. ([What a rollback does not undo](https://davide.mezzogori.com/kwik/database/#after-rollback))
 
 ### Changed

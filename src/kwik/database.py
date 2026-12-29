@@ -618,7 +618,7 @@ def _queue_at_begin(session: Session, transaction: SessionTransaction) -> None:
 @event.listens_for(_KwikSession, "before_commit", insert=True)
 def _queue_before_commit(session: Session) -> None:
     """Note that the outermost transaction is about to be committed, and what will come of it."""
-    if not session.in_nested_transaction() and session.info.get(_COMMIT_KEY) != _WITHOUT_ANSWER:
+    if not session.in_nested_transaction():
         session.info[_COMMIT_KEY] = _ANSWERED_WITH_ROLLBACK if _has_failed_statement(session) else _SENT
 
 

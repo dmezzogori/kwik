@@ -45,17 +45,19 @@ OTHER = "of the savepoint"
 FAILURE = "something else went wrong"
 UNKNOWN_END = "nobody knows whether it took effect"
 SILENT_ROLLBACK = "PostgreSQL has rolled back"
-# A transaction whose commit takes a second.
-SLOW_COMMIT = """
-    CREATE FUNCTION pg_temp.wait_a_moment() RETURNS trigger LANGUAGE plpgsql AS
-        $$ BEGIN PERFORM pg_sleep(1); RETURN NULL; END $$
+# What a commit does, and the statements that defer it to there.
+SLEEP = "PERFORM pg_sleep(1)"
+SHUTDOWN = "RAISE 'terminating connection due to administrator command' USING ERRCODE = '57P01'"
+DEFERRED = """
+    CREATE FUNCTION pg_temp.at_the_commit() RETURNS trigger LANGUAGE plpgsql AS
+        $$ BEGIN {}; RETURN NULL; END $$
     --
-    CREATE TEMPORARY TABLE slow (id int)
+    CREATE TEMPORARY TABLE deferred (id int)
     --
-    CREATE CONSTRAINT TRIGGER slow AFTER INSERT ON slow DEFERRABLE INITIALLY DEFERRED
-        FOR EACH ROW EXECUTE FUNCTION pg_temp.wait_a_moment()
+    CREATE CONSTRAINT TRIGGER deferred AFTER INSERT ON deferred DEFERRABLE INITIALLY DEFERRED
+        FOR EACH ROW EXECUTE FUNCTION pg_temp.at_the_commit()
     --
-    INSERT INTO slow VALUES (1)
+    INSERT INTO deferred VALUES (1)
 """
 BEFORE_IT_ENDS = 0.3
 DEADLINE_SECONDS = 0.05
@@ -271,13 +273,19 @@ def _ignore_an_error(session: SyncSession) -> None:
         session.execute(text("SELECT 1 / 0"))
 
 
-def _defer_something_slow(session: SyncSession) -> None:
-    """Leave a transaction whose commit takes a second."""
-    for statement in SLOW_COMMIT.split("--"):
-        session.execute(text(statement))
+def _defer(work: str) -> Work:
+    """Return what leaves a transaction whose commit does the work."""
+
+    def leave(session: SyncSession) -> None:
+        for statement in DEFERRED.format(work).split("--"):
+            session.execute(text(statement))
+
+    return leave
 
 
 type Work = Callable[[SyncSession], None]
+
+DEFER_SOMETHING_SLOW = _defer(SLEEP)
 
 
 async def _commit(session: KwikAsyncSession, work: Work) -> None:
@@ -350,7 +358,7 @@ UNSEEN = [_commit_the_transaction, _commit_the_transaction_in_run_sync, _leave_t
         (_violate_a_deferred_key, [UNDONE], None),
         (_lose_the_connection, [], UNKNOWN_END),
         (_ignore_an_error, [UNDONE], SILENT_ROLLBACK),
-        (_defer_something_slow, [], UNKNOWN_END),
+        (DEFER_SOMETHING_SLOW, [], UNKNOWN_END),
     ],
 )
 async def test_how_a_commit_ends(  # noqa: PLR0913, PLR0917 - the fixtures and what differs
@@ -373,7 +381,7 @@ async def test_how_a_commit_ends(  # noqa: PLR0913, PLR0917 - the fixtures and w
         work(session)
 
     commit = asyncio.create_task(way(kwik_session, register_and_work))
-    if work is _defer_something_slow:
+    if work is DEFER_SOMETHING_SLOW:
         await asyncio.sleep(BEFORE_IT_ENDS)
         commit.cancel()
     with suppress(DBAPIError, asyncio.CancelledError):
@@ -483,6 +491,29 @@ async def test_a_lost_commit_with_an_open_savepoint(
     knows = way is _commit
     assert sorted(calls) == [UNDONE, f"{UNDONE} {OTHER}"][0 if knows else 1 :]
     assert len(warnings(loguru_messages, UNKNOWN_END)) == (not knows)
+
+
+async def test_the_block_of_a_commit_that_is_refused(kwik_session: KwikAsyncSession) -> None:
+    """The transaction has ended with the block, so nothing waits for the close."""
+    calls: list[str] = []
+
+    with suppress(IntegrityError):
+        await _leave_the_block(kwik_session, lambda session: (note(session, calls), _violate_a_deferred_key(session)))
+
+    assert calls == [UNDONE]
+
+
+async def test_a_server_that_goes_during_the_commit(kwik_session: KwikAsyncSession, loguru_messages: list[str]) -> None:
+    """A pooler in between can report that and keep the connection open."""
+    calls: list[str] = []
+    note(kwik_session, calls)
+    with pytest.raises(DBAPIError) as caught:
+        await _commit(kwik_session, _defer(SHUTDOWN))
+    await kwik_session.close()
+
+    assert not caught.value.connection_invalidated
+    assert calls == []
+    assert len(warnings(loguru_messages, UNKNOWN_END)) == 1
 
 
 async def test_nothing_is_said_of_a_silent_rollback_without_callbacks(

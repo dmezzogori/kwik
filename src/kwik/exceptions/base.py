@@ -170,6 +170,13 @@ class EntityNotFoundError(KwikError):
     code = "entity_not_found"
 
 
+class StoredFileNotFoundError(EntityNotFoundError):
+    """Exception raised when there is no stored file of a name, see `kwik.utils.find_file`."""
+
+    detail = "File not found"
+    code = "stored_file_not_found"
+
+
 class TokenValidationError(KwikError):
     """Exception raised when authentication token is invalid or expired."""
 

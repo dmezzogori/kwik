@@ -25,6 +25,7 @@ from .base import (
     FileTooLargeError,
     KwikError,
     NoAdministratorLeftError,
+    StoredFileNotFoundError,
     TokenValidationError,
     TooManyRequestsError,
 )
@@ -57,6 +58,7 @@ __all__ = [
     "PasswordTooLongError",
     "RefreshTokenReusedError",
     "SessionRevokedError",
+    "StoredFileNotFoundError",
     "TokenValidationError",
     "TooManyRequestsError",
     "UserNotFoundError",

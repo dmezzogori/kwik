@@ -68,6 +68,7 @@ The errors of Kwik have the name of their class as the code:
 | `other_origin` | `OtherOriginError` | 403 |
 | `password_too_long` | `PasswordTooLongError` | 422 |
 | `refresh_token_reused` | `RefreshTokenReusedError` | 401 |
+| `stored_file_not_found` | `StoredFileNotFoundError` | 404 |
 | `token_validation` | `TokenValidationError` | 400 |
 | `too_many_requests` | `TooManyRequestsError` | 429 |
 | `user_not_found` | `UserNotFoundError` | 404 |

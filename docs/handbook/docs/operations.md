@@ -271,7 +271,7 @@ imports_router = AuthenticatedRouter(prefix="/imports", max_body_size=200_000_00
 async def add_note(project_id: int, note: Note, context: UserContext) -> None: ...
 ```
 
-- The limit counts the whole body, so a form with files needs a little more than the files have. [`store_file`](https://github.com/dmezzogori/kwik/blob/main/src/kwik/utils/files.py) has a limit of its own for each file, `KWIK_UPLOADS_MAX_BYTES`, 100 MiB unless you change it: a limit for all requests that is lower than that comes first, so give the routes that take files a `max_body_size`.
+- The limit counts the whole body, so a form with files needs a little more than the files have. [`store_file`](files.md) has a limit of its own for each file, `KWIK_UPLOADS_MAX_BYTES`, 100 MiB unless you change it: a limit for all requests that is lower than that comes first, so give the routes that take files a `max_body_size`.
 - A route that does not read its body has run when the `413` goes out, and what it has written is committed.
 - A route that begins its answer before it has the whole body, as a stream may do, cannot take the answer back when the body gets too large. The answer is cut then, and the log has a warning. A client that says the length of its body gets the `413` here too.
 - The messages of a WebSocket are not limited by it. The server does that, uvicorn at 16 MiB.

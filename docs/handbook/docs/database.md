@@ -188,7 +188,7 @@ async def number_project(project_id: int, context: UserContext) -> Project:
     return await crud_projects.update_from_values(entity_id=project_id, values={"number": number}, context=context)
 ```
 
-It is the counterpart of `after_commit`, and the callbacks follow the same rules.
+It is the counterpart of `after_commit`, and the callbacks follow the same rules. For an upload there is nothing to register: [`store_file`](files.md#transaction) does it.
 
 - A rollback of the transaction runs them: an error in the endpoint, a commit that PostgreSQL refuses, `rollback()`, and `close()` before any commit. A commit forgets them.
 - When a savepoint is rolled back, the callbacks registered in it run at the end of the whole transaction, also if that commits.

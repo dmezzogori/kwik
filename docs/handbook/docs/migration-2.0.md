@@ -1638,6 +1638,7 @@ after a request of this client, so the test calls `await session.refresh(x)` bef
 | `kwik.exceptions.base.FileTooLargeError` | class | unchanged | Bases: `kwik.exceptions.base.KwikError`. Also importable as `kwik.exceptions.FileTooLargeError`. |
 | `kwik.exceptions.base.KwikError` | class | unchanged | Bases: `builtins.Exception`. Also importable as `kwik.exceptions.KwikError`. |
 | `kwik.exceptions.base.NoAdministratorLeftError` | class | new | A change that would leave nobody who can administer access control, which kwik's routes refuse with 409; since 2.3. Also importable as `kwik.exceptions.NoAdministratorLeftError`. |
+| `kwik.exceptions.base.StoredFileNotFoundError` | class | new | Raised for the name of a stored file that is not there; since 2.9. Also importable as `kwik.exceptions.StoredFileNotFoundError`. |
 | `kwik.exceptions.base.TokenValidationError` | class | unchanged | Bases: `kwik.exceptions.base.KwikError`. Also importable as `kwik.exceptions.TokenValidationError`. |
 | `kwik.exceptions.base.TooManyRequestsError` | class | new | A client that has to wait: 429 with Retry-After; since 2.4. Also importable as `kwik.exceptions.TooManyRequestsError`. |
 | `kwik.exceptions.handler.integrity_error_handler` | function | new | Since 2.1. Answers 409 when a foreign key is violated. Also importable as `kwik.exceptions.integrity_error_handler`. |
@@ -1789,6 +1790,9 @@ after a request of this client, so the test calls `await session.refresh(x)` bef
 | `kwik.testing.scenario.Scenario` | class | unchanged | Also importable as `kwik.testing.Scenario`. |
 | `kwik.testing.scenario.Scenario.build` | method | coroutine | Also importable as `kwik.testing.Scenario.build`. |
 | `kwik.testing.scenario.ScenarioResult` | class | unchanged | Also importable as `kwik.testing.ScenarioResult`. |
+| `kwik.utils.files.delete_file` | function | new | Awaited; deletes a stored file, with a session once that has committed; since 2.9. Also importable as `kwik.utils.delete_file`. |
+| `kwik.utils.files.file_response` | function | new | Awaited; the response with a stored file; since 2.9. Also importable as `kwik.utils.file_response`. |
+| `kwik.utils.files.find_file` | function | new | Awaited; the path of a stored file; since 2.9. Also importable as `kwik.utils.find_file`. |
 | `kwik.utils.files.store_file` | function | unchanged | Also importable as `kwik.utils.store_file`. |
 
 ### Protocols

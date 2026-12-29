@@ -3394,6 +3394,19 @@ blocking = false
 note = "A change that would leave nobody who can administer access control, which kwik's routes refuse with 409; since 2.3"
 
 [[symbol]]
+name = "kwik.exceptions.base.StoredFileNotFoundError"
+kind = "class"
+fate = "new"
+aliases = ["kwik.exceptions.StoredFileNotFoundError"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Raised for the name of a stored file that is not there; since 2.9"
+
+[[symbol]]
 name = "kwik.exceptions.base.TokenValidationError"
 kind = "class"
 fate = "unchanged"
@@ -5355,6 +5368,45 @@ replacement = ""
 context_manager = false
 blocking = false
 note = ""
+
+[[symbol]]
+name = "kwik.utils.files.delete_file"
+kind = "function"
+fate = "new"
+aliases = ["kwik.utils.delete_file"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Awaited; deletes a stored file, with a session once that has committed; since 2.9"
+
+[[symbol]]
+name = "kwik.utils.files.file_response"
+kind = "function"
+fate = "new"
+aliases = ["kwik.utils.file_response"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Awaited; the response with a stored file; since 2.9"
+
+[[symbol]]
+name = "kwik.utils.files.find_file"
+kind = "function"
+fate = "new"
+aliases = ["kwik.utils.find_file"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Awaited; the path of a stored file; since 2.9"
 
 [[symbol]]
 name = "kwik.utils.files.store_file"
