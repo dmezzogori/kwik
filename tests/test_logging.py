@@ -9,11 +9,11 @@ from typing import TYPE_CHECKING
 
 import pytest
 
+from tests.support import PLAIN_TERMINAL
+
 if TYPE_CHECKING:
     from pathlib import Path
 
-# loguru colours the output of some CI services, although it is no terminal.
-PLAIN_TERMINAL = {"NO_COLOR": "1", "GITHUB_ACTIONS": "", "CI": ""}
 
 HANDLERS_BEFORE_THE_IMPORT = """
 import sys

@@ -28,7 +28,7 @@ from kwik.applications import Kwik
 from kwik.concurrency import run_blocking, watch_loop
 from kwik.logging import bind_request_id, logger
 from kwik.settings import BaseKwikSettings
-from tests.support import running
+from tests.support import PLAIN_TERMINAL, running
 
 if TYPE_CHECKING:
     from collections.abc import Generator
@@ -579,6 +579,7 @@ def test_under_a_server(tmp_path: Path) -> None:
         "KWIK_REQUEST_ID_HEADER": HEADER,
         "KWIK_POSTGRES_SERVER": "127.0.0.1",
         "KWIK_POSTGRES_PORT": "1",
+        **PLAIN_TERMINAL,
     }
     log = tmp_path / "output"
     with log.open("wb") as output:

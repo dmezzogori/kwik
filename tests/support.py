@@ -44,6 +44,9 @@ if TYPE_CHECKING:
 
 __all__ = ["count_statements", "inactive_user"]
 
+# loguru colours the output of some CI services, although it is no terminal.
+PLAIN_TERMINAL = {"NO_COLOR": "1", "GITHUB_ACTIONS": "", "CI": ""}
+
 INACTIVE_EMAIL = "inactive-user@example.com"
 INACTIVE_PASSWORD = "inactivepassword123"
 # Only ends a test that would otherwise hang.

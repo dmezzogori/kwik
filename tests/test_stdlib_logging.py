@@ -28,6 +28,7 @@ from kwik.logging import (
     forward_to_stdlib,
     logger,
 )
+from tests.support import PLAIN_TERMINAL
 
 if TYPE_CHECKING:
     from collections.abc import Generator
@@ -465,6 +466,7 @@ def served(directory: Path, command: tuple[str, ...], **variables: str) -> Gener
         "KWIK_BACKEND_PORT": "0",
         "KWIK_POSTGRES_SERVER": HOST,
         "KWIK_POSTGRES_PORT": "1",
+        **PLAIN_TERMINAL,
         **variables,
     }
     with log.open("wb") as output:
