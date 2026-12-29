@@ -193,9 +193,10 @@ It is the counterpart of `after_commit`, and the callbacks follow the same rules
 - A rollback of the transaction runs them: an error in the endpoint, a commit that PostgreSQL refuses, `rollback()`, and `close()` before any commit. A commit forgets them.
 - When a savepoint is rolled back, the callbacks registered in it run at the end of the whole transaction, also if that commits.
 - A commit that is cancelled, or that loses its connection, may have taken effect or not. Nobody can know, so neither these callbacks nor those of `after_commit` run, and the log has a warning.
+- A task that is cancelled while callbacks run ends them. The log says how many have not run to their end.
 - A process that is killed runs nothing. For what has to be right in the end, look from time to time for what nobody refers to.
 
-A session with two engines commits on one connection after the other. If the second refuses, the first has committed, and the callbacks run all the same. A session that has joined a transaction of its connection, as with `join_transaction_mode`, commits as far as SQLAlchemy says, and what the transaction around it does later does not count.
+A session with two engines commits on one connection after the other. If the second refuses, the first has committed, and the callbacks run all the same. If a statement has failed on one of the two and nobody has rolled back, PostgreSQL keeps what is on the other: then neither kind of callback runs, and the log has a warning. A session that has joined a transaction of its connection, as with `join_transaction_mode`, commits as far as SQLAlchemy says, and what the transaction around it does later does not count.
 
 ## Who created and changed a row {#audit-user}
 
@@ -205,7 +206,7 @@ A model with `RecordInfoMixin` has the columns `creator_user_id` and `last_modif
 KWIK_RECORD_AUDIT_USER=on
 ```
 
-With this setting each row that a request writes gets the user who is signed in, by a bearer token, an API key, or `authenticate_from_token` in a WebSocket. During an [impersonation](authentication.md#impersonation) that is the user whose account it is, as for AutoCRUD. If a request signs in with a token and with a key, the one that is checked last counts.
+With this setting each row that a request writes gets the user who is signed in, by a bearer token, an API key, or `authenticate_from_token` in a WebSocket. During an [impersonation](authentication.md#impersonation) that is the user whose account it is, as for AutoCRUD. If a request signs in with a token and with a key, the one that is checked last counts. A [cookie session](cookie-sessions.md) is of somebody who is no user of Kwik, so its requests have none.
 
 ```python
 @projects_router.post("/{project_id}/copy", response_model=ProjectProfile)

@@ -68,7 +68,7 @@ A process that is killed between the two steps leaves a file without a row. If t
 
 The type is that of the `filename`, or the `media_type` that you give, which may be what the uploader said.
 
-`inline=True` lets the browser show the file in place of saving it. That holds for images, PDF, plain text, sound and video. A file that could run a script on your pages is a download all the same: HTML and SVG above all.
+`inline=True` lets the browser show the file in place of saving it. That holds for the kinds that browsers show without running a script of the file: PDF, plain text, the images AVIF, GIF, JPEG, PNG and WebP, sound as AAC, FLAC, MP3, MP4, Ogg, WAV and WebM, and video as MP4, Ogg, QuickTime and WebM. Everything else is a download all the same, HTML and SVG above all.
 
 A file that is missing is a `404`, and a warning in the log with its name.
 

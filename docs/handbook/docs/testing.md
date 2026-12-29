@@ -268,6 +268,10 @@ async def test_rename_task(session, admin_user, task_runner):
     assert project.name == "beta"
 ```
 
+## A failed statement that is caught {#caught-failure}
+
+When a statement fails, the code catches the error and commits without a rollback, PostgreSQL rolls back and says nothing. In a test with `session` or `client` the commit raises `InternalError` instead, because it only releases a savepoint there. Put a statement that may fail into `async with session.begin_nested():`, which is right in production and in the test.
+
 ## Missing awaits {#missing-awaits}
 
 A coroutine that nobody awaited fails the test, with the message `coroutine '...' was never awaited`. Python notices it only when the object is destroyed, so the failure can appear at a later test than the one that caused it: look for the name of the coroutine. A test that needs such a coroutine opts out with `@pytest.mark.filterwarnings`. No filter in the configuration of pytest switches the check off, but `-W ignore` on the command line does, for the whole run and without a message.

@@ -419,7 +419,7 @@ Further points:
 - The container starts with every run that has workers, so such a run needs Docker, also when no test uses the database or `settings` name another one. When it cannot start, the run ends with an error that says why.
 - The server takes 100 connections for each worker.
 - In a run without workers, as with `-n 0`, the setting has no effect: the fixture `postgres` starts a container when the first test needs it.
-- In a worker `postgres` is no container. It has `get_container_host_ip()`, `get_exposed_port(5432)`, `dbname`, `username` and `password`, as the container has. If you override `settings` and use `postgres`, take the name of the database from `postgres.dbname`:
+- In a worker `postgres` is no container but a `kwik.testing.shared_server.SharedPostgres`. It has `get_container_host_ip()`, `get_exposed_port(5432)`, `dbname`, `username` and `password`, as the container has. If you override `settings` and use `postgres`, take the name of the database from `postgres.dbname`:
 
 ```python
 @pytest.fixture(scope="session")

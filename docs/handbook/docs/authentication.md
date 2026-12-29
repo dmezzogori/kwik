@@ -826,6 +826,7 @@ async def revoke_key(key_id: int, context: UserContext, token: current_token) ->
 ```
 
 - The answer to the first route is the only one that has the key: `{"api_key": {...}, "key": "kwik_..."}`. The table has its hash and its last four characters.
+- If your application has a schema `ApiKeyProfile` of its own, FastAPI gives both a long name in the OpenAPI document. A generated client then sees another name for yours.
 - The routes are on an `AuthenticatedRouter`, which needs a bearer token. With an `ApiKeyRouter` a key could make another one, and revoking it would not end that.
 - A key that is made during an [impersonation](#impersonation) would outlive it, so the routes refuse that.
 - `revoke` finds only a key of the user that you name, and answers `404` otherwise. `revoke_any` is for an administrator, and `revoke_all_of` revokes all keys of a user.
