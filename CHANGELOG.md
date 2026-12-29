@@ -20,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - **FastAPI 0.164 or later is needed**, where it was 0.163.2.
+- **Four names of settings belong to kwik now**: `REQUEST_ID_HEADER`, `EVENT_LOOP_STALL_SECONDS`, `REQUEST_MAX_BYTES` and `API_CACHE_CONTROL`. If your class of settings has a field with one of these names, its value turns on the part of kwik. Give yours another name if you do not want that.
 
 ## [2.7.0] - 2026-12-28
 
