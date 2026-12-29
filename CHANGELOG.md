@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **A request id.** With `KWIK_REQUEST_ID_HEADER=X-Request-ID` each request has an id, which is in each line that it logs, in the header of the answer, and in the answer to an error that nobody caught. That one is JSON then and has the CORS headers, where it was a text that a page of another origin could not read, and the log has a line with the class of the error and the route. `current_request_id` and `bind_request_id` carry the id into tasks, and `RequestIdFilter` into the log of the standard library. ([A request id](https://davide.mezzogori.com/kwik/operations/#request-id))
 - **One log.** After `capture_stdlib()` what uvicorn, the workers of gunicorn and libraries log goes through the log of kwik, with its format and the request id. `forward_to_stdlib()` is the other direction, for an application that has its handlers in `logging`. ([One log](https://davide.mezzogori.com/kwik/operations/#one-log))
+- **Routes for health and readiness.** `build_health_router()` has `GET /health`, which says that the process answers and asks nobody, and `GET /ready`, which asks the database and the checks that you name, and answers `503` when one of them fails. It answers in time also when the database hangs. ([Health and readiness](https://davide.mezzogori.com/kwik/operations/#health))
+- **`wait_for_database`** returns when PostgreSQL answers, for a script that runs before the migrations. ([Waiting for the database](https://davide.mezzogori.com/kwik/operations/#waiting))
 
 ## [2.7.0] - 2026-12-28
 

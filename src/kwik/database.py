@@ -14,6 +14,7 @@ Functions:
     after_commit: Registers work to run once a session's outermost transaction commits.
     drain_after_commit: Runs the work queued by ``after_commit`` for a committed session.
     warn_if_pool_exceeds_connections: Warns when the worker pools can exceed the connection limit.
+    wait_for_database: Returns when PostgreSQL answers, for a script that runs before the application.
 """
 
 from __future__ import annotations
@@ -26,9 +27,9 @@ from typing import TYPE_CHECKING, Any, Concatenate
 
 import anyio
 from sqlalchemy import create_engine as _create_engine
-from sqlalchemy import event
-from sqlalchemy.engine import make_url
-from sqlalchemy.exc import IllegalStateChangeError
+from sqlalchemy import event, text
+from sqlalchemy.engine import URL, make_url
+from sqlalchemy.exc import IllegalStateChangeError, OperationalError
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -39,7 +40,7 @@ from sqlalchemy.ext.asyncio import (
 from sqlalchemy.ext.asyncio import async_session as _async_session_for
 from sqlalchemy.ext.asyncio import create_async_engine as _create_async_engine
 from sqlalchemy.orm import Session, SessionTransaction, sessionmaker
-from sqlalchemy.pool import QueuePool
+from sqlalchemy.pool import NullPool, QueuePool
 
 from kwik._callables import describe_callable, is_coroutine_callable
 from kwik.concurrency import run_blocking
@@ -51,7 +52,7 @@ if TYPE_CHECKING:
     from types import TracebackType
 
     from psycopg.errors import Diagnostic
-    from sqlalchemy.engine import URL, Engine, ExceptionContext
+    from sqlalchemy.engine import Engine, ExceptionContext
     from sqlalchemy.ext.asyncio import AsyncConnection
     from sqlalchemy.pool import Pool
 
@@ -85,6 +86,13 @@ _NOT_CONNECTED = "_kwik_not_connected"
 # it tries to close the session meanwhile. The pool gives up on a connection after POSTGRES_POOL_TIMEOUT, 10 by default.
 _CLOSE_LIMIT_SECONDS = 60.0
 _CLOSE_RETRY_SECONDS = 0.01
+
+# What asks the database whether it answers.
+_PING = "SELECT 1"
+# How long `wait_for_database` waits for one answer.
+_ATTEMPT_SECONDS = 5.0
+# With less time than this, which only the last attempt can have, no answer says nothing about the server.
+_TELLING_SECONDS = 1.0
 
 # Keyed by a token per registration, so registering the same callback twice gives two registrations.
 _engine_created_callbacks: dict[object, Callable[[Engine | AsyncEngine], object]] = {}
@@ -207,6 +215,18 @@ def _is_not_connected(error: BaseException) -> bool:
     return getattr(error, _NOT_CONNECTED, False)
 
 
+def _describe_failure(error: BaseException) -> str:
+    """
+    Describe an error in one line, by its type and its message, and never by its traceback.
+
+    The traceback's frame locals would carry the connection parameters, the password included. An error of the database
+    is described by what the driver said.
+    """
+    cause = getattr(error, "orig", None) or error
+    message = " ".join(str(cause).split())
+    return f"{type(cause).__name__}: {message}" if message else type(cause).__name__
+
+
 def _prepare_engine(engine: Engine | AsyncEngine, settings: BaseKwikSettings) -> None:
     """
     Prepare what a new engine does with its errors, and announce the engine.
@@ -285,6 +305,88 @@ def create_async_engine(
     engine = _create_async_engine(url, **_engine_arguments(settings, poolclass))
     _prepare_engine(engine, settings)
     return engine
+
+
+async def _try_database(engine: AsyncEngine, limit: float, before: str | None) -> str | None:
+    """
+    Return why PostgreSQL does not answer, or None. What waiting does not help is raised.
+
+    `before` is the reason of the attempt before, which stays when this one had no time.
+    """
+    try:
+        with anyio.fail_after(limit):
+            async with engine.connect() as connection:
+                await connection.execute(text(_PING))
+    except TimeoutError:
+        return before if before and limit < _TELLING_SECONDS else f"no answer within {limit:.3g} seconds"
+    except OperationalError as error:
+        # Also when the server went down between the two: PostgreSQL does so when it starts for the first time.
+        if not (_is_not_connected(error) or error.connection_invalidated):
+            raise
+        return _describe_failure(error)
+    return None
+
+
+async def wait_for_database(
+    settings: BaseKwikSettings,
+    *,
+    timeout: float = 60.0,  # noqa: ASYNC109 - the error has the reason, which a limit of the caller has not
+    interval: float = 1.0,
+) -> None:
+    """
+    Return when PostgreSQL answers a statement, for a script that runs before the migrations.
+
+    It asks again and again, with one connection at a time and none that it keeps. The log has a line for the first
+    reason that there is no answer, one for each other reason, and one at the end. A wrong password or a database that
+    does not exist cannot be told from a server that is not up yet: libpq has only a text for them, and the line has it.
+
+    Parameters
+    ----------
+    settings : BaseKwikSettings
+        Application settings with the database URL.
+    timeout : float
+        How many seconds to wait. With 0 it asks once.
+    interval : float
+        How many seconds are between two attempts. An attempt has 5 seconds at most.
+
+    Raises
+    ------
+    TimeoutError
+        When there is no answer in time. It names the server and the last reason, and no password.
+    ValueError
+        When `timeout` is negative, or `interval` is not positive.
+
+    """
+    if timeout < 0:
+        msg = f"timeout must be no negative number of seconds, and {timeout} is one"
+        raise ValueError(msg)
+    if interval <= 0:
+        msg = f"interval must be a positive number of seconds, not {interval}"
+        raise ValueError(msg)
+    url = _database_url(settings)
+    server = URL.create("postgresql", host=url.host, port=url.port, database=url.database).render_as_string()
+    engine = create_async_engine(settings, poolclass=NullPool)
+    started = anyio.current_time()
+    reason: str | None = None
+    left = timeout
+    try:
+        # A single attempt has its time too.
+        while found := await _try_database(engine, min(_ATTEMPT_SECONDS, left) or _ATTEMPT_SECONDS, reason):
+            if found != reason:
+                logger.warning("Waiting for the database {}: {}", server, found)
+            reason = found
+            left = timeout - (anyio.current_time() - started)
+            if left > 0:
+                await anyio.sleep(min(interval, left))
+                left = timeout - (anyio.current_time() - started)
+            if left <= 0:
+                msg = f"the database {server} has not answered within {timeout} seconds: {reason}"
+                raise TimeoutError(msg)
+    finally:
+        with anyio.CancelScope(shield=True):
+            await engine.dispose()
+    if reason is not None:
+        logger.info("The database {} answers after {:.1f} seconds", server, anyio.current_time() - started)
 
 
 def warn_if_pool_exceeds_connections(settings: BaseKwikSettings) -> bool:
@@ -824,5 +926,6 @@ __all__ = [
     "drain_after_commit",
     "on_engine_created",
     "session_scope",
+    "wait_for_database",
     "warn_if_pool_exceeds_connections",
 ]

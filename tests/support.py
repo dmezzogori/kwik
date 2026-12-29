@@ -9,6 +9,8 @@ leaving out the refresh statements (see `kwik.testing.is_refresh`) and SAVEPOINT
 `running` runs an application's lifespan around a block. `converse` sends texts to a WebSocket. `admin_headers_for`
 returns the headers of requests as a user.
 
+`Forwarder` is a port in front of the database that can hang, as a network does that loses everything.
+
 `until_one_waits` returns when a transaction waits for another one in the database. `end_statement` ends a statement
 that the server may still run after the test has interrupted it.
 """
@@ -36,6 +38,7 @@ if TYPE_CHECKING:
     from starlette.types import ASGIApp, Message
 
     from kwik.database import KwikAsyncSession
+    from kwik.settings import BaseKwikSettings
     from kwik.testing.client import KwikClient
     from kwik.testing.fixtures.factories import UserFactory
 
@@ -103,6 +106,70 @@ async def converse(
     }
     await app(dict(scope), receive, send)
     return outgoing
+
+
+class Forwarder:
+    """A port on this host that passes everything on to a database, as long as `flows` is set."""
+
+    def __init__(self, settings: BaseKwikSettings) -> None:
+        """Take the settings of the database."""
+        self.host, self.target = settings.POSTGRES_SERVER, int(settings.POSTGRES_PORT)
+        self.settings = settings
+        self.flows = asyncio.Event()
+        self.flows.set()
+        self.connections = 0
+        self._server: asyncio.Server | None = None
+        self._pipes: set[asyncio.Task[None]] = set()
+
+    def in_front_of(self, port: int, **changes: object) -> BaseKwikSettings:
+        """Return the settings of an application that connects to `port` in the place of the database."""
+        given = self.settings.model_dump(exclude={"SQLALCHEMY_DATABASE_URI"})
+        address = {"POSTGRES_SERVER": "127.0.0.1", "POSTGRES_PORT": str(port)}
+        return type(self.settings).model_validate(given | address | changes)
+
+    async def start(self, port: int = 0) -> int:
+        """Begin to listen, and return the port."""
+        self._server = await asyncio.start_server(self._forward, "127.0.0.1", port)
+        return self._server.sockets[0].getsockname()[1]
+
+    async def stop(self) -> None:
+        """Close the port and every connection."""
+        for pipe in self._pipes:
+            pipe.cancel()
+        await asyncio.gather(*self._pipes, return_exceptions=True)
+        if self._server is not None:
+            self._server.close()
+
+    async def _forward(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        """Connect a client with the database."""
+        self.connections += 1
+        far_reader, far_writer = await asyncio.open_connection(self.host, self.target)
+        for source, target in ((reader, far_writer), (far_reader, writer)):
+            pipe = asyncio.create_task(self._pipe(source, target))
+            self._pipes.add(pipe)
+            pipe.add_done_callback(self._pipes.discard)
+
+    async def _pipe(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        """Pass on what comes, or keep it while nothing flows."""
+        try:
+            while data := await reader.read(65536):
+                await self.flows.wait()
+                writer.write(data)
+                await writer.drain()
+        except ConnectionError:
+            pass
+        finally:
+            writer.close()
+
+
+@asynccontextmanager
+async def forwarding(settings: BaseKwikSettings) -> AsyncGenerator[Forwarder, None]:
+    """Give a `Forwarder` in front of the database of `settings`, and stop it after the block."""
+    forwarder = Forwarder(settings)
+    try:
+        yield forwarder
+    finally:
+        await forwarder.stop()
 
 
 async def admin_id(session: AsyncSession) -> int:

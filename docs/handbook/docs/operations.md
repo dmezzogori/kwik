@@ -136,3 +136,75 @@ Take this direction in a worker of Celery too, which puts its own handlers in th
 The two directions exclude each other: the second call raises `RuntimeError`.
 
 With sentry-sdk 2, which watches both logs, a line at `ERROR` that goes through both is two events. [Switch off](#request-id-sentry) those of one integration.
+
+## Health and readiness {#health}
+
+Whatever runs your application asks it from time to time how it is. One router answers:
+
+```python
+from redis.asyncio import Redis
+
+from kwik.api import build_health_router
+
+redis = Redis(host="redis")
+
+api_router.include_router(build_health_router(version="2.4.1", checks={"redis": redis.ping}))
+```
+
+| Route | Asks | Answers | For |
+|---|---|---|---|
+| `GET /api/v1/health` | Nobody | `200` as long as the process answers: `{"status": "ok", "version": "2.4.1"}` | A restart, as the health check of Docker or the liveness probe of Kubernetes |
+| `GET /api/v1/ready` | The database, and each of your `checks` | `200`, or `503` when one of them fails | A proxy or Kubernetes, which send the requests to another server meanwhile |
+
+Do not restart by `/ready`: a new process does not bring the database back. Both routes answer everybody, and `HEAD` too. The answers have `Cache-Control: no-store`.
+
+```json
+{"status": "failed", "checks": {"database": "failed", "redis": "ok"}}
+```
+
+Why a check has failed is in the log and not in the answer. There is one line when it begins to fail and one when it is good again, however often somebody asks.
+
+A check is a function without arguments whose result is awaited. It fails when it raises; what it returns does not count. All checks run at the same time, each with 2 seconds, or the `timeout` that you give. The answer comes within this time, also when the database hangs.
+
+**When all connections of the [pool](database.md#database-connection-pool) are in use**, the database counts as ready for 30 seconds after its last answer. A busy moment does not take your only server out of its proxy. After that the check waits for a connection like every request, and fails if it gets none.
+
+In Docker Compose, with a health check that needs neither `curl` nor `wget` in the image:
+
+```yaml
+services:
+  app:
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8080/api/v1/health', timeout=2)"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+```
+
+Where you include the router decides the path. For `/health` without the prefix, include it into the application itself: `kwik_app.app.include_router(build_health_router())`.
+
+## Waiting for the database {#waiting}
+
+When all containers start at the same time, PostgreSQL is not up yet when the migrations begin. A script waits for it:
+
+```python
+# myapp/wait.py
+import asyncio
+
+from kwik.database import wait_for_database
+from myapp.settings import settings
+
+asyncio.run(wait_for_database(settings))
+```
+
+```bash
+python -m myapp.wait && alembic upgrade head && kwik myapp.main:kwik_app
+```
+
+`wait_for_database` returns when the database answers. After 60 seconds, or the `timeout` that you give, it raises `TimeoutError` with the last reason. The log has one line for each reason, and not for each attempt:
+
+```
+2026-12-29 08:12:01.402 | WARNING  | kwik.database [database.py:376] | Waiting for the database postgresql://db:5432/myapp: OperationalError: connection failed: connection to server at "172.18.0.2", port 5432 failed: Connection refused Is the server running on that host and accepting TCP/IP connections?
+2026-12-29 08:12:04.417 | INFO     | kwik.database [database.py:387] | The database postgresql://db:5432/myapp answers after 3.0 seconds
+```
+
+A wrong password, or a database that does not exist, looks like a server that is not up yet, and is tried again until the time is up. Look at the line: it has what PostgreSQL says.

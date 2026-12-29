@@ -1439,6 +1439,7 @@ after a request of this client, so the test calls `await session.refresh(x)` bef
 | `kwik.api.endpoints.users.update_password` | function | coroutine |  |
 | `kwik.api.endpoints.users.update_user` | function | coroutine |  |
 | `kwik.api.endpoints.users.users_router` | instance | unchanged | Instance of `kwik.routers.AuthenticatedRouter`. Also importable as `kwik.api.endpoints.users_router`. |
+| `kwik.api.health.build_health_router` | function | new | GET /health and GET /ready; since 2.8. Also importable as `kwik.api.build_health_router`. |
 | `kwik.applications.gunicorn.KwikGunicornApplication` | class | unchanged | Bases: `gunicorn.app.base.BaseApplication`. |
 | `kwik.applications.kwik.Kwik` | class | retyped | seed_db is a coroutine function taking an AsyncSession, and a plain function raises TypeError at construction; the lifespan creates an async engine and session factory. New parameters, passed by keyword: `auth_session_store_factory`. Also importable as `kwik.Kwik`, `kwik.applications.Kwik`. |
 | `kwik.applications.run.run` | function | unchanged | Also importable as `kwik.applications.run`, `kwik.run`. |
@@ -1571,6 +1572,7 @@ after a request of this client, so the test calls `await session.refresh(x)` bef
 | `kwik.database.drain_after_commit` | function | new | Runs the callbacks queued by after_commit. |
 | `kwik.database.on_engine_created` | function | new | Registers a callback kwik calls for every engine it creates. |
 | `kwik.database.session_scope` | function | unchanged | Sync context manager; an AsyncSession raises TypeError, and async_session_scope is its counterpart. |
+| `kwik.database.wait_for_database` | function | new | Awaited; returns when PostgreSQL answers; since 2.8. |
 | `kwik.database.warn_if_pool_exceeds_connections` | function | unchanged |  |
 | `kwik.dependencies.api_key.ApiKeyContext` | attribute | unchanged | Context over an AsyncSession. Also importable as `kwik.dependencies.ApiKeyContext`. |
 | `kwik.dependencies.api_key._verify_api_key` | function | coroutine | Same identity; now an async def dependency. Also importable as `kwik.dependencies.api_key.verify_api_key`, `kwik.dependencies.verify_api_key`. |

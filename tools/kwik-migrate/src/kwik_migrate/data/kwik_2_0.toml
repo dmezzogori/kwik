@@ -805,6 +805,19 @@ blocking = false
 note = ""
 
 [[symbol]]
+name = "kwik.api.health.build_health_router"
+kind = "function"
+fate = "new"
+aliases = ["kwik.api.build_health_router"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "GET /health and GET /ready; since 2.8"
+
+[[symbol]]
 name = "kwik.applications.gunicorn.KwikGunicornApplication"
 kind = "class"
 fate = "unchanged"
@@ -2521,6 +2534,19 @@ replacement = ""
 context_manager = false
 blocking = false
 note = "Sync context manager; an AsyncSession raises TypeError, and async_session_scope is its counterpart"
+
+[[symbol]]
+name = "kwik.database.wait_for_database"
+kind = "function"
+fate = "new"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Awaited; returns when PostgreSQL answers; since 2.8"
 
 [[symbol]]
 name = "kwik.database.warn_if_pool_exceeds_connections"
