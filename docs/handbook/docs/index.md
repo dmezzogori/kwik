@@ -270,7 +270,7 @@ Kwik is opinionated because **you shouldn't have to make the same architectural 
 
 **Testing**: Real database testing with testcontainers, requests as any user, a builder for users, roles and permissions - all provided by the extra `kwik[testing]`.
 
-**Production**: Gunicorn with several workers, graceful shutdown, logging - all ready.
+**Production**: Gunicorn with several workers, graceful shutdown, one log with request ids, routes for health checks - all ready. [In production](operations.md) has the lines to add.
 
 **Focus on what makes your application unique - the business logic.**
 

@@ -129,7 +129,7 @@ class _Checks:
             logger.warning("Not ready, the check of {} failed: {}", name, reason)
         elif reason is None and name in self._failed:
             self._failed.discard(name)
-            logger.info("The check of {} is good again, which /ready said had failed", name)
+            logger.info("The check of {} is good again", name)
 
     async def _check_database(self) -> None:
         """

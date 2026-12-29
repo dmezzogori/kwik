@@ -1,9 +1,60 @@
 ---
 title: In production
-description: A request id in the log and in the answers, and what else an application needs when it runs for others
+description: Four settings and three calls that make an application ready for others to use
 ---
 
 # In production
+
+Four settings and three calls make an application ready for others to use:
+
+```bash title="environment"
+KWIK_REQUEST_ID_HEADER=X-Request-ID
+KWIK_EVENT_LOOP_STALL_SECONDS=1
+KWIK_REQUEST_MAX_BYTES=10000000
+KWIK_API_CACHE_CONTROL=no-store
+```
+
+```python title="myapp/main.py"
+from kwik import Kwik, api_router
+from kwik.api import build_health_router
+from kwik.logging import capture_stdlib
+
+from myapp.settings import settings
+
+capture_stdlib()
+
+api_router.include_router(build_health_router())
+
+kwik_app = Kwik(settings=settings, api_router=api_router)
+```
+
+```python title="myapp/wait.py"
+import asyncio
+
+from kwik.database import wait_for_database
+
+from myapp.settings import settings
+
+asyncio.run(wait_for_database(settings))
+```
+
+```bash title="start"
+python -m myapp.wait && alembic upgrade head && exec kwik myapp.main:kwik_app
+```
+
+| You get | From |
+|---|---|
+| An error that a user reports can be [found in the log](#request-id) | `KWIK_REQUEST_ID_HEADER` |
+| The lines of the server and of libraries are in [the same log](#one-log) | `capture_stdlib` |
+| Docker and the proxy know [how the application is](#health) | `build_health_router` |
+| The migrations [wait for the database](#waiting) | `wait_for_database` |
+| The log says [which line blocks](#blocked-loop) all other requests | `KWIK_EVENT_LOOP_STALL_SECONDS` |
+| Nobody [fills the memory](#max-body-size) with one request | `KWIK_REQUEST_MAX_BYTES` |
+| No browser [keeps an answer](#cache-control) for the next person | `KWIK_API_CACHE_CONTROL` |
+
+Each part works without the others, and none is there until you ask for it. `off` as the value of one of the four settings is the same as leaving it out.
+
+In front of the application stands [a proxy](proxy.md), and `KWIK_APP_ENV=production` with a `KWIK_SECRET_KEY` of your own turns off what is for development.
 
 ## A request id {#request-id}
 
@@ -184,21 +235,7 @@ Where you include the router decides the path. For `/health` without the prefix,
 
 ## Waiting for the database {#waiting}
 
-When all containers start at the same time, PostgreSQL is not up yet when the migrations begin. A script waits for it:
-
-```python
-# myapp/wait.py
-import asyncio
-
-from kwik.database import wait_for_database
-from myapp.settings import settings
-
-asyncio.run(wait_for_database(settings))
-```
-
-```bash
-python -m myapp.wait && alembic upgrade head && kwik myapp.main:kwik_app
-```
+When all containers start at the same time, PostgreSQL is not up yet when the migrations begin. The script `myapp/wait.py` at the top of this page waits for it.
 
 `wait_for_database` returns when the database answers. After 60 seconds, or the `timeout` that you give, it raises `TimeoutError` with the last reason. The log has one line for each reason, and not for each attempt:
 
