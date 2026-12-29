@@ -5162,6 +5162,19 @@ blocking = false
 note = "The factory is an async callable"
 
 [[symbol]]
+name = "kwik.testing.fixtures.identity_aware_client"
+kind = "fixture"
+fate = "new"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "The client of the client fixture, to send requests as a user; since 2.9"
+
+[[symbol]]
 name = "kwik.testing.fixtures.kwik_allowed_thread_prefixes"
 kind = "fixture"
 fate = "unchanged"
@@ -5611,6 +5624,14 @@ async = false
 type = "weakref.WeakSet[sqlalchemy.engine.Engine | sqlalchemy.ext.asyncio.AsyncEngine]"
 fate = "new"
 note = "Internal; the engines kwik creates on the worker, held weakly"
+
+[[fixture]]
+name = "identity_aware_client"
+scope = "function"
+async = false
+type = "kwik.testing.IdentityAwareTestClient"
+fate = "new"
+note = "The client of the client fixture, to send requests as a user; since 2.9"
 
 [[fixture]]
 name = "kwik_allowed_thread_prefixes"

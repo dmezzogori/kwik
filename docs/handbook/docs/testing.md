@@ -155,17 +155,12 @@ These use `admin_context` automatically for operations that require elevated pri
 
 ## IdentityAwareTestClient: authenticated requests
 
-Wrap the client of the `client` fixture to make requests “as a user” without manually handling tokens. It mints a bearer token for the user from the application settings, opens an auth session when the application has an auth session store, and caches the token per user.
+The fixture `identity_aware_client` makes requests “as a user” without manually handling tokens. It wraps the client of the `client` fixture, and `IdentityAwareTestClient(...)` does the same with any other, for example that of `concurrent_client`. It mints a bearer token for the user from the application settings, opens an auth session when the application has an auth session store, and caches the token per user.
 
 ```python
-from kwik.testing import IdentityAwareTestClient
-
-
-async def test_protected_endpoint(client, admin_user):
-    users = IdentityAwareTestClient(client)
-
+async def test_protected_endpoint(identity_aware_client, admin_user):
     # Perform request as admin_user
-    res = await users.get_as(admin_user, "/api/v1/users/")
+    res = await identity_aware_client.get_as(admin_user, "/api/v1/users/")
     assert res.status_code == 200
 ```
 
@@ -174,13 +169,25 @@ Settings come from the `settings` argument or, when you omit it, from the applic
 `token_for(user)` returns the token itself, for example to call the API with another HTTP client:
 
 ```python
-token = await users.token_for(admin_user)
+token = await identity_aware_client.token_for(admin_user)
 headers = {"Authorization": f"Bearer {token}"}
 ```
 
 A user object only needs an `id`: the token is not checked against the database until a request uses it, and a request is then refused with 401 if the account is inactive.
 
 Available methods mirror HTTP verbs: `get_as`, `post_as`, `put_as`, `patch_as`, `delete_as`. For public endpoints, use the wrapped client’s regular methods (e.g., `await client.get("/public")`).
+
+**An impersonation.** With `impersonator` a request is that of an administrator who [impersonates](authentication.md#impersonation) the user, for a route that treats it differently. `token_for` takes it too:
+
+```python
+async def test_no_order_during_an_impersonation(identity_aware_client, admin_user, regular_user):
+    response = await identity_aware_client.post_as(
+        regular_user, "/api/v1/orders/", impersonator=admin_user, json={"item": "book"}
+    )
+    assert response.status_code == 403
+```
+
+The token is as in production: with an auth session store its session is a child of that of the impersonator, and ends with it. The application checks it as usual, and answers `401` when the impersonator may not impersonate the user.
 
 The client is an `httpx2.AsyncClient`. An exception that the application raises comes out of the request, so a test sees it; `client.sibling(raise_server_exceptions=False)` returns a client that gets the 500 response instead.
 

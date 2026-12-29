@@ -18,6 +18,7 @@ from kwik.applications import Kwik
 from kwik.auth import AuthSession, InMemoryAuthSessionStore
 from kwik.dependencies import (  # noqa: TC001 - FastAPI resolves endpoint annotations at runtime
     Session,
+    current_token,
     current_user,
 )
 from kwik.models import Base, Role
@@ -35,6 +36,7 @@ HELD_PATH = f"{API}/held"
 ASLEEP_PATH = f"{API}/asleep"
 ACT_PATH = f"{API}/act"
 CALLER_PATH = f"{API}/caller"
+IMPERSONATION_PATH = f"{API}/impersonation"
 CRASH = "the endpoint failed after its commit"
 HEALTHY = {"status": "ok"}
 ID_LENGTH = 100
@@ -54,6 +56,8 @@ class SavedAuthSession(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     refresh_token_id: Mapped[str] = mapped_column(String(ID_LENGTH))
+    impersonator_user_id: Mapped[int | None]
+    parent_session_id: Mapped[str | None] = mapped_column(String(ID_LENGTH))
 
 
 class DatabaseAuthSessionStore(InMemoryAuthSessionStore):
@@ -78,6 +82,8 @@ class DatabaseAuthSessionStore(InMemoryAuthSessionStore):
                 created_at=session.created_at,
                 expires_at=session.expires_at,
                 refresh_token_id=session.refresh_token_id,
+                impersonator_user_id=session.impersonator_user_id,
+                parent_session_id=session.parent_session_id,
             )
         )
 
@@ -92,6 +98,8 @@ class DatabaseAuthSessionStore(InMemoryAuthSessionStore):
             created_at=row.created_at,
             expires_at=row.expires_at,
             refresh_token_id=row.refresh_token_id,
+            impersonator_user_id=row.impersonator_user_id,
+            parent_session_id=row.parent_session_id,
         )
 
 
@@ -175,6 +183,12 @@ async def describe_caller(request: Request, user: current_user) -> dict[str, obj
     """Say who sent the request, from where and with which method."""
     assert request.client is not None
     return {"method": request.method, "user_id": user.id, "peer": [request.client.host, request.client.port]}
+
+
+@router.api_route("/impersonation", methods=["GET", "POST", "PUT", "PATCH", "DELETE"])
+async def describe_impersonation(user: current_user, token: current_token) -> dict[str, object]:
+    """Say whose account the request has, and who impersonates that user."""
+    return {"user_id": user.id, "impersonator": token.kwik_impersonate}
 
 
 def role_application(settings: BaseKwikSettings, **stores: object) -> Kwik:

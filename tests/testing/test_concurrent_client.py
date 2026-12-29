@@ -33,6 +33,7 @@ from tests.testing.role_app import (
     ACT_PATH,
     CALLER_PATH,
     HELD_PATH,
+    IMPERSONATION_PATH,
     ROLES_PATH,
     count_roles,
     count_roles_outside,
@@ -409,6 +410,17 @@ async def test_an_endpoint_can_send_overlapping_requests_with_new_tokens(
         await client.post(ACT_PATH)
 
     assert [response.json()["user_id"] for response in responses] == ids
+
+
+async def test_an_impersonation_with_a_store_on_the_database(
+    on_a_clone: OnAClone, settings: BaseKwikSettings, admin_user: User, regular_user: User
+) -> None:
+    """Both sessions are committed, that of the impersonator and that of the user."""
+    async with on_a_clone(role_application(settings, auth_session_store_factory=database_store)) as client:
+        users = IdentityAwareTestClient(client)
+        response = await users.get_as(regular_user, IMPERSONATION_PATH, impersonator=admin_user)
+
+    assert response.json() == {"user_id": regular_user.id, "impersonator": str(admin_user.id)}
 
 
 @pytest.mark.parametrize("ending", ["passed", "failed", "cancelled"])

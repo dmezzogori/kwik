@@ -4,6 +4,7 @@ The application and client fixtures of the kwik testing plugin, and the sync and
 - `kwik_app`: the application under test; override it with your own.
 - `auth_store`: the auth session store of the default `kwik_app`, which alone requests it.
 - `client`: a `KwikClient` for `kwik_app`, bound to the test's `session`.
+- `identity_aware_client`: the same, to send requests as a user.
 - `kwik_allowed_thread_prefixes`: names of threads a test may leave running.
 - `sync_engine`/`sync_session`: a sync engine on the test database, and a rolled-back session on it.
 - `sibling_session`: a second async session on the test's connection.
@@ -30,7 +31,7 @@ from kwik.applications import Kwik
 from kwik.auth import InMemoryAuthSessionStore, InMemoryLoginLimiter
 from kwik.database import create_engine
 from kwik.testing._threads import DEFAULT_ALLOWED_THREAD_PREFIXES
-from kwik.testing.client import KwikClient
+from kwik.testing.client import IdentityAwareTestClient, KwikClient
 from kwik.testing.fixtures.transactions import bind_app_sessions, joined_session, rolled_back_sync_session
 from kwik.testing.leaks import LeakCheck, current_lifespan, describe_leftovers, wait_until
 from kwik.testing.lifespan import LifespanTask
@@ -340,6 +341,12 @@ async def client(
         allowed_thread_prefixes=kwik_allowed_thread_prefixes,
     ) as client:
         yield client
+
+
+@pytest.fixture
+def identity_aware_client(client: KwikClient) -> IdentityAwareTestClient:
+    """Return the `client` of the test with the methods that send a request as a user: ``get_as`` and the others."""
+    return IdentityAwareTestClient(client)
 
 
 @pytest.fixture(scope="session")

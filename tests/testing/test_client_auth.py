@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from http import HTTPStatus
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, Mock
@@ -18,12 +19,15 @@ from kwik.testing.client import KwikClient
 from tests.testing.role_app import (
     ACT_PATH,
     CALLER_PATH,
+    IMPERSONATION_PATH,
     DatabaseAuthSessionStore,
     SavedAuthSession,
     database_store,
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from fastapi import BackgroundTasks
     from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -31,6 +35,7 @@ if TYPE_CHECKING:
     from kwik.database import KwikAsyncSession
     from kwik.models import User
     from kwik.settings import BaseKwikSettings
+    from kwik.testing.fixtures.factories import UserFactory
 
 
 @pytest.fixture(scope="session")
@@ -218,3 +223,111 @@ class TestApplicationStore:
         async with KwikClient(app) as client:
             with pytest.raises(RuntimeError, match="auth_session_store"):
                 await IdentityAwareTestClient(client, settings).token_for(admin_user)
+
+
+def _without_a_store(_client: KwikClient) -> None:
+    """Leave the application as it is: its tokens stand for no session."""
+
+
+def _with_a_shared_store(client: KwikClient) -> None:
+    """Give the application one store for all its requests."""
+    client.app.state.auth_session_store = InMemoryAuthSessionStore()
+
+
+def _with_a_store_on_the_database(client: KwikClient) -> None:
+    """Have the application build a store on the session of each request."""
+    client.app.state.auth_session_store_factory = database_store
+
+
+class TestImpersonation:
+    """With `impersonator` a request has the account of the user, and says who impersonates them, as in production."""
+
+    @pytest.mark.parametrize("prepare", [_without_a_store, _with_a_shared_store, _with_a_store_on_the_database])
+    async def test_a_route_sees_both_users(
+        self,
+        client: KwikClient,
+        identity_aware_client: IdentityAwareTestClient,
+        regular_user: User,
+        admin_user: User,
+        prepare: Callable[[KwikClient], None],
+    ) -> None:
+        """Whatever store the application has, if any, it accepts the token."""
+        prepare(client)
+
+        response = await identity_aware_client.get_as(regular_user, IMPERSONATION_PATH, impersonator=admin_user)
+
+        assert response.status_code == HTTPStatus.OK
+        assert response.json() == {"user_id": regular_user.id, "impersonator": str(admin_user.id)}
+
+    @pytest.mark.parametrize("method", ["get", "post", "put", "patch", "delete"])
+    async def test_each_method_takes_the_impersonator(
+        self, identity_aware_client: IdentityAwareTestClient, regular_user: User, admin_user: User, method: str
+    ) -> None:
+        """And without one the same user is there on their own again."""
+        send = getattr(identity_aware_client, f"{method}_as")
+
+        impersonated = await send(regular_user, IMPERSONATION_PATH, impersonator=admin_user)
+        own = await send(regular_user, IMPERSONATION_PATH)
+
+        assert impersonated.json()["impersonator"] == str(admin_user.id)
+        assert own.json() == {"user_id": regular_user.id, "impersonator": ""}
+
+    async def test_the_session_ends_with_that_of_the_impersonator(
+        self,
+        client: KwikClient,
+        identity_aware_client: IdentityAwareTestClient,
+        settings: BaseKwikSettings,
+        regular_user: User,
+        admin_user: User,
+    ) -> None:
+        """It is a child of the session in which the client sends requests as the impersonator."""
+        store = client.app.state.auth_session_store = InMemoryAuthSessionStore()
+        own = decode_token(token=await identity_aware_client.token_for(admin_user), settings=settings)
+        await identity_aware_client.get_as(regular_user, IMPERSONATION_PATH, impersonator=admin_user)
+
+        await store.revoke(own.sid, at=datetime.now(UTC))
+
+        response = await identity_aware_client.get_as(regular_user, IMPERSONATION_PATH, impersonator=admin_user)
+        assert response.status_code == HTTPStatus.UNAUTHORIZED
+
+    async def test_who_may_not_impersonate_is_refused(
+        self, identity_aware_client: IdentityAwareTestClient, regular_user: User, admin_user: User
+    ) -> None:
+        """The token can be made, and the application answers it as in production."""
+        response = await identity_aware_client.get_as(admin_user, IMPERSONATION_PATH, impersonator=regular_user)
+
+        assert response.status_code == HTTPStatus.UNAUTHORIZED
+
+    async def test_each_impersonator_has_a_token(
+        self,
+        identity_aware_client: IdentityAwareTestClient,
+        settings: BaseKwikSettings,
+        regular_user: User,
+        admin_user: User,
+        user_factory: UserFactory,
+    ) -> None:
+        """The tokens of a user are kept by who impersonates them, and that of nobody apart."""
+        user = await user_factory()
+        impersonators = (None, regular_user, admin_user)
+
+        tokens = [await identity_aware_client.token_for(user, impersonator=one) for one in impersonators]
+
+        claims = [decode_token(token=token, settings=settings) for token in tokens]
+        assert [one.sub for one in claims] == [user.id] * len(impersonators)
+        assert [one.kwik_impersonate for one in claims] == ["", str(regular_user.id), str(admin_user.id)]
+        assert [await identity_aware_client.token_for(user, impersonator=one) for one in impersonators] == tokens
+
+    async def test_a_subclass_with_the_old_signature_of_token_for_goes_on(
+        self, settings: BaseKwikSettings, regular_user: User
+    ) -> None:
+        """An application may have a `token_for` of its own, which knows of no impersonator."""
+
+        class OwnTokens(IdentityAwareTestClient):
+            async def token_for(self, user: User) -> str:
+                return f"token-of-{user.id}"
+
+        mock_client = _plain_client()
+
+        await OwnTokens(mock_client, settings).get_as(regular_user, "/endpoint")
+
+        assert mock_client.get.call_args.kwargs["headers"]["Authorization"] == f"Bearer token-of-{regular_user.id}"

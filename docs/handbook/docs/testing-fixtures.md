@@ -215,6 +215,10 @@ async def partner_client(session):
 
 `session` is the fixture of that name. This client does not read again what `session` holds, so the test calls `await session.refresh(project)` after a request, before it reads `project`. Nor does it check what the test leaves behind.
 
+### identity_aware_client (function) {#identity_aware_client}
+
+An [`IdentityAwareTestClient`](testing.md#identityawaretestclient-authenticated-requests) for the `client` of the test, which sends requests as a user: `await identity_aware_client.get_as(admin_user, "/api/v1/users/")`.
+
 ### concurrent_client (function) {#concurrent_client}
 
 A `KwikClient` whose requests may run at the same time and whose commits are real. The application's sessions connect to a clone of the worker's database, with the seeded users, which is dropped after the test. See [Concurrency](testing.md#concurrency) for an example.

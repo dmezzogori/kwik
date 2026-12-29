@@ -36,7 +36,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from kwik.auth import open_session, store_for
 from kwik.database import _after_commit_queue_kept, async_session_scope
-from kwik.security import create_token
+from kwik.security import create_token, decode_token
 from kwik.settings import BaseKwikSettings
 from kwik.testing.connection_guard import (
     RunningRequest,
@@ -395,7 +395,8 @@ class IdentityAwareTestClient:
 
         """
         self._client = client
-        self._token_cache: dict[int, str] = {}
+        # By the id of the user and that of the impersonator, if there is one.
+        self._token_cache: dict[tuple[int, int | None], str] = {}
         self._settings = settings
         self._auth_session_store = auth_session_store
 
@@ -450,9 +451,9 @@ class IdentityAwareTestClient:
             raise RuntimeError(msg)
         return async_session_scope(session=self._client.app.state.SessionLocal(), commit=True)
 
-    async def token_for(self, user: User) -> str:
+    async def token_for(self, user: User, *, impersonator: User | None = None) -> str:
         """
-        Return a bearer token for ``user``, cached per user id.
+        Return a bearer token for ``user``, cached per user id, and per id of the ``impersonator`` where one is given.
 
         The token is signed with the settings (the ``settings`` argument, else the application's
         ``state.settings``). When there is an auth session store, the one given or the application's,
@@ -465,8 +466,13 @@ class IdentityAwareTestClient:
         A rollback of the test's session also discards the auth sessions that a store wrote through it, and the
         application answers a cached token with 401 then: call `clear_token_cache` after the rollback.
 
+        With an ``impersonator`` it is the token that they get when they impersonate the user. Its session
+        is a child of the one behind their own token, ``token_for(impersonator)``, and ends with it. Nothing is
+        checked here: the application refuses the token of an impersonator who may not impersonate the user.
+
         Args:
             user: User to authenticate as
+            impersonator: User who impersonates them
 
         Returns:
             Access token
@@ -476,10 +482,15 @@ class IdentityAwareTestClient:
                 session and the client is that of neither fixture
 
         """
-        if user.id in self._token_cache:
-            return self._token_cache[user.id]
+        impersonator_id = None if impersonator is None else impersonator.id
+        key = (user.id, impersonator_id)
+        if key in self._token_cache:
+            return self._token_cache[key]
 
         settings = self._signing_settings()
+        parent_session_id = None
+        if impersonator is not None:
+            parent_session_id = decode_token(token=await self.token_for(impersonator), settings=settings).sid
         async with self._store() as store:
             # The store that the requests of the application share is not built on the test's session. Any other may be.
             is_shared = store is self._app_state_attribute("auth_session_store")
@@ -489,14 +500,20 @@ class IdentityAwareTestClient:
                     "request: make the token with token_for before the request"
                 )
             if store is None:
-                token = create_token(user_id=user.id, settings=settings).access_token
+                issued = create_token(user_id=user.id, impersonator_user_id=impersonator_id, settings=settings)
             else:
-                token = (await open_session(user_id=user.id, settings=settings, store=store)).access_token
+                issued = await open_session(
+                    user_id=user.id,
+                    impersonator_user_id=impersonator_id,
+                    parent_session_id=parent_session_id,
+                    settings=settings,
+                    store=store,
+                )
                 if self._session is not None:
                     await self._session.flush()
 
-        self._token_cache[user.id] = token
-        return token
+        self._token_cache[key] = issued.access_token
+        return issued.access_token
 
     def _only_request(self, description: str) -> AbstractContextManager[bool]:
         """Return the wrapped client's guard against overlapping requests; one that is no `KwikClient` has none."""
@@ -509,6 +526,8 @@ class IdentityAwareTestClient:
         method: str,
         user: User,
         url: str,
+        *,
+        impersonator: User | None = None,
         **kwargs: Any,  # noqa: ANN401 - forwarded to the method of the client, whose arguments they are
     ) -> httpx2.Response:
         """
@@ -518,6 +537,7 @@ class IdentityAwareTestClient:
             method: HTTP method (GET, POST, etc.)
             user: User to authenticate as
             url: Request URL
+            impersonator: User who impersonates them, as in `token_for`
             **kwargs: Additional request parameters
 
         Returns:
@@ -528,7 +548,9 @@ class IdentityAwareTestClient:
             # Checked before the token too: `token_for` flushes, which would hide the test's own changes from the check.
             if self._session is not None and not inside:
                 fail_on_pending_changes(self._session)
-            token = await self.token_for(user)
+            # An application may have a `token_for` of its own, from before there was an impersonator.
+            of_impersonator = {} if impersonator is None else {"impersonator": impersonator}
+            token = await self.token_for(user, **of_impersonator)
 
         # Add authorization header, merging with any existing headers
         headers = httpx2.Headers(kwargs.pop("headers", None))
@@ -536,13 +558,21 @@ class IdentityAwareTestClient:
 
         return await getattr(self._client, method.lower())(url, headers=headers, **kwargs)
 
-    async def get_as(self, user: User, url: str, **kwargs: Any) -> httpx2.Response:  # noqa: ANN401 - as above
+    async def get_as(
+        self,
+        user: User,
+        url: str,
+        *,
+        impersonator: User | None = None,
+        **kwargs: Any,  # noqa: ANN401 - as above
+    ) -> httpx2.Response:
         """
         Make authenticated GET request as specific user.
 
         Args:
             user: User to authenticate as
             url: Request URL
+            impersonator: User who impersonates them, as in `token_for`
             **kwargs: Additional request parameters
 
         Returns:
@@ -552,15 +582,23 @@ class IdentityAwareTestClient:
             response = await client.get_as(admin_user, "/admin/users")
 
         """
-        return await self._make_authenticated_request("GET", user, url, **kwargs)
+        return await self._make_authenticated_request("GET", user, url, impersonator=impersonator, **kwargs)
 
-    async def post_as(self, user: User, url: str, **kwargs: Any) -> httpx2.Response:  # noqa: ANN401 - as above
+    async def post_as(
+        self,
+        user: User,
+        url: str,
+        *,
+        impersonator: User | None = None,
+        **kwargs: Any,  # noqa: ANN401 - as above
+    ) -> httpx2.Response:
         """
         Make authenticated POST request as specific user.
 
         Args:
             user: User to authenticate as
             url: Request URL
+            impersonator: User who impersonates them, as in `token_for`
             **kwargs: Additional request parameters
 
         Returns:
@@ -570,52 +608,76 @@ class IdentityAwareTestClient:
             response = await client.post_as(editor_user, "/posts", json={"title": "New Post"})
 
         """
-        return await self._make_authenticated_request("POST", user, url, **kwargs)
+        return await self._make_authenticated_request("POST", user, url, impersonator=impersonator, **kwargs)
 
-    async def put_as(self, user: User, url: str, **kwargs: Any) -> httpx2.Response:  # noqa: ANN401 - as above
+    async def put_as(
+        self,
+        user: User,
+        url: str,
+        *,
+        impersonator: User | None = None,
+        **kwargs: Any,  # noqa: ANN401 - as above
+    ) -> httpx2.Response:
         """
         Make authenticated PUT request as specific user.
 
         Args:
             user: User to authenticate as
             url: Request URL
+            impersonator: User who impersonates them, as in `token_for`
             **kwargs: Additional request parameters
 
         Returns:
             Response object
 
         """
-        return await self._make_authenticated_request("PUT", user, url, **kwargs)
+        return await self._make_authenticated_request("PUT", user, url, impersonator=impersonator, **kwargs)
 
-    async def patch_as(self, user: User, url: str, **kwargs: Any) -> httpx2.Response:  # noqa: ANN401 - as above
+    async def patch_as(
+        self,
+        user: User,
+        url: str,
+        *,
+        impersonator: User | None = None,
+        **kwargs: Any,  # noqa: ANN401 - as above
+    ) -> httpx2.Response:
         """
         Make authenticated PATCH request as specific user.
 
         Args:
             user: User to authenticate as
             url: Request URL
+            impersonator: User who impersonates them, as in `token_for`
             **kwargs: Additional request parameters
 
         Returns:
             Response object
 
         """
-        return await self._make_authenticated_request("PATCH", user, url, **kwargs)
+        return await self._make_authenticated_request("PATCH", user, url, impersonator=impersonator, **kwargs)
 
-    async def delete_as(self, user: User, url: str, **kwargs: Any) -> httpx2.Response:  # noqa: ANN401 - as above
+    async def delete_as(
+        self,
+        user: User,
+        url: str,
+        *,
+        impersonator: User | None = None,
+        **kwargs: Any,  # noqa: ANN401 - as above
+    ) -> httpx2.Response:
         """
         Make authenticated DELETE request as specific user.
 
         Args:
             user: User to authenticate as
             url: Request URL
+            impersonator: User who impersonates them, as in `token_for`
             **kwargs: Additional request parameters
 
         Returns:
             Response object
 
         """
-        return await self._make_authenticated_request("DELETE", user, url, **kwargs)
+        return await self._make_authenticated_request("DELETE", user, url, impersonator=impersonator, **kwargs)
 
     def clear_token_cache(self) -> None:
         """Clear the authentication token cache."""

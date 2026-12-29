@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Who created and changed a row is noted without `AutoCRUD` too.** With `KWIK_RECORD_AUDIT_USER=on` each row that a request writes gets the user who is signed in, as `creator_user_id` or `last_modifier_user_id`, if the model has the column and your code has not set it. `set_audit_user` does the same for a task. ([Who created and changed a row](https://davide.mezzogori.com/kwik/database/#audit-user))
 - **`after_rollback`** runs a callback when a transaction ends without a commit, for what a rollback does not undo. It is the counterpart of `after_commit`. ([What a rollback does not undo](https://davide.mezzogori.com/kwik/database/#after-rollback))
 - **One PostgreSQL server for a test run with pytest-xdist.** With `kwik_shared_postgres = true` in the pytest configuration the workers share one container, and each has a database of its own on it, where each had a container until now. `kwik_postgres_image` picks the image, with or without that. ([One server for all workers](https://davide.mezzogori.com/kwik/testing-fixtures/#shared-server))
+- **Requests of an impersonation in tests.** `token_for`, `get_as` and the other methods of `IdentityAwareTestClient` take an `impersonator`. The fixture `identity_aware_client` is that client for the `client` of the test. ([Authenticated requests](https://davide.mezzogori.com/kwik/testing/#identityawaretestclient-authenticated-requests))
 
 ### Changed
 

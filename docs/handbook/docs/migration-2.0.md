@@ -1774,6 +1774,7 @@ after a request of this client, so the test calls `await session.refresh(x)` bef
 | `kwik.testing.fixtures.factories.permission_factory` | fixture | retyped | The factory is an async callable. Also importable as `kwik.testing.fixtures.permission_factory`, `kwik.testing.permission_factory`. |
 | `kwik.testing.fixtures.factories.role_factory` | fixture | retyped | The factory is an async callable. Also importable as `kwik.testing.fixtures.role_factory`, `kwik.testing.role_factory`. |
 | `kwik.testing.fixtures.factories.user_factory` | fixture | retyped | The factory is an async callable. Also importable as `kwik.testing.fixtures.user_factory`, `kwik.testing.user_factory`. |
+| `kwik.testing.fixtures.identity_aware_client` | fixture | new | The client of the client fixture, to send requests as a user; since 2.9. |
 | `kwik.testing.fixtures.kwik_allowed_thread_prefixes` | fixture | unchanged | Thread-name prefixes the leak check allows; override to add your own. |
 | `kwik.testing.fixtures.kwik_app` | fixture | unchanged | Builds the application; its lifespan starts the first time client uses it. |
 | `kwik.testing.fixtures.kwik_schema` | fixture | new | Creates the tables on engine and drops them at the end; override to skip or change it. |
@@ -1824,6 +1825,7 @@ after a request of this client, so the test calls `await session.refresh(x)` bef
 | `concurrent_client` | function | yes | `kwik.testing.KwikClient` | new | A client whose requests may run at the same time, with real commits, on a clone of the worker's database |
 | `engine` | session | yes | `sqlalchemy.ext.asyncio.AsyncEngine` | retyped | AsyncEngine; schema creation moved to kwik_schema |
 | `engine_registry` | session | no | `weakref.WeakSet[sqlalchemy.engine.Engine \| sqlalchemy.ext.asyncio.AsyncEngine]` | new | Internal; the engines kwik creates on the worker, held weakly |
+| `identity_aware_client` | function | no | `kwik.testing.IdentityAwareTestClient` | new | The client of the client fixture, to send requests as a user; since 2.9 |
 | `kwik_allowed_thread_prefixes` | session | no | `tuple[str, ...]` | unchanged | Thread-name prefixes the leak check allows; override to add your own |
 | `kwik_app` | session | no | `kwik.applications.kwik.Kwik` | unchanged | Builds the application; its lifespan starts the first time client uses it |
 | `kwik_schema` | session | yes | `None` | new | Creates the tables on engine and drops them at the end; override to skip or change it |

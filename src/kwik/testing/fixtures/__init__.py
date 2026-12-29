@@ -43,6 +43,7 @@ the test's connection. |
 | `client` | function | Binds the application's sessions to the test, enforces the six rules below where it can, and \
 checks for what the test left running. `concurrent_client` is for tests of concurrency. An override extends it by \
 requesting `client`. |
+| `identity_aware_client` | function | An `IdentityAwareTestClient` for the `client` of the test. |
 | `kwik_allowed_thread_prefixes` | session | `DEFAULT_ALLOWED_THREAD_PREFIXES` plus the prefixes of the application's \
 own threads; `client` and `concurrent_client` read it for each test. |
 | `sync_engine` | session | A sync engine on the worker's database, for code that stays sync. |
@@ -88,6 +89,7 @@ from kwik.testing.fixtures.app_client import (
     _kwik_lifespans,  # noqa: F401
     auth_store,
     client,
+    identity_aware_client,
     kwik_allowed_thread_prefixes,
     kwik_app,
     sibling_session,
@@ -130,6 +132,7 @@ __all__ = [
     "client",
     "concurrent_client",
     "engine",
+    "identity_aware_client",
     "kwik_allowed_thread_prefixes",
     "kwik_app",
     "kwik_schema",
