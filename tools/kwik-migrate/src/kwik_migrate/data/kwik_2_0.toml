@@ -2419,6 +2419,19 @@ blocking = false
 note = "Runs a callback once the session's outermost transaction commits"
 
 [[symbol]]
+name = "kwik.database.after_rollback"
+kind = "function"
+fate = "new"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Registers a callback for a transaction that ends without a commit; since 2.9"
+
+[[symbol]]
 name = "kwik.database.async_session_scope"
 kind = "function"
 fate = "new"

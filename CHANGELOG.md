@@ -10,9 +10,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - **Errors with a code.** A class derived from `KwikError` says its `status_code`, `detail`, `code` and `headers` as class attributes, without an `__init__`, and a raise can give any of them. With `KWIK_ERROR_CODES=on` the answer has the code beside the detail, for the errors of kwik and those of the database too, so a client need not compare texts. `error_responses` puts the errors of a route into the OpenAPI document, with the schema `kwik.schemas.ErrorResponse`, and `answer_for` says what an error is answered with, for a WebSocket or a task. ([Errors](https://davide.mezzogori.com/kwik/errors/))
+- **`after_rollback`** runs a callback when a transaction ends without a commit, for what a rollback does not undo. It is the counterpart of `after_commit`. ([What a rollback does not undo](https://davide.mezzogori.com/kwik/database/#after-rollback))
 
 ### Changed
 
+- **`after_commit` callbacks no longer run after a commit that PostgreSQL has answered with a rollback.** That happens when a statement has failed, the code has caught the error, and nobody has rolled back: the commit raises nothing, and all writes are lost. Until now the callbacks ran all the same, for example to send a mail about a row that does not exist. Now the log has a warning. After a commit that is cancelled or loses its connection they do not run, as before, and the log says so.
 - **`ERROR_CODES` is the name of a setting of kwik now.** If your class of settings has a field with this name, its value turns on the codes. Give yours another name if you do not want that.
 - **Class attributes of an error count now.** If a class of yours is derived from one of kwik's errors, as `EntityNotFoundError`, and has an attribute `status_code`, `detail` or `headers`, it had no effect, and is in the answer from now on. The errors of kwik have an attribute `code`, which a handler of yours may look for. And an error that is raised with `detail=None` has the text of its class.
 

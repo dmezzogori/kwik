@@ -23,13 +23,13 @@ import inspect
 import re
 from contextlib import asynccontextmanager, contextmanager
 from itertools import groupby
-from typing import TYPE_CHECKING, Any, Concatenate
+from typing import TYPE_CHECKING, Any, Concatenate, NamedTuple
 
 import anyio
 from sqlalchemy import create_engine as _create_engine
 from sqlalchemy import event, text
 from sqlalchemy.engine import URL, make_url
-from sqlalchemy.exc import IllegalStateChangeError, OperationalError
+from sqlalchemy.exc import DBAPIError, IllegalStateChangeError, OperationalError
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -48,7 +48,7 @@ from kwik.logging import logger
 from kwik.settings import _plain
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Callable, Generator
+    from collections.abc import AsyncGenerator, Callable, Generator, Iterable, Sequence
     from types import TracebackType
 
     from psycopg.errors import Diagnostic
@@ -79,7 +79,21 @@ _END_KEY = "kwik_after_commit_end"
 _SAVEPOINTS_KEY = "kwik_after_commit_savepoints"
 _COMMITTED = "committed"
 _ROLLED_BACK = "rolled back"
-_QUEUE_KEYS = (_PENDING_KEY, _READY_KEY, _END_KEY, _SAVEPOINTS_KEY)
+# What a rollback has undone and `after_rollback` has a callback for, and what a commit of unknown end leaves open.
+_UNDONE_KEY = "kwik_after_rollback_ready"
+_UNKNOWN_KEY = "kwik_commit_of_unknown_end"
+# How far the commit of the outermost transaction is, from its beginning until it has ended.
+_COMMIT_KEY = "kwik_commit"
+_SENT = "sent"
+_WITHOUT_ANSWER = "without an answer"
+_REFUSED = "refused"
+_ANSWERED_WITH_ROLLBACK = "answered with a rollback"
+# What psycopg calls the state of a transaction in which a statement has failed.
+_IN_ERROR = "INERROR"
+_QUEUE_KEYS = (_PENDING_KEY, _READY_KEY, _END_KEY, _SAVEPOINTS_KEY, _UNDONE_KEY, _UNKNOWN_KEY, _COMMIT_KEY)
+# The SQLSTATE codes of a connection or a server that has gone, as a pooler in between may report them.
+_GONE_CLASS = "08"
+_GONE_CODES = frozenset({"57P01", "57P02", "57P03"})
 # The attribute that marks the error of a connection that could not be opened.
 _NOT_CONNECTED = "_kwik_not_connected"
 # How long `async_session_scope` waits for another task that is still getting the session its connection, and how often
@@ -484,51 +498,157 @@ def session_scope(*, session: Session, commit: bool = False) -> Generator[Sessio
         session.close()
 
 
+class _Callback(NamedTuple):
+    """What `after_commit` or, with `undoes`, `after_rollback` has registered."""
+
+    undoes: bool
+    fn: Callable[..., Any]
+    args: tuple[object, ...]
+    kwargs: dict[str, object]
+
+    @property
+    def subject(self) -> str | None:
+        """What the callback is about, if its function says that in an attribute of this name, as for a file."""
+        return getattr(self.fn, "subject", None)
+
+
 class _KwikSession(Session):
     """
-    The sync session of a ``KwikAsyncSession``, whose events move the queue of ``after_commit``.
+    The sync session of a ``KwikAsyncSession``, whose events move the queue of ``after_commit`` and ``after_rollback``.
 
     The handlers are on this class, not on the sessions ``after_commit`` is called for: a handler cannot be added to a
     session while its handlers run, and one of those may be the first to call ``after_commit``. ``insert`` puts them
     before those that the application registered on ``Session``.
+
+    Both kinds of callbacks wait in one queue. A commit makes those of ``after_commit`` ready and forgets the others,
+    and a rollback does the opposite, for the savepoint or for the whole transaction. A commit that fails can have
+    taken effect all the same, and the events do not tell that: the errors do, where kwik sees them.
     """
+
+    def commit(self) -> None:
+        """Commit as SQLAlchemy does, and look at the error of a commit that fails."""
+        with _looking_at_the_commit(self):
+            super().commit()
+
+
+def _is_commit_of_unknown_end(error: BaseException) -> bool:
+    """Return whether a commit that failed with `error` may have taken effect: it was interrupted, or got no answer."""
+    if not isinstance(error, DBAPIError):
+        return not isinstance(error, Exception)
+    code = getattr(error.orig, "sqlstate", None) or ""
+    return error.connection_invalidated or code.startswith(_GONE_CLASS) or code in _GONE_CODES
+
+
+@contextmanager
+def _looking_at_the_commit(session: Session) -> Generator[None, None, None]:
+    """
+    Commit in the block, and note what the error of a commit that fails says of its end.
+
+    The transaction can have ended by then, which has put the callbacks aside. Those of an earlier commit stay there.
+    """
+    aside = len(session.info.get(_UNKNOWN_KEY, ()))
+    try:
+        yield
+    except BaseException as error:
+        refused = not _is_commit_of_unknown_end(error)
+        if session.info.get(_COMMIT_KEY) == _SENT:
+            session.info[_COMMIT_KEY] = _REFUSED if refused else _WITHOUT_ANSWER
+        if refused and (unknown := session.info.get(_UNKNOWN_KEY)):
+            _undo(session, unknown[aside:])
+            del unknown[aside:]
+        raise
+
+
+def _undo(session: Session, callbacks: Iterable[_Callback]) -> None:
+    """Make those of the callbacks ready that undo something, and forget the others."""
+    if undone := [callback for callback in callbacks if callback.undoes]:
+        session.info.setdefault(_UNDONE_KEY, []).extend(undone)
 
 
 def _make_ready(session: Session) -> None:
-    """Move the queue of ``session`` to the callbacks that the next drain runs."""
-    if pending := session.info.pop(_PENDING_KEY, None):
+    """Move what waits for a commit to the callbacks that the next drain runs, and forget what would undo it."""
+    if pending := [callback for callback in session.info.pop(_PENDING_KEY, ()) if not callback.undoes]:
         session.info.setdefault(_READY_KEY, []).extend(pending)
 
 
-def _drop_pending(session: Session, savepoint: SessionTransaction | None) -> None:
-    """Drop what was queued since `savepoint` began, or all of it without one."""
+def _undo_pending(session: Session, savepoint: SessionTransaction | None) -> None:
+    """Undo what was queued since `savepoint` began, or all of it without one."""
     if savepoint is None:
-        session.info.pop(_PENDING_KEY, None)
+        _undo(session, session.info.pop(_PENDING_KEY, ()))
         return
     length = session.info.get(_SAVEPOINTS_KEY, {}).get(savepoint)
     if length is not None:
-        del session.info.get(_PENDING_KEY, [])[length:]
+        pending = session.info.get(_PENDING_KEY, [])
+        _undo(session, pending[length:])
+        del pending[length:]
+
+
+def _end_without_commit(session: Session) -> None:
+    """Undo what waits, or put it aside when the outermost transaction ends with a commit that has got no answer."""
+    if session.info.get(_COMMIT_KEY) in {_SENT, _WITHOUT_ANSWER}:
+        if pending := session.info.pop(_PENDING_KEY, None):
+            session.info.setdefault(_UNKNOWN_KEY, []).extend(pending)
+    else:
+        _undo_pending(session, None)
+
+
+def _has_failed_statement(session: Session) -> bool:
+    """
+    Return whether PostgreSQL will answer the commit of the transaction with a rollback, which is no error.
+
+    It does that after a statement that has failed, when nobody has rolled back.
+    """
+    transaction = session.get_transaction()
+    for connection in transaction.connections if transaction is not None else ():
+        if connection.closed or connection.invalidated:
+            continue
+        info = getattr(connection.connection.driver_connection, "info", None)
+        if getattr(getattr(info, "transaction_status", None), "name", None) == _IN_ERROR:
+            return True
+    return False
 
 
 @event.listens_for(_KwikSession, "after_transaction_create", insert=True)
 def _queue_at_begin(session: Session, transaction: SessionTransaction) -> None:
-    """Note how long the queue is where a savepoint begins: its rollback drops what comes after that."""
+    """Note how long the queue is where a savepoint begins: its rollback undoes what comes after that."""
     if transaction.nested:
         session.info.setdefault(_SAVEPOINTS_KEY, {})[transaction] = len(session.info.get(_PENDING_KEY, ()))
 
 
+@event.listens_for(_KwikSession, "before_commit", insert=True)
+def _queue_before_commit(session: Session) -> None:
+    """Note that the outermost transaction is about to be committed, and what will come of it."""
+    if not session.in_nested_transaction() and session.info.get(_COMMIT_KEY) != _WITHOUT_ANSWER:
+        session.info[_COMMIT_KEY] = _ANSWERED_WITH_ROLLBACK if _has_failed_statement(session) else _SENT
+
+
 @event.listens_for(_KwikSession, "after_commit", insert=True)
 def _queue_at_commit(session: Session) -> None:
-    """Make the queue ready when the outermost transaction has committed; the release of a savepoint leaves it."""
+    """Settle the queue when the outermost transaction has committed; the release of a savepoint leaves it."""
     if not session.in_nested_transaction():
+        if session.info.pop(_COMMIT_KEY, None) == _ANSWERED_WITH_ROLLBACK:
+            if waiting := len(session.info.get(_PENDING_KEY, ())):
+                logger.warning(
+                    "PostgreSQL has rolled back a transaction that was to be committed: one of its statements had "
+                    "failed, and nobody has rolled back. Of the {} callbacks that waited, those of after_commit do not "
+                    "run, and those of after_rollback do",
+                    waiting,
+                )
+            _undo_pending(session, None)
+            # What later handlers queue now is dropped at the end of the transaction.
+            return
         _make_ready(session)
     session.info[_END_KEY] = _COMMITTED
 
 
 @event.listens_for(_KwikSession, "after_rollback", insert=True)
 def _queue_at_rollback(session: Session) -> None:
-    """Drop what was queued in the savepoint or transaction that has rolled back; what later handlers queue stays."""
-    _drop_pending(session, session.get_nested_transaction())
+    """Undo what was queued in the savepoint or transaction that has rolled back; what later handlers queue stays."""
+    savepoint = session.get_nested_transaction()
+    if savepoint is None:
+        _end_without_commit(session)
+    else:
+        _undo_pending(session, savepoint)
     session.info[_END_KEY] = _ROLLED_BACK
 
 
@@ -539,31 +659,41 @@ def _queue_at_end(session: Session, transaction: SessionTransaction) -> None:
     if transaction.parent is not None and not transaction.nested:
         # The transaction of a flush.
         return
-    if end is None:
-        # It was closed, or a failed flush had rolled it back before.
-        _drop_pending(session, transaction if transaction.nested else None)
     if transaction.nested:
+        if end is None:
+            # It was closed, or a failed flush had rolled it back before.
+            _undo_pending(session, transaction)
         session.info.get(_SAVEPOINTS_KEY, {}).pop(transaction, None)
+        return
+    if end is None:
+        _end_without_commit(session)
     elif end == _COMMITTED:
         # Queued by the handlers of the commit.
         _make_ready(session)
+    session.info.pop(_COMMIT_KEY, None)
 
 
 class KwikAsyncSessionTransaction(AsyncSessionTransaction):
     """
-    The transaction ``KwikAsyncSession.begin()`` returns; an outermost commit runs the after-commit callbacks.
+    The transaction ``KwikAsyncSession.begin()`` returns; its end runs the callbacks of the session.
 
-    A clean exit of ``async with session.begin():`` and ``await transaction.commit()`` drain the
-    callbacks; an exit with an exception rolls back and runs nothing. ``begin_nested()`` keeps
-    SQLAlchemy's own transaction type: releasing a savepoint runs nothing.
+    A clean exit of ``async with session.begin():`` and ``await transaction.commit()`` run those of ``after_commit``;
+    an exit with an exception and ``await transaction.rollback()`` run those of ``after_rollback``. ``begin_nested()``
+    keeps SQLAlchemy's own transaction type: the end of a savepoint runs nothing.
     """
 
     __slots__ = ()
 
     async def commit(self) -> None:
-        """Commit this transaction, then run the after-commit callbacks it made ready."""
-        await super().commit()
+        """Commit this transaction, then run the callbacks that its end has made ready."""
+        with _committing(self.session):
+            await super().commit()
         await drain_after_commit(self.session)
+
+    async def rollback(self) -> None:
+        """Roll back this transaction, then run the after-rollback callbacks."""
+        async with _undone_afterwards(self.session):
+            await super().rollback()
 
     async def __aexit__(
         self,
@@ -571,23 +701,79 @@ class KwikAsyncSessionTransaction(AsyncSessionTransaction):
         value: BaseException | None,
         traceback: TracebackType | None,
     ) -> None:
-        """Commit or roll back as SQLAlchemy does; after a clean exit, run the after-commit callbacks."""
-        await super().__aexit__(type_, value, traceback)
-        if type_ is None:
-            await drain_after_commit(self.session)
+        """Commit or roll back as SQLAlchemy does, then run the callbacks that this end has made ready."""
+        if type_ is not None:
+            async with _undone_afterwards(self.session):
+                await super().__aexit__(type_, value, traceback)
+            return
+        async with _undone_afterwards(self.session):
+            with _committing(self.session):
+                await super().__aexit__(type_, value, traceback)
+        await drain_after_commit(self.session)
+
+
+@contextmanager
+def _committing(session: AsyncSession) -> Generator[None, None, None]:
+    """Commit the outermost transaction in the block, also when a savepoint in it is still open."""
+    sync_session = session.sync_session
+    # The event of a commit cannot tell this one from that of the savepoint.
+    sync_session.info.setdefault(_COMMIT_KEY, _SENT)
+    with _looking_at_the_commit(sync_session):
+        yield
+
+
+@asynccontextmanager
+async def _undone_afterwards(session: AsyncSession) -> AsyncGenerator[None, None]:
+    """Run the after-rollback callbacks that are ready after the block, also when it fails."""
+    try:
+        yield
+    except GeneratorExit:
+        # The coroutine itself is being closed, and may not await any more.
+        raise
+    except BaseException:
+        await _run_undone(session.sync_session)
+        raise
+    await _run_undone(session.sync_session)
+
+
+@asynccontextmanager
+async def _ending(session: AsyncSession) -> AsyncGenerator[None, None]:
+    """End the session in the block, then undo what is still queued, also when the block fails, and forget the rest."""
+    sync_session = session.sync_session
+    try:
+        yield
+    except (GeneratorExit, IllegalStateChangeError):
+        # Not ended: another task still uses the session, and will go on.
+        raise
+    except BaseException:
+        await _settle_the_rest(sync_session)
+        raise
+    await _settle_the_rest(sync_session)
+
+
+async def _settle_the_rest(session: Session) -> None:
+    """Undo what was queued on a session that has ended, also what no transaction has seen, and forget the rest."""
+    _undo_pending(session, None)
+    callbacks = {key: session.info.pop(key) for key in (_UNDONE_KEY, _UNKNOWN_KEY) if key in session.info}
+    _drop_after_commit_queue(session)
+    session.info.update(callbacks)
+    await _run_undone(session, has_ended=True)
 
 
 class KwikAsyncSession(AsyncSession):
     """
-    ``AsyncSession`` whose commits run the callbacks registered with ``after_commit``.
+    ``AsyncSession`` that runs the callbacks registered with ``after_commit`` and ``after_rollback``.
 
-    The callbacks run after the database commit, inside every commit of the session:
+    The callbacks of ``after_commit`` run after the database commit, inside every commit of the session:
     ``await session.commit()``, a clean exit of ``async with session.begin():`` (also through
     ``async with factory.begin() as session:``), ``await (await session.begin()).commit()``, and a
     sync ``commit()`` made inside ``run_sync``, drained when ``run_sync`` returns or raises. The transaction
     returned by ``session.get_transaction()`` for a transaction the session began on its own is
     SQLAlchemy's type: its ``commit()`` leaves the callbacks queued until the next drain, and a
     close drops them.
+
+    Those of ``after_rollback`` run in the same places when the transaction has not been committed, in ``rollback()``,
+    and in ``close()``, ``reset()`` and ``invalidate()``.
 
     A ``sync_session_class`` of your own derives from ``KwikAsyncSession.sync_session_class``; any other
     raises ``TypeError``, since its commits would run no callbacks.
@@ -610,12 +796,17 @@ class KwikAsyncSession(AsyncSession):
             raise TypeError(msg)
 
     async def commit(self) -> None:
-        """Commit the current transaction, then run the after-commit callbacks."""
+        """Commit the current transaction, then run the callbacks that its end has made ready."""
         await super().commit()
         await drain_after_commit(self)
 
+    async def rollback(self) -> None:
+        """Roll back the current transaction, then run the after-rollback callbacks."""
+        async with _undone_afterwards(self):
+            await super().rollback()
+
     def begin(self) -> KwikAsyncSessionTransaction:
-        """Return a transaction whose outermost commit runs the after-commit callbacks."""
+        """Return a transaction whose end runs the callbacks."""
         return KwikAsyncSessionTransaction(self)
 
     async def run_sync[**P, T](
@@ -625,9 +816,9 @@ class KwikAsyncSession(AsyncSession):
         **kw: P.kwargs,
     ) -> T:
         """
-        Run ``fn`` with the sync session, then the callbacks a commit inside it made ready.
+        Run ``fn`` with the sync session, then the callbacks that the end of a transaction inside it has made ready.
 
-        The callbacks also run when ``fn`` raises after committing; the exception then propagates.
+        The callbacks also run when ``fn`` raises after that; the exception then propagates.
         """
         try:
             result = await super().run_sync(fn, *arg, **kw)
@@ -638,19 +829,19 @@ class KwikAsyncSession(AsyncSession):
         return result
 
     async def close(self) -> None:
-        """Close the session and drop the after-commit callbacks still queued."""
-        await super().close()
-        _drop_after_commit_queue(self.sync_session)
+        """Close the session, run the after-rollback callbacks still queued, and drop those of ``after_commit``."""
+        async with _ending(self):
+            await super().close()
 
     async def reset(self) -> None:
-        """Reset the session and drop the after-commit callbacks still queued."""
-        await super().reset()
-        _drop_after_commit_queue(self.sync_session)
+        """Reset the session, run the after-rollback callbacks still queued, and drop those of ``after_commit``."""
+        async with _ending(self):
+            await super().reset()
 
     async def invalidate(self) -> None:
-        """Invalidate the session's connections and drop the after-commit callbacks still queued."""
-        await super().invalidate()
-        _drop_after_commit_queue(self.sync_session)
+        """Invalidate the session's connections, and settle the callbacks still queued as ``close()`` does."""
+        async with _ending(self):
+            await super().invalidate()
 
 
 def _drop_after_commit_queue(session: Session) -> None:
@@ -751,6 +942,10 @@ def after_commit[**P](
     ``close()``, ``reset()`` and ``invalidate()`` drop all. A ``rollback()`` before the session has begun a
     transaction does nothing, as in SQLAlchemy: what was registered until then waits for the next commit.
 
+    PostgreSQL answers the commit of a transaction in which a statement has failed with a rollback, which raises no
+    error. Then the callbacks do not run either, and the log has a warning. `after_rollback` is the counterpart of this
+    function, for what a rollback does not undo.
+
     Callbacks run in registration order. Coroutine functions are awaited on the event loop; other
     callables run in a worker thread, and an awaitable they return is awaited on the loop. A failing
     callback is logged with its traceback and the others still run. Once the commit has happened,
@@ -784,6 +979,59 @@ def after_commit[**P](
         run the callbacks. Also when ``fn`` is not callable, as the coroutine that ``fn(...)`` returns.
 
     """
+    _register("after_commit", session, _Callback(undoes=False, fn=fn, args=args, kwargs=kwargs))
+
+
+def after_rollback[**P](
+    session: AsyncSession | Session,
+    fn: Callable[P, object],
+    /,
+    *args: P.args,
+    **kwargs: P.kwargs,
+) -> None:
+    """
+    Run ``fn(*args, **kwargs)`` once the session's transaction has ended without a commit.
+
+    For what a rollback does not undo, such as a file that was written. Exactly as `after_commit` in all else, of which
+    it is the counterpart: the outermost commit forgets the callback, and ``rollback()``, an error in
+    ``async with session.begin()``, ``close()``, ``reset()`` and ``invalidate()`` run it. When a savepoint is rolled
+    back, the callbacks that were registered since it began run when the outermost transaction has ended, however that
+    ends. ``close()`` runs a callback also when the session has never begun a transaction.
+
+    A commit that is interrupted or loses its connection may have taken effect or not. Then the callback does not run,
+    nor does one of `after_commit`, and the log has a warning. A commit that PostgreSQL refuses is a rollback. So is one
+    that it answers with a rollback, because a statement had failed and nobody has rolled back: that raises no error.
+
+    A process that is killed runs nothing.
+
+    Parameters
+    ----------
+    session : AsyncSession | Session
+        A ``KwikAsyncSession``, or the sync session of one (as seen inside ``run_sync``).
+    fn : Callable
+        The callback.
+    *args, **kwargs
+        Arguments for ``fn``.
+
+    Raises
+    ------
+    TypeError
+        As `after_commit`.
+
+    """
+    _register("after_rollback", session, _Callback(undoes=True, fn=fn, args=args, kwargs=kwargs))
+
+
+def _kwik_session(session: AsyncSession | Session, *, needed_by: str) -> Session:
+    """
+    Return the sync session of a ``KwikAsyncSession``, given either of the two.
+
+    Raises
+    ------
+    TypeError
+        When it is another session, which has none of the events. The text names the function that needs it.
+
+    """
     session = _session_itself(session)
     if isinstance(session, AsyncSession):
         proxy: AsyncSession | None = session
@@ -792,12 +1040,18 @@ def after_commit[**P](
         proxy = _async_session_for(session)
         sync_session = session
     if not isinstance(proxy, KwikAsyncSession):
-        msg = f"after_commit needs a KwikAsyncSession or its sync session, not {type(session).__name__}"
+        msg = f"{needed_by} needs a KwikAsyncSession or its sync session, not {type(session).__name__}"
         raise TypeError(msg)
-    if not callable(fn):
-        msg = f"after_commit needs a callable and its arguments, not {type(fn).__name__}"
+    return sync_session
+
+
+def _register(function: str, session: AsyncSession | Session, callback: _Callback) -> None:
+    """Queue a callback for `function`, which its errors name."""
+    sync_session = _kwik_session(session, needed_by=function)
+    if not callable(callback.fn):
+        msg = f"{function} needs a callable and its arguments, not {type(callback.fn).__name__}"
         raise TypeError(msg)
-    sync_session.info.setdefault(_PENDING_KEY, []).append((fn, args, kwargs))
+    sync_session.info.setdefault(_PENDING_KEY, []).append(callback)
 
 
 async def drain_after_commit(session: AsyncSession) -> None:
@@ -810,12 +1064,37 @@ async def drain_after_commit(session: AsyncSession) -> None:
     the others still run. The callbacks are shielded from AnyIO cancel scopes (``move_on_after``, task
     groups) because the commit has happened; a native asyncio ``task.cancel()`` or ``asyncio.timeout``
     can still interrupt the drain.
+
+    What a rollback has undone comes first, such as a savepoint in the transaction that was committed: the callbacks of
+    `after_rollback` for it.
     """
-    ready = _session_itself(session).sync_session.info.pop(_READY_KEY, None)
-    if not ready:
+    sync_session = _session_itself(session).sync_session
+    await _run_undone(sync_session)
+    await _run("after-commit", sync_session.info.pop(_READY_KEY, ()))
+
+
+async def _run_undone(session: Session, *, has_ended: bool = False) -> None:
+    """Run the after-rollback callbacks that are ready, but not before the outermost transaction has ended."""
+    if session.in_transaction() and not has_ended:
+        return
+    if unknown := session.info.pop(_UNKNOWN_KEY, None):
+        subjects = [callback.subject for callback in unknown if callback.subject is not None]
+        logger.warning(
+            "A commit was interrupted or got no answer, so nobody knows whether it took effect. {} callbacks of "
+            "after_commit and after_rollback do not run{}",
+            len(unknown),
+            f", for {', '.join(subjects)}" if subjects else "",
+        )
+    await _run("after-rollback", session.info.pop(_UNDONE_KEY, ()))
+
+
+async def _run(kind: str, callbacks: Sequence[_Callback]) -> None:
+    """Run callbacks in their order, past the cancellation of the caller, and log the error of each that fails."""
+    if not callbacks:
         return
     with anyio.CancelScope(shield=True):
-        for fn, args, kwargs in ready:
+        for callback in callbacks:
+            fn, args, kwargs = callback.fn, callback.args, callback.kwargs
             try:
                 if is_coroutine_callable(fn):
                     await fn(*args, **kwargs)
@@ -823,8 +1102,8 @@ async def drain_after_commit(session: AsyncSession) -> None:
                     result = await run_blocking(fn, *args, **kwargs)
                     if inspect.isawaitable(result):
                         await result
-            except Exception:  # noqa: BLE001 - the commit happened; one failing callback must not stop the others
-                logger.exception("after-commit callback {} failed", getattr(fn, "__qualname__", repr(fn)))
+            except Exception:  # noqa: BLE001 - the transaction has ended; one callback must not stop the others
+                logger.exception("{} callback {} failed", kind, getattr(fn, "__qualname__", repr(fn)))
 
 
 def create_async_session_factory(engine: AsyncEngine) -> async_sessionmaker[KwikAsyncSession]:
@@ -916,6 +1195,7 @@ async def async_session_scope[S: AsyncSession](*, session: S, commit: bool = Fal
 __all__ = [
     "KwikAsyncSession",
     "after_commit",
+    "after_rollback",
     "async_session_scope",
     "create_async_engine",
     "create_async_session",
