@@ -197,6 +197,46 @@ It is the counterpart of `after_commit`, and the callbacks follow the same rules
 
 A session with two engines commits on one connection after the other. If the second refuses, the first has committed, and the callbacks run all the same. A session that has joined a transaction of its connection, as with `join_transaction_mode`, commits as far as SQLAlchemy says, and what the transaction around it does later does not count.
 
+## Who created and changed a row {#audit-user}
+
+A model with `RecordInfoMixin` has the columns `creator_user_id` and `last_modifier_user_id`. [AutoCRUD](autocrud.md#context-audit) sets them from its context. A row that your code adds to the session itself has nobody, unless Kwik knows who is at work:
+
+```shell
+KWIK_RECORD_AUDIT_USER=on
+```
+
+With this setting each row that a request writes gets the user who is signed in, by a bearer token, an API key, or `authenticate_from_token` in a WebSocket. During an [impersonation](authentication.md#impersonation) that is the user whose account it is, as for AutoCRUD. If a request signs in with a token and with a key, the one that is checked last counts.
+
+```python
+@projects_router.post("/{project_id}/copy", response_model=ProjectProfile)
+async def copy_project(project_id: int, context: UserContext) -> Project:
+    project = await crud_projects.get_if_exist(entity_id=project_id, context=context)
+    copy = Project(name=f"{project.name} (copy)")  # its creator_user_id is that of the request
+    context.session.add(copy)
+    await context.session.flush()
+    return copy
+```
+
+A task has no request. It says who has started it, if it knows:
+
+```python
+from kwik.database import set_audit_user
+
+
+async def _close_year(year: int, user_id: int) -> None:
+    async with runner.transaction() as session:
+        set_audit_user(session, user_id)
+        ...
+```
+
+`set_audit_user` works in a request too, with the setting or without it. `None` takes the user away.
+
+- What you set yourself stays: a value, also the one that the row has already, or a user in a relationship, as `Project(creator=user)`.
+- A new row gets the creator, and a changed one the modifier. A row whose lists or relationships alone have changed is left as it is; the row at the other end, whose foreign key changes, gets the modifier.
+- An `insert()` or `update()` statement writes what it says, and nobody else. So does an import with `session.execute(insert(Project), rows)`.
+- A row that comes in with `session.merge()` keeps the modifier that it brings.
+- The columns count, not the mixin: a model on Kwik’s `Base` with a column of one of the two names is treated the same.
+
 ## Timestamps and the time zone {#time-zone}
 
 Every timestamp column of Kwik’s mixins holds UTC without a time zone. The database sets `creation_time` with `now()`, so Kwik assumes that the time zone of the database is UTC, and logs a warning at startup when it is not:

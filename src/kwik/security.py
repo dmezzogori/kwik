@@ -34,7 +34,7 @@ from kwik._security_core import (
 from kwik.auth import require_active_session
 from kwik.crud import Context, crud_users
 from kwik.crud.users import _expect_reset, _forget_reset_token, _read_again
-from kwik.database import _connection_given_back
+from kwik.database import _connection_given_back, set_audit_user
 from kwik.exceptions import AccessDeniedError
 from kwik.exceptions.auth import InvalidBearerTokenError
 
@@ -231,4 +231,6 @@ async def authenticate_from_payload(
     if user is None:
         raise AccessDeniedError
     await _assert_acting_account_active(user=user, payload=payload, session=session, settings=settings)
+    if settings.RECORD_AUDIT_USER:
+        set_audit_user(session, user.id)
     return user

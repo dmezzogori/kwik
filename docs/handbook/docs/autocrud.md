@@ -40,6 +40,7 @@ AutoCRUD inspects your model for audit columns:
 
 - If found and you used `UserCtx`, it will set `creator_user_id` on `create()` and `last_modifier_user_id` on `update()` when `context.user` is present.
 - If you try to use `NoUserCtx` with a model that has audit columns, AutoCRUD raises a `ValueError` at instantiation time.
+- Rows that your own code writes, without AutoCRUD, can have [who created and changed them](database.md#audit-user) too.
 
 Example behavior (simplified):
 

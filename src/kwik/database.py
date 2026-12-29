@@ -91,6 +91,8 @@ _ANSWERED_WITH_ROLLBACK = "answered with a rollback"
 # What psycopg calls the state of a transaction in which a statement has failed.
 _IN_ERROR = "INERROR"
 _QUEUE_KEYS = (_PENDING_KEY, _READY_KEY, _END_KEY, _SAVEPOINTS_KEY, _UNDONE_KEY, _UNKNOWN_KEY, _COMMIT_KEY)
+# In the `info` of a session: the user that `kwik.models` puts on the rows it writes.
+_AUDIT_USER_KEY = "kwik_audit_user"
 # The SQLSTATE codes of a connection or a server that has gone, as a pooler in between may report them.
 _GONE_CLASS = "08"
 _GONE_CODES = frozenset({"57P01", "57P02", "57P03"})
@@ -753,6 +755,7 @@ async def _ending(session: AsyncSession) -> AsyncGenerator[None, None]:
 
 async def _settle_the_rest(session: Session) -> None:
     """Undo what was queued on a session that has ended, also what no transaction has seen, and forget the rest."""
+    session.info.pop(_AUDIT_USER_KEY, None)
     _undo_pending(session, None)
     callbacks = {key: session.info.pop(key) for key in (_UNDONE_KEY, _UNKNOWN_KEY) if key in session.info}
     _drop_after_commit_queue(session)
@@ -1022,6 +1025,35 @@ def after_rollback[**P](
     _register("after_rollback", session, _Callback(undoes=True, fn=fn, args=args, kwargs=kwargs))
 
 
+def set_audit_user(session: AsyncSession | Session, user_id: int | None) -> None:
+    """
+    Say who writes what the session writes from now on, or nobody with None.
+
+    A new row gets the user as its ``creator_user_id``, and a changed one as its ``last_modifier_user_id``, if the model
+    has the column and nobody has set it: with the mixins of `kwik.models` or without them, by ``session.add``, by a
+    changed attribute, or by a relationship. A row of which no column has changed is left alone. An ``insert()`` and an
+    ``update()`` write what they say, and an `AutoCRUD` goes by the user of its context.
+
+    With the setting ``RECORD_AUDIT_USER`` a request does this for whoever is signed in. A task does it itself::
+
+        async with runner.transaction() as session:
+            set_audit_user(session, user_id)
+
+    ``close()``, ``reset()`` and ``invalidate()`` of the session forget the user, and the end of a transaction does not.
+
+    Raises
+    ------
+    TypeError
+        When the session is not a ``KwikAsyncSession`` or the sync session of one: it would not forget the user.
+
+    """
+    sync_session = _kwik_session(session, needed_by="set_audit_user")
+    if user_id is None:
+        sync_session.info.pop(_AUDIT_USER_KEY, None)
+    else:
+        sync_session.info[_AUDIT_USER_KEY] = user_id
+
+
 def _kwik_session(session: AsyncSession | Session, *, needed_by: str) -> Session:
     """
     Return the sync session of a ``KwikAsyncSession``, given either of the two.
@@ -1206,6 +1238,7 @@ __all__ = [
     "drain_after_commit",
     "on_engine_created",
     "session_scope",
+    "set_audit_user",
     "wait_for_database",
     "warn_if_pool_exceeds_connections",
 ]

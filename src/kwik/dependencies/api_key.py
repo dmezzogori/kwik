@@ -23,7 +23,7 @@ from sqlalchemy import or_, select, update
 
 from kwik._security_core import hash_api_key
 from kwik.crud import Context, UserCtx
-from kwik.database import _commit_own_transaction, _session_itself
+from kwik.database import _commit_own_transaction, _session_itself, set_audit_user
 from kwik.models.api_key import ApiKey
 
 from .session import Session  # noqa: TC001
@@ -143,6 +143,11 @@ async def _verify_api_key(
         await session.execute(_write_of_use(api_key.id, now))
         if not has_begun:
             await _commit_own_transaction(session)
+
+    # An application may call this itself, without the settings of kwik.
+    settings = getattr(getattr(request.scope.get("app"), "state", None), "settings", None)
+    if getattr(settings, "RECORD_AUDIT_USER", False):
+        set_audit_user(session, user.id)
 
     # Store user on request state so has_permission can resolve it
     # without triggering the JWT dependency chain.

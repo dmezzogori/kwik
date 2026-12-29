@@ -2588,6 +2588,19 @@ blocking = false
 note = "Sync context manager; an AsyncSession raises TypeError, and async_session_scope is its counterpart"
 
 [[symbol]]
+name = "kwik.database.set_audit_user"
+kind = "function"
+fate = "new"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Says who writes what a session writes; since 2.9"
+
+[[symbol]]
 name = "kwik.database.wait_for_database"
 kind = "function"
 fate = "new"

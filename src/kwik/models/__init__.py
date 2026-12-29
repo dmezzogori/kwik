@@ -5,6 +5,7 @@ This package contains SQLAlchemy models for user management
 functionality within the kwik web framework.
 """
 
+from . import _audit_user  # noqa: F401 - its events belong to every model
 from .api_key import ApiKey
 from .base import Base
 from .mixins import RecordInfoMixin, TimeStampsMixin, UserMixin

@@ -14,6 +14,7 @@ from typing import Annotated
 from fastapi import Depends, Request
 
 from kwik.crud import Context, crud_users
+from kwik.database import set_audit_user
 from kwik.exceptions import AccessDeniedError
 from kwik.exceptions.auth import InvalidBearerTokenError, MissingBearerTokenError
 from kwik.exceptions.base import KwikError
@@ -47,6 +48,8 @@ async def _bearer_user(payload: _BearerPayload, session: Session, settings: Sett
         await _assert_acting_account_active(user=user, payload=payload, session=session, settings=settings)
     except InvalidBearerTokenError as error:
         return error
+    if settings.RECORD_AUDIT_USER:
+        set_audit_user(session, user.id)
     return user
 
 

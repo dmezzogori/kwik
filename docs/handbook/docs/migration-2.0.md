@@ -1576,6 +1576,7 @@ after a request of this client, so the test calls `await session.refresh(x)` bef
 | `kwik.database.drain_after_commit` | function | new | Runs the callbacks queued by after_commit. |
 | `kwik.database.on_engine_created` | function | new | Registers a callback kwik calls for every engine it creates. |
 | `kwik.database.session_scope` | function | unchanged | Sync context manager; an AsyncSession raises TypeError, and async_session_scope is its counterpart. |
+| `kwik.database.set_audit_user` | function | new | Says who writes what a session writes; since 2.9. |
 | `kwik.database.wait_for_database` | function | new | Awaited; returns when PostgreSQL answers; since 2.8. |
 | `kwik.database.warn_if_pool_exceeds_connections` | function | unchanged |  |
 | `kwik.dependencies.api_key.ApiKeyContext` | attribute | unchanged | Context over an AsyncSession. Also importable as `kwik.dependencies.ApiKeyContext`. |
