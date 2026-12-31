@@ -19,6 +19,7 @@ from kwik import Kwik, api_router
 from kwik.api import build_health_router
 from kwik.logging import capture_stdlib
 
+import myapp.models  # with the classes for the tables of Kwik, too
 from myapp.settings import settings
 
 capture_stdlib()
@@ -27,6 +28,8 @@ api_router.include_router(build_health_router())
 
 kwik_app = Kwik(settings=settings, api_router=api_router)
 ```
+
+`myapp/models.py` has the [models of your application](own-models.md), those for users, roles and permissions among them.
 
 ```python title="myapp/wait.py"
 import asyncio

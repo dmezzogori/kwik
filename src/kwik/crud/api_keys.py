@@ -3,7 +3,8 @@
 import secrets
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, cast
+from functools import partial
+from typing import TYPE_CHECKING, Any, cast
 
 from sqlalchemy import select
 
@@ -11,16 +12,16 @@ from kwik._parts import PARTS, Part, handle_of
 from kwik._removed_names import removed_names
 from kwik._security_core import hash_api_key
 from kwik.exceptions import BadRequestError, EntityNotFoundError
-from kwik.models._registry import declared
+from kwik.models import ApiKeyColumns
+from kwik.models._registry import declared_model, refuse_other_model
 
+from ._generics import types_for
 from ._query import is_out_of_range
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from sqlalchemy import ColumnElement
-
-    from kwik.models import ApiKeyColumns
 
     from .context import Context
 
@@ -32,20 +33,27 @@ _LONGEST_PREFIX = 8
 
 
 @dataclass(frozen=True, slots=True)
-class NewApiKey:
+class NewApiKey[K: ApiKeyColumns = ApiKeyColumns]:
     """A key that was just issued: its row, and the key itself, which is stored nowhere."""
 
-    api_key: ApiKeyColumns
+    api_key: K
     key: str = field(repr=False)
 
 
-class CRUDApiKeys:
+class CRUDApiKeys[K: ApiKeyColumns = ApiKeyColumns]:
     """
     Issue, list and revoke API keys.
 
     Whose keys somebody may issue, see or revoke is for the caller to say. Each method flushes and leaves the commit to
     the caller.
     """
+
+    model: type[K]
+
+    def __init__(self) -> None:
+        """Find the class for the keys: the one that a class in brackets names, or else the one of the application."""
+        (model,) = types_for(CRUDApiKeys, type(self), model_at=0) or (ApiKeyColumns,)
+        self.model = declared_model(model)
 
     async def issue(
         self,
@@ -55,7 +63,7 @@ class CRUDApiKeys:
         context: Context,
         prefix: str = "kwik_",
         expires_at: datetime | None = None,
-    ) -> NewApiKey:
+    ) -> NewApiKey[K]:
         """
         Make a key with which requests are those of the user, and return it with its row.
 
@@ -88,7 +96,7 @@ class CRUDApiKeys:
                 msg = "The expiry has passed"
                 raise BadRequestError(msg)
         key = prefix + secrets.token_urlsafe(_RANDOM_BYTES)
-        api_key = declared.ApiKey(
+        api_key = self.model(
             user_id=user_id,
             name=name,
             prefix=prefix,
@@ -100,15 +108,15 @@ class CRUDApiKeys:
         await context.session.flush()
         return NewApiKey(api_key, key)
 
-    async def keys_of(self, *, user_id: int, context: Context) -> list[ApiKeyColumns]:
+    async def keys_of(self, *, user_id: int, context: Context) -> list[K]:
         """Return the keys of a user, the newest first, with those that are revoked or have expired."""
-        if is_out_of_range(user_id, declared.ApiKey.user_id.type):
+        if is_out_of_range(user_id, self.model.user_id.type):
             return []
-        statement = select(declared.ApiKey).where(declared.ApiKey.user_id == user_id)
-        newest_first = statement.order_by(declared.ApiKey.created_at.desc(), declared.ApiKey.id.desc())
+        statement = select(self.model).where(self.model.user_id == user_id)
+        newest_first = statement.order_by(self.model.created_at.desc(), self.model.id.desc())
         return list((await context.session.scalars(newest_first)).all())
 
-    async def revoke(self, *, key_id: int, user_id: int, context: Context) -> ApiKeyColumns:
+    async def revoke(self, *, key_id: int, user_id: int, context: Context) -> K:
         """
         Revoke a key of the user, which stops working with the commit, and return it.
 
@@ -118,11 +126,11 @@ class CRUDApiKeys:
             EntityNotFoundError: If there is no such key, or if it belongs to somebody else
 
         """
-        if is_out_of_range(user_id, declared.ApiKey.user_id.type):
+        if is_out_of_range(user_id, self.model.user_id.type):
             raise self._no_such_key()
-        return await self._revoke(key_id, context, declared.ApiKey.user_id == user_id)
+        return await self._revoke(key_id, context, self.model.user_id == user_id)
 
-    async def revoke_any(self, *, key_id: int, context: Context) -> ApiKeyColumns:
+    async def revoke_any(self, *, key_id: int, context: Context) -> K:
         """
         Revoke a key, whoever it belongs to, for somebody who administers them; as `revoke` in all else.
 
@@ -138,27 +146,25 @@ class CRUDApiKeys:
 
         For an account that somebody else has had: a new password ends its sessions, and not its keys.
         """
-        if is_out_of_range(user_id, declared.ApiKey.user_id.type):
+        if is_out_of_range(user_id, self.model.user_id.type):
             return 0
-        not_revoked = declared.ApiKey.revoked_at.is_(None)
-        return len(await self._revoke_those(context, declared.ApiKey.user_id == user_id, not_revoked))
+        not_revoked = self.model.revoked_at.is_(None)
+        return len(await self._revoke_those(context, self.model.user_id == user_id, not_revoked))
 
-    async def _revoke(self, key_id: int, context: Context, *conditions: ColumnElement[bool]) -> ApiKeyColumns:
+    async def _revoke(self, key_id: int, context: Context, *conditions: ColumnElement[bool]) -> K:
         """Revoke the key with this id, if it meets the conditions, and return it."""
-        if is_out_of_range(key_id, declared.ApiKey.id.type):
+        if is_out_of_range(key_id, self.model.id.type):
             raise self._no_such_key()
-        revoked = await self._revoke_those(context, declared.ApiKey.id == key_id, *conditions)
+        revoked = await self._revoke_those(context, self.model.id == key_id, *conditions)
         if not revoked:
             raise self._no_such_key()
         return revoked[0]
 
-    async def _revoke_those(self, context: Context, *conditions: ColumnElement[bool]) -> Sequence[ApiKeyColumns]:
+    async def _revoke_those(self, context: Context, *conditions: ColumnElement[bool]) -> Sequence[K]:
         """Lock the keys that meet the conditions, and set when each was revoked unless that is known."""
         # Only the keys are locked: their user comes with an outer join, for which PostgreSQL has no lock. The order
         # keeps two calls from waiting for each other.
-        locked = (
-            select(declared.ApiKey).where(*conditions).order_by(declared.ApiKey.id).with_for_update(of=declared.ApiKey)
-        )
+        locked = select(self.model).where(*conditions).order_by(self.model.id).with_for_update(of=self.model)
         # What the session has read before may be older than the lock. What it has changed is written first, or the
         # statement would overwrite it, also on the user of a key.
         await context.session.flush()
@@ -175,20 +181,23 @@ class CRUDApiKeys:
         return EntityNotFoundError("API key not found")
 
 
-_part = Part("crud_api_keys", kind=CRUDApiKeys, make=CRUDApiKeys)
+_part = Part[CRUDApiKeys](
+    "crud_api_keys", kind=CRUDApiKeys, make=CRUDApiKeys, check=partial(refuse_other_model, "api_keys")
+)
 PARTS[_part.name] = _part
 
 crud_api_keys = handle_of(_part)
 
 
-def use_crud_api_keys[C: CRUDApiKeys](own: C) -> C:
+def use_crud_api_keys[C: CRUDApiKeys[Any]](own: C) -> C:
     """
     Let kwik use `own` for API keys, and return `crud_api_keys` with the type of `own`.
 
     An application calls it once, beside its models, as `use_crud_users`.
 
     Raises:
-        TypeError: If `own` is no instance of `CRUDApiKeys`
+        TypeError: If `own` is no instance of `CRUDApiKeys`, or if its class is for another one than the application's
+            ``ApiKey``
         RuntimeError: If it was called already, or if kwik has used its own object
 
     """

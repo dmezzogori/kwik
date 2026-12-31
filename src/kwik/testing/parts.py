@@ -7,6 +7,7 @@ from kwik._parts import PARTS
 
 if TYPE_CHECKING:
     from collections.abc import Generator
+    from typing import Any
 
     from kwik.crud import CRUDApiKeys, CRUDPermissions, CRUDRoles, CRUDUsers
 
@@ -14,10 +15,10 @@ if TYPE_CHECKING:
 @contextmanager
 def using(
     *,
-    crud_users: CRUDUsers | None = None,
-    crud_roles: CRUDRoles | None = None,
-    crud_permissions: CRUDPermissions | None = None,
-    crud_api_keys: CRUDApiKeys | None = None,
+    crud_users: CRUDUsers[Any] | None = None,
+    crud_roles: CRUDRoles[Any] | None = None,
+    crud_permissions: CRUDPermissions[Any] | None = None,
+    crud_api_keys: CRUDApiKeys[Any] | None = None,
 ) -> Generator[None]:
     """
     Let kwik use other objects while the block runs, in place of its own or of those that the application has given.

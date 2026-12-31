@@ -56,7 +56,9 @@ class _Replacement[T]:
 class Part[T]:
     """One object of kwik, which an application may give and a test may replace."""
 
-    def __init__(self, name: str, *, kind: type, make: Callable[[], T]) -> None:
+    def __init__(
+        self, name: str, *, kind: type, make: Callable[[], T], check: Callable[[T], None] | None = None
+    ) -> None:
         """
         Keep what kwik has when nobody gives anything.
 
@@ -64,11 +66,13 @@ class Part[T]:
             name: The name that applications import, as `crud_users`; the function to give one is `use_` and this
             kind: The class of which everything that is given has to be an instance
             make: Makes kwik's own object, at the first use and not before, since it may need the models
+            check: Raises for an instance of the class that an application cannot give all the same
 
         """
         self.name = name
         self.kind = kind
         self._make = make
+        self._check_own = check
         self._own: T | None = None
         self._made: T | None = None
         self._first_use = ""
@@ -82,12 +86,14 @@ class Part[T]:
         Take what the application gives, once and before the first use.
 
         Raises:
-            TypeError: If it is no instance of the class of the part
+            TypeError: If it is no instance of the class of the part, or if the `check` of the part refuses it
             RuntimeError: If something was given already, or if kwik has used its own object
 
         """
         function = f"use_{self.name}"
         self._check(own, function, f"{function}({self._example}())")
+        if self._check_own is not None:
+            self._check_own(own)
         with self._lock:
             if self._own is not None:
                 given = self._own.__class__

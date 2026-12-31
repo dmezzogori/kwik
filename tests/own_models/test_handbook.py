@@ -1,0 +1,188 @@
+"""
+The examples of the handbook that declare or import the classes for kwik's tables, run as the pages have them.
+
+Each application runs in a process of its own, with an empty database, since its classes belong to the process. So the
+tests run with both sets of models.
+"""
+
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+from typing import TYPE_CHECKING
+from uuid import uuid4
+
+import pytest
+from sqlalchemy import text
+
+from tests.testing.inner_run import LIMIT_SECONDS
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncGenerator, Callable
+
+    from sqlalchemy.ext.asyncio import AsyncEngine
+
+    from kwik.settings import BaseKwikSettings
+
+HANDBOOK = Path(__file__).resolve().parents[2] / "docs" / "handbook" / "docs"
+if not HANDBOOK.is_dir():
+    pytest.skip("the handbook is not part of this distribution", allow_module_level=True)
+
+# An example that is a whole file has its path in the first line.
+FILE = re.compile(r"^```python\n(# (?P<path>[\w/]+\.py)\b.*?)^```", re.MULTILINE | re.DOTALL)
+
+SERVE = """
+import asyncio
+from contextlib import asynccontextmanager
+
+from kwik.testing import KwikClient
+
+@asynccontextmanager
+async def serving(kwik_app):
+    async with kwik_app.app.router.lifespan_context(kwik_app.app), KwikClient(kwik_app.app) as client:
+        yield client
+
+async def headers_of(client, email, password):
+    answer = await client.post("/api/v1/login/access-token", data={"username": email, "password": password})
+    assert answer.status_code == 200, answer.text
+    return {"Authorization": "Bearer " + answer.json()["access_token"]}
+
+"""
+
+TRY_HOME = f"""{SERVE}
+from main import kwik_app
+
+async def main():
+    async with serving(kwik_app) as client:
+        headers = await headers_of(client, "ada@example.com", "correct horse battery")
+        customer = {{"name": "Bakery", "email": "bakery@example.com"}}
+        created = await client.post("/api/v1/customers/", json=customer, headers=headers)
+        listed = await client.get("/api/v1/customers/?filter_key=name&value=Bakery", headers=headers)
+        assert (created.status_code, listed.json()["total"]) == (200, 1), (created.text, listed.text)
+
+asyncio.run(main())
+"""
+
+TRY_OWN_MODELS = f"""{SERVE}
+from fastapi import APIRouter
+
+import myapp.models
+from kwik import Kwik
+from kwik.crud import Context, crud_users as kwiks
+from kwik.models import Base, check_models
+from kwik.runner import AsyncRunner
+from kwik.schemas import UserRegistration
+from kwik.settings import BaseKwikSettings
+from myapp.models import Department, User
+from myapp.projects import router
+from myapp.users import AppUsers, crud_users
+
+PASSWORD = "correct horse battery"
+check_models()
+assert crud_users is kwiks
+assert crud_users.model is User
+runner = AsyncRunner(BaseKwikSettings)
+
+async def fill():
+    async with runner.transaction() as session:
+        await (await session.connection()).run_sync(Base.metadata.create_all)
+        context = Context(session=session, user=None)
+        for name, company in (("ada", "Bakery"), ("eva", "Bakery"), ("ugo", "Mill")):
+            registration = UserRegistration(
+                name=name, surname="Rossi", email=f"{{name}}@example.com", password=PASSWORD
+            )
+            user = await crud_users.create(obj_in=registration, context=context)
+            assert user.company == ""
+            user.company = company
+            if name == "ada":
+                user.departments.append(Department(name="ovens"))
+
+runner.run(fill)
+
+async def main():
+    kwik_app = Kwik(settings=BaseKwikSettings(), api_router=api_router)
+    async with serving(kwik_app) as client:
+        headers = await headers_of(client, "ada@example.com", PASSWORD)
+        me = await client.get("/api/v1/projects/me", headers=headers)
+        assert me.json() == {{"company": "Bakery", "departments": ["ovens"]}}, me.text
+        colleagues = await client.get("/api/v1/projects/colleagues", headers=headers)
+        assert colleagues.json() == ["ada", "eva"], colleagues.text
+        made = await client.post("/api/v1/projects/", json={{"name": "bread"}}, headers=headers)
+        assert made.json() == {{"name": "bread", "creator_user_id": 1}}, made.text
+
+from kwik.api import build_api_router
+api_router = APIRouter()
+api_router.include_router(build_api_router())
+api_router.include_router(router)
+asyncio.run(main())
+"""
+
+
+@pytest.fixture
+async def run_python(
+    engine: AsyncEngine, settings: BaseKwikSettings, tmp_path: Path
+) -> AsyncGenerator[Callable[[str], str]]:
+    """Return a function that runs a file or a script of the application, with an empty database."""
+    name = f"kwik_handbook_{uuid4().hex}"
+    autocommit = engine.execution_options(isolation_level="AUTOCOMMIT")
+    async with autocommit.connect() as connection:
+        await connection.execute(text(f"CREATE DATABASE {name}"))
+    environment = {
+        **os.environ,
+        "PYTHONPATH": str(tmp_path),
+        "KWIK_SECRET_KEY": "a-secret-key-that-is-only-for-this-test",
+        "KWIK_POSTGRES_SERVER": settings.POSTGRES_SERVER,
+        "KWIK_POSTGRES_PORT": settings.POSTGRES_PORT,
+        "KWIK_POSTGRES_USER": settings.POSTGRES_USER,
+        "KWIK_POSTGRES_PASSWORD": settings.POSTGRES_PASSWORD,
+        "KWIK_POSTGRES_DB": name,
+    }
+
+    def run(script: str) -> str:
+        arguments = [script] if script.endswith(".py") else ["-c", script]
+        done = subprocess.run(  # noqa: S603 - the scripts of this module and of kwik's own handbook
+            [sys.executable, *arguments],
+            cwd=tmp_path,
+            env=environment,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=LIMIT_SECONDS,
+        )
+        assert done.returncode == 0, done.stderr
+        return done.stdout
+
+    try:
+        yield run
+    finally:
+        async with autocommit.connect() as connection:
+            await connection.execute(text(f"DROP DATABASE {name} WITH (FORCE)"))
+
+
+def write_files_of(page: str, directory: Path) -> set[str]:
+    """Write the examples of a page that name their file, and return the paths."""
+    found = {match["path"]: match[1] for match in FILE.finditer((HANDBOOK / page).read_text("utf-8"))}
+    for path, content in found.items():
+        file = directory / path
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text(content, "utf-8")
+    return set(found)
+
+
+def test_the_application_of_the_home_page(tmp_path: Path, run_python: Callable[[str], str]) -> None:
+    """Both files run as they are, and the user of the second one can use the routes of the first."""
+    assert write_files_of("index.md", tmp_path) == {"main.py", "first_run.py"}
+
+    run_python("first_run.py")
+    run_python(TRY_HOME)
+
+
+def test_the_application_with_models_of_its_own(tmp_path: Path, run_python: Callable[[str], str]) -> None:
+    """The routes of the page answer with what the application has added to a user."""
+    files = write_files_of("own-models.md", tmp_path)
+    modules = {"myapp/models.py", "myapp/users.py", "myapp/dependencies.py", "myapp/projects.py"}
+    assert files == {*modules, "migrations/env.py"}
+
+    run_python("migrations/env.py")
+    run_python(TRY_OWN_MODELS)

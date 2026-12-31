@@ -384,7 +384,7 @@ If that function calls Alembic’s `config.set_main_option`, it has to [double e
 ```python
 import pytest
 from kwik.database import async_session_scope, create_async_session
-from kwik.models import User
+from kwik.models.plain import User  # or your own
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 

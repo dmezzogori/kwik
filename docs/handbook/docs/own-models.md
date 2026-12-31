@@ -1,0 +1,209 @@
+---
+title: Models of your own
+description: Your classes for the tables of users, roles, permissions and API keys, with columns and relationships of yours
+---
+
+# Models of your own
+
+Kwik works with users, roles, permissions and API keys, and the classes for these tables belong to your application. Kwik has their columns, and you declare the classes, with whatever columns and relationships you add. For a table to which you add nothing there is a class without additions:
+
+| Table | The columns of Kwik, from `kwik.models` | The class without additions, from `kwik.models.plain` |
+|---|---|---|
+| `users` | `UserColumns` | `User` |
+| `roles` | `RoleColumns` | `Role` |
+| `permissions` | `PermissionColumns` | `Permission` |
+| `api_keys` | `ApiKeyColumns` | `ApiKey` |
+
+An application that adds nothing has one line, in the module with its models:
+
+```python
+from kwik.models.plain import ApiKey, Permission, Role, User
+```
+
+Leave `ApiKey` out if your application has no API keys, and never had the table: without the class Alembic drops it. An application that uses none of the four tables has none of these imports, and then none of the tables either.
+
+## An example {#example}
+
+The users of this application work for a company and in departments. The other classes are those of Kwik:
+
+```python
+# myapp/models.py
+from kwik.models import Base, RecordInfoMixin, UserColumns
+from kwik.models.plain import ApiKey, Permission, Role
+from sqlalchemy import Column, ForeignKey, Table
+from sqlalchemy.orm import Mapped, mapped_column, relationship
+
+memberships = Table(
+    "memberships",
+    Base.metadata,
+    Column("user", ForeignKey("users.id"), primary_key=True),
+    Column("department", ForeignKey("departments.id"), primary_key=True),
+)
+
+
+class Department(Base):
+    __tablename__ = "departments"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str]
+
+
+class User(UserColumns, Base):
+    __tablename__ = "users"
+
+    company: Mapped[str] = mapped_column(server_default="")
+    departments: Mapped[list[Department]] = relationship(secondary=memberships, lazy="raise")
+
+
+class Project(Base, RecordInfoMixin):
+    __tablename__ = "projects"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str]
+```
+
+- **Give a column of yours a default, or let it be NULL.** Kwik creates users too, as in `POST /users/`, and knows nothing of your column. Its own routes neither take your columns nor show them, so write a route for that.
+- **`lazy="raise"`** makes a relationship that nobody has loaded raise an error that names it, as those of Kwik do. See [Relationships in responses](writing-endpoints.md#relationships).
+
+Name your class in the brackets of `CRUDUsers`, and what its methods take and return is your `User`:
+
+```python
+# myapp/users.py
+from kwik.crud import CRUDUsers, MaybeUserCtx, use_crud_users
+from sqlalchemy import select
+from sqlalchemy.orm import selectinload
+
+from myapp.models import User
+
+
+class AppUsers(CRUDUsers[User]):
+    select_options = (selectinload(User.departments),)
+
+    async def of_company(self, company: str, *, context: MaybeUserCtx) -> list[User]:
+        statement = select(User).where(User.company == company).order_by(User.name)
+        return list(await context.session.scalars(statement))
+
+
+crud_users = use_crud_users(AppUsers())
+```
+
+Kwik reads the user of a request through this object, so with these `select_options` each user has the departments loaded. That is one more statement for each request with a user. [The users, roles and permissions of Kwik](autocrud.md#parts) says more about `use_crud_users`, and `CRUDRoles[Role]`, `CRUDPermissions[Permission]` and `CRUDApiKeys[ApiKey]` work in the same way. Without a class in the brackets they work with yours too, and only a type checker does not know it.
+
+## Types for your endpoints {#types}
+
+`current_user` and `UserContext` of `kwik.dependencies` give an endpoint your user. A type checker cannot know that: for it this is somebody with the columns of Kwik, and `context.user.company` is an error. So declare the two for your class, once:
+
+```python
+# myapp/dependencies.py
+from typing import Annotated
+
+from fastapi import Depends
+from kwik.crud import Context
+from kwik.dependencies import get_current_user, get_user_context
+
+from myapp.models import User
+
+type UserCtx = Context[User]
+
+CurrentUser = Annotated[User, Depends(get_current_user)]
+UserContext = Annotated[UserCtx, Depends(get_user_context)]
+```
+
+They are the dependencies of Kwik, so the user is loaded once for a request, whichever names its endpoint and its other dependencies use.
+
+```python
+# myapp/projects.py
+from kwik.crud import AutoCRUD
+from kwik.routers import AuthenticatedRouter
+from pydantic import BaseModel
+
+from myapp.dependencies import CurrentUser, UserContext, UserCtx
+from myapp.models import Project
+from myapp.users import crud_users
+
+
+class ProjectDefinition(BaseModel):
+    name: str
+
+
+class ProjectProfile(BaseModel):
+    name: str
+    creator_user_id: int
+
+
+class Me(BaseModel):
+    company: str
+    departments: list[str]
+
+
+class ProjectCRUD(AutoCRUD[UserCtx, Project, ProjectDefinition, ProjectDefinition, int]): ...
+
+
+crud_projects = ProjectCRUD()
+router = AuthenticatedRouter(prefix="/projects")
+
+
+@router.get("/me")
+async def read_me(user: CurrentUser) -> Me:
+    return Me(company=user.company, departments=[department.name for department in user.departments])
+
+
+@router.get("/colleagues")
+async def read_colleagues(context: UserContext) -> list[str]:
+    users = await crud_users.of_company(context.user.company, context=context)
+    return [user.name for user in users]
+
+
+@router.post("/", response_model=ProjectProfile)
+async def create_project(project_in: ProjectDefinition, context: UserContext) -> Project:
+    return await crud_projects.create(obj_in=project_in, context=context)
+```
+
+- **`Context[User]` fits wherever Kwik takes a context of its own**, as in `crud_users.get`. A context of Kwik does not fit where you ask for `Context[User]`.
+- **For a model with audit columns** `AutoCRUD` takes every context that always has a user: `UserCtx` of `kwik.crud`, `Context[User]`, or a name that you give it. With `Context[User | None]`, `MaybeUserCtx`, `NoUserCtx` or `Context` without a class it raises a `ValueError`, since there may be nobody to write into them.
+
+### What a type checker sees {#type-checker}
+
+- **Import `crud_users` from your own module.** `kwik.crud.crud_users` is the same object, but for a type checker it returns `UserColumns`, the columns of Kwik alone.
+- **Name the class: `CRUDUsers[User]`.** An override of `permission_names(self, *, user: User, context: ...)` in a class that is derived from `CRUDUsers` alone is an error, since the method has to take every user with the columns of Kwik.
+- **What comes from another table has the columns of Kwik**: `user.roles` and `crud_users.get_roles(...)` are lists of `RoleColumns`. At run time they are objects of your class.
+- **This holds for the plain classes too.** `current_user` is not a `User` of `kwik.models.plain` for a type checker. A function of yours that gets `context.user` takes a `UserColumns`, or the endpoint has a `UserContext` as above.
+- We check this with mypy. pyright 1.1.414 has one more complaint: from Python 3.13 on it does not let a `Context[User]` pass for a `MaybeUserCtx`, nor a `UserCtx` of Kwik.
+
+## The rules {#rules}
+
+- **Declare the classes beside your models**, in a module that is imported before the application starts and before a task runs. Python reads the class, and Kwik notes it. Kwik looks it up when its own code runs, and never while a module is imported.
+- **The name of the table is fixed**, since foreign keys go by it: `users`, `roles`, `permissions` and `api_keys`. The base is `kwik.models.Base`, or a class that is derived from it with the same metadata. The schema is that of `Base.metadata`.
+- **There is one class for each table.** A second one is a `TypeError` that names both, and so is `kwik.models.plain.User` beside your own. Import the plain classes by name, and only those that you have not declared. A class that is derived from yours, as `Reader(User)`, is none for the table.
+- **`User`, `Role` and `Permission` belong together**, and `ApiKey` needs the three. Some of them alone raise a `ModelNotDeclaredError` that has the lines to write.
+- **An application does not start without a class that its routes need**: `User` for a route that asks who is calling and for the login, the users, the roles and the permissions of Kwik, and `ApiKey` for a route that takes API keys. After the start no class can come for a table that has none.
+- **`use_crud_users` takes an object for your class only.** With `class AppUsers(CRUDUsers[Reader])` it is a `TypeError` that names both classes. The other three functions do the same.
+- **A role has no `user_count` of yours**, since Kwik sets that: the number of users who have the role.
+
+`UserRole` and `RolePermission`, the tables between the three, stay in `kwik.models`. They are mapped when the third class is there, so import your models before you use one of the two at the top of a module. A class with [`AuthSessionColumns`](authentication.md#session-table) comes after the `User` as well.
+
+## Migrations {#migrations}
+
+Alembic compares the database with the classes that it finds. A table without a class is one to drop for it, so ask Kwik whether they are complete:
+
+```python
+# migrations/env.py: these lines are for where Alembic asks for the metadata
+import myapp.models
+from kwik.models import Base, check_models
+
+check_models()
+target_metadata = Base.metadata
+```
+
+`check_models()` raises when `User`, `Role` or `Permission` is missing and another one of the four classes is there. It says nothing when only `ApiKey` is missing, nor when all four are, as without the import of `myapp.models`. Read what Alembic has written before you run it.
+
+## In tests {#tests}
+
+The `conftest.py` imports your models, directly or with your application. The fixtures of [`kwik.testing`](testing-fixtures.md) then work with your classes: `admin_user` is a `User` of yours. `using` takes an object for the length of a test, see [Another object in a test](autocrud.md#replacing-in-tests).
+
+## Limits {#limits}
+
+- **No dataclasses.** `UserColumns` and the other three cannot be combined with SQLAlchemy's `MappedAsDataclass`.
+- **The order of the bases** is `(UserColumns, Base)` for a type checker. At run time the other one works too.
+- **With one or two of the three classes nothing works.** Each use of any model of the process then raises a `ModelNotDeclaredError`, also of one that has nothing to do with users, until the others are there.
+- **The start looks at the routes as they are declared.** An override in `app.dependency_overrides` that needs one of the classes is found at its first request.

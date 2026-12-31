@@ -17,8 +17,8 @@ then as the schemas write it. `get_by_email`, and with it the login, compares ex
 """
 
 from contextlib import suppress
-from functools import cache
-from typing import TYPE_CHECKING, ClassVar, Final, NamedTuple, cast
+from functools import cache, partial
+from typing import TYPE_CHECKING, Any, ClassVar, Final, NamedTuple, cast
 
 from sqlalchemy import and_, column, event, func, inspect, select, table, update
 from sqlalchemy.exc import InvalidRequestError
@@ -34,7 +34,7 @@ from kwik.exceptions import AuthenticationFailedError, InactiveUserError, UserNo
 from kwik.exceptions.base import TokenValidationError
 from kwik.logging import logger
 from kwik.models import RolePermission, UserColumns, UserRole
-from kwik.models._registry import declared
+from kwik.models._registry import declared, refuse_other_model
 from kwik.schemas import UserPasswordChange, UserProfileUpdate, UserRegistration
 
 from ._duplicates import refuse_duplicate
@@ -250,12 +250,13 @@ def _grants(user: UserColumns) -> Select[str, bool]:
     )
 
 
-class CRUDUsers(AutoCRUD[MaybeUserCtx, UserColumns, UserRegistration, UserProfileUpdate, int]):
+class CRUDUsers[U: UserColumns = UserColumns](AutoCRUD[MaybeUserCtx, U, UserRegistration, UserProfileUpdate, int]):
     """
     CRUD operations for users with authentication and authorization support.
 
-    An application derives a class from it to change what kwik does, and gives an instance of that to kwik beside its
-    models: ``crud_users = use_crud_users(AppUsers())``. For another rule about what a user may do, it overrides
+    An application derives a class from it to change what kwik does, ``class AppUsers(CRUDUsers[User])`` with its own
+    class for users, and gives an instance of that to kwik beside its models:
+    ``crud_users = use_crud_users(AppUsers())``. For another rule about what a user may do, it overrides
     `permission_names`, from which everything else follows.
     """
 
@@ -266,17 +267,17 @@ class CRUDUsers(AutoCRUD[MaybeUserCtx, UserColumns, UserRegistration, UserProfil
         """Look for an email as it was given, and then as the schemas write it."""
         return by_each_spelling(filters, "email", email_spelling)
 
-    async def _find_by_filters(self, filters: dict[str, str], context: MaybeUserCtx) -> UserColumns | None:
+    async def _find_by_filters(self, filters: dict[str, str], context: MaybeUserCtx) -> U | None:
         """Look for the user as `create_if_not_exist` describes; `create` hashes the password after it."""
         async with _connection_given_back(context.session):
             return await super()._find_by_filters(filters, context)
 
-    async def get_by_email(self, *, email: str, context: MaybeUserCtx) -> UserColumns | None:
+    async def get_by_email(self, *, email: str, context: MaybeUserCtx) -> U | None:
         """Get user by email address, which is compared exactly with the one that is stored."""
-        stmt = select(declared.User).where(declared.User.email == email)
+        stmt = select(self.model).where(self.model.email == email)
         return (await context.session.execute(stmt)).scalar_one_or_none()
 
-    async def create(self, *, obj_in: UserRegistration, context: MaybeUserCtx) -> UserColumns:
+    async def create(self, *, obj_in: UserRegistration, context: MaybeUserCtx) -> U:
         """
         Create new user with hashed password, flush it, and return it reloaded with ``select_options``.
 
@@ -289,20 +290,20 @@ class CRUDUsers(AutoCRUD[MaybeUserCtx, UserColumns, UserRegistration, UserProfil
             DuplicatedEntityError: If a user with the email exists
 
         """
-        db_obj = declared.User(
+        db_obj = self.model(
             name=obj_in.name,
             surname=obj_in.surname,
             email=obj_in.email,
             is_active=obj_in.is_active,
             hashed_password=await hash_password(obj_in.password),
         )
-        async with refuse_duplicate(context.session, declared.User):
+        async with refuse_duplicate(context.session, self.model):
             context.session.add(db_obj)
             await context.session.flush()
 
         return await self._reload(db_obj, context)
 
-    async def update(self, *, entity_id: int, obj_in: UserProfileUpdate, context: MaybeUserCtx) -> UserColumns:
+    async def update(self, *, entity_id: int, obj_in: UserProfileUpdate, context: MaybeUserCtx) -> U:
         """
         Update a user as `AutoCRUD.update` does.
 
@@ -311,10 +312,10 @@ class CRUDUsers(AutoCRUD[MaybeUserCtx, UserColumns, UserRegistration, UserProfil
             DuplicatedEntityError: If another user has the new email
 
         """
-        async with refuse_duplicate(context.session, declared.User):
+        async with refuse_duplicate(context.session, self.model):
             return await super().update(entity_id=entity_id, obj_in=obj_in, context=context)
 
-    async def authenticate(self, *, email: str, password: str, context: MaybeUserCtx) -> UserColumns:
+    async def authenticate(self, *, email: str, password: str, context: MaybeUserCtx) -> U:
         """
         Authenticate a user with email and password.
 
@@ -346,7 +347,7 @@ class CRUDUsers(AutoCRUD[MaybeUserCtx, UserColumns, UserRegistration, UserProfil
 
         return user
 
-    async def change_password(self, *, user_id: int, obj_in: UserPasswordChange, context: MaybeUserCtx) -> UserColumns:
+    async def change_password(self, *, user_id: int, obj_in: UserPasswordChange, context: MaybeUserCtx) -> U:
         """
         Change user password after validating old password, and flush it.
 
@@ -379,7 +380,7 @@ class CRUDUsers(AutoCRUD[MaybeUserCtx, UserColumns, UserRegistration, UserProfil
 
         return await self._write_password(user_db, hashed_password, context)
 
-    async def reset_password(self, *, email: str, password: str, context: MaybeUserCtx) -> UserColumns:
+    async def reset_password(self, *, email: str, password: str, context: MaybeUserCtx) -> U:
         """
         Reset user password by email, and flush it.
 
@@ -399,7 +400,7 @@ class CRUDUsers(AutoCRUD[MaybeUserCtx, UserColumns, UserRegistration, UserProfil
 
         return await self._reset(user_db, password, context)
 
-    async def admin_reset_password(self, *, user_id: int, password: str, context: MaybeUserCtx) -> UserColumns:
+    async def admin_reset_password(self, *, user_id: int, password: str, context: MaybeUserCtx) -> U:
         """
         Reset user password by user ID (admin operation, no old password required), as `reset_password` does.
 
@@ -414,7 +415,7 @@ class CRUDUsers(AutoCRUD[MaybeUserCtx, UserColumns, UserRegistration, UserProfil
 
         return await self._reset(user_db, password, context)
 
-    async def _reset(self, user_db: UserColumns | None, password: str, context: MaybeUserCtx) -> UserColumns:
+    async def _reset(self, user_db: U | None, password: str, context: MaybeUserCtx) -> U:
         """Give the user a password without asking for the old one."""
         if user_db is None:
             raise UserNotFoundError
@@ -433,7 +434,7 @@ class CRUDUsers(AutoCRUD[MaybeUserCtx, UserColumns, UserRegistration, UserProfil
         return await self._write_password(user_db, hashed_password, context)
 
     @staticmethod
-    async def _write_password(user_db: UserColumns, hashed_password: str, context: MaybeUserCtx) -> UserColumns:
+    async def _write_password(user_db: U, hashed_password: str, context: MaybeUserCtx) -> U:
         """Write the hash of the new password, after `_hold_account` and a look at what it has returned."""
         user_db.hashed_password = hashed_password
         await context.session.flush()
@@ -442,13 +443,13 @@ class CRUDUsers(AutoCRUD[MaybeUserCtx, UserColumns, UserRegistration, UserProfil
         return user_db
 
     @staticmethod
-    def is_active(user: UserColumns) -> UserColumns:
+    def is_active(user: U) -> U:
         """Check if user is active, raise exception if not."""
         if not user.is_active:
             raise InactiveUserError
         return user
 
-    async def permission_names(self, *, user: UserColumns, context: MaybeUserCtx) -> frozenset[str]:
+    async def permission_names(self, *, user: U, context: MaybeUserCtx) -> frozenset[str]:
         """
         Return the names of the permissions that the user holds: here those that active roles grant.
 
@@ -462,7 +463,7 @@ class CRUDUsers(AutoCRUD[MaybeUserCtx, UserColumns, UserRegistration, UserProfil
         """
         return frozenset(await context.session.scalars(_grants(user).where(declared.Role.is_active.is_(True))))
 
-    async def dormant_permission_names(self, *, user: UserColumns, context: MaybeUserCtx) -> frozenset[str]:
+    async def dormant_permission_names(self, *, user: U, context: MaybeUserCtx) -> frozenset[str]:
         """
         Return the names of the permissions that the user would hold again without being given them: of inactive roles.
 
@@ -482,7 +483,7 @@ class CRUDUsers(AutoCRUD[MaybeUserCtx, UserColumns, UserRegistration, UserProfil
         """Return whether the roles alone say what a user may do, so that a query can find everybody with a right."""
         return self._is_kwiks_own("permission_names") and self._is_kwiks_own("has_permissions")
 
-    async def _names_that_protect(self, *, user: UserColumns, context: MaybeUserCtx) -> tuple[set[str], set[str]]:
+    async def _names_that_protect(self, *, user: U, context: MaybeUserCtx) -> tuple[set[str], set[str]]:
         """
         Return the names of the permissions that the account of the user has, and others that it would have again.
 
@@ -507,7 +508,7 @@ class CRUDUsers(AutoCRUD[MaybeUserCtx, UserColumns, UserRegistration, UserProfil
             held |= {permission.name for permission in await self.get_permissions(user=user, context=context)}
         return held, granted - held
 
-    async def has_permissions(self, *, user: UserColumns, permissions: Sequence[str], context: MaybeUserCtx) -> bool:
+    async def has_permissions(self, *, user: U, permissions: Sequence[str], context: MaybeUserCtx) -> bool:
         """
         Check if the user has all the permissions provided: they are among those that `permission_names` gives.
 
@@ -536,12 +537,12 @@ class CRUDUsers(AutoCRUD[MaybeUserCtx, UserColumns, UserRegistration, UserProfil
         )
         return {spellings[name] if name in others - exist else name for name in names}
 
-    async def has_roles(self, *, user: UserColumns, roles: Sequence[str], context: MaybeUserCtx) -> bool:
+    async def has_roles(self, *, user: U, roles: Sequence[str], context: MaybeUserCtx) -> bool:
         """Check if the user holds all the roles provided; inactive roles are held by no one."""
         user_role_names = {role.name for role in await self.get_roles(user=user, context=context)}
         return all(role in user_role_names for role in roles)
 
-    async def get_permissions(self, *, user: UserColumns, context: MaybeUserCtx) -> list[PermissionColumns]:
+    async def get_permissions(self, *, user: U, context: MaybeUserCtx) -> list[PermissionColumns]:
         """
         Get all permissions that the user holds, each once.
 
@@ -567,7 +568,7 @@ class CRUDUsers(AutoCRUD[MaybeUserCtx, UserColumns, UserRegistration, UserProfil
             )
         return list((await context.session.scalars(stmt)).unique().all())
 
-    async def get_roles(self, *, user: UserColumns, context: MaybeUserCtx) -> list[RoleColumns]:
+    async def get_roles(self, *, user: U, context: MaybeUserCtx) -> list[RoleColumns]:
         """
         Get the roles the user holds: the active roles assigned to them, in assignment order.
 
@@ -597,13 +598,13 @@ _KWIKS_OWN: Final = {
     )
 }
 
-_part = Part("crud_users", kind=CRUDUsers, make=CRUDUsers)
+_part = Part[CRUDUsers]("crud_users", kind=CRUDUsers, make=CRUDUsers, check=partial(refuse_other_model, "users"))
 PARTS[_part.name] = _part
 
 crud_users = handle_of(_part)
 
 
-def use_crud_users[C: CRUDUsers](own: C) -> C:
+def use_crud_users[C: CRUDUsers[Any]](own: C) -> C:
     """
     Let kwik use `own` wherever it reads or writes users, and return `crud_users` with the type of `own`.
 
@@ -611,7 +612,8 @@ def use_crud_users[C: CRUDUsers](own: C) -> C:
     for the length of a block with `kwik.testing.using`.
 
     Raises:
-        TypeError: If `own` is no instance of `CRUDUsers`
+        TypeError: If `own` is no instance of `CRUDUsers`, or if its class is for another one than the application's
+            ``User``
         RuntimeError: If it was called already, or if kwik has used its own object
 
     """

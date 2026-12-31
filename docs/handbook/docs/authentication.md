@@ -5,7 +5,7 @@ description: Bearer tokens, optional auth sessions with refresh and revocation, 
 
 Kwik authenticates requests with a bearer token. By default the token is a self-contained JWT. If you give the application an auth session store, every token belongs to a session that can be refreshed and revoked.
 
-This page is about the people in `users`. For others who sign in, as the customers of a shop, there are [cookie sessions](cookie-sessions.md).
+This page is about the people in `users`. The class for that table is one of your application: each example needs a `User`, a `Role` and a `Permission`, which you [declare or import from `kwik.models.plain`](own-models.md) in the module with your models. For others who sign in, as the customers of a shop, there are [cookie sessions](cookie-sessions.md).
 
 ## Bearer tokens {#bearer-tokens}
 
@@ -88,6 +88,7 @@ from fastapi.requests import HTTPConnection
 from kwik import Kwik
 from kwik.auth import AuthSessionColumns, SqlAuthSessionStore
 from kwik.models import Base
+from kwik.models.plain import Permission, Role, User  # or your own
 from kwik.settings import BaseKwikSettings
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -106,7 +107,7 @@ kwik_app = Kwik(settings=settings, api_router=api_router, auth_session_store_fac
 app = kwik_app.app
 ```
 
-Make the migration of the table as for every model. More about it is [below](#session-table).
+The class for the sessions comes after the `User`, whose table it refers to. Make the migration of the table as for every model. More about it is [below](#session-table).
 
 The factory gets the request or the WebSocket, its database session and the settings, and None in place of the request [outside of both](#outside-fastapi). It is a plain function, not `async def` and not a generator, and always returns a store. A store that needs no database session goes to `Kwik` itself, with `auth_session_store=`: `InMemoryAuthSessionStore` for tests and for trying things out, or [one of your own](#store). `Kwik` takes a store or a factory, not both. It refuses a store that lacks a method or has one that is not a coroutine function: when it is constructed or, for the store of a factory, at the first request that needs it.
 
@@ -319,6 +320,7 @@ from fastapi.security import OAuth2PasswordRequestForm
 from kwik.api import build_api_router
 from kwik.api.endpoints.login import login_access_token
 from kwik.dependencies import AuthSessions, NoUserContext, Settings
+from kwik.models.plain import Permission, Role, User  # or your own
 from kwik.schemas import Token
 
 api_router = APIRouter()
@@ -779,7 +781,7 @@ Your own endpoints can apply the rule with `await kwik.dependencies.forbid_privi
 
 ## API keys {#api-keys}
 
-`kwik.routers.ApiKeyRouter` authenticates with an `X-API-Key` header instead of a bearer token, against the hashed keys in the table of `kwik.models.ApiKey`. An endpoint on it gets its context from `ApiKeyContext` and the user from `resolved_user`; `has_permission` works as on an `AuthenticatedRouter`. The key alone decides who makes the request: a bearer token sent with it is not looked at, and `current_user`, `current_token` and `UserContext` answer `401` there.
+`kwik.routers.ApiKeyRouter` authenticates with an `X-API-Key` header instead of a bearer token, against the hashed keys in the table `api_keys`, for which your application has [a class](own-models.md): its own, or `ApiKey` of `kwik.models.plain`. An endpoint on it gets its context from `ApiKeyContext` and the user from `resolved_user`; `has_permission` works as on an `AuthenticatedRouter`. The key alone decides who makes the request: a bearer token sent with it is not looked at, and `current_user`, `current_token` and `UserContext` answer `401` there.
 
 ### Issuing and revoking keys {#issuing-api-keys}
 
@@ -791,7 +793,8 @@ from fastapi import Response
 from kwik.crud import NewApiKey, crud_api_keys
 from kwik.dependencies import UserContext, current_token
 from kwik.exceptions import AccessDeniedError
-from kwik.models.plain import ApiKey
+from kwik.models import ApiKeyColumns
+from kwik.models.plain import ApiKey, Permission, Role, User  # or your own
 from kwik.routers import AuthenticatedRouter
 from kwik.schemas import ApiKeyDefinition, ApiKeyIssued, ApiKeyProfile
 
@@ -815,12 +818,12 @@ async def issue_key(
 
 
 @keys_router.get("/", response_model=list[ApiKeyProfile])
-async def list_keys(context: UserContext) -> list[ApiKey]:
+async def list_keys(context: UserContext) -> list[ApiKeyColumns]:
     return await crud_api_keys.keys_of(user_id=context.user.id, context=context)
 
 
 @keys_router.delete("/{key_id}", response_model=ApiKeyProfile)
-async def revoke_key(key_id: int, context: UserContext, token: current_token) -> ApiKey:
+async def revoke_key(key_id: int, context: UserContext, token: current_token) -> ApiKeyColumns:
     refuse_impersonation(token)
     return await crud_api_keys.revoke(key_id=key_id, user_id=context.user.id, context=context)
 ```

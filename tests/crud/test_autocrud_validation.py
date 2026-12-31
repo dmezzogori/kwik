@@ -1,5 +1,6 @@
 """Test AutoCRUD context validation functionality."""
 
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar
 from unittest.mock import Mock, patch
 
@@ -14,14 +15,15 @@ from sqlalchemy.orm import DeclarativeBase, Mapped, aliased, column_property, ma
 import kwik.crud
 from kwik.crud import Context
 from kwik.crud.autocrud import AutoCRUD, sort_query
-from kwik.crud.context import NoUserCtx, UserCtx
-from kwik.models import Base
+from kwik.crud.context import MaybeUserCtx, NoUserCtx, UserCtx
+from kwik.dependencies import NoUserContext, UserContext
+from kwik.models import Base, UserColumns
+from tests.app_models import User
 
 if TYPE_CHECKING:
     from sqlalchemy import ColumnElement
 
     from kwik.database import KwikAsyncSession
-    from tests.app_models import User
 
 
 class _LocalBase(DeclarativeBase):
@@ -308,6 +310,170 @@ def test_a_model_with_audit_fields_needs_a_user_through_a_base_class() -> None:
 
     with pytest.raises(ValueError, match="Use UserCtx as the first generic parameter"):
         TestCRUD()
+
+
+type _AppCtx = Context[User]
+type _AppMaybeCtx = Context[User | None]
+type _CtxOf[U: UserColumns | None] = Context[U]
+type _AnyUser = User
+
+
+@dataclass(slots=True, frozen=True)
+class _TenantContext[U: UserColumns | None](Context[U]):
+    """A context of an application, with something besides."""
+
+
+class _AuditedFor[Ctx: Context](AutoCRUD[Ctx, ModelWithAuditFields, _CreateSchema, _UpdateSchema, int]):
+    """A base class that leaves the context open."""
+
+
+class _AuditedBy[U: UserColumns | None](AutoCRUD[Context[U], ModelWithAuditFields, _CreateSchema, _UpdateSchema, int]):
+    """A base class that leaves the user of the context open."""
+
+
+@pytest.mark.parametrize(
+    "context",
+    [
+        UserCtx,
+        Context[UserColumns],
+        Context[User],
+        Context[_AnyUser],
+        _AppCtx,
+        _CtxOf[User],
+        UserContext,
+        _TenantContext[User],
+    ],
+    ids=["kwiks", "columns", "own", "own_by_a_name", "alias", "alias_with_a_parameter", "dependency", "derived"],
+)
+def test_a_context_whose_user_cannot_be_none_fits_a_model_with_audit_fields(context: Any) -> None:  # noqa: ANN401 - a type
+    """Whatever class with kwik's columns it has, and whatever name an application gives it."""
+
+    class Directly(AutoCRUD[context, ModelWithAuditFields, _CreateSchema, _UpdateSchema, int]):
+        """It names the context itself."""
+
+    class Through(_AuditedFor[context]):
+        """It names the context for a base class."""
+
+    assert Directly().record_creator_user_id
+    assert Through().record_creator_user_id
+
+
+@pytest.mark.parametrize(
+    "context",
+    [
+        Context,
+        NoUserCtx,
+        MaybeUserCtx,
+        Context[None],
+        Context[User | None],
+        Context[Any],
+        _AppMaybeCtx,
+        _CtxOf[None],
+        NoUserContext,
+        _TenantContext,
+        _TenantContext[User | None],
+    ],
+    ids=[
+        "open",
+        "kwiks_without_a_user",
+        "kwiks_with_or_without_one",
+        "none",
+        "own_or_none",
+        "any",
+        "alias",
+        "alias_with_a_parameter",
+        "dependency",
+        "derived_and_open",
+        "derived",
+    ],
+)
+def test_a_context_whose_user_may_be_none_does_not_fit_a_model_with_audit_fields(context: Any) -> None:  # noqa: ANN401 - a type
+    """There would be nobody to write into the audit columns."""
+
+    class Directly(AutoCRUD[context, ModelWithAuditFields, _CreateSchema, _UpdateSchema, int]):
+        """It names the context itself."""
+
+    class Through(_AuditedFor[context]):
+        """It names the context for a base class."""
+
+    for crud in (Directly, Through):
+        with pytest.raises(ValueError, match="Use UserCtx as the first generic parameter"):
+            crud()
+
+
+def test_a_base_class_that_leaves_the_user_open() -> None:
+    """The class of the user reaches the context, and without one the user may be None."""
+
+    class Fits(_AuditedBy[User]):
+        """It says that there is a user."""
+
+    class DoesNotFit(_AuditedBy[User | None]):
+        """It says that there may be none."""
+
+    assert Fits().record_creator_user_id
+    for crud in (DoesNotFit, _AuditedBy):
+        with pytest.raises(ValueError, match="but Context parameter is Context"):
+            crud()
+
+
+def test_a_model_without_audit_fields_takes_every_context() -> None:
+    """Its context is not looked at, so it may also name a class that is imported for type checkers only."""
+    type Unreadable = Context[NotImported]  # noqa: F821
+
+    for context in (Context, NoUserCtx, MaybeUserCtx, _AppMaybeCtx, Unreadable):
+
+        class Plain(AutoCRUD[context, ModelWithoutAuditFields, _CreateSchema, _UpdateSchema, int]):
+            """It has nobody to name."""
+
+        assert not Plain().record_creator_user_id
+
+
+class _Repository[Model: Base](AutoCRUD[UserCtx, Model, _CreateSchema, _UpdateSchema, int]):
+    """A base class of an application for all of its models."""
+
+
+class _AuditedRepository[Model: ModelWithAuditFields](_Repository[Model]):
+    """A base class for one model, and for those that are derived from it."""
+
+
+class _DefaultRepository[Model: Base = ModelWithoutAuditFields](_Repository[Model]):
+    """A base class for every model, and for one of them when nobody names another."""
+
+
+def test_the_model_of_a_class_that_names_none() -> None:
+    """It is what a type checker takes too: the default of the parameter, or else its bound."""
+
+    class Derived(_AuditedRepository):
+        """It names no model either."""
+
+    assert _AuditedRepository().model is ModelWithAuditFields
+    assert Derived().model is ModelWithAuditFields
+    assert _DefaultRepository().model is ModelWithoutAuditFields
+
+
+def test_a_bound_that_is_no_model_is_no_answer() -> None:
+    """`Base` says nothing, and neither does an abstract class."""
+
+    class Named(Base):
+        """What several models have."""
+
+        __abstract__ = True
+
+    class NamedRepository[Model: Named](_Repository[Model]):
+        """A base class for those models."""
+
+    for crud in (_Repository, NamedRepository):
+        with pytest.raises(ValueError, match="Model type must be specified via generic type parameters"):
+            crud()
+
+
+def test_a_model_that_is_named_comes_before_a_bound() -> None:
+    """Also when a base class that names none comes first."""
+
+    class Both(_AuditedRepository, _Repository[ModelWithoutAuditFields]):
+        """The second base class names a model."""
+
+    assert Both().model is ModelWithoutAuditFields
 
 
 class _Listed(_LocalBase):

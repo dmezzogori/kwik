@@ -236,7 +236,7 @@ It writes what is pending first, and then reads each object again that the sessi
 ```python
 import asyncio
 
-from kwik.models import Role
+from kwik.models.plain import Role  # or your own
 from kwik.testing import IdentityAwareTestClient
 
 

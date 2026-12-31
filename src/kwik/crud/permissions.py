@@ -14,14 +14,15 @@ The schemas write a name in lower case and without spaces around it. `create_if_
 name as it was given, and then as the schemas write it.
 """
 
-from typing import TYPE_CHECKING, ClassVar, cast
+from functools import partial
+from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 from sqlalchemy import inspect, select
 
 from kwik._parts import PARTS, Part, handle_of
 from kwik._removed_names import removed_names
 from kwik.models import PermissionColumns, RolePermission
-from kwik.models._registry import declared
+from kwik.models._registry import declared, refuse_other_model
 from kwik.schemas import PermissionDefinition, PermissionUpdate
 
 from ._duplicates import refuse_duplicate
@@ -34,7 +35,9 @@ if TYPE_CHECKING:
     from kwik.models import RoleColumns
 
 
-class CRUDPermissions(AutoCRUD[UserCtx, PermissionColumns, PermissionDefinition, PermissionUpdate, int]):
+class CRUDPermissions[P: PermissionColumns = PermissionColumns](
+    AutoCRUD[UserCtx, P, PermissionDefinition, PermissionUpdate, int]
+):
     """CRUD operations for permissions with role association management."""
 
     # Expose only safe/public fields for list filtering/sorting
@@ -44,11 +47,11 @@ class CRUDPermissions(AutoCRUD[UserCtx, PermissionColumns, PermissionDefinition,
         """Look for a name as it was given, and then as the schemas write it."""
         return by_each_spelling(filters)
 
-    async def get_by_name(self, *, name: str, context: UserCtx) -> PermissionColumns | None:
+    async def get_by_name(self, *, name: str, context: UserCtx) -> P | None:
         """Get a permission by name, written as in the database or as for `create`, if any."""
         return await self._find_by_filters({"name": name}, context)
 
-    async def create(self, *, obj_in: PermissionDefinition, context: UserCtx) -> PermissionColumns:
+    async def create(self, *, obj_in: PermissionDefinition, context: UserCtx) -> P:
         """
         Create a permission as `AutoCRUD.create` does.
 
@@ -56,10 +59,10 @@ class CRUDPermissions(AutoCRUD[UserCtx, PermissionColumns, PermissionDefinition,
             DuplicatedEntityError: If a permission of the name exists
 
         """
-        async with refuse_duplicate(context.session, declared.Permission):
+        async with refuse_duplicate(context.session, self.model):
             return await super().create(obj_in=obj_in, context=context)
 
-    async def update(self, *, entity_id: int, obj_in: PermissionUpdate, context: UserCtx) -> PermissionColumns:
+    async def update(self, *, entity_id: int, obj_in: PermissionUpdate, context: UserCtx) -> P:
         """
         Update a permission as `AutoCRUD.update` does.
 
@@ -68,7 +71,7 @@ class CRUDPermissions(AutoCRUD[UserCtx, PermissionColumns, PermissionDefinition,
             DuplicatedEntityError: If another permission has the new name
 
         """
-        async with refuse_duplicate(context.session, declared.Permission):
+        async with refuse_duplicate(context.session, self.model):
             return await super().update(entity_id=entity_id, obj_in=obj_in, context=context)
 
     async def _get_role_associations(self, *, permission_id: int, context: UserCtx) -> list[RolePermission]:
@@ -76,7 +79,7 @@ class CRUDPermissions(AutoCRUD[UserCtx, PermissionColumns, PermissionDefinition,
         stmt = select(RolePermission).where(RolePermission.permission_id == permission_id)
         return list((await context.session.scalars(stmt)).all())
 
-    async def purge_all_roles(self, *, permission_id: int, context: UserCtx) -> PermissionColumns:
+    async def purge_all_roles(self, *, permission_id: int, context: UserCtx) -> P:
         """
         Remove a permission from every role that has it, and return it; the permission itself stays.
 
@@ -101,7 +104,7 @@ class CRUDPermissions(AutoCRUD[UserCtx, PermissionColumns, PermissionDefinition,
                 await reload_loaded(context.session, obj, "permissions")
         return permission
 
-    async def delete(self, *, entity_id: int, context: UserCtx) -> PermissionColumns:
+    async def delete(self, *, entity_id: int, context: UserCtx) -> P:
         """
         Delete a permission by id.
 
@@ -114,7 +117,7 @@ class CRUDPermissions(AutoCRUD[UserCtx, PermissionColumns, PermissionDefinition,
         await self.purge_all_roles(permission_id=entity_id, context=context)
         return await super().delete(entity_id=entity_id, context=context)
 
-    async def get_roles_assigned_to(self, *, permission: PermissionColumns, context: UserCtx) -> list[RoleColumns]:
+    async def get_roles_assigned_to(self, *, permission: P, context: UserCtx) -> list[RoleColumns]:
         """Get all roles assigned to a specific permission, in assignment order, in one query."""
         stmt = (
             select(declared.Role)
@@ -124,7 +127,7 @@ class CRUDPermissions(AutoCRUD[UserCtx, PermissionColumns, PermissionDefinition,
         )
         return await roles_with_user_count(context.session, stmt)
 
-    async def get_roles_assignable_to(self, *, permission: PermissionColumns, context: UserCtx) -> list[RoleColumns]:
+    async def get_roles_assignable_to(self, *, permission: P, context: UserCtx) -> list[RoleColumns]:
         """Get all roles not assigned to the specified permission."""
         # Get all roles that do not have a role-permission association with this permission
         assigned_role_ids_subq = select(RolePermission.role_id).where(RolePermission.permission_id == permission.id)
@@ -132,20 +135,23 @@ class CRUDPermissions(AutoCRUD[UserCtx, PermissionColumns, PermissionDefinition,
         return await roles_with_user_count(context.session, stmt)
 
 
-_part = Part("crud_permissions", kind=CRUDPermissions, make=CRUDPermissions)
+_part = Part[CRUDPermissions](
+    "crud_permissions", kind=CRUDPermissions, make=CRUDPermissions, check=partial(refuse_other_model, "permissions")
+)
 PARTS[_part.name] = _part
 
 crud_permissions = handle_of(_part)
 
 
-def use_crud_permissions[C: CRUDPermissions](own: C) -> C:
+def use_crud_permissions[C: CRUDPermissions[Any]](own: C) -> C:
     """
     Let kwik use `own` for permissions, and return `crud_permissions` with the type of `own`.
 
     An application calls it once, beside its models, as `use_crud_users`.
 
     Raises:
-        TypeError: If `own` is no instance of `CRUDPermissions`
+        TypeError: If `own` is no instance of `CRUDPermissions`, or if its class is for another one than the
+            application's ``Permission``
         RuntimeError: If it was called already, or if kwik has used its own object
 
     """

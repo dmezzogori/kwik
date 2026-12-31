@@ -24,22 +24,22 @@ from kwik.crud.context import UserCtx
 class MyCRUD(AutoCRUD[UserCtx, Model, CreateSchema, UpdateSchema, int]): ...
 ```
 
-- `Ctx`: one of `UserCtx`, `NoUserCtx`, or `MaybeUserCtx` from `kwik.crud.context`.
+- `Ctx`: one of `UserCtx`, `NoUserCtx`, or `MaybeUserCtx` from `kwik.crud.context`, or a context [with your own user](own-models.md#types), as `Context[User]`.
 - `Model`: your SQLAlchemy model (subclass of `kwik.models.Base`).
 - `CreateSchema` / `UpdateSchema`: Pydantic models used for input.
 - `PkType`: the primary key type, usually `int`.
 
 Important:
 
-- If your model has audit columns (`creator_user_id`, `last_modifier_user_id`), you must use `UserCtx`. AutoCRUD validates this at construction and raises a `ValueError` otherwise.
-- AutoCRUD takes the model type from the generics, so a class without them cannot be constructed. The constructor takes no arguments: `MyCRUD()`.
+- If your model has audit columns (`creator_user_id`, `last_modifier_user_id`), you must use `UserCtx`, or another context that always has a user. AutoCRUD validates this at construction and raises a `ValueError` otherwise.
+- AutoCRUD takes the model type from the generics, so a class without them cannot be constructed. A base class of yours may leave it open: `class Repository[M: Base](AutoCRUD[UserCtx, M, ...])`. What nobody names is the default of the parameter, or else its bound, if that is a model. The constructor takes no arguments: `MyCRUD()`.
 
 ## Context and Audit Fields {#context-audit}
 
 AutoCRUD inspects your model for audit columns:
 
-- If found and you used `UserCtx`, it will set `creator_user_id` on `create()` and `last_modifier_user_id` on `update()` when `context.user` is present.
-- If you try to use `NoUserCtx` with a model that has audit columns, AutoCRUD raises a `ValueError` at instantiation time.
+- If found, it will set `creator_user_id` on `create()` and `last_modifier_user_id` on `update()` when `context.user` is present.
+- If you try to use `NoUserCtx`, `MaybeUserCtx` or `Context[User | None]` with a model that has audit columns, AutoCRUD raises a `ValueError` at instantiation time.
 - Rows that your own code writes, without AutoCRUD, can have [who created and changed them](database.md#audit-user) too.
 
 Example behavior (simplified):
@@ -335,7 +335,8 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from kwik.crud import AutoCRUD
 from kwik.crud.context import UserCtx
-from kwik.models import Base, RecordInfoMixin, User
+from kwik.models import Base, RecordInfoMixin
+from kwik.models.plain import Permission, Role, User  # or your own
 
 
 # Model with audit fields (from RecordInfoMixin)
@@ -398,10 +399,10 @@ Kwik’s endpoints and dependencies use the object `crud_users`. To change what 
 
 ```python
 from kwik.crud import CRUDUsers, MaybeUserCtx, use_crud_users
-from kwik.models import User
+from kwik.models.plain import Permission, Role, User  # or your own
 
 
-class AppUsers(CRUDUsers):
+class AppUsers(CRUDUsers[User]):
     async def authenticate(self, *, email: str, password: str, context: MaybeUserCtx) -> User:
         return await super().authenticate(email=email.lower(), password=password, context=context)
 
@@ -409,9 +410,11 @@ class AppUsers(CRUDUsers):
 crud_users = use_crud_users(AppUsers())
 ```
 
+The class in the brackets is the one of your application for users, [your own](own-models.md) or that of `kwik.models.plain`. An object for another class is a `TypeError`.
+
 What `use_crud_users` returns is the object that `kwik.crud.crud_users` is too. It hands on to yours, so it does not matter which of the two a module imports, and a type checker knows the methods that your class adds to the first. Make the call beside your models, after them, in a module that the application imports before it uses `crud_users`. It counts for the whole process, and there is one. A second call is a `RuntimeError`, and so is one after Kwik has used its own object, with the file and the line of that first use.
 
-`use_crud_roles`, `use_crud_permissions` and `use_crud_api_keys` do the same for `crud_roles`, `crud_permissions` and `crud_api_keys`, with the classes `CRUDRoles`, `CRUDPermissions` and `CRUDApiKeys`.
+`use_crud_roles`, `use_crud_permissions` and `use_crud_api_keys` do the same for `crud_roles`, `crud_permissions` and `crud_api_keys`, with the classes `CRUDRoles[Role]`, `CRUDPermissions[Permission]` and `CRUDApiKeys[ApiKey]`.
 
 Derive the class from `CRUDUsers` so that it keeps every method Kwik calls: besides those above these are `get_by_email`, `authenticate`, `change_password`, `reset_password`, `admin_reset_password`, `permission_names`, `dormant_permission_names`, `has_permissions`, `get_permissions` and `get_roles`. Kwik awaits each and passes `context=`. An override that is a plain function, or that takes no `context`, fails at the first request that needs it.
 
@@ -432,12 +435,14 @@ async def test_a_login_that_fails(client, monkeypatch):
 
 Inside of the block, patch the object that you give, as here, and not `crud_users`. pytest takes a patch back when the test is over. By then the block has ended and `crud_users` hands on to another object, which the undo reaches in place of yours: either it raises an `AttributeError`, and what else the test has patched stays, or that object is left with a method of yours. Which of the two depends on the version of pytest. A test without `using` can patch `crud_users` itself.
 
+With pytest 9.2 one kind of patch through `crud_users` is not undone: that of an attribute for which your class has a property with a setter, or a slot. Patch the object that you gave to `use_crud_users` for these.
+
 ### Another rule for permissions {#permission-source}
 
 By default a user holds what their active roles grant. For another rule, such as a level or a plan, override `permission_names`, and only this: the permissions of a route, the lists of `GET /users/me/permissions`, the [escalation guard](authentication.md#escalation-guard) and every impersonation go by it.
 
 ```python
-class StaffUsers(CRUDUsers):
+class StaffUsers(CRUDUsers[User]):
     async def permission_names(self, *, user: User, context: MaybeUserCtx) -> frozenset[str]:
         level = await context.session.scalar(select(Staff.level).where(Staff.user_id == user.id))
         return LEVELS.get(level, frozenset())  # yours: the names that each level gives

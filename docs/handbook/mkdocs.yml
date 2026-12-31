@@ -30,6 +30,7 @@ nav:
     - Endpoints: writing-endpoints.md
     - AutoCRUD: autocrud.md
     - Database: database.md
+    - Models of your own: own-models.md
     - Errors: errors.md
     - Files: files.md
     - Authentication: authentication.md

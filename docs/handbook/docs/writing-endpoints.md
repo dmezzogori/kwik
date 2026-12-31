@@ -14,7 +14,7 @@ What you’ll learn:
 - What `async def` asks of an endpoint, and how to load the relationships of a response
 - How to annotate endpoints and raise framework exceptions cleanly
 
-The examples belong to an application `myapp`. Its models, schemas and CRUD classes are in the [walkthrough](#example-projects).
+The examples belong to an application `myapp`. Its models, schemas and CRUD classes are in the [walkthrough](#example-projects); among the models are the classes for [the tables of Kwik](own-models.md).
 
 ## Quick Mental Model {#quick-mental-model}
 
@@ -92,10 +92,10 @@ All requests of a worker process share one event loop. An endpoint that awaits t
 from kwik.crud import crud_users
 from kwik.dependencies import UserContext, current_user
 from kwik.exceptions import AccessDeniedError
-from kwik.models import User
+from kwik.models import UserColumns
 
 
-async def is_member(user: User, context: UserContext) -> bool:
+async def is_member(user: UserColumns, context: UserContext) -> bool:
     return await crud_users.has_roles(user=user, roles=["member"], context=context)
 
 
@@ -103,6 +103,8 @@ async def require_member(user: current_user, context: UserContext) -> None:
     if not is_member(user, context):  # wrong: a coroutine is true; write `not await is_member(...)`
         raise AccessDeniedError
 ```
+
+`UserColumns` is what a type checker knows of the user; [with a class of your own](own-models.md#types) it is that class.
 
 These find a missing `await`:
 
@@ -341,7 +343,7 @@ async def handler(context: UserContext) -> None: ...
 
 ### Authentication (current_user / current_token)
 
-`current_user` gives you the authenticated `User` model; `current_token` exposes the decoded token payload (`src/kwik/dependencies/users.py`, `src/kwik/dependencies/token.py`). Clients send `Authorization: Bearer <token>`; see [Authentication and sessions](authentication.md) for refresh tokens and revocation.
+`current_user` gives you the authenticated user, an object of [your application's class](own-models.md#types); `current_token` exposes the decoded token payload (`src/kwik/dependencies/users.py`, `src/kwik/dependencies/token.py`). Clients send `Authorization: Bearer <token>`; see [Authentication and sessions](authentication.md) for refresh tokens and revocation.
 
 Use `user: current_user` when you need ownership/auditing in the handler body.
 
@@ -575,7 +577,8 @@ What you’d have around it, besides the [permissions](#defining-new-permissions
 - The model (in `myapp/models.py`), with a relationship to the user who created the project:
 
   ```python
-  from kwik.models import Base, RecordInfoMixin, User
+  from kwik.models import Base, RecordInfoMixin
+  from kwik.models.plain import Permission, Role, User  # the tables of Kwik, or your own
   from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 
@@ -786,6 +789,7 @@ re-declares the route on its own router and builds kwik's routes without it:
 from fastapi import APIRouter
 from kwik.api import build_api_router
 
+import myapp.models  # with the classes for the tables of Kwik, too
 from myapp.user_overrides import user_overrides_router
 
 api_router = APIRouter()
@@ -829,7 +833,7 @@ from kwik.api.endpoints.users import admin_reset_password
 from kwik.core.enum import Permissions
 from kwik.dependencies import AuthSessions, Settings, UserContext, current_token, has_permission
 from kwik.exceptions import AccessDeniedError
-from kwik.models import User
+from kwik.models import UserColumns
 from kwik.routers import AuthenticatedRouter
 from kwik.schemas import AdminPasswordReset, UserProfile
 
@@ -848,7 +852,7 @@ async def reset_password_of_another_user(
     settings: Settings,
     token: current_token,
     store: AuthSessions,
-) -> User:
+) -> UserColumns:
     if user_id == context.user.id:
         raise AccessDeniedError(detail="Change your own password with PUT /users/me/password")
     return await admin_reset_password(

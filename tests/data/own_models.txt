@@ -1,0 +1,224 @@
+"""
+A module of an application with classes of its own, for a type checker: it refuses each line that ends in "refused".
+
+It is no Python file, so that the checks of kwik's own sources do not find what is wrong in it.
+"""
+
+from collections.abc import Sequence
+from typing import Annotated, Any, assert_type
+
+from fastapi import APIRouter, Depends
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import Mapped, mapped_column, selectinload
+
+from kwik.crud import (
+    AutoCRUD,
+    Context,
+    CRUDApiKeys,
+    CRUDPermissions,
+    CRUDRoles,
+    CRUDUsers,
+    MaybeUserCtx,
+    NewApiKey,
+    NoUserCtx,
+    UserCtx,
+    use_crud_api_keys,
+    use_crud_permissions,
+    use_crud_roles,
+    use_crud_users,
+)
+from kwik.crud import crud_api_keys as kwiks_api_keys
+from kwik.crud import crud_users as kwiks_users
+from kwik.dependencies import UserContext, current_user, get_current_user, get_user_context
+from kwik.models import ApiKeyColumns, Base, PermissionColumns, RecordInfoMixin, RoleColumns, UserColumns
+from kwik.models.plain import Permission
+from kwik.schemas import UserProfileUpdate, UserRegistration
+from kwik.testing import using
+
+
+class User(UserColumns, Base):
+    """The users of the application."""
+
+    __tablename__ = "users"
+
+    company: Mapped[str] = mapped_column(server_default="")
+
+
+class Role(RoleColumns, Base):
+    """The roles of the application."""
+
+    __tablename__ = "roles"
+
+    level: Mapped[int] = mapped_column(server_default="0")
+
+
+class ApiKey(ApiKeyColumns, Base):
+    """The API keys of the application."""
+
+    __tablename__ = "api_keys"
+
+    note: Mapped[str] = mapped_column(server_default="")
+
+
+class Project(RecordInfoMixin, Base):
+    """A model with audit columns."""
+
+    __tablename__ = "projects"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+
+
+type AppUserCtx = Context[User]
+type AppMaybeUserCtx = Context[User | None]
+CurrentUser = Annotated[User, Depends(get_current_user)]
+AppUserContext = Annotated[AppUserCtx, Depends(get_user_context)]
+
+
+class AppUsers(CRUDUsers[User]):
+    """What the application changes about users, with its own class in every signature."""
+
+    select_options = (selectinload(User.roles),)
+
+    async def permission_names(self, *, user: User, context: MaybeUserCtx) -> frozenset[str]:
+        """Return no permission for the users of one company."""
+        if user.company == "Bakery":
+            return frozenset()
+        return await super().permission_names(user=user, context=context)
+
+    async def create(self, *, obj_in: UserRegistration, context: MaybeUserCtx) -> User:
+        """Return what kwik does."""
+        user = await super().create(obj_in=obj_in, context=context)
+        assert_type(user, User)
+        return user
+
+    async def of_company(self, company: str, context: MaybeUserCtx) -> list[User]:
+        """Read users in a method that kwik does not have."""
+        assert_type(self.model, type[User])
+        return await self._all(select(self.model).where(User.company == company), context)
+
+
+class AppRoles(CRUDRoles[Role]): ...
+
+
+class AppPermissions(CRUDPermissions[Permission]): ...
+
+
+class AppApiKeys(CRUDApiKeys[ApiKey]): ...
+
+
+crud_users = use_crud_users(AppUsers())
+crud_roles = use_crud_roles(AppRoles())
+crud_permissions = use_crud_permissions(AppPermissions())
+crud_api_keys = use_crud_api_keys(AppApiKeys())
+assert_type(crud_users, AppUsers)
+assert_type(crud_roles, AppRoles)
+assert_type(crud_permissions, AppPermissions)
+assert_type(crud_api_keys, AppApiKeys)
+assert_type(use_crud_users(CRUDUsers[User]()), CRUDUsers[User])
+
+
+class ProjectCRUD(AutoCRUD[AppUserCtx, Project, UserRegistration, UserProfileUpdate, int]): ...
+
+
+router = APIRouter()
+
+
+@router.get("/users")
+async def read_users(context: AppUserContext, user: CurrentUser, somebody: AppMaybeUserCtx, nobody: NoUserCtx) -> None:
+    """Read users, with the types of the application's own class."""
+    assert_type(user.company, str)
+    assert_type(context.user, User)
+    assert_type(context.user.company, str)
+    assert_type(somebody.user, User | None)
+    assert_type(await crud_users.get(entity_id=1, context=context), User | None)
+    assert_type(await crud_users.get_if_exist(entity_id=1, context=somebody), User)
+    assert_type(await crud_users.get_by_email(email="", context=nobody), User | None)
+    assert_type(await crud_users.get_multi(context=context), tuple[int, list[User]])
+    assert_type(await crud_users.authenticate(email="", password="", context=context), User)
+    assert_type(await crud_users.of_company("Bakery", context), list[User])
+    assert_type(crud_users.is_active(user), User)
+    # What comes from another table has the columns of it, whatever class the application has.
+    assert_type(user.roles, list[RoleColumns])
+    assert_type(await crud_users.get_roles(user=user, context=context), list[RoleColumns])
+    assert_type(await crud_users.get_permissions(user=user, context=context), list[PermissionColumns])
+
+
+@router.get("/roles")
+async def read_roles(role: Annotated[Role, Depends()], user: CurrentUser, context: AppUserContext) -> None:
+    """Read roles and permissions, and give one."""
+    assert_type(await crud_roles.get_by_name(name="", context=context), Role | None)
+    assert_type(await crud_roles.assign_user(role=role, user=user, context=context), Role)
+    assert_type(await crud_roles.get_users_with(role=role, context=context), list[UserColumns])
+    assert_type(role.user_count, int)
+    permission = await crud_permissions.get_if_exist(entity_id=1, context=context)
+    assert_type(permission, Permission)
+    assert_type(await crud_permissions.get_roles_assigned_to(permission=permission, context=context), list[RoleColumns])
+
+
+@router.post("/api-keys")
+async def make_a_key(user: CurrentUser, context: AppUserContext) -> str:
+    """Issue a key, and read its row."""
+    issued = await crud_api_keys.issue(name="till", user_id=user.id, context=context)
+    assert_type(issued, NewApiKey[ApiKey])
+    assert_type(issued.api_key.note, str)
+    assert_type(await crud_api_keys.keys_of(user_id=user.id, context=context), list[ApiKey])
+    assert_type(await crud_api_keys.revoke_any(key_id=1, context=context), ApiKey)
+    return issued.key
+
+
+async def with_kwiks_own_names(context: UserContext, mine: AppUserCtx, session: AsyncSession) -> None:
+    """Use kwik's objects and contexts, which know the columns of kwik and not those of the application."""
+    assert_type(kwiks_users, CRUDUsers[UserColumns])
+    assert_type(kwiks_users.model, type[UserColumns])
+    assert_type(await kwiks_users.get(entity_id=1, context=mine), UserColumns | None)
+    assert_type(await kwiks_api_keys.issue(name="till", user_id=1, context=mine), NewApiKey[ApiKeyColumns])
+    assert_type(CRUDUsers(), CRUDUsers[UserColumns])
+    # A context with the application's user is one of kwik's, and not the other way round.
+    kwiks: UserCtx = mine
+    maybe: MaybeUserCtx = mine
+    assert_type((kwiks.user.email, maybe.user), tuple[str, UserColumns | None])
+    assert_type(Context(session=session, user=None), Context[None])
+    assert_type((await session.scalars(select(User))).all(), Sequence[User])
+    with using(crud_users=AppUsers(), crud_api_keys=AppApiKeys()):
+        await ProjectCRUD().get(entity_id=1, context=mine)
+
+
+async def what_is_wrong(
+    context: UserContext, mine: AppUserCtx, somebody: AppMaybeUserCtx, user: current_user, role: RoleColumns
+) -> None:
+    """Every line but the first is a mistake that a checker has to find."""
+    print(user.email, context.user.email)
+    print(user.company)  # refused
+    print(context.user.company)  # refused
+    print(somebody.user.company)  # refused
+    print((await kwiks_users.get_if_exist(entity_id=1, context=mine)).company)  # refused
+    print((await crud_users.get(entity_id=1, context=mine)).company)  # refused
+    print((await crud_users.get_if_exist(entity_id=1, context=mine)).compani)  # refused
+    print(role.level)  # refused
+    wrong: AppUserCtx = context  # refused
+    await crud_users.get_permissions(user=user, context=mine)  # refused
+    await crud_roles.remove_all_users(role=role, context=mine)  # refused
+    await ProjectCRUD().get(entity_id=1, context=somebody)  # refused
+    await ProjectCRUD().get(entity_id=1, context=wrong.user)  # refused
+    crud_users.get(entity_id=1, context=mine)  # refused
+    use_crud_users(AppRoles())  # refused
+    use_crud_roles(AppUsers())  # refused
+
+
+type ProjectCtx = Context[Project]  # refused
+
+
+class ProjectsAsUsers(CRUDUsers[Project]): ...  # refused
+
+
+class OldUsers(CRUDUsers):
+    """A class as in 2.x, without the parameter: its signature has a class that kwik's has not."""
+
+    async def permission_names(self, *, user: User, context: MaybeUserCtx) -> frozenset[str]:  # refused
+        """Return no permission."""
+        return frozenset()
+
+
+class LooseUsers(CRUDUsers[Any]):
+    """The one that nobody should write: it takes every user."""

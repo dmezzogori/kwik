@@ -216,6 +216,27 @@ def check_models() -> None:
         raise ModelNotDeclaredError(msg)
 
 
+def refuse_other_model(table: str, own: Any) -> None:  # noqa: ANN401 - an object of one of four classes
+    """
+    Raise unless `own`, a CRUD object of the application, works with the class that is noted for kwik's `table`.
+
+    kwik would write rows of the one class, and read those of the other.
+
+    Raises:
+        TypeError: If it has another class
+        ModelNotDeclaredError: If there is none for the table
+
+    """
+    model = noted(table)
+    if own.model is not model:
+        crud = f"CRUD{_NAMES[table]}s"
+        msg = (
+            f"use_crud_{table} takes an object for {_path_of(model)}, the class of the application for the table "
+            f"{table}, and {_path_of(type(own))} is for {_path_of(own.model)}: derive it from {crud}[{model.__name__}]"
+        )
+        raise TypeError(msg)
+
+
 def require(table: str, why: str) -> None:
     """
     Raise unless kwik's `table` has a class, and `User`, `Role` and `Permission` are there, which every table needs.

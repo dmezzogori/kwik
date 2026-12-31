@@ -47,8 +47,8 @@ With all four imports the tables are the same, and the database needs no migrati
 yours takes API keys: kwik 2.9 made the table `api_keys` for every application, and without the class the next
 `alembic revision --autogenerate` drops it.
 
-An application that has columns of its own for a
-user declares the class in place of that import, and imports its own class wherever it imported the one of kwik:
+An application that has columns of its own for a user [declares the class][own-models] in place of that import, and
+imports its own class wherever it imported the one of kwik:
 
 ```python
 from sqlalchemy.orm import Mapped, mapped_column
@@ -89,7 +89,19 @@ class User(UserColumns, Base):
   factories and `Scenario` raise it at once. An override of the two users works there too.
 
 For a type checker the functions of kwik return `UserColumns`, `RoleColumns` and so on, where they returned `User` and
-`Role`.
+`Role`. This holds for the plain classes too. So a type checker finds places that were right with kwik 2.9, though they
+still run:
+
+- **A class that is derived from `CRUDUsers`** names yours in brackets now, or an override of a method with
+  `user: User` is an error: `class AppUsers(CRUDUsers[User])`. What its methods take and return is your `User` then. The
+  same goes for `CRUDRoles[Role]`, `CRUDPermissions[Permission]` and `CRUDApiKeys[ApiKey]`. `NewApiKey` has the class of
+  the key in brackets.
+- **An endpoint that hands `context.user` to a function for a `User`** needs a context with your class. Write
+  `type UserCtx = Context[User]`, and `Annotated[UserCtx, Depends(get_user_context)]` in place of `UserContext`; for
+  `current_user` it is `Annotated[User, Depends(get_current_user)]`. Or let the function take a `UserColumns`.
+  [Types for your endpoints][own-types] has the lines.
+
+`AutoCRUD` takes `Context[User]` for a model with audit columns, as it takes `UserCtx`.
 
 ## Parts of kwik that you replace {#parts}
 
@@ -113,7 +125,9 @@ and `kwik.crud.crud_users` are one object, which hands on to yours, so your impo
   before anything uses `crud_users`: a later call is a `RuntimeError` that names the file and the line of the first use.
   An import of `crud_users`, or `isinstance`, is no use of it, and neither is that pytest collects a test module which
   imports it.
-- **The class to derive from** is `CRUDUsers`, `CRUDRoles`, `CRUDPermissions` or `CRUDApiKeys`, all in `kwik.crud`.
+- **The class to derive from** is `CRUDUsers[User]`, `CRUDRoles[Role]`, `CRUDPermissions[Permission]` or
+  `CRUDApiKeys[ApiKey]`, all in `kwik.crud`, with the class of your application in brackets. An object for another class
+  than the one that has the table is a `TypeError`.
   `class AppUsers(type(crud_users))` is a `TypeError`, since `type(crud_users)` is now the class of the object that
   hands on. Where you read or patch a method of `type(crud_users)`, write `CRUDUsers` for kwik's own class, or
   `crud_users.__class__` for the one in use.
@@ -154,5 +168,7 @@ The table has each name that kwik 3.0 removes, with what to use instead. An impo
 The methods of the classes in `kwik.crud` are the same. For the four of `kwik.models`: where your application declares
 a class of its own, import that one and not the plain one, see [Models](#models).
 
+[own-models]: own-models.md
+[own-types]: own-models.md#types
 [using]: autocrud.md#replacing-in-tests
 [changelog]: https://github.com/dmezzogori/kwik/blob/main/CHANGELOG.md

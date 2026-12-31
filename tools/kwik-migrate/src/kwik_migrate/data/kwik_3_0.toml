@@ -23,7 +23,7 @@ added_params = []
 replacement = ""
 context_manager = false
 blocking = false
-note = "The class of crud_api_keys, to derive from"
+note = "The class of crud_api_keys, to derive from, with the application's own class: CRUDApiKeys[ApiKey]"
 
 [[symbol]]
 name = "kwik.crud.CRUDPermissions"
@@ -36,7 +36,7 @@ added_params = []
 replacement = ""
 context_manager = false
 blocking = false
-note = "The class of crud_permissions, to derive from"
+note = "The class of crud_permissions, to derive from, with the application's own class: CRUDPermissions[Permission]"
 
 [[symbol]]
 name = "kwik.crud.CRUDRoles"
@@ -49,7 +49,20 @@ added_params = []
 replacement = ""
 context_manager = false
 blocking = false
-note = "The class of crud_roles, to derive from"
+note = "The class of crud_roles, to derive from, with the application's own class: CRUDRoles[Role]"
+
+[[symbol]]
+name = "kwik.crud.api_keys.NewApiKey"
+kind = "class"
+fate = "retyped"
+aliases = ["kwik.crud.NewApiKey"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "A key that was just issued, with its row, of the application's own class: NewApiKey[ApiKey]"
 
 [[symbol]]
 name = "kwik.crud.api_keys._CRUDApiKeys"
@@ -63,6 +76,19 @@ replacement = "kwik.crud.CRUDApiKeys"
 context_manager = false
 blocking = false
 note = ""
+
+[[symbol]]
+name = "kwik.crud.context.Context"
+kind = "class"
+fate = "retyped"
+aliases = ["kwik.crud.Context"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Its user is of any class with kwik.models.UserColumns, or None: Context[User] with the application's own User"
 
 [[symbol]]
 name = "kwik.crud.permissions.CRUDPermission"
@@ -141,6 +167,19 @@ replacement = ""
 context_manager = false
 blocking = false
 note = "Lets kwik use an object of the application for users, in place of its own"
+
+[[symbol]]
+name = "kwik.crud.users.CRUDUsers"
+kind = "class"
+fate = "retyped"
+aliases = ["kwik.crud.CRUDUsers"]
+instance_of = ""
+bases = ["kwik.crud.autocrud.AutoCRUD"]
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "The class of crud_users, to derive from, with the application's own class for users: class AppUsers(CRUDUsers[User])"
 
 [[symbol]]
 name = "kwik.crud.users._CRUDUsers"
@@ -364,6 +403,71 @@ blocking = false
 note = "An application that declares a class of its own from kwik.models.UserColumns imports that one"
 
 [[symbol]]
+name = "kwik.testing.fixtures.core_fixtures.admin_user"
+kind = "fixture"
+fate = "retyped"
+aliases = ["kwik.testing.fixtures.admin_user"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Of the application's own class"
+
+[[symbol]]
+name = "kwik.testing.fixtures.core_fixtures.regular_user"
+kind = "fixture"
+fate = "retyped"
+aliases = ["kwik.testing.fixtures.regular_user"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Of the application's own class"
+
+[[symbol]]
+name = "kwik.testing.fixtures.factories.permission_factory"
+kind = "fixture"
+fate = "retyped"
+aliases = ["kwik.testing.fixtures.permission_factory", "kwik.testing.permission_factory"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Gives objects of the application's own class"
+
+[[symbol]]
+name = "kwik.testing.fixtures.factories.role_factory"
+kind = "fixture"
+fate = "retyped"
+aliases = ["kwik.testing.fixtures.role_factory", "kwik.testing.role_factory"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Gives objects of the application's own class"
+
+[[symbol]]
+name = "kwik.testing.fixtures.factories.user_factory"
+kind = "fixture"
+fate = "retyped"
+aliases = ["kwik.testing.fixtures.user_factory", "kwik.testing.user_factory"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Gives objects of the application's own class"
+
+[[symbol]]
 name = "kwik.testing.using"
 kind = "function"
 fate = "new"
@@ -375,3 +479,46 @@ replacement = ""
 context_manager = false
 blocking = false
 note = "A context manager; replaces parts of kwik, as crud_users, for the length of a block"
+
+[[fixture]]
+name = "admin_user"
+scope = "session"
+async = true
+type = "kwik.models.UserColumns"
+fate = "retyped"
+note = "Of the application's own class. Seeded once; detached, with its roles and permissions loaded, and put back to that after each test"
+
+[[fixture]]
+name = "permission_factory"
+scope = "function"
+async = false
+type = "collections.abc.Callable[..., collections.abc.Awaitable[kwik.models.PermissionColumns]]"
+fate = "retyped"
+note = "Gives objects of the application's own class"
+loads = []
+
+[[fixture]]
+name = "regular_user"
+scope = "session"
+async = true
+type = "kwik.models.UserColumns"
+fate = "retyped"
+note = "Of the application's own class. Seeded once; detached, with its roles and permissions loaded, and put back to that after each test"
+
+[[fixture]]
+name = "role_factory"
+scope = "function"
+async = false
+type = "collections.abc.Callable[..., collections.abc.Awaitable[kwik.models.RoleColumns]]"
+fate = "retyped"
+note = "Gives objects of the application's own class"
+loads = ["permissions"]
+
+[[fixture]]
+name = "user_factory"
+scope = "function"
+async = false
+type = "collections.abc.Callable[..., collections.abc.Awaitable[kwik.models.UserColumns]]"
+fate = "retyped"
+note = "Gives objects of the application's own class"
+loads = ["roles", "roles.permissions"]

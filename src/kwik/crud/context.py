@@ -8,6 +8,9 @@ information through the CRUD layer of the application. It includes:
 - UserCtx: Type alias for authenticated user context
 - MaybeUserCtx: Type alias for optionally authenticated user context
 - NoUserCtx: Type alias for unauthenticated context
+
+The user of these aliases has the columns of kwik. An application that reads its own columns from the user of a context
+has an alias for that: ``type UserCtx = Context[User]``. Such a context fits wherever kwik takes one of its own.
 """
 
 from dataclasses import dataclass
@@ -15,14 +18,14 @@ from typing import TYPE_CHECKING
 
 from sqlalchemy.orm import Session
 
+from kwik.models import UserColumns
+
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
 
-    from kwik.models import UserColumns
-
 
 @dataclass(slots=True, frozen=True)
-class Context[U: (None, UserColumns, UserColumns | None)]:
+class Context[U: UserColumns | None]:
     """
     A context object that holds database session and user information meant to be used at the CRUD layer level.
 
@@ -33,16 +36,15 @@ class Context[U: (None, UserColumns, UserColumns | None)]:
     Parameters
     ----------
     U : type
-        The user type, constrained to None, User, or User | None to represent
-        different authentication states.
+        A class with `UserColumns`, as the ``User`` of the application, None, or
+        either of the two, to represent different authentication states.
 
     Attributes
     ----------
     session : AsyncSession
         The SQLAlchemy async database session.
     user : U
-        The user object, which can be None, User, or User | None depending
-        on the authentication state.
+        The user object, or None, depending on the authentication state.
 
     Raises
     ------

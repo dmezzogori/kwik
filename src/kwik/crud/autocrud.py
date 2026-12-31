@@ -8,8 +8,8 @@ they eager-load) and the database-generated columns are readable without another
 
 import re
 from contextlib import asynccontextmanager, nullcontext
-from types import MappingProxyType, get_original_bases
-from typing import TYPE_CHECKING, Any, ClassVar, NoReturn, TypeVar, get_args, get_origin
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Any, ClassVar, NoReturn
 
 from pydantic import BaseModel
 from sqlalchemy import (
@@ -52,12 +52,13 @@ from kwik.crud._query import (  # noqa: F401
 )
 from kwik.exceptions import BadRequestError, DuplicatedEntityError, EntityNotFoundError
 from kwik.logging import logger
-from kwik.models import Base
+from kwik.models import Base, UserColumns
 from kwik.models._registry import declared_model
 
 from ._duplicates import refuse_duplicate
+from ._generics import resolved, types_for, types_given_to
 from ._loading import one_or_none
-from .context import Context, UserCtx
+from .context import Context
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Mapping, Sequence
@@ -78,26 +79,11 @@ _NO_PARAMETERS = (
 )
 
 
-def _type_parameters(crud: type) -> tuple[Any, ...]:
-    """
-    Return what a class gives `AutoCRUD` for its parameters, itself or through its base classes.
-
-    Raises:
-        ValueError: If no base class names them, or if one leaves the model to a class derived from it.
-
-    """
-    waiting: list[tuple[type, dict[object, object]]] = [(crud, {})]
-    for owner, known in waiting:
-        for base in get_original_bases(owner):
-            origin = get_origin(base) or base
-            if not (isinstance(origin, type) and issubclass(origin, AutoCRUD)):
-                continue
-            given = tuple(known.get(argument, argument) for argument in get_args(base))
-            if origin is not AutoCRUD:
-                waiting.append((origin, dict(zip(getattr(origin, "__parameters__", ()), given, strict=False))))
-            elif given and not isinstance(given[1], TypeVar):
-                return given
-    raise ValueError(_NO_PARAMETERS)
+def _always_has_a_user(context: object) -> bool:
+    """Return whether the user of a context, given as its type, is one with the columns of kwik, and never None."""
+    ways = types_given_to(Context, resolved(context))
+    users = [resolved(user) for (user,) in ways]
+    return bool(users) and all(isinstance(user, type) and issubclass(user, UserColumns) for user in users)
 
 
 class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, UpdateSchemaType: BaseModel, PkType]:
@@ -131,10 +117,19 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
         """
         CRUD object with default methods to Create, Read, Update, Delete (CRUD).
 
-        The model type is automatically extracted from the generic type parameters.
+        The model type is automatically extracted from the generic type parameters. Where no class names a model, it is
+        the default of the parameter, or else its bound.
+
+        Raises:
+            ValueError: If neither gives a model, or if the model has audit columns and the user of the context may be
+                None
+
         """
         # Extract the types of the context and of the model from the generic parameters
-        ctx_type, model, *_ = _type_parameters(type(self))
+        given = types_for(AutoCRUD, type(self), model_at=1)
+        if given is None:
+            raise ValueError(_NO_PARAMETERS)
+        ctx_type, model, *_ = given
         # kwik's own classes name the columns of a table, and work with the class that the application has declared.
         self.model = declared_model(model)
 
@@ -150,8 +145,8 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
             self._list_allowed_fields = set(self.list_allowed_fields or ())
         self._check_lists()
 
-        # Validate consistency: if model has audit fields, Context must be UserCtx
-        if (self.record_creator_user_id or self.record_modifier_user_id) and ctx_type is not UserCtx:
+        # Validate consistency: if model has audit fields, the user of the context cannot be None
+        if (self.record_creator_user_id or self.record_modifier_user_id) and not _always_has_a_user(ctx_type):
             msg = (
                 f"Model {self.model.__name__} has audit trail fields (creator_user_id/last_modifier_user_id) "
                 f"but Context parameter is {getattr(ctx_type, '__name__', ctx_type)}. "

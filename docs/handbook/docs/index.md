@@ -40,6 +40,7 @@ from sqlalchemy.orm import Mapped, mapped_column
 from kwik import Kwik, api_router
 from kwik.core.enum import PermissionNamesBase
 from kwik.models import Base, RecordInfoMixin
+from kwik.models.plain import Permission, Role, User  # the tables of Kwik, see below
 from kwik.crud import AutoCRUD
 from kwik.crud.context import UserCtx
 from kwik.dependencies import UserContext, ListQuery, has_permission
@@ -157,6 +158,8 @@ api_router.include_router(customers_router)
 kwik_app = Kwik(settings=BaseKwikSettings(), api_router=api_router)
 app = kwik_app.app
 ```
+
+The classes for the tables of users, roles and permissions belong to your application. `kwik.models.plain` has them without additions; for columns of your own see [Models of your own](own-models.md).
 
 The example leaves out what is in the database: the tables, and a user whose role holds the four permissions. This script makes both, once:
 

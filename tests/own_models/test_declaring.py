@@ -766,3 +766,136 @@ AsyncRunner(lambda: settings).run(ping)
 {USER}{ROLE}{PERMISSION}
 assert declared.User is User
 """)
+
+
+CRUD = """
+from kwik import crud
+
+# The four, each with the class of the application that it works with, and the columns of its table.
+FOUR = [("users", "CRUDUsers", UserColumns), ("roles", "CRUDRoles", RoleColumns),
+        ("permissions", "CRUDPermissions", PermissionColumns), ("api_keys", "CRUDApiKeys", ApiKeyColumns)]
+
+"""
+ALL_FOUR = f"""
+{USER}
+{ROLE}
+{PERMISSION}
+class ApiKey(ApiKeyColumns, Base):
+    __tablename__ = "api_keys"
+
+"""
+
+
+class TestTheCrudClasses:
+    """Which class kwik's four CRUD classes work with, and which objects the application can give."""
+
+    def test_without_a_parameter(self) -> None:
+        """They work with the noted class, also where the class of the application says as little."""
+        run_python(f"""
+{CRUD}
+derived = {{table: type("App" + name, (getattr(crud, name),), {{}}) for table, name, _ in FOUR}}
+{ALL_FOUR}
+for table, name, _ in FOUR:
+    assert getattr(crud, name)().model is noted(table)
+    assert derived[table]().model is noted(table)
+    assert getattr(crud, f"crud_{{table}}").model is noted(table)
+""")
+
+    def test_with_the_noted_class(self) -> None:
+        """An object whose class names it is taken, whether it says the class or its columns."""
+        run_python(f"""
+{CRUD}
+{ALL_FOUR}
+for table, name, columns in FOUR:
+    generic = getattr(crud, name)
+    class Named(generic[noted(table)]): ...
+    class ByColumns(generic[columns]): ...
+    assert Named().model is ByColumns().model is noted(table)
+    assert getattr(crud, f"use_crud_{{table}}")(Named()).__class__ is Named
+""")
+
+    def test_before_the_other_classes(self) -> None:
+        """A module that has the `User` can derive from `CRUDUsers[User]` and give that before `Role` is there."""
+        run_python(f"""
+from kwik.crud import CRUDUsers, use_crud_users
+{USER}
+class AppUsers(CRUDUsers[User]): ...
+
+crud_users = use_crud_users(AppUsers())
+{ROLE}{PERMISSION}
+configure_mappers()
+assert crud_users.model is User
+""")
+
+    def test_without_a_parameter_before_the_other_classes(self) -> None:
+        """Then kwik looks the class up, and says which are missing."""
+        assert run_python(f"""
+from kwik.crud import CRUDUsers
+{USER}
+class AppUsers(CRUDUsers): ...
+
+print(refusal(ModelNotDeclaredError, AppUsers))
+{ROLE}{PERMISSION}
+assert AppUsers().model is User
+""").startswith("User, Role and Permission belong together: there is __main__.User, and no Role, Permission. ")
+
+    def test_through_a_class_with_a_parameter_of_its_own(self) -> None:
+        """What the last class names reaches kwik's, whatever else the class between them takes."""
+        run_python(f"""
+from kwik.crud import CRUDApiKeys, CRUDUsers, use_crud_api_keys, use_crud_users
+{ALL_FOUR}
+class Tenants[Tenant, Person: UserColumns](CRUDUsers[Person]): ...
+class TenantKeys[Tenant, Key: ApiKeyColumns](CRUDApiKeys[Key]): ...
+
+class AppUsers(Tenants[int, User]): ...
+class AppKeys(TenantKeys[int, ApiKey]): ...
+class Open(Tenants): ...
+class OpenKeys(TenantKeys): ...
+
+assert AppUsers().model is Open().model is User
+assert AppKeys().model is OpenKeys().model is ApiKey
+assert use_crud_users(AppUsers()).model is User
+assert use_crud_api_keys(AppKeys()).model is ApiKey
+""")
+
+    def test_an_object_for_another_class_is_refused(self) -> None:
+        """The error names both classes and the line to write, and the right object can still come."""
+        printed = run_python(f"""
+{CRUD}
+{ALL_FOUR}
+for table, name, _ in FOUR:
+    generic, use = getattr(crud, name), getattr(crud, f"use_crud_{{table}}")
+    Other = type(f"Other{{name}}", (noted(table),), {{"__mapper_args__": {{"polymorphic_identity": "other"}}}})
+    class Wrong(generic[Other]): ...
+    print(refusal(TypeError, lambda: use(Wrong())))
+    class Right(generic[noted(table)]): ...
+    assert use(Right()).model is noted(table)
+""")
+
+        assert printed.splitlines() == [
+            f"use_crud_{table} takes an object for {cls}, the class of the application for the table {table}, and "
+            f"__main__.Wrong is for __main__.Other{crud}: derive it from {crud}[{cls.rpartition('.')[2]}]"
+            for table, crud, cls in (
+                ("users", "CRUDUsers", "__main__.User"),
+                ("roles", "CRUDRoles", "__main__.Role"),
+                ("permissions", "CRUDPermissions", "__main__.Permission"),
+                ("api_keys", "CRUDApiKeys", "__main__.ApiKey"),
+            )
+        ]
+
+    def test_an_object_for_a_model_that_is_no_user_is_refused(self) -> None:
+        """A type checker refuses the class, and kwik does when it is given."""
+        assert "takes an object for __main__.User, " in run_python(f"""
+from kwik.crud import CRUDUsers, use_crud_users
+{ALL_FOUR}
+class Project(Base):
+    __tablename__ = "projects"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str]
+    surname: Mapped[str]
+    email: Mapped[str]
+    is_active: Mapped[bool]
+
+class Wrong(CRUDUsers[Project]): ...
+print(refusal(TypeError, lambda: use_crud_users(Wrong())))
+""")
