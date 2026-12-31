@@ -270,6 +270,25 @@ for name in ("_mock_name", "__wrapped__", "pytest_plugins", "user"):
 assert not tables()
 """)
 
+    def test_looking_at_the_columns_is_no_mapping(self) -> None:
+        """The members of a mixin can be read, also by `mock`. SQLAlchemy warns, as for every mixin, and no more."""
+        run_python("""
+import inspect, warnings
+from unittest import mock
+import kwik.models
+
+class WithCompany(UserColumns):
+    company: Mapped[str] = mapped_column(server_default="")
+
+warnings.filterwarnings("ignore", "Unmanaged access of declarative attribute")
+for columns in (UserColumns, RoleColumns, PermissionColumns, ApiKeyColumns, WithCompany):
+    assert "id" in dict(inspect.getmembers(columns))
+    mock.create_autospec(columns, instance=True)
+with mock.patch.object(kwik.models, "UserColumns", autospec=True):
+    pass
+assert not tables()
+""")
+
     def test_two_threads_get_one_class(self) -> None:
         """The second one waits for the first."""
         run_python("""
@@ -364,6 +383,37 @@ class User(Other, UserColumns):
         ("User", "kwik.models.Base"),
     ),
     Refused(
+        "a table of another name",
+        "from sqlalchemy import Column, Integer, Table",
+        """
+class Customer(UserColumns, Base):
+    __table__ = Table("customers", MetaData(), Column("id", Integer, primary_key=True))
+""",
+        ("Customer", 'a __table__ with the name "users"', "'customers'"),
+    ),
+    Refused(
+        "a role with a user_count of its own",
+        "",
+        """
+class Crew(RoleColumns, Base):
+    __tablename__ = "roles"
+    user_count: Mapped[int]
+""",
+        ("Crew", "user_count", "another name"),
+    ),
+    Refused(
+        "a role with a user_count from a mixin",
+        """
+class Counted:
+    user_count: Mapped[int] = mapped_column(server_default="0")
+""",
+        """
+class Crew(RoleColumns, Counted, Base):
+    __tablename__ = "roles"
+""",
+        ("Crew", "user_count", "another name"),
+    ),
+    Refused(
         "a base with a metadata of its own",
         """
 class Other(Base):
@@ -405,6 +455,26 @@ configure_mappers()
 
         for part in refused.texts:
             assert part in text
+
+    def test_a_class_that_a_registry_maps_without_a_base(self) -> None:
+        """It is refused too, and is gone with the class: only then SQLAlchemy forgets what it has begun."""
+        text = run_python(f"""
+import gc
+
+def declare():
+    @Base.registry.mapped
+    class User(UserColumns):
+        __tablename__ = "users"
+
+print(refusal(TypeError, declare))
+assert not tables()
+gc.collect()
+assert not mapped()
+{USER}{ROLE}{PERMISSION}
+configure_mappers()
+""")
+
+        assert "kwik.models.Base" in text
 
     @pytest.mark.parametrize("bases", ["UserColumns, Base", "Base, UserColumns"])
     def test_a_second_class_for_a_table(self, bases: str) -> None:
@@ -508,7 +578,9 @@ Task(title="a", notes=[Note()])
         run_python(f"""
 from kwik.models.plain import ApiKey
 
-assert refusal(ModelNotDeclaredError, ApiKey) == refusal(ModelNotDeclaredError, ApiKey)
+text = refusal(ModelNotDeclaredError, ApiKey)
+assert text == refusal(ModelNotDeclaredError, ApiKey)
+assert text.startswith("kwik.models.plain.ApiKey needs User, Role and Permission"), text
 {USER}{ROLE}{PERMISSION}
 assert ApiKey(user=User(name="a")).user.name == "a"
 """)
@@ -591,6 +663,38 @@ start(kwik_app)
 
         assert "from kwik.models.plain import User" in text
         assert "/mine" in text
+
+    @pytest.mark.parametrize("module", ["login", "password_reset"])
+    def test_a_route_of_kwik_that_works_with_users(self, module: str) -> None:
+        """It needs the class though it does not ask who is calling, as the one that sends a link."""
+        text = run_python(f"""{APPLICATION}
+from kwik.api.endpoints.{module} import {module}_router
+from fastapi.routing import APIRoute
+from kwik._routes import with_dependencies
+from kwik.dependencies.users import _bearer_user
+
+router = APIRouter()
+router.routes.extend(
+    route for route in {module}_router.routes
+    if isinstance(route, APIRoute) and all(each.call is not _bearer_user for each in with_dependencies(route.dependant))
+)
+assert router.routes
+kwik_app = application(router)
+print(refusal(ModelNotDeclaredError, lambda: start(kwik_app)))
+{USER}{ROLE}{PERMISSION}
+start(kwik_app)
+""")
+
+        assert "from kwik.models.plain import User" in text
+        assert "/api/v1/" in text
+
+    def test_the_health_routes_need_no_class(self) -> None:
+        """An application without kwik's tables has them too."""
+        run_python(f"""{APPLICATION}
+from kwik.api.health import build_health_router
+
+start(application(build_health_router()))
+""")
 
     def test_a_router_with_keys_that_comes_after_the_constructor(self) -> None:
         """The start sees it, and asks for the class of the keys."""

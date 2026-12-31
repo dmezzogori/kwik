@@ -8,7 +8,7 @@ Database fixtures of the kwik testing plugin.
 - `kwik_schema`: creates the tables on `engine` and drops them at the end; override it to skip or change that. In a
   database that has one of them already it creates and drops nothing, and stops the run.
 - `admin_user`/`regular_user`: users seeded once, returned detached with their roles and the roles' permissions
-  loaded.
+  loaded. They raise `ModelNotDeclaredError` in an application without kwik's tables.
 - `session`: a `KwikAsyncSession` per test whose work, commits included, is rolled back.
 - `no_user_context`/`admin_context`: CRUD contexts over `session`, without a user and with `admin_user`.
 
@@ -32,11 +32,12 @@ from sqlalchemy.types import SchemaType
 from kwik.crud import Context
 from kwik.database import async_session_scope, create_async_engine, create_async_session, on_engine_created
 from kwik.models import Base
+from kwik.models._registry import has_models
 from kwik.settings import BaseKwikSettings
 from kwik.testing.fixtures.transactions import LOCK_TIMEOUT, rolled_back_session
 from kwik.testing.leaks import TaskCheck
 from kwik.testing.open_connections import describe_connections, open_connections
-from kwik.testing.seed import seed_admin_user, seed_regular_user
+from kwik.testing.seed import refuse_without_models, seed_admin_user, seed_regular_user
 from kwik.testing.shared_server import DATABASE, PASSWORD, POSTGRES_PORT, USER, new_container, worker_database
 from kwik.testing.shared_users import put_back
 
@@ -227,6 +228,7 @@ async def admin_user(
     kwik_schema: None,  # noqa: ARG001 - the tables
 ) -> UserColumns:
     """Seed the admin user, an admin role holding every permission, and their links; idempotent."""
+    refuse_without_models("admin_user")
     async with async_session_scope(session=create_async_session(engine), commit=True) as session:
         return await seed_admin_user(session=session, settings=settings)
 
@@ -237,6 +239,7 @@ async def regular_user(
     kwik_schema: None,  # noqa: ARG001 - the tables
 ) -> UserColumns:
     """Seed a regular user without roles; idempotent."""
+    refuse_without_models("regular_user")
     async with async_session_scope(session=create_async_session(engine), commit=True) as session:
         return await seed_regular_user(session=session, email=_REGULAR_EMAIL)
 
@@ -255,17 +258,34 @@ def _kwik_shared_users(request: pytest.FixtureRequest) -> Generator[None]:
 
 
 @pytest.fixture
+def _kwik_users(request: pytest.FixtureRequest) -> Generator[None]:
+    """
+    Seed `admin_user` and `regular_user` for a test with the database, unless the application has no class for users.
+
+    A fixture cannot say in its arguments that it does without another one, so this asks for the two by their names. It
+    puts them back as `_kwik_shared_users` does, which does not see a user that no argument names. It is not async,
+    since pytest cannot run the async fixtures of the users inside of another one.
+    """
+    if not has_models():
+        yield
+        return
+    named = getattr(request.node, "funcargs", {})
+    users = {name: request.getfixturevalue(name) for name in _SHARED_USERS}
+    with put_back([user for name, user in users.items() if name not in named]):
+        yield
+
+
+@pytest.fixture
 async def session(
     engine: AsyncEngine,
     kwik_schema: None,  # noqa: ARG001 - the tables
-    admin_user: UserColumns,  # noqa: ARG001 - the baseline
-    regular_user: UserColumns,  # noqa: ARG001 - the baseline
+    _kwik_users: None,
 ) -> AsyncGenerator[KwikAsyncSession]:
     """
     Yield a session whose work, commits included, is rolled back after the test.
 
-    The seeded users are requested so every database test sees the same baseline, whichever fixtures it asks for and
-    in whatever order the tests run on a worker.
+    The users are seeded so every database test sees the same baseline, whichever fixtures it asks for and in whatever
+    order the tests run on a worker. An application without a class for them has none.
 
     The application's sessions share its connection. When this session is in a transaction, which its first statement
     or flush begins, what a request commits is inside it, and `rollback` undoes that too.

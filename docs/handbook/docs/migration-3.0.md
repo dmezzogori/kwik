@@ -43,7 +43,11 @@ from kwik.models import ApiKey, Permission, Role, User
 from kwik.models.plain import ApiKey, Permission, Role, User
 ```
 
-The tables are the same, so this needs no migration of the database. An application that has columns of its own for a
+With all four imports the tables are the same, and the database needs no migration. Import `ApiKey` too when no route of
+yours takes API keys: kwik 2.9 made the table `api_keys` for every application, and without the class the next
+`alembic revision --autogenerate` drops it.
+
+An application that has columns of its own for a
 user declares the class in place of that import, and imports its own class wherever it imported the one of kwik:
 
 ```python
@@ -64,17 +68,24 @@ class User(UserColumns, Base):
   the class up when its own code runs.
 - **`User`, `Role` and `Permission` belong together**, and `ApiKey` needs the three. With only some of them an
   application does not start, and the first `AsyncRunner.run` raises: a `ModelNotDeclaredError` has the lines to write.
-  `ApiKey` is needed when a route takes API keys. An application that uses none of the four imports none, and then has
+  `User` is needed when a route asks who is calling or is one of kwik's own, as the login, and `ApiKey` when a route
+  takes API keys. An application that uses none of the four imports none, and then has
   none of their tables in `Base.metadata`.
 - **In the `env.py` of Alembic** import the module with the models, and call `check_models()` from `kwik.models` after
-  that. Without the classes, `alembic revision --autogenerate` would write a migration that drops their tables.
-- **There is one class for each table**, with the name of the table that kwik has, on `kwik.models.Base`. Anything else
+  that. Without a class, `alembic revision --autogenerate` writes a migration that drops its table. `check_models()`
+  raises when `User`, `Role` or `Permission` is missing and another one of the four classes is there. It is silent when
+  only `ApiKey` is missing, and when all four are, as in an `env.py` that does not import the module with the models. So
+  read the first migration that Alembic writes after the change: it should drop none of these tables.
+- **There is one class for each table**, with the name of the table that kwik has, on `kwik.models.Base`, and a role has
+  no `user_count` of its own, since kwik sets that. Anything else
   is a `TypeError` when Python reads the class, and so is `kwik.models.plain.User` beside a `User` of your own. A class
   that is derived from yours, as `Reader(User)`, is none for the table.
 - **`UserRole` and `RolePermission`** are still in `kwik.models`. They are mapped when the third of `User`, `Role` and
   `Permission` is there, so import these before you use one of the two in a statement at the top of a module.
 - **A model with `AuthSessionColumns`** comes after the `User`.
 - **Your tests** import the module with the models in the `conftest.py`, as the fixtures of `kwik.testing` need them.
+  In an application without kwik's tables `session` and `client` work without the seeded users, and `admin_user`,
+  `regular_user`, `admin_context` and the factories raise a `ModelNotDeclaredError`.
 
 For a type checker the functions of kwik return `UserColumns`, `RoleColumns` and so on, where they returned `User` and
 `Role`.

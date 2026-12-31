@@ -4,7 +4,7 @@ from typing import TYPE_CHECKING, Any, ClassVar
 
 from sqlalchemy import MetaData
 from sqlalchemy.ext.asyncio import AsyncAttrs
-from sqlalchemy.orm import DeclarativeBase, declared_attr, registry
+from sqlalchemy.orm import DeclarativeBase, attributes, declared_attr, registry
 
 from ._registry import note, refuse_other_base, refuse_unfit, table_to_note
 
@@ -62,8 +62,12 @@ else:
 
         @declared_attr.directive
         def _kwik_has_its_base(cls) -> None:  # noqa: N805 - as SQLAlchemy calls it
-            """Refuse the same when the other base comes first: SQLAlchemy reads this before it makes the table."""
-            if not issubclass(cls, Base):
+            """
+            Refuse the same when the other base comes first: SQLAlchemy reads this before it makes the table.
+
+            `inspect` and `mock` read it from the mixins too, which SQLAlchemy has not begun to map.
+            """
+            if not issubclass(cls, Base) and attributes.opt_manager_of_class(cls) is not None:
                 refuse_other_base(cls)
 
 

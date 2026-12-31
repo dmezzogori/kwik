@@ -191,7 +191,7 @@ def test_bearer_scheme_is_an_http_bearer_without_auto_error() -> None:
 
 
 def test_package_exports_the_public_names() -> None:
-    """The package exports the names of the handbook, and no others."""
+    """The package exports the names that are listed here, and no others."""
     assert set(dependencies.__all__) == PUBLIC_NAMES
     for name in PUBLIC_NAMES:
         assert hasattr(dependencies, name)

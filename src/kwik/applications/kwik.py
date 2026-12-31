@@ -84,6 +84,9 @@ _REFRESH_COOKIE_SECTION = "https://davide.mezzogori.com/kwik/authentication/#ref
 # The networks that everybody is in, which believe as many as `*`.
 _EVERY_NETWORK = {"0.0.0.0/0", "::/0"}
 
+# The package with kwik's own routes, all of which work with users.
+_ENDPOINTS = "kwik.api.endpoints"
+
 # What the lifespan puts on the application's state, and removes when it ends.
 _LIFESPAN_STATE = ("settings", "SessionLocal")
 
@@ -243,25 +246,30 @@ def _refuse_missing_models(app: FastAPI) -> None:
     """
     Raise `ModelNotDeclaredError` for a table of kwik that the application needs and has no class for.
 
-    Here and not in the constructor, after which an application may include more routes. A class for a table that has
+    A route needs the class for users when it asks who is calling, and also when it is one of kwik's own, as those for
+    the login and for a new password. The health routes are not among these.
+
+    This is not in the constructor, after which an application may include more routes. A class for a table that has
     none by now is refused from now on: this check would have missed it.
     """
     check_models()
-    asking: dict[str, list[str]] = {"users": [], "api_keys": []}
+    needing: dict[str, list[str]] = {"users": [], "api_keys": []}
     for path, route in iter_all_routes(app):
         dependant: Dependant | None = getattr(route, "dependant", None)
         if dependant is None:
             continue
         calls = [each.call for each in with_dependencies(dependant)]
-        # What asks for the user of a token goes through the first one, at some depth.
-        for table, known in (("users", _bearer_user), ("api_keys", _verify_api_key)):
-            if any(call is known for call in calls):
-                asking[table].append(path)
-    for table, paths in asking.items():
+        # What asks for the user of a token goes through `_bearer_user`, at some depth.
+        is_of_kwik = str(getattr(route.endpoint, "__module__", "")).startswith(f"{_ENDPOINTS}.")
+        if is_of_kwik or any(call is _bearer_user for call in calls):
+            needing["users"].append(path)
+        if any(call is _verify_api_key for call in calls):
+            needing["api_keys"].append(path)
+    for table, paths in needing.items():
         if paths:
             others = f" and {len(paths) - 1} more" if len(paths) > 1 else ""
-            asks = "who is calling" if table == "users" else "for an API key"
-            require(table, f"the application cannot start: the route {paths[0]}{others} asks {asks}")
+            what = "the users of kwik are" if table == "users" else "the API keys of kwik are"
+            require(table, f"the application cannot start: {what} needed by the route {paths[0]}{others}")
     close()
 
 

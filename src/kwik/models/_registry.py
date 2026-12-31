@@ -6,6 +6,7 @@ Python reads it, and looks it up with `declared` when its own code runs, never w
 noted belongs to the process, as the classes and their mappers do.
 """
 
+from annotationlib import Format, get_annotations
 from typing import TYPE_CHECKING, Any, Final
 
 from sqlalchemy import event
@@ -25,6 +26,8 @@ _NAMES: Final = {"users": "User", "roles": "Role", "permissions": "Permission", 
 _TABLES: Final = {name: table for table, name in _NAMES.items()}
 # Their relationships and the two associations lead from one to the next, so none of them works without the others.
 _TOGETHER: Final = ("users", "roles", "permissions")
+# What kwik sets on the class for `roles`, when it can count.
+_USER_COUNT: Final = "user_count"
 
 
 class ModelNotDeclaredError(RuntimeError):
@@ -51,7 +54,7 @@ def _path_of(cls: type) -> str:
     return f"{cls.__module__}.{cls.__qualname__}"
 
 
-def _what_to_write(*tables: str) -> str:
+def what_to_write(*tables: str) -> str:
     """Return the lines that declare a class for each of the tables, and the one that imports kwik's own."""
     names = [_NAMES[table] for table in tables]
     own = ", ".join(
@@ -61,6 +64,15 @@ def _what_to_write(*tables: str) -> str:
     return (
         f"Declare your own beside your models, {own}, or take kwik's: from kwik.models.plain import "
         f"{', '.join(names)}. The module that does so has to be imported before kwik uses the class"
+    )
+
+
+def _has_a_user_count(cls: type) -> bool:
+    """Return whether a class has an attribute, an annotation or a column of the name that kwik sets on a role."""
+    table = getattr(cls, "__table__", None)
+    return (table is not None and _USER_COUNT in table.c) or any(
+        _USER_COUNT in vars(each) or _USER_COUNT in get_annotations(each, format=Format.FORWARDREF)
+        for each in cls.__mro__
     )
 
 
@@ -93,7 +105,8 @@ def refuse_unfit(cls: type, table: str, metadata: MetaData) -> None:
     Afterwards its table would be in the metadata, and the right class could not come any more.
 
     Raises:
-        TypeError: If it has another metadata, name or schema, or if the table has a class already
+        TypeError: If it has another metadata, name or schema, if it is a role with a `user_count` of its own, or if the
+            table has a class already
         RuntimeError: If an application has started without a class for the table
 
     """
@@ -112,12 +125,19 @@ def refuse_unfit(cls: type, table: str, metadata: MetaData) -> None:
         has_other_schema = schema != metadata.schema
     if name != table:
         has = "has none" if name is None else f"has {name!r}"
-        msg = f'{path} needs __tablename__ = "{table}", by which the foreign keys of kwik go, and {has}'
+        needs = f'__tablename__ = "{table}"' if own_table is None else f'a __table__ with the name "{table}"'
+        msg = f"{path} needs {needs}, by which the foreign keys of kwik go, and {has}"
         raise TypeError(msg)
     if has_other_schema:
         msg = (
             f"{path} has the schema {schema!r}, and the other tables of kwik have {metadata.schema!r}: set "
             "Base.metadata.schema for all of them, before the first class"
+        )
+        raise TypeError(msg)
+    if table == "roles" and _has_a_user_count(cls):
+        msg = (
+            f"{path} has a {_USER_COUNT} of its own, and kwik sets one on this class, the number of users who have the "
+            "role: give yours another name"
         )
         raise TypeError(msg)
     if table in _noted.classes:
@@ -157,7 +177,7 @@ def noted(table: str) -> type[Any]:
     try:
         return _noted.classes[table]
     except KeyError:
-        msg = f"kwik has no class for the table {table}. {_what_to_write(table)}"
+        msg = f"kwik has no class for the table {table}. {what_to_write(table)}"
         raise ModelNotDeclaredError(msg) from None
 
 
@@ -178,7 +198,8 @@ def check_models() -> None:
     `User`, `Role` and `Permission` do, and `ApiKey` needs the three. With none of the four an application does without
     kwik's tables, which is no mistake. kwik calls this at the start of a `Kwik`, at the first `AsyncRunner.run`, at
     each lookup, and before SQLAlchemy sets up its mappers. Call it in the `env.py` of Alembic, where nothing of these
-    runs and a missing class would be a dropped table.
+    runs and a missing class would be a dropped table. It cannot tell that there is no `ApiKey`, or none of the four,
+    by mistake.
 
     Raises:
         ModelNotDeclaredError: If one is missing. The text has the lines to write.
@@ -187,7 +208,11 @@ def check_models() -> None:
     if _noted.classes and (missing := _missing()):
         there = ", ".join(_path_of(cls) for cls in _noted.classes.values())
         names = ", ".join(_NAMES[table] for table in missing)
-        msg = f"User, Role and Permission belong together: there is {there}, and no {names}. {_what_to_write(*missing)}"
+        if any(table in _noted.classes for table in _TOGETHER):
+            why = f"User, Role and Permission belong together: there is {there}, and no {names}"
+        else:
+            why = f"{there} needs User, Role and Permission, and there is none of them"
+        msg = f"{why}. {what_to_write(*missing)}"
         raise ModelNotDeclaredError(msg)
 
 
@@ -202,7 +227,7 @@ def require(table: str, why: str) -> None:
     missing = [each for each in dict.fromkeys((*_TOGETHER, table)) if each not in _noted.classes]
     if missing:
         names = ", ".join(_NAMES[each] for each in missing)
-        msg = f"{why}, and there is no {names}. {_what_to_write(*missing)}"
+        msg = f"{why}, and there is no {names}. {what_to_write(*missing)}"
         raise ModelNotDeclaredError(msg)
 
 

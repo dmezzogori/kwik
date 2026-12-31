@@ -121,12 +121,15 @@ async def pytester_database(engine: AsyncEngine) -> AsyncGenerator[str]:
             await connection.execute(text(f'DROP DATABASE "{name}" WITH (FORCE)'))
 
 
-def _database_conftest(settings: BaseKwikSettings, database: str) -> str:
-    """Load the plugin with ``settings`` pointing at ``database`` in this worker's container."""
+PLAIN_MODELS = "from kwik.models.plain import ApiKey, Permission, Role, User\n"
+
+
+def _database_conftest(settings: BaseKwikSettings, database: str, *, models: str = PLAIN_MODELS) -> str:
+    """Load the plugin with ``settings`` pointing at ``database`` in this worker's container, and the ``models``."""
     return f"""
 import pytest
 
-from kwik.models.plain import ApiKey, Permission, Role, User
+{models}
 from kwik.settings import BaseKwikSettings
 
 pytest_plugins = ("kwik.testing.fixtures",)
@@ -403,6 +406,96 @@ async def test_two_workers_cannot_share_a_database(
     result.assert_outcomes(passed=1, errors=1)
     result.stdout.fnmatch_lines([f"*{pytester_database}*", "*pytest-xdist*"])
     assert await tables_of(pytester_engine) == set()
+
+
+# An application that uses none of kwik's tables.
+PROJECT_APP_CONFTEST = """
+from fastapi import APIRouter
+from sqlalchemy import func, select
+from sqlalchemy.orm import Mapped, mapped_column
+
+from kwik.applications import Kwik
+from kwik.dependencies import Session
+from kwik.models import Base
+
+
+class Project(Base):
+    __tablename__ = "projects"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str]
+
+
+router = APIRouter()
+
+
+@router.post("/projects")
+async def add_project(name: str, session: Session) -> int:
+    session.add(Project(name=name))
+    await session.flush()
+    return await session.scalar(select(func.count()).select_from(Project))
+
+
+@pytest.fixture(scope="session")
+def kwik_app(settings):
+    return Kwik(settings=settings, api_router=router)
+"""
+
+PROJECT_TESTS = """
+import asyncio
+
+import pytest
+from conftest import Project
+from sqlalchemy import func, select
+
+from kwik.models import Base, ModelNotDeclaredError
+from kwik.testing import Scenario
+
+PATH = "/api/v1/projects?name=bridge"
+
+
+@pytest.mark.parametrize("time", ["first", "second"])
+async def test_nothing_stays_of_a_commit(client, session, no_user_context, time):
+    assert set(Base.metadata.tables) == {"projects"}
+    session.add(Project(name="road"))
+    await session.commit()
+    assert (await client.post(PATH)).json() == 2
+    assert await no_user_context.session.scalar(select(func.count()).select_from(Project)) == 2
+
+
+def test_the_sync_session(sync_session):
+    assert sync_session.scalars(select(Project)).all() == []
+
+
+async def test_requests_at_the_same_time(concurrent_client):
+    answers = await asyncio.gather(*(concurrent_client.post(PATH) for _ in range(2)))
+    assert [answer.status_code for answer in answers] == [200, 200]
+
+
+@pytest.mark.parametrize("name", ["admin_user", "regular_user", "admin_context", "user_factory", "role_factory"])
+def test_what_needs_a_user(request, name):
+    with pytest.raises(ModelNotDeclaredError, match="without kwik's tables") as raised:
+        request.getfixturevalue(name)
+    assert "from kwik.models.plain import User" in str(raised.value)
+
+
+async def test_a_scenario(session):
+    with pytest.raises(ModelNotDeclaredError, match="without kwik's tables"):
+        await Scenario().with_user(name="somebody").build(session=session)
+"""
+
+
+def test_an_application_without_kwiks_tables(
+    pytester: Pytester, settings: BaseKwikSettings, pytester_database: str
+) -> None:
+    """Its tests have the sessions and the clients, and only what hands out a user of kwik's raises."""
+    pytester.makeini(INI)
+    pytester.makeconftest(_database_conftest(settings, pytester_database, models="") + PROJECT_APP_CONFTEST)
+    pytester.makepyfile(PROJECT_TESTS)
+
+    result = pytester.runpytest_subprocess("-p", "no:cacheprovider", timeout=LIMIT_SECONDS)
+
+    result.assert_outcomes(passed=10)
 
 
 # A directory's ``kwik_app``: a route answers with a dependency the test can override.

@@ -30,7 +30,7 @@ from typing import TYPE_CHECKING
 from kwik.core.enum import Permissions
 from kwik.crud import Context, crud_permissions, crud_roles, crud_users
 from kwik.schemas import PermissionDefinition, RoleDefinition, UserRegistration
-from kwik.testing.seed import ADMIN_ROLE, add_admin_role, load_role, load_user
+from kwik.testing.seed import ADMIN_ROLE, add_admin_role, load_role, load_user, refuse_without_models
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
@@ -222,8 +222,10 @@ class Scenario:
         Raises:
             ValueError: If scenario configuration is invalid or admin_user is required but not provided
             DuplicatedEntityError: If a role of a name given to `with_role` exists
+            ModelNotDeclaredError: If the application has no class for kwik's tables
 
         """
+        refuse_without_models("Scenario")
         result = ScenarioResult()
         admin_context = Context(session=session, user=admin_user) if admin_user else None
         no_user_context = Context(session=session, user=None)
