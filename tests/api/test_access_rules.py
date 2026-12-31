@@ -30,6 +30,7 @@ if TYPE_CHECKING:
     from kwik.testing import IdentityAwareTestClient
     from kwik.testing.client import KwikClient
     from kwik.testing.fixtures.factories import PermissionFactory, RoleFactory, UserFactory
+    from tests.shared import ReplaceCRUDUsers
 
     type HolderFactory = Callable[..., Awaitable[User]]
 
@@ -416,14 +417,17 @@ GUIDE = Path(__file__).resolve().parents[2] / "docs" / "handbook" / "docs" / "mi
 
 
 @pytest.fixture
-def director_ids(monkeypatch: pytest.MonkeyPatch) -> set[int]:
-    """Replace the class of `crud_users` as the example of the migration guide does, and return whom it favours."""
+def director_ids(replace_crud_users: ReplaceCRUDUsers) -> set[int]:
+    """Replace `crud_users` by the class in the example of the migration guide, and return whom it favours."""
     if not GUIDE.is_file():
         pytest.skip("the handbook is not part of this distribution")
-    monkeypatch.setattr(crud_users, "__class__", type(crud_users))
     section = GUIDE.read_text("utf-8").split("{#override-contract}", 1)[1]
-    names: dict[str, Any] = {"crud_users": crud_users}
-    exec(section.split("```python\n", 1)[1].split("```", 1)[0], names)  # noqa: S102 - the handbook of this repository
+    # The last line is the way of kwik 2 to replace the class, which 3.0 refuses.
+    example, assigned, cls = section.split("```python\n", 1)[1].split("```", 1)[0].partition("crud_users.__class__ = ")
+    assert assigned
+    names: dict[str, Any] = {}
+    exec(example, names)  # noqa: S102 - the handbook of this repository
+    replace_crud_users(names[cls.strip()])
     return names["director_ids"]
 
 

@@ -7,6 +7,7 @@ import pytest
 from sqlalchemy import select
 
 from kwik.core.enum import Permissions
+from kwik.crud import CRUDPermissions, CRUDRoles, CRUDUsers
 from kwik.exceptions import DuplicatedEntityError
 from kwik.models import Permission, UserRole
 from kwik.schemas import RoleProfile
@@ -301,8 +302,8 @@ class TestScenarioAutoCreationLogic:
             patch("kwik.testing.scenario.load_user"),
             patch("kwik.testing.scenario.load_role"),
             patch("kwik.testing.scenario.add_admin_role") as mock_add_admin_role,
-            patch("kwik.testing.scenario.crud_roles", spec=True) as mock_crud_roles,
-            patch("kwik.testing.scenario.crud_users", spec=True) as mock_crud_users,
+            patch("kwik.testing.scenario.crud_roles", spec=CRUDRoles) as mock_crud_roles,
+            patch("kwik.testing.scenario.crud_users", spec=CRUDUsers) as mock_crud_users,
         ):
             # Setup mocks
             mock_admin_role = mock_add_admin_role.return_value
@@ -338,9 +339,9 @@ class TestScenarioAutoCreationLogic:
             patch("kwik.testing.scenario.load_user"),
             patch("kwik.testing.scenario.load_role"),
             patch("kwik.testing.scenario.add_admin_role") as mock_add_admin_role,
-            patch("kwik.testing.scenario.crud_roles", spec=True) as mock_crud_roles,
-            patch("kwik.testing.scenario.crud_permissions", spec=True),
-            patch("kwik.testing.scenario.crud_users", spec=True) as mock_crud_users,
+            patch("kwik.testing.scenario.crud_roles", spec=CRUDRoles) as mock_crud_roles,
+            patch("kwik.testing.scenario.crud_permissions", spec=CRUDPermissions),
+            patch("kwik.testing.scenario.crud_users", spec=CRUDUsers) as mock_crud_users,
         ):
             # Setup mocks
             mock_admin_role = Mock()
@@ -377,8 +378,8 @@ class TestScenarioAutoCreationLogic:
             patch("kwik.testing.scenario.load_user"),
             patch("kwik.testing.scenario.load_role"),
             patch("kwik.testing.scenario.add_admin_role") as mock_add_admin_role,
-            patch("kwik.testing.scenario.crud_roles", spec=True) as mock_crud_roles,
-            patch("kwik.testing.scenario.crud_users", spec=True) as mock_crud_users,
+            patch("kwik.testing.scenario.crud_roles", spec=CRUDRoles) as mock_crud_roles,
+            patch("kwik.testing.scenario.crud_users", spec=CRUDUsers) as mock_crud_users,
         ):
             # Setup mocks
             mock_user = Mock()

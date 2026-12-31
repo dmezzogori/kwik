@@ -392,22 +392,45 @@ class ProductCRUD(AutoCRUD[UserCtx, Product, ProductCreate, ProductUpdate, int])
         return EntityNotFoundError(f"There is no product {entity_id}")
 ```
 
-Kwik’s endpoints and dependencies use the instance `crud_users`. To change what they do, replace its class once, when the application is imported:
+### The users, roles and permissions of Kwik {#parts}
+
+Kwik’s endpoints and dependencies use the object `crud_users`. To change what they do, give Kwik an instance of a class of yours:
 
 ```python
-from kwik.crud import CRUDUsers, MaybeUserCtx, crud_users
+from kwik.crud import CRUDUsers, MaybeUserCtx, use_crud_users
 from kwik.models import User
 
 
-class AppUserCRUD(CRUDUsers):
+class AppUsers(CRUDUsers):
     async def authenticate(self, *, email: str, password: str, context: MaybeUserCtx) -> User:
         return await super().authenticate(email=email.lower(), password=password, context=context)
 
 
-crud_users.__class__ = AppUserCRUD
+crud_users = use_crud_users(AppUsers())
 ```
 
-Derive the class from `CRUDUsers`, the class of `crud_users`, so that it keeps every method Kwik calls: besides those above these are `get_by_email`, `authenticate`, `change_password`, `reset_password`, `admin_reset_password`, `permission_names`, `dormant_permission_names`, `has_permissions`, `get_permissions` and `get_roles`. Kwik awaits each and passes `context=`. An override that is a plain function, or that takes no `context`, fails at the first request that needs it. 
+What `use_crud_users` returns is the object that `kwik.crud.crud_users` is too. It hands on to yours, so it does not matter which of the two a module imports, and a type checker knows the methods that your class adds to the first. Make the call beside your models, after them, in a module that the application imports before it uses `crud_users`. It counts for the whole process, and there is one. A second call is a `RuntimeError`, and so is one after Kwik has used its own object, with the file and the line of that first use.
+
+`use_crud_roles`, `use_crud_permissions` and `use_crud_api_keys` do the same for `crud_roles`, `crud_permissions` and `crud_api_keys`, with the classes `CRUDRoles`, `CRUDPermissions` and `CRUDApiKeys`.
+
+Derive the class from `CRUDUsers` so that it keeps every method Kwik calls: besides those above these are `get_by_email`, `authenticate`, `change_password`, `reset_password`, `admin_reset_password`, `permission_names`, `dormant_permission_names`, `has_permissions`, `get_permissions` and `get_roles`. Kwik awaits each and passes `context=`. An override that is a plain function, or that takes no `context`, fails at the first request that needs it.
+
+### Another object in a test {#replacing-in-tests}
+
+`kwik.testing.using` replaces such an object for the length of a block, also one that the application has given, and takes `crud_users`, `crud_roles`, `crud_permissions` and `crud_api_keys`:
+
+```python
+from kwik.testing import using
+
+
+async def test_a_login_that_fails(client, monkeypatch):
+    users = AppUsers()
+    monkeypatch.setattr(users, "authenticate", refuse)
+    with using(crud_users=users):
+        response = await client.post("/api/v1/login/access-token", data=credentials)
+```
+
+Inside of the block, patch the object that you give, as here, and not `crud_users`. pytest takes a patch back when the test is over. By then the block has ended and `crud_users` hands on to another object, which would get the old method. A test without `using` can patch `crud_users` itself.
 
 ### Another rule for permissions {#permission-source}
 
@@ -420,7 +443,7 @@ class StaffUsers(CRUDUsers):
         return LEVELS.get(level, frozenset())  # yours: the names that each level gives
 
 
-crud_users.__class__ = StaffUsers
+crud_users = use_crud_users(StaffUsers())
 ```
 
 To give something besides the roles, add to what `await super().permission_names(user=user, context=context)` returns. Write the names in lower case. The method runs in every request that needs a permission, so keep it to one quick query.

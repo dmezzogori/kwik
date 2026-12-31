@@ -13,7 +13,7 @@ from fastapi import APIRouter
 
 from kwik.applications import Kwik
 from kwik.core.enum import PermissionNamesBase
-from kwik.crud import crud_users
+from kwik.crud import CRUDUsers, crud_users
 from kwik.dependencies import forbid_privilege_escalation, has_permission
 from kwik.exceptions import AccessDeniedError
 from kwik.models import Permission, RolePermission, UserRole
@@ -27,6 +27,7 @@ if TYPE_CHECKING:
     from kwik.settings import BaseKwikSettings
     from kwik.testing.client import KwikClient
     from kwik.testing.fixtures.factories import RoleFactory, UserFactory
+    from tests.shared import ReplaceCRUDUsers
 
     type HolderFactory = Callable[..., Awaitable[User]]
 
@@ -182,7 +183,7 @@ async def test_a_route_that_needs_it(client: KwikClient, holder_of: HolderFactor
     assert (await users.get_as(regular_user, PATH)).status_code == HTTPStatus.FORBIDDEN
 
 
-class _ProtectingCRUDUsers(type(crud_users)):
+class _ProtectingCRUDUsers(CRUDUsers):
     """A class that protects accounts with a permission that the database does not have."""
 
     async def get_permissions(self, *, user: User, context: UserCtx) -> list[Permission]:
@@ -195,7 +196,7 @@ async def test_the_guard_takes_every_name_as_it_is(
     regular_user: User,
     settings: BaseKwikSettings,
     admin_context: UserCtx,
-    monkeypatch: pytest.MonkeyPatch,
+    replace_crud_users: ReplaceCRUDUsers,
 ) -> None:
     """What protects an account, or is handed out, is never replaced by a permission that somebody else may have."""
     holder = await holder_of(STORED)
@@ -204,7 +205,7 @@ async def test_the_guard_takes_every_name_as_it_is(
 
     with pytest.raises(AccessDeniedError):
         await forbid_privilege_escalation(**guard, permissions=[CAPITALS])
-    monkeypatch.setattr(crud_users, "__class__", _ProtectingCRUDUsers)
+    replace_crud_users(_ProtectingCRUDUsers)
     with pytest.raises(AccessDeniedError):
         await forbid_privilege_escalation(**guard, target=regular_user)
 
@@ -219,7 +220,7 @@ class _RewritingCRUDUsers(_ProtectingCRUDUsers):
         )
 
 
-class _ReadingCRUDUsers(type(crud_users)):
+class _ReadingCRUDUsers(CRUDUsers):
     """A class that takes the members of an enum."""
 
     async def has_permissions(self, *, user: User, permissions: Sequence[Docs], context: UserCtx) -> bool:
@@ -232,22 +233,25 @@ async def test_the_guard_compares_exactly_through_a_replaced_method(
     regular_user: User,
     settings: BaseKwikSettings,
     admin_context: UserCtx,
-    monkeypatch: pytest.MonkeyPatch,
+    replace_crud_users: ReplaceCRUDUsers,
 ) -> None:
     """Also when the method hands on what `str` makes of the names."""
     holder = await holder_of(STORED)
-    monkeypatch.setattr(crud_users, "__class__", _RewritingCRUDUsers)
+    replace_crud_users(_RewritingCRUDUsers)
 
     with pytest.raises(AccessDeniedError):
         await forbid_privilege_escalation(actor=holder, target=regular_user, settings=settings, context=admin_context)
 
 
 async def test_the_guard_hands_the_names_on_as_they_came(
-    holder_of: HolderFactory, settings: BaseKwikSettings, admin_context: UserCtx, monkeypatch: pytest.MonkeyPatch
+    holder_of: HolderFactory,
+    settings: BaseKwikSettings,
+    admin_context: UserCtx,
+    replace_crud_users: ReplaceCRUDUsers,
 ) -> None:
     """A replaced method gets the members of the enum of the application."""
     holder = await holder_of(STORED)
-    monkeypatch.setattr(crud_users, "__class__", _ReadingCRUDUsers)
+    replace_crud_users(_ReadingCRUDUsers)
     guard = {"actor": holder, "settings": settings, "context": admin_context}
 
     await forbid_privilege_escalation(**guard, permissions=[Docs.read])

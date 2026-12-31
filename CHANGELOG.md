@@ -7,8 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`use_crud_users`, `use_crud_roles`, `use_crud_permissions` and `use_crud_api_keys`** give kwik an object of your application in place of its own: `crud_users = use_crud_users(AppUsers())`, once, beside your models. The names of kwik hand on to it, whoever has imported them. The classes to derive from are all in `kwik.crud` now: `CRUDRoles`, `CRUDPermissions` and `CRUDApiKeys` besides `CRUDUsers`. ([The users, roles and permissions of Kwik](https://davide.mezzogori.com/kwik/autocrud/#parts))
+- **`kwik.testing.using`** replaces these objects for the length of a block of a test: `with using(crud_users=AppUsers()):`. ([Another object in a test](https://davide.mezzogori.com/kwik/autocrud/#replacing-in-tests))
+
 ### Changed
 
+- **Setting `crud_users.__class__` is a `TypeError`.** Write `use_crud_users(AppUsers())` where `crud_users.__class__ = AppUsers` was, before anything uses `crud_users`, and `using` in tests. The `__init__` of your class runs then, which it did not before. ([Parts of kwik that you replace](https://davide.mezzogori.com/kwik/migration-3.0/#parts))
+- **`type(crud_users)` is no longer the class of the users**, but that of the object that hands on, and so for the other three. A class that is derived from it is a `TypeError`, and its attributes are an `AttributeError`: write `CRUDUsers`, or `crud_users.__class__` for the class in use.
+- **Four classes have the name that `kwik.crud` gives them.** `kwik.crud.users._CRUDUsers` is `CRUDUsers`, `kwik.crud.roles.CRUDRole` is `CRUDRoles`, `kwik.crud.permissions.CRUDPermission` is `CRUDPermissions`, and `kwik.crud.api_keys._CRUDApiKeys` is `CRUDApiKeys`. An import of an old name raises an error with the new one.
 - **Python 3.14 is the minimum.** With it `greenlet` 3.2.3 and `psycopg` 3.2.10 are the lowest versions, the first with wheels for it, and the extra `testing` asks for `pytest` 8.4.2 or later, since an older one cannot collect kwik's fixtures.
 
 ## [2.9.0] - 2026-12-30

@@ -38,7 +38,7 @@ from kwik.auth import (
     open_checked_session,
     store_for,
 )
-from kwik.crud import Context, crud_users
+from kwik.crud import Context, CRUDUsers, crud_users
 from kwik.database import KwikAsyncSession
 from kwik.dependencies import AuthSessions, NoUserContext, Settings  # noqa: TC001 - as above
 from kwik.exceptions import AuthenticationFailedError
@@ -62,6 +62,7 @@ if TYPE_CHECKING:
     from kwik.crud import MaybeUserCtx
     from kwik.settings import BaseKwikSettings
     from kwik.testing.client import KwikClient
+    from tests.shared import ReplaceCRUDUsers
 
     type Act = Callable[[], Awaitable[object]]
     type LogIn = Callable[[], Awaitable[httpx2.Response]]
@@ -829,7 +830,7 @@ async def test_a_login_goes_on_where_the_database_does_not_let_it_lock_the_user(
     assert len(await saved(concurrent_client, regular_user)) == (0 if changed else 1)
 
 
-class _CRUDUsersWithStamps(type(crud_users)):
+class _CRUDUsersWithStamps(CRUDUsers):
     """A class that sets something on the user at each login, and leaves the write to the commit."""
 
     async def authenticate(self, *, email: str, password: str, context: MaybeUserCtx) -> User:
@@ -839,7 +840,7 @@ class _CRUDUsersWithStamps(type(crud_users)):
         return user
 
 
-class _CRUDUsersWithNewHashes(type(crud_users)):
+class _CRUDUsersWithNewHashes(CRUDUsers):
     """A class that hashes the password anew at each login."""
 
     async def authenticate(self, *, email: str, password: str, context: MaybeUserCtx) -> User:
@@ -849,7 +850,7 @@ class _CRUDUsersWithNewHashes(type(crud_users)):
         return user
 
 
-class _CRUDUsersWithBetterHashes(type(crud_users)):
+class _CRUDUsersWithBetterHashes(CRUDUsers):
     """A class that hashes the password anew when it has to, and writes that past the object."""
 
     async def authenticate(self, *, email: str, password: str, context: MaybeUserCtx) -> User:
@@ -870,14 +871,14 @@ class _CRUDUsersWithBetterHashes(type(crud_users)):
 async def test_a_replaced_method_may_write_to_the_user(
     sessions: async_sessionmaker[KwikAsyncSession],
     regular_user: User,
-    monkeypatch: pytest.MonkeyPatch,
+    replace_crud_users: ReplaceCRUDUsers,
     log_in: LogIn,
     replaced: type,
 ) -> None:
     """The login keeps what it has written, and does not take it for a change by somebody else."""
     cheap = bcrypt.hashpw(OLD_PASSWORD.encode(), bcrypt.gensalt(LOW_COST)).decode()
     await write(sessions, update(User).where(User.id == regular_user.id).values(hashed_password=cheap))
-    monkeypatch.setattr(crud_users, "__class__", replaced)
+    replace_crud_users(replaced)
 
     async with asyncio.timeout(WAIT_LIMIT):
         assert (await log_in()).status_code == HTTPStatus.OK
@@ -889,7 +890,7 @@ async def test_a_replaced_method_may_write_to_the_user(
     assert verify_password(OLD_PASSWORD, user.hashed_password)
 
 
-class _CRUDUsersOfTheHandbook(type(crud_users)):
+class _CRUDUsersOfTheHandbook(CRUDUsers):
     """A class that writes a new hash only over the one that was checked, as the handbook says."""
 
     async def authenticate(self, *, email: str, password: str, context: MaybeUserCtx) -> User:
@@ -910,12 +911,13 @@ async def test_a_new_hash_does_not_replace_a_new_password(  # noqa: PLR0913, PLR
     admin_user: User,
     regular_user: User,
     monkeypatch: pytest.MonkeyPatch,
+    replace_crud_users: ReplaceCRUDUsers,
     log_in: LogIn,
     *,
     changed: bool,
 ) -> None:
     """The login with the old password is refused then, and the new password stays."""
-    monkeypatch.setattr(crud_users, "__class__", _CRUDUsersOfTheHandbook)
+    replace_crud_users(_CRUDUsersOfTheHandbook)
     if changed:
         then(monkeypatch, users_module, "check_password", reset_by(admin_user, concurrent_client, regular_user))
 
@@ -935,10 +937,11 @@ async def test_two_logins_that_both_write_a_new_hash_succeed(  # noqa: PLR0913, 
     kind_of_store: str,
     regular_user: User,
     monkeypatch: pytest.MonkeyPatch,
+    replace_crud_users: ReplaceCRUDUsers,
     log_in: LogIn,
 ) -> None:
     """The first finds the hash of the second, checks the password with it, and is right."""
-    monkeypatch.setattr(crud_users, "__class__", _CRUDUsersWithNewHashes)
+    replace_crud_users(_CRUDUsersWithNewHashes)
     second = Meanwhile(sessions, log_in)
     then(monkeypatch, CLASSES[kind_of_store], "create", second)
 
@@ -955,18 +958,19 @@ async def test_only_a_password_that_was_right_is_checked_again(  # noqa: PLR0913
     admin_user: User,
     regular_user: User,
     monkeypatch: pytest.MonkeyPatch,
+    replace_crud_users: ReplaceCRUDUsers,
     case: str,
     checks: int,
 ) -> None:
     """A wrong one costs whoever guesses what it did, and a class that counts the attempts counts each."""
     asked: list[str] = []
 
-    class Counting(type(crud_users)):
+    class Counting(CRUDUsers):
         async def authenticate(self, *, email: str, password: str, context: MaybeUserCtx) -> User:
             asked.append(password)
             return await super().authenticate(email=email, password=password, context=context)
 
-    monkeypatch.setattr(crud_users, "__class__", Counting)
+    replace_crud_users(Counting)
     if case == "changed meanwhile":
         then(monkeypatch, users_module, "check_password", reset_by(admin_user, concurrent_client, regular_user))
     password = NEW_PASSWORD if case == "wrong" else OLD_PASSWORD
@@ -991,7 +995,7 @@ def beginning_with(sessions: async_sessionmaker[KwikAsyncSession], *statements: 
     return async_sessionmaker(**sessions.kw | {"class_": KwikAsyncSession, "sync_session_class": PreparedSession})
 
 
-class _CRUDUsersWithASetting(type(crud_users)):
+class _CRUDUsersWithASetting(CRUDUsers):
     """A class that says for the rest of the transaction who has logged in."""
 
     async def authenticate(self, *, email: str, password: str, context: MaybeUserCtx) -> User:
@@ -1005,7 +1009,7 @@ async def test_a_setting_of_a_replaced_method_lasts_until_the_commit(
     concurrent_client: KwikClient,
     sessions: async_sessionmaker[KwikAsyncSession],
     limited_role: str,
-    monkeypatch: pytest.MonkeyPatch,
+    replace_crud_users: ReplaceCRUDUsers,
     log_in: LogIn,
 ) -> None:
     """A policy on the table of the sessions may need it when the store saves one."""
@@ -1019,7 +1023,7 @@ async def test_a_setting_of_a_replaced_method_lasts_until_the_commit(
     ):
         await write(sessions, text(statement))
     concurrent_client.app.state.SessionLocal = beginning_with(sessions, f"SET LOCAL ROLE {limited_role}")
-    monkeypatch.setattr(crud_users, "__class__", _CRUDUsersWithASetting)
+    replace_crud_users(_CRUDUsersWithASetting)
 
     assert (await log_in()).status_code == HTTPStatus.OK
 
@@ -1027,7 +1031,7 @@ async def test_a_setting_of_a_replaced_method_lasts_until_the_commit(
         assert len((await session.scalars(select(SessionRow))).all()) == 1
 
 
-class _CRUDUsersWithALock(type(crud_users)):
+class _CRUDUsersWithALock(CRUDUsers):
     """A class that lets one login of each user go on at a time."""
 
     async def authenticate(self, *, email: str, password: str, context: MaybeUserCtx) -> User:
@@ -1046,11 +1050,12 @@ class OneSessionStore(RequestStore):
         await super().create(session)
 
 
-async def test_a_lock_of_a_replaced_method_lasts_until_the_commit(
+async def test_a_lock_of_a_replaced_method_lasts_until_the_commit(  # noqa: PLR0913, PLR0917
     concurrent_client: KwikClient,
     sessions: async_sessionmaker[KwikAsyncSession],
     regular_user: User,
     monkeypatch: pytest.MonkeyPatch,
+    replace_crud_users: ReplaceCRUDUsers,
     log_in: LogIn,
 ) -> None:
     """With it a store keeps each user to one session, also when two logins come at once."""
@@ -1058,7 +1063,7 @@ async def test_a_lock_of_a_replaced_method_lasts_until_the_commit(
     concurrent_client.app.state.auth_session_store_factory = lambda _request, session, _settings: OneSessionStore(
         session
     )
-    monkeypatch.setattr(crud_users, "__class__", _CRUDUsersWithALock)
+    replace_crud_users(_CRUDUsersWithALock)
     second = Meanwhile(sessions, log_in)
     then(monkeypatch, OneSessionStore, "create", second)
 
@@ -1110,7 +1115,7 @@ async def test_the_users_may_be_elsewhere(  # noqa: PLR0913, PLR0917
     assert len([message for message in loguru_messages if "not lock it" in message]) == (0 if may_update else 1)
 
 
-class _CRUDUsersWithInactive(type(crud_users)):
+class _CRUDUsersWithInactive(CRUDUsers):
     """A class that lets inactive users log in."""
 
     async def authenticate(self, *, email: str, password: str, context: MaybeUserCtx) -> User:  # noqa: ARG002
@@ -1120,11 +1125,14 @@ class _CRUDUsersWithInactive(type(crud_users)):
 
 @pytest.mark.usefixtures("kind_of_store")
 async def test_a_user_who_was_inactive_before_is_not_deactivated_meanwhile(
-    sessions: async_sessionmaker[KwikAsyncSession], regular_user: User, monkeypatch: pytest.MonkeyPatch, log_in: LogIn
+    sessions: async_sessionmaker[KwikAsyncSession],
+    regular_user: User,
+    replace_crud_users: ReplaceCRUDUsers,
+    log_in: LogIn,
 ) -> None:
     """Whether they may log in is for the class of the application to say."""
     await write(sessions, update(User).where(User.id == regular_user.id).values(is_active=False))
-    monkeypatch.setattr(crud_users, "__class__", _CRUDUsersWithInactive)
+    replace_crud_users(_CRUDUsersWithInactive)
 
     assert (await log_in()).status_code == HTTPStatus.OK
 

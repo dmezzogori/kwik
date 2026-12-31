@@ -22,11 +22,12 @@ from kwik.schemas import UserRegistration
 from kwik.testing import Scenario, captured_statements
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator, Sequence
+    from collections.abc import Sequence
 
     from kwik.crud import MaybeUserCtx, UserCtx
     from kwik.models import User
     from kwik.settings import BaseKwikSettings
+    from tests.shared import ReplaceCRUDUsers
 
 READ = "shelf_read"
 WRITE = "shelf_write"
@@ -36,18 +37,6 @@ UNKNOWN = "shelf_unknown"
 ONE_STATEMENT = 1
 # May the impersonator do it, what does the target hold, and does the impersonator hold it too.
 IMPERSONATION_STATEMENTS = 3
-
-
-@pytest.fixture
-def replace() -> Iterator[Callable[[type], None]]:
-    """Return a function that replaces the class of `crud_users` for the test, as an application does."""
-    original = type(crud_users)
-
-    def use(cls: type) -> None:
-        crud_users.__class__ = cls
-
-    yield use
-    crud_users.__class__ = original
 
 
 @pytest.fixture
@@ -118,10 +107,10 @@ def granting(names: dict[int, set[str]], *, dormant: bool = True) -> type[CRUDUs
 
 
 async def test_gates_and_lists_follow_from_the_one_method(
-    admin_context: UserCtx, holder: User, regular_user: User, replace: Callable[[type], None]
+    admin_context: UserCtx, holder: User, regular_user: User, replace_crud_users: ReplaceCRUDUsers
 ) -> None:
     """The roles say nothing any more, and a name without a row is held all the same."""
-    replace(granting({regular_user.id: {WRITE, UNKNOWN}}))
+    replace_crud_users(granting({regular_user.id: {WRITE, UNKNOWN}}))
 
     assert await may_pass(has_permission(WRITE, UNKNOWN), regular_user, admin_context)
     assert await may_pass(has_any_permission(READ, WRITE), regular_user, admin_context)
@@ -138,13 +127,13 @@ async def test_the_guard_follows_from_the_one_method(  # noqa: PLR0913, PLR0917
     admin_context: UserCtx,
     holder: User,
     regular_user: User,
-    replace: Callable[[type], None],
+    replace_crud_users: ReplaceCRUDUsers,
     held_by_actor: set[str],
     dormant: bool,  # noqa: FBT001
 ) -> None:
     """What the method gives protects an account; what is left in the roles does only if the second method reads it."""
     everything = held_by_actor | {Permissions.impersonification}
-    replace(granting({regular_user.id: everything, holder.id: {WRITE, UNKNOWN}}, dormant=dormant))
+    replace_crud_users(granting({regular_user.id: everything, holder.id: {WRITE, UNKNOWN}}, dormant=dormant))
     allowed = UNKNOWN in held_by_actor and not dormant
 
     with nullcontext() if allowed else pytest.raises(AccessDeniedError):
@@ -159,7 +148,7 @@ async def test_a_class_that_replaces_the_list_adds_protection_and_takes_none(
     admin_context: UserCtx,
     holder: User,
     regular_user: User,
-    replace: Callable[[type], None],
+    replace_crud_users: ReplaceCRUDUsers,
 ) -> None:
     """What the old method gives counts besides what the active roles grant, as before the new one."""
 
@@ -172,7 +161,7 @@ async def test_a_class_that_replaces_the_list_adds_protection_and_takes_none(
             return await super().has_permissions(user=user, permissions=permissions, context=context)
 
     asked: list[set[str]] = []
-    replace(OwnList)
+    replace_crud_users(OwnList)
 
     with pytest.raises(AccessDeniedError):
         await forbid_privilege_escalation(actor=regular_user, target=holder, settings=settings, context=admin_context)
@@ -233,7 +222,7 @@ async def test_a_role_that_is_activated_while_the_guard_reads_protects(
     admin_context: UserCtx,
     holder: User,
     regular_user: User,
-    replace: Callable[[type], None],
+    replace_crud_users: ReplaceCRUDUsers,
 ) -> None:
     """A class that adds to what the roles give reads them first, and the guard those that are inactive after that."""
 
@@ -246,7 +235,7 @@ async def test_a_role_that_is_activated_while_the_guard_reads_protects(
                 return names
             return names | {READ, WRITE}
 
-    replace(Adding)
+    replace_crud_users(Adding)
 
     with pytest.raises(AccessDeniedError):
         await forbid_privilege_escalation(actor=regular_user, target=holder, settings=settings, context=admin_context)
@@ -257,7 +246,7 @@ async def test_rows_of_active_and_inactive_roles_protect_alike(
     admin_context: UserCtx,
     holder: User,
     regular_user: User,
-    replace: Callable[[type], None],
+    replace_crud_users: ReplaceCRUDUsers,
 ) -> None:
     """With another rule both are left from before, until the second method says that they mean nothing."""
     await admin_context.session.execute(update(Role).where(Role.name == "past").values(is_active=True))
@@ -265,17 +254,9 @@ async def test_rows_of_active_and_inactive_roles_protect_alike(
         forbid_privilege_escalation, actor=regular_user, target=holder, settings=settings, context=admin_context
     )
 
-    replace(granting({}))
+    replace_crud_users(granting({}))
     with pytest.raises(AccessDeniedError):
         await guard()
 
-    replace(granting({}, dormant=False))
+    replace_crud_users(granting({}, dormant=False))
     await guard()
-
-
-def test_the_private_name_of_the_class_goes_on_working() -> None:
-    """Applications import it."""
-    from kwik.crud.users import _CRUDUsers  # noqa: PLC0415
-
-    assert _CRUDUsers is CRUDUsers
-    assert type(crud_users) is CRUDUsers

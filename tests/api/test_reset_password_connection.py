@@ -17,7 +17,7 @@ import kwik.crud.users as users_module
 from kwik.api.api import build_api_router
 from kwik.applications import Kwik
 from kwik.auth import InMemoryAuthSessionStore
-from kwik.crud import Context, crud_users
+from kwik.crud import Context, CRUDUsers, crud_users
 from kwik.dependencies import Session  # noqa: TC001 - FastAPI resolves endpoint annotations at runtime
 from kwik.exceptions import AuthenticationFailedError
 from kwik.exceptions.base import TokenValidationError
@@ -31,6 +31,7 @@ if TYPE_CHECKING:
     from kwik.crud import MaybeUserCtx
     from kwik.settings import BaseKwikSettings
     from kwik.testing.client import KwikClient
+    from tests.shared import ReplaceCRUDUsers
 
 API = "/api/v1"
 ONE_CONNECTION = {"POSTGRES_POOL_SIZE": 1, "POSTGRES_MAX_OVERFLOW": 0, "POSTGRES_POOL_TIMEOUT": 0.1}
@@ -80,7 +81,7 @@ async def test_another_request_is_answered_during_the_hashing(
     assert login.status_code == HTTPStatus.OK
 
 
-class StampingCRUDUsers(type(crud_users)):
+class StampingCRUDUsers(CRUDUsers):
     """A class that sets something on the user at each login."""
 
     async def authenticate(self, *, email: str, password: str, context: MaybeUserCtx) -> User:
@@ -90,12 +91,15 @@ class StampingCRUDUsers(type(crud_users)):
         return user
 
 
-@pytest.mark.parametrize("replaced", [type(crud_users), StampingCRUDUsers])
+@pytest.mark.parametrize("replaced", [CRUDUsers, StampingCRUDUsers])
 async def test_a_login_leaves_the_connection_to_the_store(
-    concurrent_client: KwikClient, regular_user: User, monkeypatch: pytest.MonkeyPatch, replaced: type
+    concurrent_client: KwikClient,
+    regular_user: User,
+    replace_crud_users: ReplaceCRUDUsers,
+    replaced: type,
 ) -> None:
     """A store that saves the session on a connection of its own gets the only one, as many logins at once need it."""
-    monkeypatch.setattr(crud_users, "__class__", replaced)
+    replace_crud_users(replaced)
     state = concurrent_client.app.state
 
     class BusyStore(InMemoryAuthSessionStore):

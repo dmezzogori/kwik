@@ -3,10 +3,12 @@
 import secrets
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 from sqlalchemy import select
 
+from kwik._parts import PARTS, Part, handle_of
+from kwik._removed_names import removed_names
 from kwik._security_core import hash_api_key
 from kwik.exceptions import BadRequestError, EntityNotFoundError
 from kwik.models import ApiKey
@@ -35,7 +37,7 @@ class NewApiKey:
     key: str = field(repr=False)
 
 
-class _CRUDApiKeys:
+class CRUDApiKeys:
     """
     Issue, list and revoke API keys.
 
@@ -169,6 +171,28 @@ class _CRUDApiKeys:
         return EntityNotFoundError("API key not found")
 
 
-crud_api_keys = _CRUDApiKeys()
+_part = Part("crud_api_keys", kind=CRUDApiKeys, make=CRUDApiKeys)
+PARTS[_part.name] = _part
 
-__all__ = ["NewApiKey", "crud_api_keys"]
+crud_api_keys = handle_of(_part)
+
+
+def use_crud_api_keys[C: CRUDApiKeys](own: C) -> C:
+    """
+    Let kwik use `own` for API keys, and return `crud_api_keys` with the type of `own`.
+
+    An application calls it once, beside its models, as `use_crud_users`.
+
+    Raises:
+        TypeError: If `own` is no instance of `CRUDApiKeys`
+        RuntimeError: If it was called already, or if kwik has used its own object
+
+    """
+    _part.use(own)
+    return cast("C", crud_api_keys)
+
+
+__all__ = ["CRUDApiKeys", "NewApiKey", "crud_api_keys", "use_crud_api_keys"]
+
+if not TYPE_CHECKING:
+    __getattr__ = removed_names(__name__, in_3_0={"_CRUDApiKeys": "kwik.crud.CRUDApiKeys"})

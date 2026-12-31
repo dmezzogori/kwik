@@ -14,10 +14,12 @@ The schemas write a name in lower case and without spaces around it. `create_if_
 name as it was given, and then as the schemas write it.
 """
 
-from typing import ClassVar
+from typing import TYPE_CHECKING, ClassVar, cast
 
 from sqlalchemy import inspect, select
 
+from kwik._parts import PARTS, Part, handle_of
+from kwik._removed_names import removed_names
 from kwik.models import Permission, Role, RolePermission
 from kwik.schemas import PermissionDefinition, PermissionUpdate
 
@@ -28,7 +30,7 @@ from .autocrud import AutoCRUD
 from .context import UserCtx
 
 
-class CRUDPermission(AutoCRUD[UserCtx, Permission, PermissionDefinition, PermissionUpdate, int]):
+class CRUDPermissions(AutoCRUD[UserCtx, Permission, PermissionDefinition, PermissionUpdate, int]):
     """CRUD operations for permissions with role association management."""
 
     # Expose only safe/public fields for list filtering/sorting
@@ -126,7 +128,28 @@ class CRUDPermission(AutoCRUD[UserCtx, Permission, PermissionDefinition, Permiss
         return await roles_with_user_count(context.session, stmt)
 
 
-crud_permissions = CRUDPermission()
+_part = Part("crud_permissions", kind=CRUDPermissions, make=CRUDPermissions)
+PARTS[_part.name] = _part
+
+crud_permissions = handle_of(_part)
 
 
-__all__ = ["crud_permissions"]
+def use_crud_permissions[C: CRUDPermissions](own: C) -> C:
+    """
+    Let kwik use `own` for permissions, and return `crud_permissions` with the type of `own`.
+
+    An application calls it once, beside its models, as `use_crud_users`.
+
+    Raises:
+        TypeError: If `own` is no instance of `CRUDPermissions`
+        RuntimeError: If it was called already, or if kwik has used its own object
+
+    """
+    _part.use(own)
+    return cast("C", crud_permissions)
+
+
+__all__ = ["CRUDPermissions", "crud_permissions", "use_crud_permissions"]
+
+if not TYPE_CHECKING:
+    __getattr__ = removed_names(__name__, in_3_0={"CRUDPermission": "kwik.crud.CRUDPermissions"})

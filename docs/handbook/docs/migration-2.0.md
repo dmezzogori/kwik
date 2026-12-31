@@ -430,6 +430,9 @@ class LibraryUsers(CRUDUsers):
 crud_users.__class__ = LibraryUsers
 ```
 
+kwik 3.0 has the function `use_crud_users` in place of the last line: see
+[the parts of kwik that you replace](migration-3.0.md#parts).
+
 In 1.x `has_permissions` found the session through the user object, and the other three read `user.roles`. In 2.0 all
 four query through the context, so they work whatever the user has loaded, and also for one that belongs to no session.
 

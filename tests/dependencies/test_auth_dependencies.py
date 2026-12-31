@@ -16,7 +16,7 @@ from fastapi import APIRouter, Depends, FastAPI, Request
 
 from kwik.auth import InMemoryAuthSessionStore, open_session, revoke_session
 from kwik.core.enum import Permissions
-from kwik.crud import Context, crud_users
+from kwik.crud import Context, CRUDUsers, crud_users
 from kwik.dependencies import (
     Session,
     UserContext,
@@ -31,7 +31,7 @@ from kwik.dependencies.api_key import _verify_api_key
 from kwik.exceptions import AccessDeniedError, KwikError, kwik_exception_handler
 from kwik.models import ApiKey
 from kwik.security import create_token, decode_token
-from kwik.testing import Scenario
+from kwik.testing import Scenario, using
 from kwik.testing.client import KwikClient
 from kwik.testing.fixtures import bind_app_sessions
 
@@ -349,7 +349,7 @@ async def test_store_factory_needs_no_override(
     assert factory_settings is settings
 
 
-class _ReplacedCRUDUsers(type(crud_users)):
+class _ReplacedCRUDUsers(CRUDUsers):
     """A replacement class for `crud_users` that grants nothing and records what it is asked."""
 
     asked: list[tuple[str, ...]]
@@ -368,15 +368,11 @@ class _ReplacedCRUDUsers(type(crud_users)):
 
 @pytest.fixture
 def replaced_crud_users() -> Iterator[type[_ReplacedCRUDUsers]]:
-    """Replace the class of `crud_users` for the test, as an application may, and restore it afterwards."""
-    original = type(crud_users)
+    """Let `crud_users` hand on to an instance of the class for the test, as an application may."""
     _ReplacedCRUDUsers.asked = []
     _ReplacedCRUDUsers.listed = []
-    crud_users.__class__ = _ReplacedCRUDUsers
-    try:
+    with using(crud_users=_ReplacedCRUDUsers()):
         yield _ReplacedCRUDUsers
-    finally:
-        crud_users.__class__ = original
 
 
 async def test_replaced_crud_users_class_is_honoured_by_has_permission(

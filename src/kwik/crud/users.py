@@ -17,13 +17,15 @@ then as the schemas write it. `get_by_email`, and with it the login, compares ex
 """
 
 from contextlib import suppress
-from typing import TYPE_CHECKING, ClassVar, Final, NamedTuple
+from typing import TYPE_CHECKING, ClassVar, Final, NamedTuple, cast
 
 from sqlalchemy import and_, column, event, func, inspect, select, table, update
 from sqlalchemy.exc import InvalidRequestError
 from sqlalchemy.orm.attributes import flag_dirty
 from sqlalchemy.orm.util import identity_key
 
+from kwik._parts import PARTS, Part, handle_of
+from kwik._removed_names import removed_names
 from kwik._security_core import burn_password_check_async, check_password, hash_password
 from kwik._sqlalchemy_private import connection_of_a_flush
 from kwik.database import _connection_given_back, _session_itself
@@ -230,12 +232,12 @@ def _grants(user: User) -> Select[str, bool]:
     )
 
 
-class _CRUDUsers(AutoCRUD[MaybeUserCtx, User, UserRegistration, UserProfileUpdate, int]):
+class CRUDUsers(AutoCRUD[MaybeUserCtx, User, UserRegistration, UserProfileUpdate, int]):
     """
     CRUD operations for users with authentication and authorization support.
 
-    An application derives a class from it to change what kwik does, and gives that to the instance that kwik uses,
-    when it is imported: ``crud_users.__class__ = MyUsers``. For another rule about what a user may do, it overrides
+    An application derives a class from it to change what kwik does, and gives an instance of that to kwik beside its
+    models: ``crud_users = use_crud_users(AppUsers())``. For another rule about what a user may do, it overrides
     `permission_names`, from which everything else follows.
     """
 
@@ -560,7 +562,7 @@ class _CRUDUsers(AutoCRUD[MaybeUserCtx, User, UserRegistration, UserProfileUpdat
 
 # As they are here: a function that somebody assigns to the class later is not kwik's own.
 _KWIKS_OWN: Final = {
-    name: vars(_CRUDUsers)[name]
+    name: vars(CRUDUsers)[name]
     for name in (
         "permission_names",
         "dormant_permission_names",
@@ -571,10 +573,29 @@ _KWIKS_OWN: Final = {
     )
 }
 
-# The public name, since kwik 2.3. The private one stays that of the class: applications import it, and `kwik-migrate`
-# knows its methods by it.
-CRUDUsers = _CRUDUsers
+_part = Part("crud_users", kind=CRUDUsers, make=CRUDUsers)
+PARTS[_part.name] = _part
 
-crud_users = CRUDUsers()
+crud_users = handle_of(_part)
 
-__all__ = ["CRUDUsers", "crud_users"]
+
+def use_crud_users[C: CRUDUsers](own: C) -> C:
+    """
+    Let kwik use `own` wherever it reads or writes users, and return `crud_users` with the type of `own`.
+
+    An application calls it once, beside its models and before anything uses `crud_users`. A test replaces the object
+    for the length of a block with `kwik.testing.using`.
+
+    Raises:
+        TypeError: If `own` is no instance of `CRUDUsers`
+        RuntimeError: If it was called already, or if kwik has used its own object
+
+    """
+    _part.use(own)
+    return cast("C", crud_users)
+
+
+__all__ = ["CRUDUsers", "crud_users", "use_crud_users"]
+
+if not TYPE_CHECKING:
+    __getattr__ = removed_names(__name__, in_3_0={"_CRUDUsers": "kwik.crud.CRUDUsers"})

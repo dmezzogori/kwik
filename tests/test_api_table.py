@@ -25,12 +25,19 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession
 import kwik.dependencies
 from kwik.api import build_api_router
 from kwik.auth import AuthSessionStore
-from kwik.crud.autocrud import AutoCRUD
-from kwik.crud.permissions import CRUDPermission
-from kwik.crud.roles import CRUDRole
-from kwik.crud.users import _CRUDUsers
+from kwik.crud import AutoCRUD, CRUDPermissions, CRUDRoles, CRUDUsers
 from kwik.dependencies import has_permission
-from tests.api_table import ROOT, TABLE_2_0, TABLE_3_0, TOOL_ROOT, load_table, overlay, read_table
+from tests.api_table import (
+    ROOT,
+    TABLE_2_0,
+    TABLE_3_0,
+    TOOL_ROOT,
+    load_table,
+    moved,
+    overlay,
+    read_table,
+    replaced_classes,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -75,7 +82,7 @@ SECURITY_NAMES = (
     "verify_password_reset_token",
 )
 EXPLICIT_NAMES = {"kwik.security": SECURITY_NAMES, "kwik.core": ("BCRYPT_MAX_PASSWORD_BYTES",)}
-CRUD_CLASSES = (AutoCRUD, _CRUDUsers, CRUDRole, CRUDPermission)
+CRUD_CLASSES = (AutoCRUD, CRUDUsers, CRUDRoles, CRUDPermissions)
 SESSION_OWNERS = (AsyncSession, AsyncEngine, AsyncConnection)
 KIND_CHECKS: dict[str, Callable[[object], bool]] = {
     "function": inspect.isfunction,
@@ -529,9 +536,10 @@ def test_handbook_in_sync() -> None:
     assert render.render(read_table(TABLE_2_0)) == render.extract(HANDBOOK_PAGE)
 
 
-def symbol_row(name: str, fate: str, *aliases: str, replacement: str = "") -> dict[str, Any]:
-    """Make a symbol row with what these tests read of one."""
-    return {"name": name, "fate": fate, "aliases": list(aliases), "replacement": replacement}
+def symbol_row(name: str, fate: str, *aliases: str, replacement: str = "", **further: object) -> dict[str, Any]:
+    """Make a symbol row with what these tests and `overlay` read of one: of a function, unless `further` has a kind."""
+    row = {"name": name, "fate": fate, "aliases": list(aliases), "replacement": replacement}
+    return row | {"kind": "function", "instance_of": "", "bases": []} | further
 
 
 def test_rows_of_3_0_replace_those_of_2_0() -> None:
@@ -567,9 +575,77 @@ def test_two_rows_of_one_name_in_one_table_are_an_error(twice_in: str, section: 
         overlay(table, later)
 
 
+# A class of 2.0 with two methods, an instance and a class derived from it, and the class that 3.0 has in its place.
+OLD_CLASS = "kwik.a.b.Old"
+METHOD = symbol_row(f"{OLD_CLASS}.get", "coroutine", "kwik.a.thing.get", kind="method", note="Awaited")
+OTHER_METHOD = symbol_row(f"{OLD_CLASS}.put", "coroutine", kind="method")
+INSTANCE = symbol_row("kwik.a.b.thing", "unchanged", "kwik.a.thing", kind="instance", instance_of=OLD_CLASS)
+DERIVED = symbol_row("kwik.a.b.Derived", "unchanged", kind="class", bases=["kwik.a.Base", OLD_CLASS])
+SAME_START = symbol_row(f"{OLD_CLASS}er.get", "coroutine", kind="method")
+WITH_A_CLASS = {
+    "symbol": [symbol_row(OLD_CLASS, "unchanged", kind="class"), METHOD, OTHER_METHOD, INSTANCE, DERIVED, SAME_START],
+    "protocol": [],
+}
+GONE_CLASS = symbol_row(OLD_CLASS, "removed", replacement="kwik.a.New", kind="class")
+NEW_CLASS = symbol_row("kwik.a.New", "new", "kwik.a.b.New", kind="class")
+
+
+def test_a_class_that_3_0_replaces_takes_its_rows_along() -> None:
+    """Its methods have the name of the new class in the module that defines it, and rows that name it follow."""
+    rows = overlay(WITH_A_CLASS, {"symbol": [GONE_CLASS, NEW_CLASS]})
+
+    assert rows["symbol"] == [
+        GONE_CLASS,
+        METHOD | {"name": "kwik.a.b.New.get"},
+        OTHER_METHOD | {"name": "kwik.a.b.New.put"},
+        INSTANCE | {"instance_of": "kwik.a.b.New"},
+        DERIVED | {"bases": ["kwik.a.Base", "kwik.a.b.New"]},
+        SAME_START,
+        NEW_CLASS,
+    ]
+    assert lost_paths(WITH_A_CLASS, rows) == []
+
+
+@pytest.mark.parametrize("name", [METHOD["name"], "kwik.a.b.New.get"])
+def test_a_row_of_3_0_for_a_method_of_a_replaced_class_wins(name: str) -> None:
+    """It is there once, whether it has the name of the old class or that of the new one."""
+    own = symbol_row(name, "removed", kind="method")
+
+    rows = overlay(WITH_A_CLASS, {"symbol": [GONE_CLASS, NEW_CLASS, own]})["symbol"]
+
+    assert [row for row in rows if row["name"].endswith((".Old.get", ".New.get"))] == [own]
+
+
+@pytest.mark.parametrize(
+    "gone",
+    [GONE_CLASS | {"replacement": ""}, GONE_CLASS | {"replacement": "kwik.a.make_new"}],
+    ids=["nothing", "a function"],
+)
+def test_the_methods_of_a_class_without_a_class_in_its_place_stay(gone: dict[str, Any]) -> None:
+    """Each of them needs a row of its own then, which says what has become of it."""
+    rows = overlay(WITH_A_CLASS, {"symbol": [gone, symbol_row("kwik.a.make_new", "new")]})
+
+    assert METHOD in rows["symbol"]
+    assert INSTANCE in rows["symbol"]
+
+
+def test_a_method_that_did_not_go_with_its_class_is_lost() -> None:
+    """The old path of a method is only given up for the same method of the new class."""
+    table = {"symbol": [GONE_CLASS, NEW_CLASS, METHOD | {"name": "kwik.a.b.New.get"}], "protocol": []}
+
+    assert OTHER_METHOD["name"] in lost_paths(WITH_A_CLASS, table)
+    assert METHOD["name"] not in lost_paths(WITH_A_CLASS, table)
+
+
 def lost_paths(table_2_0: dict[str, Any], table: dict[str, Any]) -> list[str]:
-    """Return the paths that the table of 2.0 has and that no row of `table` has."""
-    return sorted(all_names(table_2_0) - all_names(table))
+    """
+    Return the paths that the table of 2.0 has and that no row of `table` has.
+
+    A method of a class that has another one in its place went with the class, so its old path is not lost.
+    """
+    names = all_names(table)
+    classes = replaced_classes(table["symbol"])
+    return sorted(path for path in all_names(table_2_0) if path not in names and moved(path, classes) not in names)
 
 
 def test_no_path_of_2_0_is_lost() -> None:

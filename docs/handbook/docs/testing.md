@@ -309,6 +309,10 @@ async def test_listing_users(session, admin_context):
     assert len(statements) == 2
 ```
 
+## Another object in place of `crud_users` {#using}
+
+`using(crud_users=...)` replaces the object behind `crud_users`, `crud_roles`, `crud_permissions` or `crud_api_keys` while a block runs: [another object in a test](autocrud.md#replacing-in-tests).
+
 ## Code that runs in a request {#in-application}
 
 `is_in_application()` is true in the code of the application while a request runs it, and in a task that a request has left behind, and false in the code of the test. A stand-in of yours that both can call, as for a service that writes to the database, can tell by it who has called. While a request runs, the connection is [the request's](#session-rules): keep what such a stand-in has to write until the request is over.

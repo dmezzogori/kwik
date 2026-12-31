@@ -5,6 +5,165 @@
 # exports them. A row replaces the whole row of kwik_2_0.toml of the same `name`, so it lists every alias of that row
 # again; a path that 3.0 takes from a name has a row of its own.
 #
+# A class that is removed, and whose replacement is another class, takes the rows of its methods along:
+# tests/api_table.py gives them the name of the new class, and they are not written here once more.
+#
 # Each [[symbol]] with the fate `removed` has its line in the table under "Removed names" of the handbook page
 # migration-3.0.md, and one that an import can name has its error, which the module raises with `removed_names`.
 # tests/test_api_table.py and tests/test_removed_names.py check both.
+
+[[symbol]]
+name = "kwik.crud.CRUDApiKeys"
+kind = "class"
+fate = "new"
+aliases = ["kwik.crud.api_keys.CRUDApiKeys"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "The class of crud_api_keys, to derive from"
+
+[[symbol]]
+name = "kwik.crud.CRUDPermissions"
+kind = "class"
+fate = "new"
+aliases = ["kwik.crud.permissions.CRUDPermissions"]
+instance_of = ""
+bases = ["kwik.crud.autocrud.AutoCRUD"]
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "The class of crud_permissions, to derive from"
+
+[[symbol]]
+name = "kwik.crud.CRUDRoles"
+kind = "class"
+fate = "new"
+aliases = ["kwik.crud.roles.CRUDRoles"]
+instance_of = ""
+bases = ["kwik.crud.autocrud.AutoCRUD"]
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "The class of crud_roles, to derive from"
+
+[[symbol]]
+name = "kwik.crud.api_keys._CRUDApiKeys"
+kind = "class"
+fate = "removed"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = "kwik.crud.CRUDApiKeys"
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.crud.permissions.CRUDPermission"
+kind = "class"
+fate = "removed"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = "kwik.crud.CRUDPermissions"
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.crud.roles.CRUDRole"
+kind = "class"
+fate = "removed"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = "kwik.crud.CRUDRoles"
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.crud.use_crud_api_keys"
+kind = "function"
+fate = "new"
+aliases = ["kwik.crud.api_keys.use_crud_api_keys"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Lets kwik use an object of the application for API keys, in place of its own"
+
+[[symbol]]
+name = "kwik.crud.use_crud_permissions"
+kind = "function"
+fate = "new"
+aliases = ["kwik.crud.permissions.use_crud_permissions"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Lets kwik use an object of the application for permissions, in place of its own"
+
+[[symbol]]
+name = "kwik.crud.use_crud_roles"
+kind = "function"
+fate = "new"
+aliases = ["kwik.crud.roles.use_crud_roles"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Lets kwik use an object of the application for roles, in place of its own"
+
+[[symbol]]
+name = "kwik.crud.use_crud_users"
+kind = "function"
+fate = "new"
+aliases = ["kwik.crud.users.use_crud_users"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Lets kwik use an object of the application for users, in place of its own"
+
+[[symbol]]
+name = "kwik.crud.users._CRUDUsers"
+kind = "class"
+fate = "removed"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = "kwik.crud.CRUDUsers"
+context_manager = false
+blocking = false
+note = ""
+
+[[symbol]]
+name = "kwik.testing.using"
+kind = "function"
+fate = "new"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "A context manager; replaces parts of kwik, as crud_users, for the length of a block"

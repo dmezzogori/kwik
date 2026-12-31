@@ -17,7 +17,7 @@ from sqlalchemy.orm import lazyload, object_session, selectinload
 
 import kwik.api.endpoints.users as users_endpoints
 import kwik.crud.users as users_module
-from kwik.crud import Context, crud_users
+from kwik.crud import Context, CRUDUsers, crud_users
 from kwik.database import KwikAsyncSession, after_commit
 from kwik.exceptions import AuthenticationFailedError, InactiveUserError, UserNotFoundError
 from kwik.exceptions.base import TokenValidationError
@@ -48,6 +48,7 @@ if TYPE_CHECKING:
     from kwik.crud import NoUserCtx
     from kwik.settings import BaseKwikSettings
     from kwik.testing.client import KwikClient
+    from tests.shared import ReplaceCRUDUsers
 
     type Sessions = async_sessionmaker[KwikAsyncSession]
     type Change = Callable[[User, str, NoUserCtx], Awaitable[User]]
@@ -366,7 +367,7 @@ async def test_a_class_may_give_inactive_users_a_password(
     sessions: Sessions, regular_user: User, monkeypatch: pytest.MonkeyPatch, name: str
 ) -> None:
     """Somebody who was inactive from the beginning was not deactivated meanwhile."""
-    monkeypatch.setattr(type(crud_users), "is_active", staticmethod(lambda user: user))
+    monkeypatch.setattr(CRUDUsers, "is_active", staticmethod(lambda user: user))
     await write(sessions, update(User).where(User.id == regular_user.id).values(is_active=False))
 
     async with sessions.begin() as session:
@@ -377,7 +378,7 @@ async def test_a_class_may_give_inactive_users_a_password(
     assert verify_password(NEW_PASSWORD, after.hashed_password)
 
 
-class _StatementCRUDUsers(type(crud_users)):
+class _StatementCRUDUsers(CRUDUsers):
     """A class that updates a user with a statement, and no flush."""
 
     async def update(self, *, entity_id: int, obj_in: UserProfileUpdate, context: NoUserCtx) -> User:
@@ -393,11 +394,12 @@ async def test_the_email_is_checked_before_a_replaced_method_writes(  # noqa: PL
     sessions: Sessions,
     regular_user: User,
     monkeypatch: pytest.MonkeyPatch,
+    replace_crud_users: ReplaceCRUDUsers,
     change: dict[str, object],
     status: HTTPStatus,
 ) -> None:
     """Whatever way it writes."""
-    monkeypatch.setattr(crud_users, "__class__", _StatementCRUDUsers)
+    replace_crud_users(_StatementCRUDUsers)
     if change:
         statement = update(User).where(User.id == regular_user.id).values(change)
         meanwhile(monkeypatch, lambda: write(sessions, statement), users_endpoints, "check_password")

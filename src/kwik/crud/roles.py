@@ -18,10 +18,12 @@ name as it was given, and then as the schemas write it.
 """
 
 from contextlib import suppress
-from typing import TYPE_CHECKING, ClassVar
+from typing import TYPE_CHECKING, ClassVar, cast
 
 from sqlalchemy import inspect, literal, select
 
+from kwik._parts import PARTS, Part, handle_of
+from kwik._removed_names import removed_names
 from kwik.exceptions import DuplicatedEntityError
 from kwik.models import Permission, Role, RolePermission, User, UserRole
 from kwik.schemas import RoleDefinition, RoleUpdate
@@ -40,7 +42,7 @@ if TYPE_CHECKING:
 _ROLE_COLLECTIONS = ("users", "permissions")
 
 
-class CRUDRole(AutoCRUD[UserCtx, Role, RoleDefinition, RoleUpdate, int]):
+class CRUDRoles(AutoCRUD[UserCtx, Role, RoleDefinition, RoleUpdate, int]):
     """CRUD operations for roles with user and permission management."""
 
     # Expose only safe/public fields for list filtering/sorting
@@ -262,6 +264,28 @@ class CRUDRole(AutoCRUD[UserCtx, Role, RoleDefinition, RoleUpdate, int]):
         return await self._reload_role(role, context)
 
 
-crud_roles = CRUDRole()
+_part = Part("crud_roles", kind=CRUDRoles, make=CRUDRoles)
+PARTS[_part.name] = _part
 
-__all__ = ["crud_roles"]
+crud_roles = handle_of(_part)
+
+
+def use_crud_roles[C: CRUDRoles](own: C) -> C:
+    """
+    Let kwik use `own` for roles, and return `crud_roles` with the type of `own`.
+
+    An application calls it once, beside its models, as `use_crud_users`.
+
+    Raises:
+        TypeError: If `own` is no instance of `CRUDRoles`
+        RuntimeError: If it was called already, or if kwik has used its own object
+
+    """
+    _part.use(own)
+    return cast("C", crud_roles)
+
+
+__all__ = ["CRUDRoles", "crud_roles", "use_crud_roles"]
+
+if not TYPE_CHECKING:
+    __getattr__ = removed_names(__name__, in_3_0={"CRUDRole": "kwik.crud.CRUDRoles"})

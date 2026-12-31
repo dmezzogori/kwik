@@ -6,6 +6,7 @@ Testing utilities for kwik applications, for which kwik is installed as `kwik[te
 - `IdentityAwareTestClient`: sends requests as different users.
 - `assert_max_queries`: limits the statements a block may send, and `captured_statements` lists them.
 - `refresh_held_objects`: reads the objects of a session again, after a write that it does not know of.
+- `using`: replaces a part of kwik, as `crud_users`, for the length of a block.
 - `is_in_application`: tells code that a request runs from the code of a test.
 - `is_refresh`: tells a statement that refreshes the objects a test holds from one of the application.
 - `user_factory`, `role_factory`, `permission_factory`: factory fixtures; the others are in the plugin
@@ -29,6 +30,7 @@ try:
     from .client import IdentityAwareTestClient, KwikClient
     from .connection_guard import is_in_application
     from .fixtures import permission_factory, role_factory, user_factory
+    from .parts import using
     from .query_counting import assert_max_queries, captured_statements
     from .refresh import is_refresh, refresh_held_objects
     from .scenario import Scenario, ScenarioResult
@@ -52,4 +54,5 @@ __all__ = [
     "refresh_held_objects",
     "role_factory",
     "user_factory",
+    "using",
 ]

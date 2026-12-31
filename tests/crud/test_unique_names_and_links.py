@@ -35,14 +35,12 @@ from tests.support import until_one_waits
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
-    from kwik.crud import UserCtx
-    from kwik.crud.permissions import CRUDPermission
-    from kwik.crud.roles import CRUDRole
+    from kwik.crud import CRUDPermissions, CRUDRoles, UserCtx
     from kwik.models import Base
     from kwik.testing.client import KwikClient
 
     type Write[T] = Callable[[UserCtx], Awaitable[T]]
-    type Named = tuple[CRUDRole | CRUDPermission, Callable[[str], RoleDefinition | PermissionDefinition], type[Base]]
+    type Named = tuple[CRUDRoles | CRUDPermissions, Callable[[str], RoleDefinition | PermissionDefinition], type[Base]]
 
 ROLES_PATH = "/api/v1/roles/"
 PERMISSIONS_PATH = "/api/v1/permissions/"

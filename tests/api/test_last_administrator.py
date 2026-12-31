@@ -21,7 +21,7 @@ from kwik.testing import IdentityAwareTestClient, Scenario, captured_statements
 from tests.support import POLL_SECONDS, WAIT_LIMIT
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Iterator
+    from collections.abc import Awaitable, Callable
 
     from httpx2 import Response
     from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -29,6 +29,7 @@ if TYPE_CHECKING:
     from kwik.crud import MaybeUserCtx, UserCtx
     from kwik.settings import BaseKwikSettings
     from kwik.testing.client import KwikClient
+    from tests.shared import ReplaceCRUDUsers
 
     type AddAdministrator = Callable[..., Awaitable[User]]
     type Send = Callable[[], Awaitable[Response]]
@@ -178,11 +179,12 @@ class TestWhereItDoesNotApply:
 
     @pytest.mark.parametrize("in_place", [False, True])
     @pytest.mark.parametrize("name", ["permission_names", "has_permissions"])
-    async def test_with_another_rule_for_permissions(
+    async def test_with_another_rule_for_permissions(  # noqa: PLR0913
         self,
         send: Callable[..., Awaitable[Response]],
         name: str,
         own_rule: Callable[[str], None],
+        replace_crud_users: ReplaceCRUDUsers,
         monkeypatch: pytest.MonkeyPatch,
         *,
         in_place: bool,
@@ -191,16 +193,15 @@ class TestWhereItDoesNotApply:
         own_rule(name)
         if in_place:
             # The same function, assigned to the class of kwik.
-            function = vars(type(crud_users))[name]
-            crud_users.__class__ = CRUDUsers
+            function = vars(crud_users.__class__)[name]
+            replace_crud_users(CRUDUsers)
             monkeypatch.setattr(CRUDUsers, name, function)
 
         assert (await send("DELETE", "/roles/{role}/users", None)).status_code == HTTPStatus.OK
 
     @pytest.fixture
-    def own_rule(self) -> Iterator[Callable[[str], None]]:
+    def own_rule(self, replace_crud_users: ReplaceCRUDUsers) -> Callable[[str], None]:
         """Return a function that replaces one method of `crud_users` for the test, with one that gives everything."""
-        original = type(crud_users)
 
         class Names(CRUDUsers):
             async def permission_names(self, *, user: User, context: MaybeUserCtx) -> frozenset[str]:  # noqa: ARG002
@@ -211,10 +212,9 @@ class TestWhereItDoesNotApply:
                 return True
 
         def use(name: str) -> None:
-            crud_users.__class__ = {"permission_names": Names, "has_permissions": Has}[name]
+            replace_crud_users({"permission_names": Names, "has_permissions": Has}[name])
 
-        yield use
-        crud_users.__class__ = original
+        return use
 
     async def test_without_an_administrator_before(
         self, send: Callable[..., Awaitable[Response]], session: AsyncSession, ids: dict[str, int]
