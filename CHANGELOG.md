@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Python 3.14 is the minimum.**
+
 ## [2.9.0] - 2026-12-30
 
 Errors have a code by which a client tells them apart, stored files and API keys have the functions that each application wrote itself, a row knows who wrote it also when no `AutoCRUD` did, and a test run needs one PostgreSQL server. All of it is there to be asked for. An application that works with 2.8.0 needs no change, unless one of the points under "Changed" is about it: look above all at the callbacks of `after_commit` and at error classes of your own.

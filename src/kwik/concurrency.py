@@ -86,8 +86,8 @@ async def _run_password_function[**P, T](fn: Callable[P, T], /, *args: P.args, *
     try:
         limiter = _password_limiter.get()
     except LookupError:
-        # From Python 3.13 on, the processors that this process may use.
-        limiter = anyio.CapacityLimiter(getattr(os, "process_cpu_count", os.cpu_count)() or 1)
+        # The processors that this process may use.
+        limiter = anyio.CapacityLimiter(os.process_cpu_count() or 1)
         _password_limiter.set(limiter)
     return await anyio.to_thread.run_sync(partial(fn, *args, **kwargs), limiter=limiter)
 

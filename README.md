@@ -25,7 +25,7 @@ Kwik is async throughout: endpoints, dependencies and CRUD operations are corout
 
 ## Acknowledgments
 
-Python 3.12+
+Python 3.14+
 
 Kwik stands on the shoulder of a couple of giants:
 

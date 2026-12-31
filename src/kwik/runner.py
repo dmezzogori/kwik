@@ -226,9 +226,9 @@ class _Run:
         """
         Install a wrapper for each signal handler, and add it to ``wrappers``.
 
-        This loop and the one of `_restore_handlers` are called inside a ``try`` instead of being written there. From
-        Python 3.13 on a signal handler can run in the jump back to the top of a loop, which the compiled code can
-        leave out of the ``try`` around the loop: what the handler raises there skips the ``finally``.
+        This loop and the one of `_restore_handlers` are called inside a ``try`` instead of being written there. A
+        signal handler can run in the jump back to the top of a loop, which the compiled code can leave out of the
+        ``try`` around the loop: what the handler raises there skips the ``finally``.
         """
         for signum in signal.valid_signals():
             handler = installed = signal.getsignal(signum)

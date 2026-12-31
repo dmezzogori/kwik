@@ -2,10 +2,10 @@
 
 ## Project Overview
 
-Kwik is a web framework for building modern, batteries-included, RESTful backends with Python 3.12+. It's based on FastAPI, async throughout, and delivers an opinionated, concise, business-oriented API.
+Kwik is a web framework for building modern, batteries-included, RESTful backends with Python 3.14+. It's based on FastAPI, async throughout, and delivers an opinionated, concise, business-oriented API.
 
 **Key Technologies:**
-- Python 3.12+
+- Python 3.14+
 - FastAPI for web framework
 - SQLAlchemy 2.1 for ORM, with asyncio sessions
 - Pydantic for data validation
@@ -163,7 +163,7 @@ docker compose up
 ## Code Style Guidelines
 
 - **Line length**: 120 characters
-- **Python version**: 3.12+
+- **Python version**: 3.14+
 - **Indentation**: 4 spaces
 - **Linting**: Ruff with "ALL" rules enabled
 - **Type hints**: Use type annotations throughout

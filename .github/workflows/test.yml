@@ -18,7 +18,7 @@ jobs:
     - name: Set up Python
       uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
       with:
-        python-version: '3.12'
+        python-version: '3.14'
         
     - name: Install uv
       uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
@@ -43,7 +43,7 @@ jobs:
     - name: Set up Python
       uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
       with:
-        python-version: '3.12'
+        python-version: '3.14'
         
     - name: Install uv
       uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
@@ -64,16 +64,13 @@ jobs:
       with:
           token: ${{ secrets.CODECOV_TOKEN }}
 
-  runner-tests:
-    # AsyncRunner depends on where Python runs signal handlers, which differs from 3.13 on.
-    name: Test the runner on Python ${{ matrix.python-version }}
+  next-python:
+    # The Python after the minimum. Among what a new version can change is where signal handlers run, on which
+    # AsyncRunner depends, and how annotations are read.
+    name: Run tests on Python 3.15
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        python-version: ['3.13', '3.14']
     env:
-      UV_PYTHON: ${{ matrix.python-version }}
+      UV_PYTHON: '3.15'
     steps:
     - name: Checkout code
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -86,8 +83,8 @@ jobs:
     - name: Install dependencies
       run: uv sync --all-groups
 
-    - name: Run the runner tests
-      run: uv run pytest tests/test_runner.py --no-cov
+    - name: Run tests
+      run: uv run pytest --no-cov
 
   package-test:
     name: Test clean package installation
@@ -99,7 +96,7 @@ jobs:
     - name: Set up Python
       uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
       with:
-        python-version: '3.12'
+        python-version: '3.14'
         
     - name: Install uv
       uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2

@@ -284,6 +284,8 @@ class TestScenarioValidationErrors:
 class TestScenarioAutoCreationLogic:
     """Test auto-creation logic in Scenario builder."""
 
+    # No `autospec`: on Python 3.14.0 it evaluates the annotations, which name what kwik imports for type checkers only.
+
     async def test_admin_role_auto_creation_for_admin_users(
         self,
         session: KwikAsyncSession,
@@ -298,11 +300,11 @@ class TestScenarioAutoCreationLogic:
         # Mock the necessary CRUD operations
         # The CRUD objects are mocks, so the explicit loading of the result is mocked too.
         with (
-            patch("kwik.testing.scenario.load_user", autospec=True),
-            patch("kwik.testing.scenario.load_role", autospec=True),
-            patch("kwik.testing.scenario.add_admin_role", autospec=True) as mock_add_admin_role,
-            patch("kwik.testing.scenario.crud_roles", autospec=True) as mock_crud_roles,
-            patch("kwik.testing.scenario.crud_users", autospec=True) as mock_crud_users,
+            patch("kwik.testing.scenario.load_user"),
+            patch("kwik.testing.scenario.load_role"),
+            patch("kwik.testing.scenario.add_admin_role") as mock_add_admin_role,
+            patch("kwik.testing.scenario.crud_roles", spec=True) as mock_crud_roles,
+            patch("kwik.testing.scenario.crud_users", spec=True) as mock_crud_users,
         ):
             # Setup mocks
             mock_admin_role = mock_add_admin_role.return_value
@@ -335,12 +337,12 @@ class TestScenarioAutoCreationLogic:
         # Mock the necessary CRUD operations
         # The CRUD objects are mocks, so the explicit loading of the result is mocked too.
         with (
-            patch("kwik.testing.scenario.load_user", autospec=True),
-            patch("kwik.testing.scenario.load_role", autospec=True),
-            patch("kwik.testing.scenario.add_admin_role", autospec=True) as mock_add_admin_role,
-            patch("kwik.testing.scenario.crud_roles", autospec=True) as mock_crud_roles,
-            patch("kwik.testing.scenario.crud_permissions", autospec=True),
-            patch("kwik.testing.scenario.crud_users", autospec=True) as mock_crud_users,
+            patch("kwik.testing.scenario.load_user"),
+            patch("kwik.testing.scenario.load_role"),
+            patch("kwik.testing.scenario.add_admin_role") as mock_add_admin_role,
+            patch("kwik.testing.scenario.crud_roles", spec=True) as mock_crud_roles,
+            patch("kwik.testing.scenario.crud_permissions", spec=True),
+            patch("kwik.testing.scenario.crud_users", spec=True) as mock_crud_users,
         ):
             # Setup mocks
             mock_admin_role = Mock()
@@ -374,11 +376,11 @@ class TestScenarioAutoCreationLogic:
         # Mock the necessary CRUD operations
         # The CRUD objects are mocks, so the explicit loading of the result is mocked too.
         with (
-            patch("kwik.testing.scenario.load_user", autospec=True),
-            patch("kwik.testing.scenario.load_role", autospec=True),
-            patch("kwik.testing.scenario.add_admin_role", autospec=True) as mock_add_admin_role,
-            patch("kwik.testing.scenario.crud_roles", autospec=True) as mock_crud_roles,
-            patch("kwik.testing.scenario.crud_users", autospec=True) as mock_crud_users,
+            patch("kwik.testing.scenario.load_user"),
+            patch("kwik.testing.scenario.load_role"),
+            patch("kwik.testing.scenario.add_admin_role") as mock_add_admin_role,
+            patch("kwik.testing.scenario.crud_roles", spec=True) as mock_crud_roles,
+            patch("kwik.testing.scenario.crud_users", spec=True) as mock_crud_users,
         ):
             # Setup mocks
             mock_user = Mock()

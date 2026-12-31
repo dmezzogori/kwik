@@ -277,10 +277,7 @@ async def delete_file(
     """
     if session is not None:
         _kwik_session(session, needed_by="delete_file")
-    try:
-        path = await run_blocking(_path_of, settings or UploadSettings(), name)
-    except StoredFileNotFoundError:
-        return
+    path = await run_blocking(_path_of, settings or UploadSettings(), name)
     removal = _Removal(path, name)
     if session is None:
         await run_blocking(removal)
@@ -294,7 +291,6 @@ def _path_of(settings: UploadSettings, name: str) -> Path:
 
     Raises:
         BadRequestError: If the name is empty or leads out, by itself or by a link
-        StoredFileNotFoundError: If it leads into a loop of links
 
     """
     base = Path(settings.UPLOADS_DIR).resolve()
@@ -307,9 +303,6 @@ def _path_of(settings: UploadSettings, name: str) -> Path:
         resolved = path.resolve()
     except ValueError:
         raise BadRequestError(msg) from None
-    except (OSError, RuntimeError):
-        # A name that is too long, or a loop, for which Python 3.12 has a RuntimeError.
-        raise StoredFileNotFoundError from None
     if base not in resolved.parents:
         raise BadRequestError(msg)
     return path

@@ -16,13 +16,12 @@ classifiers = [
     "Intended Audience :: Developers",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3 :: Only",
-    "Programming Language :: Python :: 3.12",
-    "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
     "Topic :: Internet :: WWW/HTTP :: HTTP Servers",
     "Typing :: Typed",
 ]
-requires-python = ">=3.12"
+requires-python = ">=3.14"
 dependencies = [
     # Compatible ranges, not exact pins: consumers must be able to absorb a
     # security patch to any of these without waiting on a kwik release.
@@ -37,7 +36,7 @@ dependencies = [
     # Comes with pydantic[email] too; `kwik.mail` calls it.
     "idna>=3.0",
     "psycopg[binary]>=3.2,<4",
-    "pydantic[email]>=2.0.0,<3.0.0",
+    "pydantic[email]>=2.12,<3.0.0",
     "pyjwt>=2.15.0",
     # 2.1.7 made `SessionTransaction.connections` public, which the testing plugin reads. The error of
     # `kwik._sqlalchemy_private` names this range too.
