@@ -1,34 +1,35 @@
 """
-Tests of what someone reads who imports a name that kwik 2.0 removed.
+Tests of what someone reads who imports a name that kwik 2.0 or 3.0 removed.
 
-The names come from the API table (`kwik_2_0.toml`, shipped with `kwik-migrate`), so a row that is added there needs the
-error too.
+The names come from the API table (`kwik_2_0.toml` and `kwik_3_0.toml`, shipped with `kwik-migrate`), so a removed row
+that is added there needs the error too.
 """
 
 import re
-import tomllib
+import sys
 from importlib import import_module
-from pathlib import Path
 from types import ModuleType
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
 import pytest
 
+from kwik._removed_names import removed_names
+from tests.api_table import ROOT, TABLE_2_0, TOOL_ROOT, load_table, read_table
 from tests.testing.inner_run import INI, LIMIT_SECONDS
 
 if TYPE_CHECKING:
     from pytest import Pytester  # noqa: PT013
 
-ROOT = Path(__file__).resolve().parents[1]
-TOOL_ROOT = ROOT / "tools" / "kwik-migrate"
-TABLE_PATH = TOOL_ROOT / "src" / "kwik_migrate" / "data" / "kwik_2_0.toml"
 HANDBOOK = ROOT / "docs" / "handbook"
 
 if not TOOL_ROOT.is_dir():
     pytest.skip("kwik-migrate is not part of this source distribution", allow_module_level=True)
 
 GUIDE = "https://davide.mezzogori.com/kwik/migration-2.0/#removed-names"
+GUIDE_3_0 = "https://davide.mezzogori.com/kwik/migration-3.0/#removed-names"
+# A module that a test makes, to ask it for names that are removed.
+MADE_MODULE = "kwik_test_removed"
 FIXTURES_MODULE = "kwik.testing.fixtures"
 # The 1.x module of the test client, which has no names in 2.0, and those of its fixtures, which are in the package.
 WORKER_CLIENT_MODULE = f"{FIXTURES_MODULE}.worker_client"
@@ -36,28 +37,81 @@ WORKER_CLIENT_FIXTURES = ("auth_store", "client", "kwik_allowed_thread_prefixes"
 # Names that Python, pytest, `inspect` and `mock` ask of modules, and one with a typo.
 NAMES_NO_MODULE_HAS = ("__path__", "__wrapped__", "pytest_plugins", "pytestmark", "_sort_querry")
 
-SYMBOLS: list[dict[str, Any]] = tomllib.loads(TABLE_PATH.read_text("utf-8"))["symbol"]
-# The replacement of each removed name, by every path that 1.x had for it. A method is an attribute of its class: no
-# import names it.
-REMOVED = {
-    path: symbol["replacement"]
-    for symbol in SYMBOLS
-    if symbol["fate"] == "removed" and symbol["kind"] != "method"
-    for path in (symbol["name"], *symbol["aliases"])
-}
+
+def removed_paths(table: dict[str, Any]) -> dict[str, str]:
+    """
+    Return the replacement of each removed name of a table, by every path that it had.
+
+    A method is an attribute of its class: no import names it.
+    """
+    return {
+        path: symbol["replacement"]
+        for symbol in table["symbol"]
+        if symbol["fate"] == "removed" and symbol["kind"] != "method"
+        for path in (symbol["name"], *symbol["aliases"])
+    }
+
+
+REMOVED = removed_paths(load_table())
+# The other removed names are those of 3.0.
+REMOVED_IN_2_0 = removed_paths(read_table(TABLE_2_0))
 MODULES = sorted({path.rpartition(".")[0] for path in REMOVED})
 
 
 def expected_text(path: str) -> str:
     """Return the text of the error for a removed path."""
     name = path.rpartition(".")[2]
+    version, guide = ("2.0", GUIDE) if path in REMOVED_IN_2_0 else ("3.0", GUIDE_3_0)
     replacement = f", use {REMOVED[path]}" if REMOVED[path] else ""
-    return f"{name} was removed in kwik 2.0{replacement}; see the migration guide: {GUIDE}"
+    return f"{name} was removed in kwik {version}{replacement}; see the migration guide: {guide}"
 
 
 def slug(heading: str) -> str:
-    """Return the anchor that the handbook gives a heading, as the `toc` extension of Markdown makes it."""
+    """Return the anchor of a heading: the one that it names, or else what the `toc` extension of Markdown makes."""
+    named = re.search(r"\{#([\w-]+)\}$", heading)
+    if named:
+        return named[1]
     return re.sub(r"[-\s]+", "-", re.sub(r"[^\w\s-]", "", heading).strip().lower())
+
+
+def made_module(
+    monkeypatch: pytest.MonkeyPatch,
+    replacements: dict[str, str | None] | None = None,
+    *,
+    in_3_0: dict[str, str | None] | None = None,
+) -> ModuleType:
+    """Make a module that says which of its names are removed, and put it where an import finds it."""
+    module = ModuleType(MADE_MODULE)
+    module.__getattr__ = removed_names(MADE_MODULE, replacements, in_3_0=in_3_0)  # type: ignore[method-assign]
+    monkeypatch.setitem(sys.modules, MADE_MODULE, module)
+    return module
+
+
+@pytest.mark.parametrize(("replacement", "use"), [("kwik.a.there", ", use kwik.a.there"), (None, "")])
+def test_a_name_removed_in_3_0_names_its_replacement(
+    monkeypatch: pytest.MonkeyPatch, replacement: str | None, use: str
+) -> None:
+    """The error says 3.0, what to use when there is something, and the guide of 3.0; other names are just missing."""
+    module = made_module(monkeypatch, in_3_0={"gone": replacement})
+
+    with pytest.raises(ImportError) as raised:
+        exec(f"from {MADE_MODULE} import gone", {})  # noqa: S102 - the statement that an application has
+
+    assert str(raised.value) == f"gone was removed in kwik 3.0{use}; see the migration guide: {GUIDE_3_0}"
+    assert not hasattr(module, "never_there")
+
+
+def test_a_name_removed_in_2_0_keeps_its_text(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A module that lost names in both versions says for each in which, with the guide of that version."""
+    module = made_module(monkeypatch, {"old": "kwik.a.there"}, in_3_0={"gone": None})
+
+    with pytest.raises(ImportError) as of_2_0:
+        module.old  # noqa: B018 - the attribute that an application reads
+    with pytest.raises(ImportError) as of_3_0:
+        module.gone  # noqa: B018 - the attribute that an application reads
+
+    assert str(of_2_0.value) == f"old was removed in kwik 2.0, use kwik.a.there; see the migration guide: {GUIDE}"
+    assert str(of_3_0.value) == f"gone was removed in kwik 3.0; see the migration guide: {GUIDE_3_0}"
 
 
 def test_table_has_removed_names() -> None:
@@ -127,13 +181,14 @@ def test_other_missing_names_give_the_error_of_python(module_name: str) -> None:
         assert not hasattr(module, name)
 
 
-def test_guide_has_the_heading_that_the_error_links_to() -> None:
+@pytest.mark.parametrize("guide", [GUIDE, GUIDE_3_0])
+def test_guide_has_the_heading_that_the_error_links_to(guide: str) -> None:
     """The address in the error is a page of the handbook, and its anchor is the slug of a heading there."""
     site = re.search(r"^site_url: (\S+)$", (HANDBOOK / "mkdocs.yml").read_text("utf-8"), re.MULTILINE)
     assert site is not None
-    assert GUIDE.startswith(site[1])
+    assert guide.startswith(site[1])
 
-    address = urlsplit(GUIDE.removeprefix(site[1]))
+    address = urlsplit(guide.removeprefix(site[1]))
     page = HANDBOOK / "docs" / f"{address.path.rstrip('/')}.md"
     headings = re.findall(r"^#+ (.+)$", page.read_text("utf-8"), re.MULTILINE)
     assert address.fragment in map(slug, headings)

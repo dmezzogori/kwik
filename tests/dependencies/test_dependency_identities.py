@@ -9,8 +9,6 @@ are skipped where that tool is absent, as in a source distribution.
 
 import importlib
 import inspect
-import tomllib
-from pathlib import Path
 from typing import get_args
 
 import pytest
@@ -20,6 +18,7 @@ from fastapi.security import HTTPBearer
 from kwik import dependencies, security
 from kwik.crud import crud_users
 from kwik.dependencies import api_key, context, permissions, token, users
+from tests.api_table import TOOL_ROOT, load_table
 
 PACKAGE = "kwik"
 MODULES = (
@@ -40,10 +39,6 @@ SECURITY_COROUTINES = {
 }
 CHECK_PERMISSIONS = "has_permission.<locals>.check_permissions"
 
-ROOT = next(parent for parent in Path(__file__).resolve().parents if (parent / "pyproject.toml").is_file())
-TOOL_ROOT = ROOT / "tools" / "kwik-migrate"
-TABLE_PATH = TOOL_ROOT / "src" / "kwik_migrate" / "data" / "kwik_2_0.toml"
-
 
 def listed_coroutines() -> list[tuple[str, str]]:
     """
@@ -54,8 +49,7 @@ def listed_coroutines() -> list[tuple[str, str]]:
     """
     if not TOOL_ROOT.is_dir():
         return []
-    with TABLE_PATH.open("rb") as handle:
-        symbols = tomllib.load(handle)["symbol"]
+    symbols = load_table()["symbol"]
     return [
         (module, symbol["name"].removeprefix(f"{PACKAGE}.{module}."))
         for symbol in symbols

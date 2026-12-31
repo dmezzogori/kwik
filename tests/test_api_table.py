@@ -1,7 +1,8 @@
 """
-Tests for the kwik 2.0 API table: its coverage of the public API and its rendering in the handbook.
+Tests for the kwik API table: its coverage of the public API and what the handbook says of it.
 
-The table is data (`kwik_2_0.toml`, shipped with `kwik-migrate`); the handbook page `migration-2.0.md` renders it.
+The table is data shipped with `kwik-migrate`: `kwik_2_0.toml`, which the handbook page `migration-2.0.md` renders, and
+`kwik_3_0.toml`, whose rows are laid over it. The page `migration-3.0.md` lists what 3.0 removes.
 """
 
 import importlib
@@ -11,8 +12,6 @@ import pkgutil
 import re
 import shutil
 import sys
-import tomllib
-from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -31,19 +30,21 @@ from kwik.crud.permissions import CRUDPermission
 from kwik.crud.roles import CRUDRole
 from kwik.crud.users import _CRUDUsers
 from kwik.dependencies import has_permission
+from tests.api_table import ROOT, TABLE_2_0, TABLE_3_0, TOOL_ROOT, load_table, overlay, read_table
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from pathlib import Path
     from types import ModuleType
 
     from fastapi.dependencies.models import Dependant
 
-ROOT = Path(__file__).resolve().parents[1]
-TOOL_ROOT = ROOT / "tools" / "kwik-migrate"
-TABLE_PATH = TOOL_ROOT / "src" / "kwik_migrate" / "data" / "kwik_2_0.toml"
 RENDER_SCRIPT = TOOL_ROOT / "scripts" / "render_api_table.py"
 SCAN_SCRIPT = TOOL_ROOT / "scripts" / "scan_kwik_imports.py"
 HANDBOOK_PAGE = ROOT / "docs" / "handbook" / "docs" / "migration-2.0.md"
+PAGE_3_0 = HANDBOOK_PAGE.with_name("migration-3.0.md")
+REMOVED_HEADING = "\n## Removed names {#removed-names}\n"
+REMOVED_COLUMNS = ["| Name | Use |", "|---|---|"]
 SOURCE_ROOT = ROOT / "src" / "kwik"
 
 if not TOOL_ROOT.is_dir():
@@ -86,18 +87,12 @@ KIND_CHECKS: dict[str, Callable[[object], bool]] = {
     "attribute": lambda _obj: True,
 }
 # What the error for a removed name says, which is an `ImportError`; tests/test_removed_names.py checks all of it.
-REMOVED_IN_2_0 = "was removed in kwik 2.0"
+REMOVED = re.compile(r"was removed in kwik [23]\.0")
 APP_STATE = "app.state."
 # The part of a path that says that the name is local to a function.
 LOCALS = ".<locals>."
 APP_STATE_PATTERN = re.compile(r"\bapp\.state\.([A-Za-z_]\w*)\s*=")
 RENDERED_KWIK_PATH = re.compile(r"`(kwik(?:\.\w+)+)`")
-
-
-def load_table() -> dict[str, Any]:
-    """Read the API table."""
-    with TABLE_PATH.open("rb") as handle:
-        return tomllib.load(handle)
 
 
 def all_names(table: dict[str, Any]) -> set[str]:
@@ -217,13 +212,13 @@ def is_importable(name: str) -> bool:
 
 
 def resolves(name: str) -> bool:
-    """Return whether 2.0 has a name. An import that fails for another reason than the removal of it is an error."""
+    """Return whether kwik has a name. An import that fails for another reason than the removal of it is an error."""
     try:
         resolve_defined(name)
     except LookupError, AttributeError:
         return False
     except ImportError as error:
-        if REMOVED_IN_2_0 not in str(error):
+        if not REMOVED.search(str(error)):
             raise
         return False
     return True
@@ -267,7 +262,7 @@ def test_every_public_name_has_a_row() -> None:
     """Every public name of every public module, and those in the explicit lists, have a row."""
     names = all_names(load_table())
     public = {f"{module.__name__}.{name}" for module in public_modules() for name in public_names(module)}
-    assert sorted(public - names) == []
+    assert sorted(public - names) == [], f"public names without a row: add them to {TABLE_3_0.name}"
     for module_name, explicit in EXPLICIT_NAMES.items():
         for name in explicit:
             assert f"{module_name}.{name}" in names, f"{module_name}.{name}"
@@ -352,13 +347,13 @@ def test_generators_are_not_coroutines() -> None:
 
 
 def check_removed_row(symbol: dict[str, Any]) -> None:
-    """Check that 2.0 has the name of a removed row at none of its paths."""
+    """Check that kwik has the name of a removed row at none of its paths."""
     for path in (symbol["name"], *symbol["aliases"]):
         assert not resolves(path), f"{path} still exists"
 
 
 def check_kept_row(symbol: dict[str, Any]) -> None:
-    """Check that 2.0 has what a row names, new names included, by its name and every alias, as the row describes it."""
+    """Check that kwik has what a row names, new names too, by its name and every alias, as the row describes it."""
     name = symbol["name"]
     obj = resolve_defined(name)
     for alias in symbol["aliases"]:
@@ -367,7 +362,7 @@ def check_kept_row(symbol: dict[str, Any]) -> None:
         assert isinstance(obj, resolve_public(symbol["instance_of"])), name
     if symbol["kind"] == "class":
         assert inspect.isclass(obj), name
-        # 2.0 may add bases; the ones the row lists stay.
+        # A later version may add bases; the ones the row lists stay.
         assert set(symbol["bases"]) <= {f"{base.__module__}.{base.__qualname__}" for base in obj.__bases__}, name
     assert KIND_CHECKS[symbol["kind"]](obj), name
     if symbol["context_manager"]:
@@ -376,8 +371,8 @@ def check_kept_row(symbol: dict[str, Any]) -> None:
         assert inspect.iscoroutinefunction(underlying(obj)), name
 
 
-def test_rows_resolve_against_2_0() -> None:
-    """Each path of a row that is not removed leads to what 2.0 has, as described, and none of a removed one does."""
+def test_rows_resolve_against_the_code() -> None:
+    """Each path of a row that is not removed leads to what kwik has, as described, and none of a removed one does."""
     for symbol in load_table()["symbol"]:
         if symbol["replacement"]:
             resolve_public(symbol["replacement"])
@@ -388,7 +383,7 @@ def test_rows_resolve_against_2_0() -> None:
 
 
 def test_a_removed_row_whose_name_exists_is_found() -> None:
-    """The check of a removed row fails for a name that 2.0 has, by its first path or by an alias."""
+    """The check of a removed row fails for a name that kwik has, by its first path or by an alias."""
     gone, there = "kwik.crud.autocrud._sort_query", "kwik.crud.autocrud.sort_query"
 
     check_removed_row({"name": gone, "aliases": []})
@@ -529,9 +524,84 @@ def test_fixture_rows_valid() -> None:
 
 
 def test_handbook_in_sync() -> None:
-    """The generated section of the handbook page is what the renderer produces from the table."""
+    """The generated section of the page of 2.0 is what the renderer produces from the table of 2.0 alone."""
     render = load_script(RENDER_SCRIPT)
-    assert render.render(load_table()) == render.extract(HANDBOOK_PAGE)
+    assert render.render(read_table(TABLE_2_0)) == render.extract(HANDBOOK_PAGE)
+
+
+def symbol_row(name: str, fate: str, *aliases: str, replacement: str = "") -> dict[str, Any]:
+    """Make a symbol row with what these tests read of one."""
+    return {"name": name, "fate": fate, "aliases": list(aliases), "replacement": replacement}
+
+
+def test_rows_of_3_0_replace_those_of_2_0() -> None:
+    """A row of 3.0 replaces the whole row of the same name, a new one is added, and the other rows stay."""
+    stays = symbol_row("kwik.a.stays", "unchanged")
+    old = symbol_row("kwik.a.gone", "unchanged", "kwik.gone")
+    gone = symbol_row("kwik.a.gone", "removed", replacement="kwik.a.stays")
+    new = symbol_row("kwik.a.new", "new")
+    methods = [{"owner": "AsyncSession", "method": "add"}]
+    table_2_0 = {"symbol": [stays, old], "protocol": [], "asyncsession": methods}
+    before = {"symbol": [stays, old], "protocol": [], "asyncsession": methods}
+
+    table = overlay(table_2_0, {"symbol": [gone, new]})
+
+    assert table == {"symbol": [stays, gone, new], "protocol": [], "asyncsession": methods}
+    assert table_2_0 == before
+    assert overlay(table_2_0, {}) == before
+    assert lost_paths(table_2_0, table) == ["kwik.gone"]
+
+
+def lost_paths(table_2_0: dict[str, Any], table: dict[str, Any]) -> list[str]:
+    """Return the paths that the table of 2.0 has and that no row of `table` has."""
+    return sorted(all_names(table_2_0) - all_names(table))
+
+
+def test_no_path_of_2_0_is_lost() -> None:
+    """A row of 3.0 names every alias of the row of 2.0 that it replaces, or the alias has a row of its own."""
+    lost = lost_paths(read_table(TABLE_2_0), load_table())
+    assert lost == [], f"paths of 2.0 without a row: add them to the aliases of their rows in {TABLE_3_0.name}"
+
+
+def removed_lines(table: dict[str, Any]) -> list[str]:
+    """Return the line that the page of 3.0 needs for each removed row of `table`, with every path of the name."""
+    lines = []
+    for symbol in table.get("symbol", []):
+        if symbol["fate"] == "removed":
+            paths = ", ".join(f"`{path}`" for path in (symbol["name"], *symbol["aliases"]))
+            use = f"`{symbol['replacement']}`" if symbol["replacement"] else "nothing"
+            lines.append(f"| {paths} | {use} |")
+    return sorted(lines)
+
+
+def listed_lines(page: str) -> list[str]:
+    """Return the lines of the table under "Removed names" of a page, without its two lines of column names."""
+    section = page.partition(REMOVED_HEADING)[2].partition("\n## ")[0]
+    lines = [line for line in section.splitlines() if line.startswith("|")]
+    assert lines[: len(REMOVED_COLUMNS)] == REMOVED_COLUMNS
+    return sorted(lines[len(REMOVED_COLUMNS) :])
+
+
+def test_the_page_lists_what_3_0_removed() -> None:
+    """The table under "Removed names" has one line for each removed row of the file of 3.0, and no other line."""
+    assert listed_lines(PAGE_3_0.read_text("utf-8")) == removed_lines(read_table(TABLE_3_0))
+
+
+def test_a_removed_row_asks_for_its_line_on_the_page() -> None:
+    """A line has every path of the name and its replacement or the word for none; other sections do not count."""
+    table = {
+        "symbol": [
+            symbol_row("kwik.a.gone", "removed", "kwik.gone", replacement="kwik.b.there"),
+            symbol_row("kwik.a.dropped", "removed"),
+            symbol_row("kwik.a.new", "new"),
+        ]
+    }
+    lines = ["| `kwik.a.dropped` | nothing |", "| `kwik.a.gone`, `kwik.gone` | `kwik.b.there` |"]
+    page = "\n".join(["# A page", REMOVED_HEADING, *REMOVED_COLUMNS, *reversed(lines), "", "## Next", "| a | b |", ""])
+
+    assert removed_lines(table) == lines
+    assert listed_lines(page) == lines
+    assert removed_lines({}) == []
 
 
 def private_module(name: str) -> str | None:

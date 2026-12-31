@@ -1,7 +1,6 @@
 """Tests for the kwik pytest plugin's fixture wiring: the database starts only for tests that use it."""
 
 import asyncio
-import tomllib
 from importlib import import_module
 from typing import TYPE_CHECKING
 from uuid import uuid4
@@ -16,6 +15,7 @@ from kwik.models import Permission
 from kwik.schemas import PermissionDefinition
 from kwik.testing.fixtures import seed_admin_user
 from kwik.testing.seed import load_user
+from tests.api_table import TOOL_ROOT, load_table
 from tests.testing.inner_run import INI, LIMIT_SECONDS
 
 if TYPE_CHECKING:
@@ -30,7 +30,6 @@ if TYPE_CHECKING:
     from kwik.settings import BaseKwikSettings
 
 REGULAR_USER_EMAIL = "regular@example.com"
-API_TABLE = ("tools", "kwik-migrate", "src", "kwik_migrate", "data", "kwik_2_0.toml")
 # The packages whose public names the API table lists.
 PUBLIC_PACKAGES = ("kwik.testing", "kwik.testing.fixtures")
 
@@ -465,12 +464,11 @@ def test_client_follows_each_directory_kwik_app(
     result.assert_outcomes(passed=2)
 
 
-def test_every_name_the_api_table_keeps_is_exported(pytestconfig: pytest.Config) -> None:
+def test_every_name_the_api_table_keeps_is_exported() -> None:
     """`kwik.testing` and its fixtures package have every public name the API table does not mark as removed."""
-    table_path = pytestconfig.rootpath.joinpath(*API_TABLE)
-    if not table_path.is_file():
+    if not TOOL_ROOT.is_dir():
         pytest.skip("the API table is not part of this source distribution")
-    symbols = tomllib.loads(table_path.read_text("utf-8"))["symbol"]
+    symbols = load_table()["symbol"]
     kept = {path for row in symbols if row["fate"] != "removed" for path in (row["name"], *row["aliases"])}
 
     for package in PUBLIC_PACKAGES:

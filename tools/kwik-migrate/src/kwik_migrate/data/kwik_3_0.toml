@@ -1,0 +1,10 @@
+# What kwik 3.0 changes in the API table: its rows are laid over those of kwik_2_0.toml, which does not change any more.
+#
+# A row has the format of kwik_2_0.toml, whose first lines explain it, with the fate that the name has from 2.9 to 3.0.
+# Names are dotted paths in the module that defined them in kwik 2.9, or, for names new in 3.0, in the public module that
+# exports them. A row replaces the whole row of kwik_2_0.toml of the same `name`, so it lists every alias of that row
+# again; a path that 3.0 takes from a name has a row of its own.
+#
+# Each [[symbol]] with the fate `removed` has its line in the table under "Removed names" of the handbook page
+# migration-3.0.md, and one that an import can name has its error, which the module raises with `removed_names`.
+# tests/test_api_table.py and tests/test_removed_names.py check both.
