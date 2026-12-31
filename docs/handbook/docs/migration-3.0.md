@@ -50,7 +50,8 @@ and `kwik.crud.crud_users` are one object, which hands on to yours, so your impo
 
 - **Where the call belongs.** Write it beside your models. It counts for the whole process, is made once, and has to run
   before anything uses `crud_users`: a later call is a `RuntimeError` that names the file and the line of the first use.
-  An import of `crud_users`, or `isinstance`, is no use of it.
+  An import of `crud_users`, or `isinstance`, is no use of it, and neither is that pytest collects a test module which
+  imports it.
 - **The class to derive from** is `CRUDUsers`, `CRUDRoles`, `CRUDPermissions` or `CRUDApiKeys`, all in `kwik.crud`.
   `class AppUsers(type(crud_users))` is a `TypeError`, since `type(crud_users)` is now the class of the object that
   hands on. Where you read or patch a method of `type(crud_users)`, write `CRUDUsers` for kwik's own class, or
@@ -71,7 +72,7 @@ and `kwik.crud.crud_users` are one object, which hands on to yours, so your impo
     one, [patch the object that you give][using].
 
     `mock.patch("app.routes.crud_users", spec=True)` makes a mock whose methods cannot be awaited, since `mock` looks at
-    `type(crud_users)`. Write `spec=CRUDUsers`.
+    `type(crud_users)`. Write `spec=CRUDUsers`, or `spec=crud_users.__class__` for the methods of your own class too.
 
 ## Removed names {#removed-names}
 

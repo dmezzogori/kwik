@@ -20,6 +20,7 @@ import pytest
 from kwik import crud
 from kwik._parts import PARTS, Part, handle_of
 from kwik.testing import using
+from tests.testing.inner_run import LIMIT_SECONDS
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -35,6 +36,10 @@ class Shelf:
     """What kwik has for the part of these tests."""
 
     size = 1
+
+    def _private(self) -> str:
+        """Say that a name of the class with an underscore was found."""
+        return "private"
 
     def label(self) -> str:
         """Say whose it is."""
@@ -144,6 +149,15 @@ except RuntimeError as error:
     print(error)
 """
 
+APPLICATION = """
+from kwik.crud import CRUDUsers, use_crud_users
+
+class AppUsers(CRUDUsers):
+    pass
+
+crud_users = use_crud_users(AppUsers())
+"""
+
 GIVE_TOO_LATE = """
 from kwik.crud import CRUDUsers, crud_users, use_crud_users
 
@@ -205,6 +219,31 @@ class TestWhatIsInUse:
         del shelf.label
         assert own.label() == "own"
 
+    def test_a_patch_leaves_what_it_leaves_on_a_plain_instance(self, part: Part[Shelf]) -> None:
+        """Whatever the version of pytest puts back, so a later patch of the class is seen by both or by none."""
+        plain, shelf = Shelf(), handle_of(part)
+        for target in (plain, shelf):
+            target.size = OWN_SIZE
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(target, "size", 0)
+                patch.setattr(target, "label", lambda: "patched")
+                assert (target.size, target.label()) == (0, "patched")
+
+        assert vars(part.current()).keys() == vars(plain).keys()
+        assert shelf.size == plain.size == OWN_SIZE
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(Shelf, "label", lambda _self: "of the class")
+            assert shelf.label() == plain.label()
+
+    def test_its_dict_is_that_of_what_is_in_use(self, part: Part[Shelf]) -> None:
+        """`monkeypatch` reads there what the object has itself, to put that back."""
+        shelf = handle_of(part)
+        made = part.current()
+
+        assert vars(shelf) is vars(made)
+        with part.replaced(OwnShelf()):
+            assert vars(shelf) is vars(part.current())
+
     def test_isinstance_makes_nothing(self, unused: Part[Shelf]) -> None:
         """Neither do the other questions about the object that need only its class."""
         shelf = handle_of(unused)
@@ -222,6 +261,23 @@ class TestWhatIsInUse:
             with pytest.raises(AttributeError, match=name):
                 getattr(shelf, name)
         assert inspect.unwrap(shelf) is shelf  # type: ignore[arg-type]
+
+    def test_a_private_name_that_the_class_does_not_have_makes_nothing(self, unused: Part[Shelf]) -> None:
+        """Pytest asks each name of a test module for `_mock_name`, and `inspect` for a marker of its own."""
+        shelf = handle_of(unused)
+
+        for name in ("_mock_name", "_is_coroutine_marker"):
+            with pytest.raises(AttributeError, match=name):
+                getattr(shelf, name)
+        assert not inspect.iscoroutinefunction(shelf)
+
+    def test_a_private_name_of_the_class_or_of_what_is_in_use_is_handed_on(self, part: Part[Shelf]) -> None:
+        """The first is a use as every other; the second is only known once there is an object."""
+        shelf = handle_of(part)
+
+        assert shelf._private() == "private"
+        part.current()._note = "noted"  # type: ignore[attr-defined]
+        assert shelf._note == "noted"  # type: ignore[attr-defined]
 
     @pytest.mark.parametrize("copied", [copy.copy, copy.deepcopy])
     def test_a_copy_is_the_object_itself(self, unused: Part[Shelf], copied: Callable[[object], object]) -> None:
@@ -331,6 +387,27 @@ class TestUse:
 
         assert shelf.label() == "own"
 
+    @pytest.mark.parametrize("options", [(), ("--doctest-modules",)], ids=["tests", "doctests"])
+    def test_a_test_module_that_pytest_collects_is_no_use(self, pytester: pytest.Pytester, options: tuple[str]) -> None:
+        """One may import `crud_users` from kwik before another one imports the application."""
+        pytester.makepyfile(
+            app=APPLICATION,
+            test_first="from kwik.crud import crud_users\n\ndef test_it():\n    assert crud_users is not None\n",
+            test_second="import app\n\ndef test_it():\n    assert app.crud_users.__class__ is app.AppUsers\n",
+        )
+
+        result = pytester.runpytest_subprocess(
+            "-p", "no:cacheprovider", "--ignore=app.py", *options, timeout=LIMIT_SECONDS
+        )
+
+        result.assert_outcomes(passed=2)
+
+    def test_a_mock_in_place_of_the_name_is_no_use(self) -> None:
+        """`mock` looks at what it replaces, and the application can still give its own afterwards."""
+        patched = "from unittest import mock\nwith mock.patch('kwik.crud.crud_users'):\n    pass\n"
+
+        assert run_python(f"{patched}{APPLICATION}print(crud_users.__class__.__name__)\n") == "AppUsers\n"
+
 
 class TestTheClassOfTheObject:
     """`type(crud_users)` is no class to work with, and each use of it says what to write."""
@@ -385,17 +462,25 @@ class TestTheClassOfTheObject:
             f"in a test, kwik.testing.using({public.name}={public.own}())"
         )
 
-    def test_setting_the_class_with_monkeypatch_is_refused_once(self, unused: Part[Shelf]) -> None:
-        """What pytest puts back after the test is what is there, so the other patches of the test are undone too."""
-        shelf = handle_of(unused)
-        patched = OwnShelf()
+    def test_setting_the_class_in_use_is_refused_too(self, part: Part[Shelf]) -> None:
+        """An application that sets it has not moved to `use_…`, whatever is in use at that moment."""
+        shelf = handle_of(part)
 
-        with pytest.MonkeyPatch.context() as patch:
-            patch.setattr(patched, "size", OWN_SIZE)
-            with pytest.raises(TypeError, match=r"using\(shelf=OwnShelf\(\)\)"):
-                patch.setattr(shelf, "__class__", OwnShelf)
+        for own in (Shelf(), OwnShelf()):
+            with part.replaced(own), pytest.raises(TypeError, match=rf"^call use_shelf\({type(own).__name__}\(\)\)"):
+                shelf.__class__ = type(own)  # type: ignore[assignment]
 
-        assert patched.size == Shelf.size
+    def test_setting_the_class_with_monkeypatch_is_refused(self, unused: Part[Shelf]) -> None:
+        """The error is the same. Nothing is undone here: before 9.2 pytest would set the old class once more."""
+        with pytest.raises(TypeError, match=r"using\(shelf=OwnShelf\(\)\)"):
+            pytest.MonkeyPatch().setattr(handle_of(unused), "__class__", OwnShelf)
+
+    @each_part
+    def test_the_line_for_a_class_that_does_not_fit_has_the_example(self, public: Public) -> None:
+        """The line works when it is copied, also from a fixture that puts `type(crud_users)` back."""
+        for wrong in (type(public.handle), int, None):
+            with pytest.raises(TypeError, match=rf"^call use_{public.name}\({public.own}\(\)\) .*={public.own}\(\)\)$"):
+                public.handle.__class__ = wrong
 
 
 class TestReplaced:

@@ -430,7 +430,7 @@ async def test_a_login_that_fails(client, monkeypatch):
         response = await client.post("/api/v1/login/access-token", data=credentials)
 ```
 
-Inside of the block, patch the object that you give, as here, and not `crud_users`. pytest takes a patch back when the test is over. By then the block has ended and `crud_users` hands on to another object, which would get the old method. A test without `using` can patch `crud_users` itself.
+Inside of the block, patch the object that you give, as here, and not `crud_users`. pytest takes a patch back when the test is over. By then the block has ended and `crud_users` hands on to another object, which the undo reaches in place of yours: either it raises an `AttributeError`, and what else the test has patched stays, or that object is left with a method of yours. Which of the two depends on the version of pytest. A test without `using` can patch `crud_users` itself.
 
 ### Another rule for permissions {#permission-source}
 

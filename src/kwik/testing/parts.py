@@ -24,7 +24,8 @@ def using(
 
     It counts for the whole process: for every thread, and for whoever has imported `crud_users` or has what
     `use_crud_users` returned. To patch a method in the block, patch the object that you give, and not `crud_users`:
-    pytest puts a patch back after the block, when `crud_users` hands on to another object.
+    pytest takes a patch back after the block, when `crud_users` hands on to another object, and then fails or leaves
+    a method of yours there.
 
     Example:
         with using(crud_users=AppUsers()):

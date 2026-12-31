@@ -103,11 +103,11 @@ class Part[T]:
 
     def current(self) -> T:
         """Return what a test has given last, else what the application has given, else kwik's own object."""
-        in_use = self._in_use()
+        in_use = self.in_use()
         if in_use is not None:
             return in_use
         with self._lock:
-            in_use = self._in_use()
+            in_use = self.in_use()
             if in_use is None:
                 in_use = self._make()
                 self._made, self._first_use = in_use, _caller()
@@ -115,7 +115,7 @@ class Part[T]:
 
     def kind_in_use(self) -> type:
         """Return the class of what `current` returns, and make nothing for it."""
-        in_use = self._in_use()
+        in_use = self.in_use()
         return self.kind if in_use is None else in_use.__class__
 
     @contextmanager
@@ -142,7 +142,7 @@ class Part[T]:
         """Return the name of a class of an application, for the line that an error shows."""
         return f"App{self.kind.__name__.removeprefix('CRUD')}"
 
-    def _in_use(self) -> T | None:
+    def in_use(self) -> T | None:
         """Return what is in use, or None when nothing was given or made yet."""
         replacements = self._replacements
         if replacements:
@@ -223,21 +223,31 @@ class _HandsOn:
 
     @__class__.setter
     def __class__(self, kind: type) -> None:
-        """Refuse another class: until kwik 3.0 an application replaced kwik's own in this way."""
+        """Refuse every class: until kwik 3.0 an application replaced kwik's own in this way."""
         part = self._kwik_part
-        if kind is part.kind_in_use():
-            # So `monkeypatch`, which puts this back although it could not set another one, does not fail once more.
-            return
         name = part.name
-        line = f"{kind.__name__ if isinstance(kind, type) else part._example}()"  # noqa: SLF001
+        # The line is there to be copied, so it only has the class if the part takes an instance of that.
+        fits = isinstance(kind, type) and issubclass(kind, part.kind)
+        line = f"{kind.__name__ if fits else part._example}()"  # noqa: SLF001
         msg = f"call use_{name}({line}) beside your models; in a test, kwik.testing.using({name}={line})"
         raise TypeError(msg)
 
     def __getattr__(self, name: str) -> Any:  # noqa: ANN401 - whatever the object in use has
-        """Read an attribute of what is in use, but no special one: tools ask for some, and that is no use."""
-        if _is_special(name):
+        """
+        Read an attribute of what is in use.
+
+        Tools ask whatever they find for names of their own, as pytest does with all that a test module has. That is no
+        use of the part, and makes nothing: special names are not handed on, and those that begin with an underscore
+        only when the class has them or the object is there. The one exception is `__dict__`, where `monkeypatch` looks
+        for what the object has itself, to put that back.
+        """
+        part = self._kwik_part
+        in_use = part.in_use()
+        if name == "__dict__" and in_use is not None:
+            return in_use.__dict__
+        if _is_special(name) or (in_use is None and name.startswith("_") and not hasattr(part.kind, name)):
             raise AttributeError(name)
-        return getattr(self._kwik_part.current(), name)
+        return getattr(part.current(), name)
 
     def __setattr__(self, name: str, value: object) -> None:
         """Set an attribute of what is in use, as `monkeypatch` does."""
