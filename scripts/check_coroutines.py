@@ -13,8 +13,6 @@ and 2 when mypy itself fails (it crashes, or exits 1 without printing an error) 
 cache, so the run leaves no files behind.
 """
 
-from __future__ import annotations
-
 import importlib.util
 import os
 import re

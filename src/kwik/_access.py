@@ -5,8 +5,6 @@ The dependencies and the auth service both ask them, so they live in a module of
 of the ``crud_users`` instance, so a class that replaces its methods is honoured.
 """
 
-from __future__ import annotations
-
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Final
 
@@ -193,7 +191,7 @@ async def administrator_kept(
     user: User | None = None,
     role: Role | None = None,
     permission: Permission | None = None,
-) -> AsyncGenerator[None, None]:
+) -> AsyncGenerator[None]:
     """
     Refuse the change in the block when it leaves nobody who can administer access control.
 

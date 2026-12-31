@@ -5,8 +5,6 @@ Hashing takes long. The row is written only if it is still there and as the meth
 back that was deleted or deactivated meanwhile, and a password that was right before is no reason to replace a new one.
 """
 
-from __future__ import annotations
-
 import asyncio
 from contextlib import nullcontext
 from http import HTTPStatus

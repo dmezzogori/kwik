@@ -1,7 +1,5 @@
 """What the exceptions of kwik say of themselves, and how an application makes some of its own."""
 
-from __future__ import annotations
-
 import copy
 import inspect
 import json

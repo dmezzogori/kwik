@@ -5,8 +5,6 @@ Either no connection of the pool is free in time, or PostgreSQL gives none. A co
 matter: what the request has written may be there or not.
 """
 
-from __future__ import annotations
-
 from http import HTTPStatus
 from typing import TYPE_CHECKING
 from uuid import uuid4
@@ -82,7 +80,7 @@ async def test_a_starved_request_answers_503(settings: BaseKwikSettings, loguru_
 
 
 @pytest.fixture
-async def refused_role(engine: AsyncEngine) -> AsyncGenerator[str, None]:
+async def refused_role(engine: AsyncEngine) -> AsyncGenerator[str]:
     """Return the name of a role, with the known password, that may have no connection at all."""
     name = f"kwik_test_{uuid4().hex}"
     async with engine.begin() as connection:

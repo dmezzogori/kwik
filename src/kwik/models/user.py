@@ -16,8 +16,6 @@ The names of roles and permissions are unique, by the indexes ``ix_roles_name`` 
 the pair of each association, by ``uq_users_roles_user_id_role_id`` and ``uq_roles_permissions_role_id_permission_id``.
 """
 
-from __future__ import annotations
-
 from sqlalchemy import Boolean, ForeignKey, String, UniqueConstraint, func, select
 from sqlalchemy.orm import Mapped, column_property, mapped_column, relationship
 

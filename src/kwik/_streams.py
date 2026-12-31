@@ -1,7 +1,5 @@
 """The header by which nginx passes a stream on as it comes."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING, Final
 
 from starlette.datastructures import MutableHeaders

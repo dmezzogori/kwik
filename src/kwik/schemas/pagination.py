@@ -1,7 +1,5 @@
 """Schemas for paginated API responses."""
 
-from __future__ import annotations
-
 from collections.abc import Sequence  # noqa: TC003
 from typing import TypedDict
 

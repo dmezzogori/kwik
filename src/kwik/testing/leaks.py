@@ -5,8 +5,6 @@ A task that a test leaves goes on during the next tests, whose results it change
 real. `TaskCheck` and `LeakCheck` describe what is left after a short grace period, and cancel the tasks.
 """
 
-from __future__ import annotations
-
 import asyncio
 import threading
 from contextvars import ContextVar

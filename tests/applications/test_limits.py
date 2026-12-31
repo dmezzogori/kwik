@@ -1,7 +1,5 @@
 """What the settings limit: how large the body of a request is, and who keeps an answer."""
 
-from __future__ import annotations
-
 import asyncio
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Annotated
@@ -82,7 +80,7 @@ async def leave_the_body() -> None:
 async def stream_without_the_body() -> StreamingResponse:
     """Send a stream without a look at the body."""
 
-    async def lines() -> AsyncGenerator[str, None]:
+    async def lines() -> AsyncGenerator[str]:
         yield "a line"
 
     return StreamingResponse(lines())
@@ -145,13 +143,13 @@ async def ask(app: ASGIApp, method: str, path: str, *, base: str = "/api/v1", **
         return await client.request(method, path, headers={"Origin": ORIGIN, HEADER: OWN}, **arguments)
 
 
-async def chunks(size: int) -> AsyncGenerator[bytes, None]:
+async def chunks(size: int) -> AsyncGenerator[bytes]:
     """Give a body whose length no header says."""
     for start in range(0, size, CHUNK):
         yield b"x" * min(CHUNK, size - start)
 
 
-async def one_chunk(size: int) -> AsyncGenerator[bytes, None]:
+async def one_chunk(size: int) -> AsyncGenerator[bytes]:
     """Give a body at once whose length no header says."""
     yield b"x" * size
 
@@ -175,7 +173,7 @@ async def test_the_limit(
     """At it and above it, whether a header says the length or not. A route may have more or less."""
     app = build(settings, REQUEST_MAX_BYTES=LIMIT)
 
-    def body(size: int) -> bytes | AsyncGenerator[bytes, None]:
+    def body(size: int) -> bytes | AsyncGenerator[bytes]:
         return chunks(size) if in_chunks else b"x" * size
 
     allowed = await ask(app, "POST", path, content=body(limit))
@@ -258,7 +256,7 @@ async def test_a_body_that_is_too_large_when_the_answer_has_begun(
     async def send(message: Message) -> None:
         sent.append(message)
 
-    async def lines() -> AsyncGenerator[str, None]:
+    async def lines() -> AsyncGenerator[str]:
         for _ in range(LIMIT):
             yield "a line"
             await asyncio.sleep(0.05)

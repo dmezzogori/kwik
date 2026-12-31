@@ -11,8 +11,6 @@ The behaviour of kwik when requests run at the same time, on connections of thei
 The tests use `concurrent_client`, so all that they write is on a database that is dropped after each of them.
 """
 
-from __future__ import annotations
-
 import asyncio
 from dataclasses import asdict
 from datetime import datetime  # noqa: TC003 - SQLAlchemy resolves the mapped annotations at runtime

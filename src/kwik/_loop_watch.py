@@ -9,8 +9,6 @@ The task is late too when the loop only has very much to do. So the thread looks
 same call runs both times.
 """
 
-from __future__ import annotations
-
 import asyncio
 import sys
 import threading
@@ -103,7 +101,7 @@ def watch_loop(
 @asynccontextmanager
 async def _watching(
     stall_seconds: float, packages: frozenset[str], on_lag: Callable[[float], None] | None
-) -> AsyncGenerator[None, None]:
+) -> AsyncGenerator[None]:
     """Watch the running loop around the block."""
     watch = _Watch(asyncio.get_running_loop(), stall_seconds, packages, on_lag)
     task = asyncio.create_task(watch.beat(), name=_THREAD_NAME)

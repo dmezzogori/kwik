@@ -1,7 +1,5 @@
 """`watch_loop` says which line of the application blocks the event loop."""
 
-from __future__ import annotations
-
 import asyncio
 import ctypes
 import gc
@@ -140,7 +138,7 @@ async def lock_in_a_thread():
 
 
 @pytest.fixture
-def warnings() -> Generator[list[tuple[str | None, str]], None, None]:
+def warnings() -> Generator[list[tuple[str | None, str]]]:
     """Collect the ids and the texts of the warnings about the loop."""
     collected: list[tuple[str | None, str]] = []
 
@@ -154,7 +152,7 @@ def warnings() -> Generator[list[tuple[str | None, str]], None, None]:
 
 
 @pytest.fixture
-def bookshop(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Generator[ModuleType, None, None]:
+def bookshop(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Generator[ModuleType]:
     """Return the module of an application that is installed in a directory `site-packages`, as in most images."""
     installed = tmp_path / "site-packages"
     (installed / "kwik_test_bookshop").mkdir(parents=True)

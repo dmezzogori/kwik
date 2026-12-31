@@ -5,8 +5,6 @@ One test per row of that table. This module overrides every fixture of the table
 an application's own conftest may; the database fixtures are overridden in a pytest run of their own.
 """
 
-from __future__ import annotations
-
 from http import HTTPStatus
 from typing import TYPE_CHECKING, NoReturn
 
@@ -85,7 +83,7 @@ async def session(
     engine: AsyncEngine,
     kwik_schema: None,  # noqa: ARG001 - the tables
     admin_user: User,
-) -> AsyncGenerator[KwikAsyncSession, None]:
+) -> AsyncGenerator[KwikAsyncSession]:
     """Return a rolled-back session with a row the application adds for every test."""
     async with rolled_back_session(engine) as session:
         session.info[OVERRIDDEN] = True
@@ -123,7 +121,7 @@ def kwik_allowed_thread_prefixes() -> tuple[str, ...]:
 
 
 @pytest.fixture
-async def client(client: KwikClient) -> AsyncGenerator[KwikClient, None]:
+async def client(client: KwikClient) -> AsyncGenerator[KwikClient]:
     """Return the plugin's client with a header the application needs."""
     client.headers[CLIENT_HEADER] = OVERRIDDEN
     yield client
@@ -131,7 +129,7 @@ async def client(client: KwikClient) -> AsyncGenerator[KwikClient, None]:
 
 
 @pytest.fixture
-def start_own_thread() -> Generator[Callable[[], threading.Thread], None, None]:
+def start_own_thread() -> Generator[Callable[[], threading.Thread]]:
     """Return a function that starts a thread of the application, which outlives the test's client."""
     import threading  # noqa: PLC0415 - named above for the annotations only
 

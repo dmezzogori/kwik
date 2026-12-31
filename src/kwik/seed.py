@@ -9,8 +9,6 @@ Every route for users, roles and permissions asks for a permission, so an empty 
 A seed of the application's own can await it too, and so can a script, with a session of `AsyncRunner.transaction`.
 """
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING
 
 from pydantic import ValidationError

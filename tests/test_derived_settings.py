@@ -1,7 +1,5 @@
 """The settings that kwik derives from others count the defaults of a subclass like values of the environment."""
 
-from __future__ import annotations
-
 import json
 from typing import TYPE_CHECKING, ClassVar, Literal
 

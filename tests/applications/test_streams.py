@@ -1,7 +1,5 @@
 """The header that lets nginx pass a stream on at once, and who compresses the responses."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING
 
 import httpx2
@@ -23,7 +21,7 @@ LONG = ["a line of a long answer"] * 100
 router = APIRouter()
 
 
-async def lines() -> AsyncGenerator[str, None]:
+async def lines() -> AsyncGenerator[str]:
     """Give a short body in two parts."""
     yield "1\n"
     yield "2\n"

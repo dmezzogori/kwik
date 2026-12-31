@@ -1,7 +1,5 @@
 """Tests for how IdentityAwareTestClient obtains the bearer token of a user."""
 
-from __future__ import annotations
-
 from datetime import UTC, datetime
 from http import HTTPStatus
 from typing import TYPE_CHECKING

@@ -5,8 +5,6 @@ The schemas strip a name and put it in lower case, on the way in and on the way 
 with another spelling. An update that sends back the name that it was shown does not change it.
 """
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:

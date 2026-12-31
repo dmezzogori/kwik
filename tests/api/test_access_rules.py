@@ -5,8 +5,6 @@ Covers the names of permissions and roles, taking rights away from others, and t
 escalation guard protects.
 """
 
-from __future__ import annotations
-
 from http import HTTPStatus
 from pathlib import Path
 from typing import TYPE_CHECKING, Any

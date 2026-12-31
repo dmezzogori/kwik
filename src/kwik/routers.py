@@ -1,7 +1,5 @@
 """API routers package for kwik framework."""
 
-from __future__ import annotations
-
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final, Literal
 

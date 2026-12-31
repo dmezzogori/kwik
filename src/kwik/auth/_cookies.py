@@ -6,8 +6,6 @@ stops that for other sites, but not for another host of the same domain. So whoe
 `_refuse_other_sites` first.
 """
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING, Final
 from urllib.parse import urlsplit
 

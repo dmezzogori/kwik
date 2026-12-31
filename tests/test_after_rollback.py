@@ -1,7 +1,5 @@
 """Callbacks of `after_rollback` run when a transaction ends without a commit, never beside those of `after_commit`."""
 
-from __future__ import annotations
-
 import asyncio
 from contextlib import suppress
 from typing import TYPE_CHECKING
@@ -65,7 +63,7 @@ BLOCKING_SECONDS = 0.2
 
 
 @pytest.fixture
-async def own_engine(settings: BaseKwikSettings) -> AsyncGenerator[AsyncEngine, None]:
+async def own_engine(settings: BaseKwikSettings) -> AsyncGenerator[AsyncEngine]:
     """Return an engine whose connections end with their sessions."""
     engine = create_async_engine(settings, poolclass=NullPool)
     try:
@@ -75,7 +73,7 @@ async def own_engine(settings: BaseKwikSettings) -> AsyncGenerator[AsyncEngine, 
 
 
 @pytest.fixture
-async def kwik_session(own_engine: AsyncEngine) -> AsyncGenerator[KwikAsyncSession, None]:
+async def kwik_session(own_engine: AsyncEngine) -> AsyncGenerator[KwikAsyncSession]:
     """Return a session with an engine of its own."""
     async with create_async_session(own_engine) as session:
         yield session

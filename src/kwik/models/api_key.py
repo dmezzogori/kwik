@@ -6,8 +6,6 @@ to JWT bearer tokens, allowing external systems to call API endpoints
 without a login session.
 """
 
-from __future__ import annotations
-
 from datetime import datetime  # noqa: TC003
 from typing import TYPE_CHECKING
 

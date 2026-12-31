@@ -6,8 +6,6 @@ entered and left by the same task. A fixture's setup and teardown can run in dif
 and leaves the lifespan inside one task that it owns.
 """
 
-from __future__ import annotations
-
 import asyncio
 from typing import TYPE_CHECKING
 

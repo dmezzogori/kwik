@@ -1,7 +1,5 @@
 """Find, serve and delete what `store_file` has written, and undo it when its row does not come to exist."""
 
-from __future__ import annotations
-
 import asyncio
 import io
 import os
@@ -58,7 +56,7 @@ def uploads(tmp_path: Path) -> UploadSettings:
 
 
 @pytest.fixture
-async def real_session(settings: BaseKwikSettings) -> AsyncGenerator[KwikAsyncSession, None]:
+async def real_session(settings: BaseKwikSettings) -> AsyncGenerator[KwikAsyncSession]:
     """Return a session with an engine of its own, whose commits are commits."""
     engine = create_async_engine(settings, poolclass=NullPool)
     try:

@@ -5,8 +5,6 @@ This package contains FastAPI endpoint implementations for various
 API routes within the kwik web framework.
 """
 
-from __future__ import annotations
-
 from .login import login_router
 from .permissions import permissions_router
 from .roles import roles_router

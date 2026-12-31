@@ -1,7 +1,5 @@
 """Helpers that tell what kind of function a callable is, and name a callable in a message."""
 
-from __future__ import annotations
-
 import inspect
 from functools import partial
 from typing import TYPE_CHECKING, cast

@@ -8,8 +8,6 @@ The store records each write as a ``Role`` row whose name starts with a marker o
 deletes those rows at the end.
 """
 
-from __future__ import annotations
-
 from http import HTTPStatus
 from typing import TYPE_CHECKING
 
@@ -173,7 +171,7 @@ async def _delete_markers(engine: AsyncEngine, marker: str) -> None:
 
 
 @pytest.fixture
-async def marker(engine: AsyncEngine) -> AsyncGenerator[str, None]:
+async def marker(engine: AsyncEngine) -> AsyncGenerator[str]:
     """Return the start of the names of this test's marker rows, and delete any committed ones after the test."""
     name = marker_name()
     try:

@@ -5,8 +5,6 @@ Tests for the lists of a CRUD class: a statement of one's own, names for values 
 in two places, and one of them has no painter.
 """
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING, Any, ClassVar
 
 import pytest

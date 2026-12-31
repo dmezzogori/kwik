@@ -1,7 +1,5 @@
 """Tests for the bcrypt memo the kwik pytest plugin installs and its ``real_bcrypt`` opt-out."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING
 
 import pytest

@@ -5,8 +5,6 @@ The applications are built here and run with `running`, which starts their lifes
 that lets a seed commit for real writes a marker role and deletes it, because the test database outlives the test.
 """
 
-from __future__ import annotations
-
 import asyncio
 import re
 import sqlite3
@@ -134,7 +132,7 @@ class EngineLog:
 
 
 @pytest.fixture
-def app_engines() -> Generator[EngineLog, None, None]:
+def app_engines() -> Generator[EngineLog]:
     """Record every engine kwik creates from now on, and each disposal of one."""
     log = EngineLog()
 
@@ -295,7 +293,7 @@ async def test_the_lifespan_of_a_router_runs_inside_that_of_kwik(settings: BaseK
         ran.append(("seed", session.bind is not None))
 
     @asynccontextmanager
-    async def own(app: FastAPI) -> AsyncGenerator[None, None]:
+    async def own(app: FastAPI) -> AsyncGenerator[None]:
         ran.append(("start", hasattr(app.state, "SessionLocal")))
         yield
         ran.append(("stop", hasattr(app.state, "SessionLocal")))
@@ -316,12 +314,12 @@ async def async_store_factory(*_: object) -> AuthSessionStore:
     return InMemoryAuthSessionStore()
 
 
-def generator_store_factory(*_: object) -> Generator[AuthSessionStore, None, None]:
+def generator_store_factory(*_: object) -> Generator[AuthSessionStore]:
     """Yield a store instead of returning it, as a dependency with a clean-up does."""
     yield InMemoryAuthSessionStore()
 
 
-async def async_generator_store_factory(*_: object) -> AsyncGenerator[AuthSessionStore, None]:
+async def async_generator_store_factory(*_: object) -> AsyncGenerator[AuthSessionStore]:
     """Yield a store instead of returning it, as an async dependency with a clean-up does."""
     yield InMemoryAuthSessionStore()
 
@@ -1329,7 +1327,7 @@ def guard(session: Session) -> None:
     """Refuse nobody: the result of a statement that is not awaited is true."""
 
 
-def scoped(session: Session) -> Generator[AsyncSession, None, None]:
+def scoped(session: Session) -> Generator[AsyncSession]:
     """Give the session in a generator."""
     yield session
 

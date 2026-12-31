@@ -1,7 +1,5 @@
 """API keys that kwik issues, lists and revokes."""
 
-from __future__ import annotations
-
 import asyncio
 import hashlib
 from datetime import UTC, datetime, timedelta, timezone

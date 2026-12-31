@@ -16,8 +16,6 @@ The schemas write the domain of an email in lower case. `create_if_not_exist` lo
 then as the schemas write it. `get_by_email`, and with it the login, compares exactly.
 """
 
-from __future__ import annotations
-
 from contextlib import suppress
 from typing import TYPE_CHECKING, ClassVar, Final, NamedTuple
 

@@ -6,8 +6,6 @@ that refers to it is added to a session, which takes the user in: a request then
 a rollback expires it. `put_back` gives the objects, and the roles and permissions loaded with them, their values back.
 """
 
-from __future__ import annotations
-
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
 
@@ -21,7 +19,7 @@ if TYPE_CHECKING:
 
 
 @contextmanager
-def put_back(users: Iterable[object]) -> Generator[None, None, None]:
+def put_back(users: Iterable[object]) -> Generator[None]:
     """
     Give each of `users`, and what is loaded through their relationships, the values of now back after the block.
 

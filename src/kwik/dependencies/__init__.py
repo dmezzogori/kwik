@@ -5,8 +5,6 @@ This package contains FastAPI dependency providers for authentication,
 database access, and other common API requirements.
 """
 
-from __future__ import annotations
-
 from .api_key import ApiKeyContext, verify_api_key
 from .context import NoUserContext, UserContext
 from .filter_query import Filters

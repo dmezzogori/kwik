@@ -5,8 +5,6 @@ The private ones and some constants are in no `__all__` and in no row of the API
 all the same, as it could before their code moved into a module of its own, so also those that kwik does not use stay.
 """
 
-from __future__ import annotations
-
 import kwik.auth._records
 import kwik.auth.service
 import kwik.auth.store

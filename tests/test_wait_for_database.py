@@ -1,7 +1,5 @@
 """`wait_for_database` returns when PostgreSQL answers, and says what it waits for."""
 
-from __future__ import annotations
-
 import asyncio
 import socket
 import time
@@ -36,7 +34,7 @@ def free_port() -> int:
 
 
 @pytest.fixture
-def engines() -> Generator[list[AsyncEngine], None, None]:
+def engines() -> Generator[list[AsyncEngine]]:
     """Collect the engines that kwik makes."""
     collected: list[AsyncEngine] = []
     unregister = on_engine_created(collected.append)

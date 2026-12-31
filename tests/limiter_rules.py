@@ -1,7 +1,5 @@
 """What every login limiter of kwik does, wherever it keeps the count: the tests that run for each of them."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING, Protocol
 
 import pytest

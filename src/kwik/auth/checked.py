@@ -7,8 +7,6 @@ later with what was checked before. So the account is compared again when the se
 until the commit. The login of kwik and `open_checked_session` share the functions of this module.
 """
 
-from __future__ import annotations
-
 from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING

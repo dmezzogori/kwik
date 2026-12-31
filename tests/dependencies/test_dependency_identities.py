@@ -7,8 +7,6 @@ dependency callable, is a coroutine function. The table is data shipped with ``k
 are skipped where that tool is absent, as in a source distribution.
 """
 
-from __future__ import annotations
-
 import importlib
 import inspect
 import tomllib

@@ -1,7 +1,5 @@
 """Tests for the verify_api_key FastAPI dependency."""
 
-from __future__ import annotations
-
 import hashlib
 import secrets
 from datetime import UTC, datetime, timedelta
@@ -84,7 +82,7 @@ async def _create_api_key(  # noqa: PLR0913
 
 
 @pytest.fixture
-async def client(session: KwikAsyncSession) -> AsyncGenerator[KwikClient, None]:
+async def client(session: KwikAsyncSession) -> AsyncGenerator[KwikClient]:
     """Return a client of a FastAPI app with an ApiKeyRouter, its sessions on the connection of ``session``."""
     app = FastAPI()
     app.state.settings = BaseKwikSettings()

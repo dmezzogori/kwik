@@ -4,8 +4,6 @@ The auth session record and the helpers that open, rotate and mint tokens for it
 The auth service and the store both need them, so they live in a module of their own.
 """
 
-from __future__ import annotations
-
 import secrets
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta

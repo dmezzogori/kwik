@@ -21,8 +21,6 @@ The application here has kwik's built-in routes and a few of its own. `TestPendi
 and `TestAfterRequest` in ``test_client.py`` have the details of rules 1 and 2 and of the callbacks.
 """
 
-from __future__ import annotations
-
 import asyncio
 from http import HTTPStatus
 from typing import TYPE_CHECKING

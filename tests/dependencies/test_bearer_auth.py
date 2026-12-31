@@ -1,7 +1,5 @@
 """Bearer-token authentication through HTTPBearer, with the per-request auth-session check."""
 
-from __future__ import annotations
-
 import hashlib
 import secrets
 from contextlib import asynccontextmanager
@@ -102,7 +100,7 @@ def _bearer(token: str) -> dict[str, str]:
 
 
 @asynccontextmanager
-async def _client(kwik: Kwik, session: KwikAsyncSession) -> AsyncGenerator[KwikClient, None]:
+async def _client(kwik: Kwik, session: KwikAsyncSession) -> AsyncGenerator[KwikClient]:
     """Run the application, its sessions on the connection of ``session``, and yield a client for it."""
     async with running(kwik.app), bind_app_sessions(kwik.app, session), KwikClient(kwik.app) as client:
         yield client
@@ -115,7 +113,7 @@ def store() -> InMemoryAuthSessionStore:
 
 
 @pytest.fixture
-async def legacy_client(settings: BaseKwikSettings, session: KwikAsyncSession) -> AsyncGenerator[KwikClient, None]:
+async def legacy_client(settings: BaseKwikSettings, session: KwikAsyncSession) -> AsyncGenerator[KwikClient]:
     """Client for an application without a session store (kwik 1.13 behaviour)."""
     async with _client(Kwik(settings=settings, api_router=_router()), session) as client:
         yield client
@@ -124,7 +122,7 @@ async def legacy_client(settings: BaseKwikSettings, session: KwikAsyncSession) -
 @pytest.fixture
 async def session_client(
     settings: BaseKwikSettings, session: KwikAsyncSession, store: InMemoryAuthSessionStore
-) -> AsyncGenerator[KwikClient, None]:
+) -> AsyncGenerator[KwikClient]:
     """Client for an application configured with an in-memory session store."""
     kwik = Kwik(settings=settings, api_router=_router(), auth_session_store=store)
     async with _client(kwik, session) as client:

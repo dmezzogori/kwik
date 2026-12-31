@@ -18,8 +18,6 @@ Example usage:
         assert user.email == "john@test.com"
 """
 
-from __future__ import annotations
-
 from itertools import count
 from typing import TYPE_CHECKING, Any
 

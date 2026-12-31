@@ -1,7 +1,5 @@
 """The routes that say whether the process answers, and whether the application can work."""
 
-from __future__ import annotations
-
 import asyncio
 import gc
 import time
@@ -52,7 +50,7 @@ def application(settings: BaseKwikSettings, router: APIRouter | None = None, **a
 
 
 @asynccontextmanager
-async def serving(app: FastAPI) -> AsyncGenerator[KwikClient, None]:
+async def serving(app: FastAPI) -> AsyncGenerator[KwikClient]:
     """Run the application, with a client."""
     async with running(app), KwikClient(app) as client:
         yield client

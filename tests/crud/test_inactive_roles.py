@@ -1,7 +1,5 @@
 """A deactivated role is held by no one."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING
 
 from kwik.crud import crud_permissions, crud_roles, crud_users

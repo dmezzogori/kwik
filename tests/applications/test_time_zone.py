@@ -1,7 +1,5 @@
 """Tests for the connection the time zone check opens."""
 
-from __future__ import annotations
-
 from types import SimpleNamespace
 
 import pytest

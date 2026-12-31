@@ -1,7 +1,5 @@
 """The root package imports the test tools only when they are used, and works without the packages that they need."""
 
-from __future__ import annotations
-
 import re
 import subprocess
 import sys

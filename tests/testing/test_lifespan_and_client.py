@@ -6,8 +6,6 @@ entered and left by the same task; a startup error surfaces at once and a startu
 `STARTUP_TIMEOUT`. The client calls the application in process with the documented defaults, and runs its hooks.
 """
 
-from __future__ import annotations
-
 import asyncio
 import time
 from contextlib import asynccontextmanager
@@ -50,7 +48,7 @@ def app_with_task_group_lifespan(tasks: dict[str, asyncio.Task[object] | None]) 
     """Return an application whose lifespan holds an `anyio` task group across its yield."""
 
     @asynccontextmanager
-    async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
+    async def lifespan(_app: FastAPI) -> AsyncGenerator[None]:
         async with anyio.create_task_group() as group:
             tasks["startup"] = asyncio.current_task()
             group.start_soon(anyio.sleep_forever)
@@ -84,7 +82,7 @@ async def test_start_returns_after_startup_and_stop_after_shutdown() -> None:
     events: list[str] = []
 
     @asynccontextmanager
-    async def lifespan_context(_app: FastAPI) -> AsyncGenerator[None, None]:
+    async def lifespan_context(_app: FastAPI) -> AsyncGenerator[None]:
         events.append("startup")
         yield
         events.append("shutdown")
@@ -122,7 +120,7 @@ async def test_the_lifespan_can_run_again_after_stop() -> None:
     runs: list[str] = []
 
     @asynccontextmanager
-    async def lifespan_context(_app: FastAPI) -> AsyncGenerator[None, None]:
+    async def lifespan_context(_app: FastAPI) -> AsyncGenerator[None]:
         runs.append("startup")
         yield
 
@@ -138,7 +136,7 @@ async def test_startup_error_is_raised_at_once() -> None:
     """An exception in the startup is raised by `start`, long before `STARTUP_TIMEOUT`."""
 
     @asynccontextmanager
-    async def lifespan_context(_app: FastAPI) -> AsyncGenerator[None, None]:
+    async def lifespan_context(_app: FastAPI) -> AsyncGenerator[None]:
         raise StartupError(FAILURE)
         yield
 
@@ -158,7 +156,7 @@ async def test_startup_that_never_finishes_times_out(monkeypatch: pytest.MonkeyP
     cancelled: list[bool] = []
 
     @asynccontextmanager
-    async def lifespan_context(_app: FastAPI) -> AsyncGenerator[None, None]:
+    async def lifespan_context(_app: FastAPI) -> AsyncGenerator[None]:
         try:
             await asyncio.Event().wait()
         except asyncio.CancelledError:
@@ -181,7 +179,7 @@ async def test_cancelling_start_cancels_the_lifespan() -> None:
     cancelled: list[bool] = []
 
     @asynccontextmanager
-    async def lifespan_context(_app: FastAPI) -> AsyncGenerator[None, None]:
+    async def lifespan_context(_app: FastAPI) -> AsyncGenerator[None]:
         runs.append("startup")
         if len(runs) == 1:
             entered.set()
@@ -211,7 +209,7 @@ async def test_shutdown_error_is_raised_by_stop() -> None:
     """An exception in the shutdown is raised by `stop`."""
 
     @asynccontextmanager
-    async def lifespan_context(_app: FastAPI) -> AsyncGenerator[None, None]:
+    async def lifespan_context(_app: FastAPI) -> AsyncGenerator[None]:
         yield
         raise ShutdownError(SHUTDOWN_FAILURE)
 
@@ -320,7 +318,7 @@ async def test_client_and_lifespan_work_together() -> None:
     """A client sends requests to an application whose lifespan a `LifespanTask` runs."""
 
     @asynccontextmanager
-    async def lifespan_context(app: FastAPI) -> AsyncGenerator[None, None]:
+    async def lifespan_context(app: FastAPI) -> AsyncGenerator[None]:
         app.state.ready = True
         yield
         app.state.ready = False

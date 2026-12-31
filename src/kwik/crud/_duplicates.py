@@ -5,8 +5,6 @@ A check before a write does not see what another transaction writes at the same 
 indexes of the table do. `refuse_duplicate` gives their refusal the error that the check raises.
 """
 
-from __future__ import annotations
-
 from contextlib import asynccontextmanager, suppress
 from typing import TYPE_CHECKING
 
@@ -42,7 +40,7 @@ def _unique_names(model: type[Base]) -> set[str]:
 @asynccontextmanager
 async def refuse_duplicate(
     session: AsyncSession, model: type[Base], *, constraints: Collection[str] | None = None
-) -> AsyncGenerator[None, None]:
+) -> AsyncGenerator[None]:
     """
     Run the block, which writes rows of `model`, in a savepoint, and flush the session at its end.
 

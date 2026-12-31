@@ -1,7 +1,5 @@
 """Base exception classes for Kwik framework."""
 
-from __future__ import annotations
-
 import math
 from typing import Any, overload
 

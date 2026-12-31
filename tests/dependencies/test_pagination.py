@@ -1,7 +1,5 @@
 """`bounded_pagination` gives one route a bound of its own, which its OpenAPI document shows."""
 
-from __future__ import annotations
-
 from http import HTTPStatus
 from typing import TYPE_CHECKING
 

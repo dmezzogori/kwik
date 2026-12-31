@@ -1,7 +1,5 @@
 """Modification timestamps come from the application clock in naive UTC; the base class supports async attributes."""
 
-from __future__ import annotations
-
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 

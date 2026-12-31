@@ -1,7 +1,5 @@
 """``run_blocking`` keeps blocking calls off the event loop."""
 
-from __future__ import annotations
-
 import asyncio
 import contextvars
 import threading

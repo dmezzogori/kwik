@@ -1,7 +1,5 @@
 """ServerSettings and UploadSettings construct without a secret key; BaseKwikSettings still requires one."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING
 
 import pytest

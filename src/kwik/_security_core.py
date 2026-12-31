@@ -4,8 +4,6 @@ JWT and password-hash helpers that need no database.
 ``kwik.security`` re-exports each of them, so applications keep importing them from there.
 """
 
-from __future__ import annotations
-
 import contextlib
 import hashlib
 from datetime import UTC, datetime, timedelta
@@ -146,7 +144,7 @@ def _decode(token: str, settings: BaseKwikSettings, token_type: str, *, verify_e
             # Refresh tokens carry no impersonation claim; the payload schema requires one.
             claims.setdefault("kwik_impersonate", "")
         payload = schemas.TokenPayload(**claims)
-    except (jwt.PyJWTError, ValidationError):
+    except jwt.PyJWTError, ValidationError:
         raise TokenValidationError from None
     if payload.typ != token_type:
         raise TokenValidationError
@@ -179,7 +177,7 @@ def verify_password(plain_password: str, hashed_password: str) -> bool:
     """
     try:
         return bcrypt.checkpw(plain_password.encode("utf-8"), hashed_password.encode("utf-8"))
-    except (ValueError, TypeError):
+    except ValueError, TypeError:
         # Either the hash is malformed, or bcrypt refuses the password, as it does here again, at once.
         with contextlib.suppress(ValueError):
             bcrypt.checkpw(plain_password.encode("utf-8"), _HASH_OF_NO_ACCOUNT.encode("utf-8"))

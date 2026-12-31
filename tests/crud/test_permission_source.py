@@ -5,8 +5,6 @@ An application with a rule of its own replaces this one method. One that has rep
 `get_permissions`, as before kwik 2.3, keeps the rule that it had.
 """
 
-from __future__ import annotations
-
 from contextlib import nullcontext
 from functools import partial
 from typing import TYPE_CHECKING

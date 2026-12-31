@@ -1,7 +1,5 @@
 """The header that says who may keep an answer of the API, where the route has not said it."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING, Final
 
 from starlette._utils import get_route_path

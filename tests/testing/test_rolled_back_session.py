@@ -1,7 +1,5 @@
 """Tests for the rolled-back session used by the ``session`` fixture."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING
 from uuid import uuid4
 

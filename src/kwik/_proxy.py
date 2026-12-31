@@ -6,8 +6,6 @@ Any client can send these headers too. uvicorn's middleware believes the proxies
 middlewares here go by a number of proxies instead, and warn about a proxy that nobody has named.
 """
 
-from __future__ import annotations
-
 from ipaddress import IPv4Address, IPv6Address, ip_address, ip_network
 from typing import TYPE_CHECKING, Any, Final, cast
 

@@ -1,7 +1,5 @@
 """WebSocket routes of a `Kwik` application, with and without kwik's dependencies."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING
 
 import pytest

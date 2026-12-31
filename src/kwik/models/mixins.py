@@ -1,7 +1,5 @@
 """Database model mixins for common functionality."""
 
-from __future__ import annotations
-
 from datetime import UTC, datetime
 
 from sqlalchemy import BigInteger, DateTime, ForeignKey, func

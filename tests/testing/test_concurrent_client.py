@@ -4,8 +4,6 @@ Tests for the `concurrent_client` fixture: the database it makes, what it refuse
 The behaviour of requests that run at the same time is pinned in `test_concurrency_problems.py`.
 """
 
-from __future__ import annotations
-
 import asyncio
 import threading
 from contextlib import contextmanager, nullcontext
@@ -95,7 +93,7 @@ def kwik_app(role_app: Kwik) -> Kwik:
 
 
 @pytest.fixture
-async def maintenance(settings: BaseKwikSettings) -> AsyncGenerator[AsyncEngine, None]:
+async def maintenance(settings: BaseKwikSettings) -> AsyncGenerator[AsyncEngine]:
     """Return an engine on the server's own database, for statements on databases."""
     engine = create_async_engine(settings, poolclass=NullPool, database="postgres")
     yield engine.execution_options(isolation_level="AUTOCOMMIT")
@@ -111,7 +109,7 @@ def worker_lifespans(_kwik_lifespans: LifespanRegistry) -> LifespanRegistry:
 @pytest.fixture
 async def lifespans(
     kwik_schema: None,  # noqa: ARG001 - the tables
-) -> AsyncGenerator[LifespanRegistry, None]:
+) -> AsyncGenerator[LifespanRegistry]:
     """Return an empty registry for the application a test makes, stopped after the test."""
     registry = LifespanRegistry()
     yield registry
@@ -144,7 +142,7 @@ def on_a_clone(  # noqa: PLR0913, PLR0917 - fixtures
 
 
 @pytest.fixture
-async def make_database(maintenance: AsyncEngine) -> AsyncGenerator[MakeDatabase, None]:
+async def make_database(maintenance: AsyncEngine) -> AsyncGenerator[MakeDatabase]:
     """Return a function that creates a database and returns its name on the server; it is dropped after the test."""
     quoted = maintenance.dialect.identifier_preparer.quote_identifier
     made: list[str] = []
@@ -186,7 +184,7 @@ def database_of(client: KwikClient) -> str:
 @contextmanager
 def listening_to_statements_on_databases(
     maintenance: AsyncEngine, moment: str, listener: Callable[..., None]
-) -> Generator[None, None, None]:
+) -> Generator[None]:
     """Call `listener` at the event `moment` of every engine that is created in the block for the server's database."""
 
     def listen(engine: Engine | AsyncEngine) -> None:
@@ -772,7 +770,7 @@ def test_with_a_later_session(request, concurrent_client, fixture):
 @pytest.fixture
 async def inner_database(
     maintenance: AsyncEngine, settings: BaseKwikSettings, monkeypatch: pytest.MonkeyPatch
-) -> AsyncGenerator[str, None]:
+) -> AsyncGenerator[str]:
     """Create an empty database for a pytest run in a process of its own, and point kwik's settings there at it."""
     url = make_url(settings.SQLALCHEMY_DATABASE_URI)
     name = f"kwik_test_inner_{uuid4().hex}"

@@ -18,8 +18,6 @@ The default `settings` needs Testcontainers and Docker, through `postgres`; a pr
 overrides `settings` so that `postgres` is never requested.
 """
 
-from __future__ import annotations
-
 import weakref
 from typing import TYPE_CHECKING
 
@@ -66,7 +64,7 @@ _ADMIN_EMAIL = BaseKwikSettings.model_fields["FIRST_SUPERUSER"].default
 
 
 @pytest.fixture(scope="session")
-def postgres(pytestconfig: pytest.Config) -> Generator[PostgresContainer | SharedPostgres, None, None]:
+def postgres(pytestconfig: pytest.Config) -> Generator[PostgresContainer | SharedPostgres]:
     """Start a PostgreSQL container for the test session, or make a database on the one that the workers share."""
     shared = worker_database(pytestconfig)
     if shared is not None:
@@ -92,7 +90,7 @@ def settings(postgres: PostgresContainer | SharedPostgres) -> BaseKwikSettings:
 
 
 @pytest.fixture(scope="session")
-def engine_registry() -> Generator[weakref.WeakSet[Engine | AsyncEngine], None, None]:
+def engine_registry() -> Generator[weakref.WeakSet[Engine | AsyncEngine]]:
     """Hold, weakly, every engine that kwik creates on this worker from now on, and what a fixture adds."""
     engines: weakref.WeakSet[Engine | AsyncEngine] = weakref.WeakSet()
     unregister = on_engine_created(engines.add)
@@ -106,7 +104,7 @@ def engine_registry() -> Generator[weakref.WeakSet[Engine | AsyncEngine], None, 
 async def engine(
     settings: BaseKwikSettings,
     engine_registry: weakref.WeakSet[Engine | AsyncEngine],  # noqa: ARG001 - kwik's factory adds the engine to it
-) -> AsyncGenerator[AsyncEngine, None]:
+) -> AsyncGenerator[AsyncEngine]:
     """Return a pooled async engine for the test database, disposed at the end of the test session."""
     engine = create_async_engine(settings)
     try:
@@ -202,7 +200,7 @@ async def _drop_tables(engine: AsyncEngine, tables: list[Table]) -> None:
 
 
 @pytest.fixture(scope="session")
-async def kwik_schema(request: pytest.FixtureRequest, engine: AsyncEngine) -> AsyncGenerator[None, None]:
+async def kwik_schema(request: pytest.FixtureRequest, engine: AsyncEngine) -> AsyncGenerator[None]:
     """
     Create kwik's tables on `engine` and drop them at the end of the test session.
 
@@ -244,7 +242,7 @@ async def regular_user(
 
 
 @pytest.fixture(autouse=True)
-def _kwik_shared_users(request: pytest.FixtureRequest) -> Generator[None, None, None]:
+def _kwik_shared_users(request: pytest.FixtureRequest) -> Generator[None]:
     """
     Put `admin_user` and `regular_user`, and their roles, back to what they were when the test began.
 
@@ -262,7 +260,7 @@ async def session(
     kwik_schema: None,  # noqa: ARG001 - the tables
     admin_user: User,  # noqa: ARG001 - the baseline
     regular_user: User,  # noqa: ARG001 - the baseline
-) -> AsyncGenerator[KwikAsyncSession, None]:
+) -> AsyncGenerator[KwikAsyncSession]:
     """
     Yield a session whose work, commits included, is rolled back after the test.
 

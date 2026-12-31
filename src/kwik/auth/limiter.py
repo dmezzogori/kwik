@@ -1,7 +1,5 @@
 """The limit on guessing passwords: what is counted, the protocol of a limiter, and one that counts in memory."""
 
-from __future__ import annotations
-
 import hmac
 import json
 import secrets
@@ -150,7 +148,7 @@ def _address_of(request: HTTPConnection) -> str | None:
 @asynccontextmanager
 async def _limited(
     request: HTTPConnection | None, *, username: str, purpose: str = _LOGIN, wrong: tuple[type[Exception], ...]
-) -> AsyncGenerator[None, None]:
+) -> AsyncGenerator[None]:
     """Do what `limited_attempt` does, where the errors `wrong` are those of a wrong password."""
     limiter = _limiter_of(request)
     if request is None or limiter is None:
@@ -171,7 +169,7 @@ async def _limited(
 @asynccontextmanager
 async def limited_attempt(
     request: HTTPConnection | None, *, username: str, purpose: str = _LOGIN
-) -> AsyncGenerator[None, None]:
+) -> AsyncGenerator[None]:
     """
     Put the login limiter of the application around the check of a password, in a login of your own.
 

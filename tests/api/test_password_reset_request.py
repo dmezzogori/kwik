@@ -1,7 +1,5 @@
 """The two routes for a forgotten password, which an application gets when it says how to send the link."""
 
-from __future__ import annotations
-
 from datetime import UTC, datetime, timedelta
 from http import HTTPStatus
 from typing import TYPE_CHECKING

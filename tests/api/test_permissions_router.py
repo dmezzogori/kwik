@@ -8,8 +8,6 @@ This module contains comprehensive test cases for the permissions router endpoin
 - Validation and error handling
 """
 
-from __future__ import annotations
-
 from http import HTTPStatus
 from typing import TYPE_CHECKING
 

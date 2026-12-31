@@ -5,8 +5,6 @@ It is what `Kwik(seed_db=...)` takes, so it runs at every start of every worker,
 tests use `concurrent_client`, whose database is dropped after each of them.
 """
 
-from __future__ import annotations
-
 import asyncio
 import subprocess
 import sys

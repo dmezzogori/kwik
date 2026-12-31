@@ -5,8 +5,6 @@ They do not wait for each other: the time of the last use is written once a minu
 the endpoint begins, and only if nobody else holds the row of the key.
 """
 
-from __future__ import annotations
-
 import asyncio
 import hashlib
 from datetime import UTC, datetime, timedelta

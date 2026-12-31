@@ -5,8 +5,6 @@ The token and password helpers live in ``kwik._security_core``, which needs no d
 The functions defined here read users through ``crud_users`` and are coroutines.
 """
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING
 
 import jwt

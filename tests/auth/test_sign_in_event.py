@@ -1,7 +1,5 @@
 """The event that an application gets, and what happens where nobody asks for it."""
 
-from __future__ import annotations
-
 import asyncio
 import dataclasses
 import json

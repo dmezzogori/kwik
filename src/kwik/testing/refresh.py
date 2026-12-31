@@ -6,8 +6,6 @@ request changed. `refresh_held_objects` reads them again in place. Its statement
 ``kwik_refresh``: `is_refresh` recognises them, so that a test or a listener that counts statements can leave them out.
 """
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import event, inspect, select, tuple_

@@ -1,7 +1,5 @@
 """The limit around the passwords that the routes of kwik check, and the events of those that are refused."""
 
-from __future__ import annotations
-
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any
 
@@ -35,7 +33,7 @@ async def limited_password(  # noqa: PLR0913
     event: str,
     about: Mapping[str, Any] | None = None,
     wrong: tuple[type[Exception], ...] = (AuthenticationFailedError,),
-) -> AsyncGenerator[None, None]:
+) -> AsyncGenerator[None]:
     """
     Put the login limiter around the check of `password`, which goes through these `methods` of `crud_users`.
 

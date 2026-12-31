@@ -7,8 +7,6 @@ time zone or a search path in a callback of `kwik.database.on_engine_created`: w
 about the tables of kwik, or looks at others of their names.
 """
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING
 
 import anyio

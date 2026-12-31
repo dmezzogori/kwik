@@ -1,7 +1,5 @@
 """The auth session record, the store protocol an application implements to persist it, and the store lookup."""
 
-from __future__ import annotations
-
 import inspect
 from typing import TYPE_CHECKING, Protocol
 from weakref import WeakSet

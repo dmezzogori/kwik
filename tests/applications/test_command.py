@@ -1,7 +1,5 @@
 """The command `kwik`: its options, and where it looks for the application that it is given."""
 
-from __future__ import annotations
-
 import subprocess
 import sys
 from importlib.metadata import PackageNotFoundError, version
@@ -26,7 +24,7 @@ SERVER_TIMEOUT = 60
 
 
 @pytest.fixture
-def run() -> Generator[MagicMock, None, None]:
+def run() -> Generator[MagicMock]:
     """Take the place of the function that starts the server."""
     with patch("kwik.__main__.run") as replaced:
         yield replaced

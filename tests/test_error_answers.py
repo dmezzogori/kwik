@@ -1,7 +1,5 @@
 """What an error is answered with: the code in the answer, `answer_for`, and what the OpenAPI document says of it."""
 
-from __future__ import annotations
-
 import enum
 import re
 from http import HTTPStatus

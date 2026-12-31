@@ -16,8 +16,6 @@ Async HTTP clients that call an ASGI application in process, for tests.
         response = await client.get("/public-endpoint")
 """
 
-from __future__ import annotations
-
 from contextlib import (
     AbstractAsyncContextManager,
     AbstractContextManager,
@@ -250,7 +248,7 @@ class KwikClient(httpx2.AsyncClient):
             error.add_note(f"after the request the objects that the test holds could not be read again: {failure!r}")
 
     @contextmanager
-    def _only_request(self, description: str, *, in_application: bool | None = None) -> Generator[bool, None, None]:
+    def _only_request(self, description: str, *, in_application: bool | None = None) -> Generator[bool]:
         """
         Count as a request of the test's session that runs, or fail the test when it would overlap another one.
 
@@ -423,7 +421,7 @@ class IdentityAwareTestClient:
         return settings
 
     @asynccontextmanager
-    async def _store(self) -> AsyncGenerator[AuthSessionStore | None, None]:
+    async def _store(self) -> AsyncGenerator[AuthSessionStore | None]:
         """
         Yield the store given to the client, else the application's, or None when there is neither.
 

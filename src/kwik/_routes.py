@@ -1,7 +1,5 @@
 """The routes of an application with their dependencies, and what these say about who may call a route."""
 
-from __future__ import annotations
-
 import contextlib
 import re
 from dataclasses import dataclass

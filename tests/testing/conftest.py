@@ -1,7 +1,5 @@
 """Fixtures for the tests of the testing package."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING
 
 import pytest

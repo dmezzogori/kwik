@@ -1,7 +1,5 @@
 """Tests for the helpers that tell coroutine callables from sync ones and name a callable in a message."""
 
-from __future__ import annotations
-
 from functools import partial, wraps
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock, Mock, create_autospec
@@ -28,12 +26,12 @@ def plain_function() -> None:
     """Do nothing."""
 
 
-def generator_function() -> Generator[None, None, None]:
+def generator_function() -> Generator[None]:
     """Yield once."""
     yield
 
 
-async def async_generator_function() -> AsyncGenerator[None, None]:
+async def async_generator_function() -> AsyncGenerator[None]:
     """Yield once."""
     yield
 
@@ -64,7 +62,7 @@ class AsyncCallable:
 class GeneratorCallable:
     """An object whose ``__call__`` is a generator function."""
 
-    def __call__(self) -> Generator[None, None, None]:
+    def __call__(self) -> Generator[None]:
         """Yield once."""
         yield
 

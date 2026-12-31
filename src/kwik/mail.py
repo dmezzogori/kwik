@@ -11,8 +11,6 @@ There are no templates, no queue and no second attempts here. What fails raises 
 again makes sense. Nothing else in kwik sends mail.
 """
 
-from __future__ import annotations
-
 import re
 import smtplib
 import ssl

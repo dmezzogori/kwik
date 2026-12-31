@@ -10,8 +10,6 @@ information through the CRUD layer of the application. It includes:
 - NoUserCtx: Type alias for unauthenticated context
 """
 
-from __future__ import annotations
-
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 

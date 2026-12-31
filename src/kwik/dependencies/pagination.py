@@ -1,7 +1,5 @@
 """Pagination query dependency for FastAPI endpoints."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING, Annotated, Final, TypedDict
 
 from fastapi import Depends, HTTPException, Query, Request, status

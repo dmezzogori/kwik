@@ -1,7 +1,5 @@
 """An id that no column can hold is one that no row has, on every route of kwik that takes an id."""
 
-from __future__ import annotations
-
 from http import HTTPStatus
 from typing import TYPE_CHECKING
 

@@ -1,7 +1,5 @@
 """Search query dependency for FastAPI endpoints."""
 
-from __future__ import annotations
-
 from typing import Annotated, Final
 
 from fastapi import Depends, Query

@@ -1,7 +1,5 @@
 """What an API key is stored with when the application gives only what is its own."""
 
-from __future__ import annotations
-
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 

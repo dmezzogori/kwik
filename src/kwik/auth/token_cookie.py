@@ -5,8 +5,6 @@ The login routes of kwik use these functions, and a login of your own can. The c
 ``/login`` only, which read it, and no script can read it.
 """
 
-from __future__ import annotations
-
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 

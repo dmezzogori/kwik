@@ -1,7 +1,5 @@
 """Enumerations for Kwik framework permissions and core types."""
 
-from __future__ import annotations
-
 from enum import StrEnum
 
 

@@ -8,8 +8,6 @@ Example usage:
         await _archive(shelf.id)
 """
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING
 
 import pytest
@@ -25,7 +23,7 @@ if TYPE_CHECKING:
 
 
 @pytest.fixture
-def task_runner(session: KwikAsyncSession) -> Generator[None, None, None]:
+def task_runner(session: KwikAsyncSession) -> Generator[None]:
     """
     Put the transactions of every `AsyncRunner` on the connection of `session` for the test.
 

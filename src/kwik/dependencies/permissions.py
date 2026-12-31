@@ -1,7 +1,5 @@
 """Permission checking dependencies for FastAPI endpoints."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING, Any
 
 from fastapi import Depends

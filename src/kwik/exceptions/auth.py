@@ -1,7 +1,5 @@
 """Exception classes for bearer-token authentication and auth sessions."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING
 
 from fastapi import status

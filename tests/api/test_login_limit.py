@@ -1,7 +1,5 @@
 """The limit around every place where a route of kwik checks a password, and around the login of an application."""
 
-from __future__ import annotations
-
 import asyncio
 from http import HTTPStatus
 from typing import TYPE_CHECKING

@@ -6,8 +6,6 @@ what it needs with a loader option, or `session.refresh(obj, ["roles"])` loads i
 what its `select_options` do not name. `ApiKey.user` comes with its key.
 """
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING, ClassVar
 
 import pytest

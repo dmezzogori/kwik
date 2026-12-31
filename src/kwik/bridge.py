@@ -33,8 +33,6 @@ Functions:
     wait: Runs a coroutine to its end and returns its result.
 """
 
-from __future__ import annotations
-
 import asyncio
 from collections.abc import Coroutine
 from contextvars import ContextVar

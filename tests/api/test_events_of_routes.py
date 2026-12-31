@@ -5,8 +5,6 @@ The application of these tests has one database connection, and its function wri
 about: it would find no connection, or wait for a lock, if the request still held one of the two.
 """
 
-from __future__ import annotations
-
 import asyncio
 import dataclasses
 from datetime import UTC, datetime, timedelta

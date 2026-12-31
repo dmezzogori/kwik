@@ -1,7 +1,5 @@
 """Tests of the links in the pages of the handbook, the changelog and the READMEs, which `mkdocs --strict` lets pass."""
 
-from __future__ import annotations
-
 import re
 from pathlib import Path
 

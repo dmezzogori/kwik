@@ -5,8 +5,6 @@ What a CRUD class of an application adds to `AutoCRUD`: values of the server, an
 answers a duplicate with `DuplicatedEntityError`, and one with a `not_found_error` of its own a missing row with that.
 """
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING, ClassVar
 
 import pytest

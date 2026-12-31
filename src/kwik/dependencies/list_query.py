@@ -1,7 +1,5 @@
 """Unified list query dependency combining pagination, sorting, and filters."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING, Annotated, TypedDict
 
 from fastapi import Depends

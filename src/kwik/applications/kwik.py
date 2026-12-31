@@ -1,7 +1,5 @@
 """Kwik FastAPI application factory and configuration."""
 
-from __future__ import annotations
-
 import os
 import sys
 from contextlib import asynccontextmanager, nullcontext
@@ -294,7 +292,7 @@ def _make_lifespan(
     """
 
     @asynccontextmanager
-    async def _lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
+    async def _lifespan(app: FastAPI) -> AsyncGenerator[None]:
         # First, so that whatever fails is in the log.
         _take_servers_again()
         _refuse_sync_functions(app)

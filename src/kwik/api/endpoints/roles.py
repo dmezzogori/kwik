@@ -1,7 +1,5 @@
 """Role management API endpoints."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING
 
 from kwik._access import administers_access, administrator_kept, refuse_beyond

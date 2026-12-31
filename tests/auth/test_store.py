@@ -1,7 +1,5 @@
 """Tests for the AuthSession record, the in-memory session store and the store lookup."""
 
-from __future__ import annotations
-
 import asyncio
 import inspect
 import re

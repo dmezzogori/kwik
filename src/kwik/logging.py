@@ -56,8 +56,6 @@ Examples:
 
 """
 
-from __future__ import annotations
-
 import contextlib
 import logging
 import os
@@ -125,7 +123,7 @@ def current_request_id() -> str | None:
 
 
 @contextlib.contextmanager
-def bind_request_id(value: str | None = None) -> Generator[str, None, None]:
+def bind_request_id(value: str | None = None) -> Generator[str]:
     """
     Give what runs in the block an id, and every line that it logs with it.
 

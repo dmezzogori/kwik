@@ -5,8 +5,6 @@ A test changes such an object when it assigns to it, and also when a session tak
 that refers to it is added: a request then reads it again, and a rollback expires it.
 """
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING
 
 from sqlalchemy import inspect

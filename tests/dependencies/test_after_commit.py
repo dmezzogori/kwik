@@ -5,8 +5,6 @@ Each test builds a plain FastAPI application that installs `_commit_session` app
 kwik's application does, and binds the application's sessions to the test's rolled-back session.
 """
 
-from __future__ import annotations
-
 from http import HTTPStatus
 from typing import TYPE_CHECKING
 

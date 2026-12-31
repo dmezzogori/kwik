@@ -1,7 +1,5 @@
 """An in-memory auth session store for tests and single-process applications."""
 
-from __future__ import annotations
-
 import threading
 from dataclasses import replace
 from typing import TYPE_CHECKING

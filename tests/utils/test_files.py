@@ -1,7 +1,5 @@
 """Test suite for kwik.utils.files."""
 
-from __future__ import annotations
-
 import asyncio
 import shutil
 import tempfile

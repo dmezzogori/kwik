@@ -1,7 +1,5 @@
 """Tell an application who signs in: the event, and when the function of the application gets it."""
 
-from __future__ import annotations
-
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -154,7 +152,7 @@ def _emit_after_commit(
 
 
 @asynccontextmanager
-async def _events_wait(request: HTTPConnection) -> AsyncGenerator[None, None]:
+async def _events_wait(request: HTTPConnection) -> AsyncGenerator[None]:
     """
     Let the events of the block wait until it has ended, or until `_tell_waiting` is called in it.
 

@@ -1,7 +1,5 @@
 """Tests for filter query dependency parsing."""
 
-from __future__ import annotations
-
 import pytest
 from fastapi.exceptions import RequestValidationError
 

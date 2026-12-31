@@ -1,7 +1,5 @@
 """Tests for IdentityAwareTestClient against a running session-aware application."""
 
-from __future__ import annotations
-
 from http import HTTPStatus
 from typing import TYPE_CHECKING
 

@@ -5,8 +5,6 @@ The sibling and the test's session share one connection, so their transactions a
 is in a transaction, the test's session and the client are refused what would use the connection.
 """
 
-from __future__ import annotations
-
 import asyncio
 from dataclasses import dataclass, field
 from itertools import product

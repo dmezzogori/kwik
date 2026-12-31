@@ -6,8 +6,6 @@ and seems to work, but nothing keeps a name or an assignment from being written 
 another name, as one from a migration written by hand, kwik does not know the refusal for a duplicate.
 """
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING
 
 from sqlalchemy import text

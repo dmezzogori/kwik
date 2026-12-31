@@ -1,7 +1,5 @@
 """The error for a name that kwik 2.0 removed: it names what to use instead and links to the migration guide."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:

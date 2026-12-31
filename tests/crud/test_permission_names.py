@@ -5,8 +5,6 @@ The schemas write each name in lower case and without spaces around it. A name t
 another way, past the schemas, is another permission, and neither ever stands for the other.
 """
 
-from __future__ import annotations
-
 from http import HTTPStatus
 from typing import TYPE_CHECKING
 

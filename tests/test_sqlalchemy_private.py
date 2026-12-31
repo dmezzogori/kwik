@@ -5,8 +5,6 @@ The first tests of each group use the installed SQLAlchemy as it is. When a rele
 fail with the error that an application would get. They need no database server.
 """
 
-from __future__ import annotations
-
 import re
 import tomllib
 from pathlib import Path
@@ -58,7 +56,7 @@ class Item(Base):
 
 
 @pytest.fixture
-def session() -> Generator[Session, None, None]:
+def session() -> Generator[Session]:
     """Return a session of SQLAlchemy on an empty table."""
     engine = create_engine("sqlite://", poolclass=StaticPool)
     Base.metadata.create_all(engine)

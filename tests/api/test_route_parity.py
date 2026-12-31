@@ -17,8 +17,6 @@ from this module, which needs ``kwik``: copy `route_table`, `model_name`, `asked
     print("[", ",\n".join(entries), "]", sep="\n", file=Path("routes_1_18.json").open("w"))
 """
 
-from __future__ import annotations
-
 import inspect
 import json
 from http import HTTPStatus

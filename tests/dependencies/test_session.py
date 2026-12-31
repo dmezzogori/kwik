@@ -1,7 +1,5 @@
 """Tests for session dependency injection."""
 
-from __future__ import annotations
-
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING
 from unittest.mock import MagicMock, Mock, patch
@@ -32,7 +30,7 @@ class TestGetSession:
             *,
             session: AsyncSession,
             commit: bool = False,  # noqa: ARG001
-        ) -> AsyncGenerator[AsyncSession, None]:
+        ) -> AsyncGenerator[AsyncSession]:
             yield session
 
         with patch("kwik.dependencies.session.async_session_scope", side_effect=mock_session_scope):
@@ -60,7 +58,7 @@ class TestGetSession:
                 *,
                 session: AsyncSession,
                 commit: bool = False,  # noqa: ARG001
-            ) -> AsyncGenerator[AsyncSession, None]:
+            ) -> AsyncGenerator[AsyncSession]:
                 yield session
 
             mock_session_scope.side_effect = mock_context_manager
@@ -86,7 +84,7 @@ class TestGetSession:
             *,
             session: AsyncSession,
             commit: bool = False,  # noqa: ARG001
-        ) -> AsyncGenerator[AsyncSession, None]:
+        ) -> AsyncGenerator[AsyncSession]:
             yield session
 
         with patch("kwik.dependencies.session.async_session_scope", side_effect=mock_session_scope):
@@ -133,7 +131,7 @@ class TestGetSession:
             *,
             session: AsyncSession,  # noqa: ARG001
             commit: bool = False,  # noqa: ARG001
-        ) -> AsyncGenerator[AsyncSession, None]:
+        ) -> AsyncGenerator[AsyncSession]:
             msg = "Session scope failed"
             raise RuntimeError(msg)
             yield  # pragma: no cover - unreachable after raise
@@ -157,7 +155,7 @@ class TestGetSession:
             *,
             session: AsyncSession,
             commit: bool = False,  # noqa: ARG001
-        ) -> AsyncGenerator[AsyncSession, None]:
+        ) -> AsyncGenerator[AsyncSession]:
             yield session
 
         with patch("kwik.dependencies.session.async_session_scope", side_effect=mock_session_scope):
@@ -182,7 +180,7 @@ class TestGetSession:
             *,
             session: AsyncSession,
             commit: bool = False,  # noqa: ARG001
-        ) -> AsyncGenerator[AsyncSession, None]:
+        ) -> AsyncGenerator[AsyncSession]:
             yield session
 
         with patch("kwik.dependencies.session.async_session_scope", side_effect=mock_session_scope):

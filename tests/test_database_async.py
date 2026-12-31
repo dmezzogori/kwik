@@ -1,7 +1,5 @@
 """Async engines and sessions, the engine-created hook and the after-commit hook of `kwik.database`."""
 
-from __future__ import annotations
-
 import asyncio
 import importlib.util
 import itertools
@@ -872,7 +870,7 @@ async def test_dropped_on_reset_and_invalidate(settings: BaseKwikSettings, admin
 @contextmanager
 def _event_handler(
     target: Session | type[Session], name: str, calls: list[int], *, insert: bool = False
-) -> Generator[None, None, None]:
+) -> Generator[None]:
     """Each time the SQLAlchemy event `name` fires, queue a callback that appends the number of the event to `calls`."""
     numbers = itertools.count(1)
 
@@ -901,7 +899,7 @@ async def _call_in_the_bridge(session: KwikAsyncSession, method: str) -> None:
 
 
 @pytest.fixture
-async def kwik_session(settings: BaseKwikSettings) -> AsyncGenerator[KwikAsyncSession, None]:
+async def kwik_session(settings: BaseKwikSettings) -> AsyncGenerator[KwikAsyncSession]:
     """Return a session with an engine of its own, on which `after_commit` was not called yet."""
     engine = create_async_engine(settings, poolclass=NullPool)
     try:

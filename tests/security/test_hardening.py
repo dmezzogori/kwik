@@ -1,7 +1,5 @@
 """Unit tests for the hardening that followed the December 2026 security audit."""
 
-from __future__ import annotations
-
 import json
 import pickle
 from datetime import UTC, datetime

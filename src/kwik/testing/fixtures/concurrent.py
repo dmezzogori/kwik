@@ -10,8 +10,6 @@ PostgreSQL clones a database only while nobody is connected to it. The fixture t
 engines first, which connect again when they are next used, and fails when another connection is left.
 """
 
-from __future__ import annotations
-
 import asyncio
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING
@@ -84,7 +82,7 @@ def _clone_name(source: str) -> str:
 
 
 @asynccontextmanager
-async def _no_idle_connections(engines: Iterable[Engine | AsyncEngine], source: str) -> AsyncGenerator[None, None]:
+async def _no_idle_connections(engines: Iterable[Engine | AsyncEngine], source: str) -> AsyncGenerator[None]:
     """
     Close the idle connections of the engines on the database `source`, whatever host and port their URLs have.
 
@@ -167,9 +165,7 @@ def _may_have_made(creation: asyncio.Task[None]) -> bool:
 
 
 @asynccontextmanager
-async def _cloned_database(
-    settings: BaseKwikSettings, engines: Iterable[Engine | AsyncEngine]
-) -> AsyncGenerator[str, None]:
+async def _cloned_database(settings: BaseKwikSettings, engines: Iterable[Engine | AsyncEngine]) -> AsyncGenerator[str]:
     """
     Clone the database of `settings`, yield the name of the clone, and drop it, also when it is still in use.
 
@@ -200,7 +196,7 @@ async def _cloned_database(
 @asynccontextmanager
 async def _sessions_on_a_clone(
     kwik_app: Kwik, settings: BaseKwikSettings, engines: Iterable[Engine | AsyncEngine]
-) -> AsyncGenerator[None, None]:
+) -> AsyncGenerator[None]:
     """
     Make the application's sessions connect to a clone of the database of `settings`, dropped when the block exits.
 
@@ -224,7 +220,7 @@ async def client_on_a_clone(
     engines: Iterable[Engine | AsyncEngine],
     lifespans: LifespanRegistry,
     allowed_thread_prefixes: tuple[str, ...],
-) -> AsyncGenerator[KwikClient, None]:
+) -> AsyncGenerator[KwikClient]:
     """
     Yield a client of `kwik_app` for one test, with the application's sessions on a clone of the worker's database.
 
@@ -268,7 +264,7 @@ async def concurrent_client(  # noqa: PLR0913, PLR0917 - fixtures
     engine_registry: weakref.WeakSet[Engine | AsyncEngine],
     _kwik_lifespans: LifespanRegistry,
     kwik_allowed_thread_prefixes: tuple[str, ...],
-) -> AsyncGenerator[KwikClient, None]:
+) -> AsyncGenerator[KwikClient]:
     """
     Yield a client of `kwik_app` whose requests may run at the same time, on a database of the test's own.
 

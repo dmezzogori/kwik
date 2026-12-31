@@ -5,8 +5,6 @@ Checking a password takes long. No session is left that was opened with one that
 account, wherever the store of the application saves its sessions, and whichever of the two requests is first.
 """
 
-from __future__ import annotations
-
 import asyncio
 import json
 from dataclasses import asdict
@@ -741,7 +739,7 @@ async def test_a_session_that_reads_from_a_replica(
 
 
 @pytest.fixture
-async def limited_role(sessions: async_sessionmaker[KwikAsyncSession]) -> AsyncGenerator[str, None]:
+async def limited_role(sessions: async_sessionmaker[KwikAsyncSession]) -> AsyncGenerator[str]:
     """Return the name of a role that may read everything in the database of the test, and change nothing."""
     name = f"kwik_test_{uuid4().hex}"
     await write(sessions, text(f"CREATE ROLE {name}"))
@@ -763,7 +761,7 @@ async def lockless(
     concurrent_client: KwikClient,
     sessions: async_sessionmaker[KwikAsyncSession],
     limited_role: str,
-) -> AsyncGenerator[None, None]:
+) -> AsyncGenerator[None]:
     """Give the application a database that lets a login read the users, and not lock one, for each of the reasons."""
     await use_store(concurrent_client, sessions, IN_MEMORY)
     primary = sessions.kw["bind"]

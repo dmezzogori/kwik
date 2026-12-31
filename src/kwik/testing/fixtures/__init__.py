@@ -79,8 +79,6 @@ Six rules hold for a test that sends requests with `client`:
    the request is rolled back, and it must end before the session of the request commits.
 """
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING
 
 from kwik._removed_names import removed_names

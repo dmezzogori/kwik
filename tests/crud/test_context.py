@@ -1,7 +1,5 @@
 """The CRUD context holds an async session."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING
 
 import pytest

@@ -1,7 +1,5 @@
 """A route with `Search`, beside `ListQuery`, reads the text of a search from the query string."""
 
-from __future__ import annotations
-
 from http import HTTPStatus
 from typing import TYPE_CHECKING, ClassVar
 
@@ -114,7 +112,7 @@ async def listing_client(
     session: KwikAsyncSession,
     _kwik_lifespans: LifespanRegistry,
     kwik_allowed_thread_prefixes: tuple[str, ...],
-) -> AsyncGenerator[KwikClient, None]:
+) -> AsyncGenerator[KwikClient]:
     """Return a client of the application, with parents in the database."""
     session.add_all(Parent(name=name) for name in NAMES)
     await session.flush()

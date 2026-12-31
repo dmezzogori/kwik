@@ -1,7 +1,5 @@
 """`kwik.bridge`: sync callbacks of a library, called inside an async request, use the async API."""
 
-from __future__ import annotations
-
 import asyncio
 import inspect
 import subprocess

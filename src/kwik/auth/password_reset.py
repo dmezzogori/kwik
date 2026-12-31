@@ -1,7 +1,5 @@
 """What an application gets to send the link for a new password, and the limits on asking for one."""
 
-from __future__ import annotations
-
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 

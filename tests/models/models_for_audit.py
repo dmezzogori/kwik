@@ -6,8 +6,6 @@ creator as a relationship. `SpecialLedger` is a ledger with a table of its own. 
 and `Label` has neither.
 """
 
-from __future__ import annotations
-
 from sqlalchemy import BigInteger, Column, ForeignKey, String, Table
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 

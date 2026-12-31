@@ -1,7 +1,5 @@
 """Tests of the cookies that kwik writes, and of the guard against requests that a page of another origin has caused."""
 
-from __future__ import annotations
-
 from http import HTTPStatus
 
 import pytest

@@ -5,8 +5,6 @@ The application of these tests has one database connection. A request that held 
 none for the function, whose event would then be missing.
 """
 
-from __future__ import annotations
-
 from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from http import HTTPStatus
@@ -150,7 +148,7 @@ async def socket(websocket: WebSocket, session: Session) -> None:
     await websocket.send_text(str(await session.scalar(select(func.count()).select_from(SignInRecord))))
 
 
-async def noting(request: Request, session: Session) -> AsyncGenerator[Note, None]:
+async def noting(request: Request, session: Session) -> AsyncGenerator[Note]:
     """Give a note, and emit an event with its name when the route fails, as a dependency may that keeps a log."""
     note = (await session.scalars(select(Note))).one()
     try:

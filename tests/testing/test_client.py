@@ -1,7 +1,5 @@
 """Tests for IdentityAwareTestClient requests, and for what KwikClient does around the requests of a bound session."""
 
-from __future__ import annotations
-
 import asyncio
 from http import HTTPStatus
 from typing import TYPE_CHECKING
@@ -110,7 +108,7 @@ async def cancelled_by_anyio(send: Callable[[], Awaitable[object]], state: objec
 
 
 @pytest.fixture
-def soft_delete() -> Generator[None, None, None]:
+def soft_delete() -> Generator[None]:
     """Hide inactive roles from every query, as an application with soft deletes does."""
 
     def hide(state: ORMExecuteState) -> None:

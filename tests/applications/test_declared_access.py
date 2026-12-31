@@ -5,8 +5,6 @@ A gate is a dependency of kwik that says who may call a route. It counts whereve
 router, where the router is included, on the application, or below a dependency.
 """
 
-from __future__ import annotations
-
 import re
 from functools import wraps
 from http import HTTPStatus

@@ -1,7 +1,5 @@
 """Pydantic schemas for user validation."""
 
-from __future__ import annotations
-
 from typing import Annotated, Self
 
 from pydantic import AfterValidator, BaseModel, EmailStr, ValidationInfo, model_validator

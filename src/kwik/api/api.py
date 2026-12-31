@@ -6,8 +6,6 @@ application leave out the built-in routes it overrides or withdraws, or keep onl
 that it names; ``api_router`` is the complete set.
 """
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING
 
 from fastapi import APIRouter

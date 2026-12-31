@@ -1,7 +1,5 @@
 """API-specific pytest fixtures for FastAPI testing with authentication support."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING
 
 import pytest
@@ -32,7 +30,7 @@ async def legacy_client(
     session: KwikAsyncSession,
     _kwik_lifespans: LifespanRegistry,
     kwik_allowed_thread_prefixes: tuple[str, ...],
-) -> AsyncGenerator[KwikClient, None]:
+) -> AsyncGenerator[KwikClient]:
     """Set up an HTTP client for the application without an auth session store."""
     async with bound_client(
         legacy_kwik_app.app,

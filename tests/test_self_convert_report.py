@@ -1,7 +1,5 @@
 """Tests for `scripts/self_convert_report.py` and for the arguments of `scripts/kwik_self_convert.sh`, which runs it."""
 
-from __future__ import annotations
-
 import json
 import os
 import subprocess

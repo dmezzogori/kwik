@@ -17,8 +17,6 @@ Functions:
     wait_for_database: Returns when PostgreSQL answers, for a script that runs before the application.
 """
 
-from __future__ import annotations
-
 import inspect
 import re
 from contextlib import asynccontextmanager, contextmanager
@@ -475,7 +473,7 @@ def create_session(engine: Engine) -> Session:
 
 
 @contextmanager
-def session_scope(*, session: Session, commit: bool = False) -> Generator[Session, None, None]:
+def session_scope(*, session: Session, commit: bool = False) -> Generator[Session]:
     """
     Provide a transactional scope around a series of operations.
 
@@ -544,7 +542,7 @@ def _is_commit_of_unknown_end(error: BaseException) -> bool:
 
 
 @contextmanager
-def _looking_at_the_commit(session: Session) -> Generator[None, None, None]:
+def _looking_at_the_commit(session: Session) -> Generator[None]:
     """
     Commit in the block, and note what the error of a commit that fails says of its end.
 
@@ -731,7 +729,7 @@ class KwikAsyncSessionTransaction(AsyncSessionTransaction):
 
 
 @contextmanager
-def _committing(session: AsyncSession) -> Generator[None, None, None]:
+def _committing(session: AsyncSession) -> Generator[None]:
     """Commit the outermost transaction in the block, also when a savepoint in it is still open."""
     sync_session = session.sync_session
     # The event of a commit cannot tell this one from that of the savepoint.
@@ -746,7 +744,7 @@ def _committing(session: AsyncSession) -> Generator[None, None, None]:
 
 
 @asynccontextmanager
-async def _undone_afterwards(session: AsyncSession) -> AsyncGenerator[None, None]:
+async def _undone_afterwards(session: AsyncSession) -> AsyncGenerator[None]:
     """Run the after-rollback callbacks that are ready after the block, also when it fails."""
     try:
         yield
@@ -760,12 +758,12 @@ async def _undone_afterwards(session: AsyncSession) -> AsyncGenerator[None, None
 
 
 @asynccontextmanager
-async def _ending(session: AsyncSession) -> AsyncGenerator[None, None]:
+async def _ending(session: AsyncSession) -> AsyncGenerator[None]:
     """End the session in the block, then undo what is still queued, also when the block fails, and forget the rest."""
     sync_session = session.sync_session
     try:
         yield
-    except (GeneratorExit, IllegalStateChangeError):
+    except GeneratorExit, IllegalStateChangeError:
         # Not ended: another task still uses the session, and will go on.
         raise
     except BaseException:
@@ -875,7 +873,7 @@ def _drop_after_commit_queue(session: Session) -> None:
 
 
 @contextmanager
-def _after_commit_queue_kept(session: Session) -> Generator[None, None, None]:
+def _after_commit_queue_kept(session: Session) -> Generator[None]:
     """
     Leave the queue of ``session`` as it is, whatever commits or rolls back in the block; what is queued there is lost.
 
@@ -936,7 +934,7 @@ def _holds_connection(session: AsyncSession) -> bool:
 
 
 @asynccontextmanager
-async def _connection_given_back(session: AsyncSession) -> AsyncGenerator[None, None]:
+async def _connection_given_back(session: AsyncSession) -> AsyncGenerator[None]:
     """
     Give back the connection that the block, which only reads, has taken: what follows takes long and needs none.
 
@@ -1214,7 +1212,7 @@ async def _close_when_connected(session: AsyncSession) -> None:
 
 
 @asynccontextmanager
-async def async_session_scope[S: AsyncSession](*, session: S, commit: bool = False) -> AsyncGenerator[S, None]:
+async def async_session_scope[S: AsyncSession](*, session: S, commit: bool = False) -> AsyncGenerator[S]:
     """
     Provide a transactional scope around a series of operations on an async session.
 

@@ -6,8 +6,6 @@ and the test outside looks at that when the run has ended. The last ones call th
 nothing.
 """
 
-from __future__ import annotations
-
 import json
 import os
 import signal

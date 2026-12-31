@@ -8,8 +8,6 @@ the last one counts for the whole process. A process with neither keeps the defa
 which equals the setting's default.
 """
 
-from __future__ import annotations
-
 from typing import Final
 
 DEFAULT_PASSWORD_MIN_LENGTH: Final[int] = 12

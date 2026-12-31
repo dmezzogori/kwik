@@ -1,7 +1,5 @@
 """Tests of the rule that slows down the guessing of passwords, of what counts together, and of the count in memory."""
 
-from __future__ import annotations
-
 import re
 from http import HTTPStatus
 from typing import TYPE_CHECKING

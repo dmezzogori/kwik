@@ -6,8 +6,6 @@ reloaded with the class's ``select_options``, so what the options load (deferred
 they eager-load) and the database-generated columns are readable without another query.
 """
 
-from __future__ import annotations
-
 import re
 from contextlib import asynccontextmanager, nullcontext
 from types import MappingProxyType, get_original_bases
@@ -530,7 +528,7 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
         try:
             column_type = getattr(self._list_value_of(name), "type", NULLTYPE)
             term = self._list_term(name, direction)
-        except (AttributeError, NotImplementedError):
+        except AttributeError, NotImplementedError:
             raise BadRequestError(msg) from None
         if has_no_order(column_type):
             raise BadRequestError(msg)
@@ -596,7 +594,7 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
         return r
 
     @asynccontextmanager
-    async def _write_row(self, context: Ctx) -> AsyncGenerator[None, None]:
+    async def _write_row(self, context: Ctx) -> AsyncGenerator[None]:
         """Run the block, which writes a row, and flush the session at its end, as `refuse_duplicates` says."""
         if self.refuse_duplicates:
             async with refuse_duplicate(context.session, self.model):

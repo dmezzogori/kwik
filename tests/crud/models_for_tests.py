@@ -8,8 +8,6 @@ Models the CRUD tests run against, on kwik's declarative base so that `kwik_sche
 added to takes the bookmarks too.
 """
 
-from __future__ import annotations
-
 from sqlalchemy import ForeignKey, SmallInteger, String, Text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 

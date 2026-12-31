@@ -5,8 +5,6 @@ The names come from the API table (`kwik_2_0.toml`, shipped with `kwik-migrate`)
 error too.
 """
 
-from __future__ import annotations
-
 import re
 import tomllib
 from importlib import import_module

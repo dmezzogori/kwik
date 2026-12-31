@@ -12,8 +12,6 @@ authentication error: the dependencies that need a token decide whether its abse
 error refuses the request.
 """
 
-from __future__ import annotations
-
 from typing import Annotated, Any, Final
 
 from fastapi import Depends, WebSocket

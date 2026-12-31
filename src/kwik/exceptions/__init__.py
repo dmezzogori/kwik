@@ -5,8 +5,6 @@ This package contains custom exception classes and exception handlers
 for proper error handling throughout the kwik web framework.
 """
 
-from __future__ import annotations
-
 from .answers import ErrorAnswer, answer_for, error_responses
 from .auth import (
     AuthSessionsNotConfiguredError,

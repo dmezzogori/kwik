@@ -1,7 +1,5 @@
 """The id of a request: in the log, in the answer, and in the answer to an error that nobody caught."""
 
-from __future__ import annotations
-
 import asyncio
 import io
 import logging
@@ -88,7 +86,7 @@ class Line:
 
 
 @pytest.fixture
-def lines() -> Generator[list[Line], None, None]:
+def lines() -> Generator[list[Line]]:
     """Collect the lines of the log with their ids."""
     collected: list[Line] = []
 
@@ -105,7 +103,7 @@ def lines() -> Generator[list[Line], None, None]:
 
 
 @contextmanager
-def handler_of_kwik(**options: Any) -> Generator[io.StringIO, None, None]:  # noqa: ANN401 - as `configure_logging`
+def handler_of_kwik(**options: Any) -> Generator[io.StringIO]:  # noqa: ANN401 - as `configure_logging`
     """Give what the handler of `configure_logging` writes, beside the one of the suite, which stays."""
     written = io.StringIO()
     with pytest.MonkeyPatch.context() as patch:
@@ -117,7 +115,7 @@ def handler_of_kwik(**options: Any) -> Generator[io.StringIO, None, None]:  # no
 
 
 @pytest.fixture
-def as_before() -> Generator[Callable[[], str], None, None]:
+def as_before() -> Generator[Callable[[], str]]:
     """Give what a handler has written that has the format as a text, as the one of kwik had it."""
     written = io.StringIO()
     handler = logger.add(written, format=DEFAULT_FORMAT, level="DEBUG", colorize=False, backtrace=True, diagnose=False)
@@ -318,7 +316,7 @@ def get_id_in_a_thread() -> str | None:
 async def stream() -> StreamingResponse:
     """Send the id from within a stream."""
 
-    async def body() -> AsyncGenerator[str, None]:
+    async def body() -> AsyncGenerator[str]:
         yield f"{current_request_id()}"
 
     return StreamingResponse(body())
@@ -374,7 +372,7 @@ async def group(kinds: int) -> None:
 async def late() -> StreamingResponse:
     """Fail when the answer has begun."""
 
-    async def body() -> AsyncGenerator[str, None]:
+    async def body() -> AsyncGenerator[str]:
         yield "a part"
         msg = "in the stream"
         raise RuntimeError(msg)

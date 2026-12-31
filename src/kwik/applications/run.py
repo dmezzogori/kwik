@@ -28,8 +28,6 @@ Configuration:
 - Development server uses direct uvicorn.run() for simplicity and debugging
 """
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING, Final
 
 import uvicorn

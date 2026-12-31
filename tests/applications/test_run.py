@@ -1,7 +1,5 @@
 """run() reads only server settings, so it starts in production without the secret key (kwik 1.17.0)."""
 
-from __future__ import annotations
-
 import os
 from typing import TYPE_CHECKING
 from unittest.mock import patch

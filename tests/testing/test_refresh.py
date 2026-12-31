@@ -6,8 +6,6 @@ whose row is gone leaves the session. Its statements carry the option `is_refres
 that has objects in the session. The other session of each test stands for the application's.
 """
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING
 
 import pytest
@@ -134,7 +132,7 @@ async def local_tables(session: KwikAsyncSession) -> None:
 
 
 @pytest.fixture
-async def app_session(session: KwikAsyncSession) -> AsyncGenerator[KwikAsyncSession, None]:
+async def app_session(session: KwikAsyncSession) -> AsyncGenerator[KwikAsyncSession]:
     """Return a second session on the test's connection, in the place of the application's."""
     async with type(session)(
         bind=session.bind, expire_on_commit=False, join_transaction_mode="create_savepoint"
@@ -143,7 +141,7 @@ async def app_session(session: KwikAsyncSession) -> AsyncGenerator[KwikAsyncSess
 
 
 @pytest.fixture
-def statements(session: KwikAsyncSession) -> Generator[list[tuple[str, bool]], None, None]:
+def statements(session: KwikAsyncSession) -> Generator[list[tuple[str, bool]]]:
     """Record each statement on the test's connection, except SAVEPOINT control, and whether it is a refresh."""
     connection = session.get_bind()
     recorded: list[tuple[str, bool]] = []
@@ -161,7 +159,7 @@ def statements(session: KwikAsyncSession) -> Generator[list[tuple[str, bool]], N
 
 
 @pytest.fixture
-def soft_delete() -> Generator[None, None, None]:
+def soft_delete() -> Generator[None]:
     """Hide inactive roles, and writers named `NEW`, from every query, as an application with soft deletes does."""
 
     def hide(state: ORMExecuteState) -> None:

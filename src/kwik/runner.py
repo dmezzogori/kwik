@@ -5,8 +5,6 @@ Classes:
     AsyncRunner: Runs coroutine functions, each call on an event loop of its own, and gives them database transactions.
 """
 
-from __future__ import annotations
-
 import asyncio
 import contextvars
 import os
@@ -70,7 +68,7 @@ _is_overridden = threading.Event()
 
 
 @contextmanager
-def _override_transactions(make_session: Callable[[], KwikAsyncSession]) -> Generator[None, None, None]:
+def _override_transactions(make_session: Callable[[], KwikAsyncSession]) -> Generator[None]:
     """
     Make `AsyncRunner.transaction` use ``make_session`` in this context, and refuse to work in the others.
 
@@ -201,7 +199,7 @@ class _Run:
         self._connections: weakref.WeakSet[Any] = weakref.WeakSet()
 
     @contextmanager
-    def signal_handlers(self) -> Generator[None, None, None]:
+    def signal_handlers(self) -> Generator[None]:
         """
         Wrap the signal handlers so that what they raise interrupts the run; does nothing outside the main thread.
 
@@ -528,7 +526,7 @@ class AsyncRunner:
                 raise current.interruption
 
     @asynccontextmanager
-    async def transaction(self, *, commit: bool = True) -> AsyncGenerator[KwikAsyncSession, None]:
+    async def transaction(self, *, commit: bool = True) -> AsyncGenerator[KwikAsyncSession]:
         """
         Give the coroutine that `run` drives a session, and commit it when the block completes.
 

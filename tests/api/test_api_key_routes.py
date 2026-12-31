@@ -1,7 +1,5 @@
 """The routes of the handbook with which users manage their own API keys, as the page has them."""
 
-from __future__ import annotations
-
 import re
 from http import HTTPStatus
 from pathlib import Path
@@ -31,7 +29,7 @@ DEFINITION = {"name": "ERP"}
 
 
 @pytest.fixture
-async def users(settings: BaseKwikSettings, session: KwikAsyncSession) -> AsyncGenerator[IdentityAwareTestClient, None]:
+async def users(settings: BaseKwikSettings, session: KwikAsyncSession) -> AsyncGenerator[IdentityAwareTestClient]:
     """Return a client of an application with the routes of the page."""
     found = EXAMPLE.search(PAGE.read_text("utf-8"))
     assert found is not None

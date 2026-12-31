@@ -8,8 +8,6 @@ tabs refreshing at once), and any other reuse revokes the whole session. Every f
 is a coroutine that awaits the store.
 """
 
-from __future__ import annotations
-
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING

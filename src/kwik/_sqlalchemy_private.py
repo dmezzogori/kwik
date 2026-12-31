@@ -9,8 +9,6 @@ and the cookie sessions, `cuts_or_merges_rows` and `locks_rows` for the lists of
 for the testing plugin.
 """
 
-from __future__ import annotations
-
 from functools import cache, wraps
 from typing import TYPE_CHECKING, Any, NoReturn
 
@@ -214,7 +212,7 @@ def release_connections(transaction: SessionTransaction) -> None:
     held = getattr(transaction, "_connections", None)
     try:
         begun = {connection: inner for connection, inner, *_ in held.values()}
-    except (AttributeError, TypeError, ValueError):
+    except AttributeError, TypeError, ValueError:
         _fail_changed(name)
     if begun.keys() != transaction.connections or not all(isinstance(inner, Transaction) for inner in begun.values()):
         _fail_changed(name)

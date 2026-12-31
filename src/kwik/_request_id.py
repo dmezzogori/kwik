@@ -6,8 +6,6 @@ from the application's handler for `Exception`, since Starlette calls that one o
 telemetry of FastAPI has seen the error, and only if the application has no handler of its own.
 """
 
-from __future__ import annotations
-
 import contextlib
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Any, Final

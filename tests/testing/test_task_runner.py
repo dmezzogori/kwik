@@ -5,8 +5,6 @@ They share the connection of the test, where a block that begins later is inside
 test at its end, so the cases run in a pytest run of their own.
 """
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING
 
 from tests.testing.inner_run import LIMIT_SECONDS

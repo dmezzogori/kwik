@@ -16,8 +16,6 @@ An application can list the packages for tests itself instead of the extra `kwik
 with a version that is older than the extra asks for, whose errors would not name the cause.
 """
 
-from __future__ import annotations
-
 from importlib.metadata import PackageNotFoundError, requires, version
 
 import pytest

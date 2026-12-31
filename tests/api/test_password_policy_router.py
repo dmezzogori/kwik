@@ -1,7 +1,5 @@
 """Every endpoint that sets a password enforces the minimum length, and none hashes one on the event loop."""
 
-from __future__ import annotations
-
 import threading
 from http import HTTPStatus
 from typing import TYPE_CHECKING
@@ -99,7 +97,7 @@ class TestPasswordPolicyRouter:
 
 
 @pytest.fixture
-def _default_policy_afterwards() -> Generator[None, None, None]:
+def _default_policy_afterwards() -> Generator[None]:
     """Put the process-wide minimum length back after a test that configures another."""
     yield
     configure_password_policy(min_length=DEFAULT_PASSWORD_MIN_LENGTH)

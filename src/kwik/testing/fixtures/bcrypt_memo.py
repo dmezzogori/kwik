@@ -11,8 +11,6 @@ fingerprints. A test whose assertion needs two hashes to differ gives its users 
 carries ``@pytest.mark.real_bcrypt``, which bypasses the memo.
 """
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING
 
 import bcrypt
@@ -78,7 +76,7 @@ class BcryptMemo:
 
 
 @pytest.fixture(scope="session", autouse=True)
-def _kwik_bcrypt_memo() -> Generator[BcryptMemo, None, None]:
+def _kwik_bcrypt_memo() -> Generator[BcryptMemo]:
     """Memoize bcrypt for the whole session, at the production cost."""
     memo = BcryptMemo()
     memo.install()
@@ -92,7 +90,7 @@ def _kwik_bcrypt_memo() -> Generator[BcryptMemo, None, None]:
 def _kwik_bcrypt_memo_scope(
     request: pytest.FixtureRequest,
     _kwik_bcrypt_memo: BcryptMemo,
-) -> Generator[None, None, None]:
+) -> Generator[None]:
     """Switch the memo off for a test marked ``real_bcrypt``, and back on afterwards."""
     _kwik_bcrypt_memo.active = request.node.get_closest_marker("real_bcrypt") is None
     try:

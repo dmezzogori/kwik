@@ -1,7 +1,5 @@
 """An auth session store on a table of the application, in the database session of the request."""
 
-from __future__ import annotations
-
 from dataclasses import fields
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Final, cast

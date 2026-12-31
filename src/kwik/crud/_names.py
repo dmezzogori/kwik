@@ -6,8 +6,6 @@ The schemas write and show a name in lower case and without spaces around it, so
 or an email that did not come through the schemas and is written in another way.
 """
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING, Final
 
 from pydantic import EmailStr, TypeAdapter, ValidationError

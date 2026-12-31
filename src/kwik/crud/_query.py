@@ -4,8 +4,6 @@ Query helpers of the CRUD classes: filter coercion, ranges of integers, secret-c
 ``kwik.crud.autocrud`` re-exports them.
 """
 
-from __future__ import annotations
-
 import re
 from decimal import Decimal
 from enum import Enum
@@ -190,7 +188,7 @@ def _read_as(column_type: TypeEngine, value: str) -> object:
     """Read `value` as the Python type of `column_type`, if that is known."""
     try:
         python_type = column_type.python_type
-    except (AttributeError, NotImplementedError):
+    except AttributeError, NotImplementedError:
         return value
     if python_type is str:
         return value

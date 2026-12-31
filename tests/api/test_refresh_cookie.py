@@ -5,8 +5,6 @@ The clients keep cookies, as a browser does. The routes under ``/own`` call the 
 application did before there was a cookie.
 """
 
-from __future__ import annotations
-
 import asyncio
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta

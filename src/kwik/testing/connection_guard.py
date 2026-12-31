@@ -14,8 +14,6 @@ request does not. The blocks of tasks may be inside each other, as in production
 `has_lost_commit` tells whether one of them discarded what another one wrote and committed.
 """
 
-from __future__ import annotations
-
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -167,7 +165,7 @@ def siblings_of(session: AsyncSession) -> Sequence[AsyncSession]:
 
 
 @contextmanager
-def open_sibling(session: AsyncSession, sibling: AsyncSession) -> Generator[None, None, None]:
+def open_sibling(session: AsyncSession, sibling: AsyncSession) -> Generator[None]:
     """Guard `sibling`, and keep it among the open siblings of `session` inside the block."""
     guard_joined(session, sibling)
     siblings: list[AsyncSession] = session.info[_SIBLINGS_KEY]

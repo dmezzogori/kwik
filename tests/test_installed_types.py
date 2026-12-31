@@ -5,8 +5,6 @@ A checker ignores the annotations of an installed package that has no `py.typed`
 missed `await` is found. The checks of kwik's own sources cannot see that, so this test installs the wheel.
 """
 
-from __future__ import annotations
-
 import re
 import shutil
 import subprocess

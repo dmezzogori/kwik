@@ -1,7 +1,5 @@
 """Tests for factory fixtures in kwik.testing.fixtures.factories."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING
 
 import pytest

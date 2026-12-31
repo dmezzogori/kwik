@@ -4,8 +4,6 @@ Tests for the kwik 2.0 API table: its coverage of the public API and its renderi
 The table is data (`kwik_2_0.toml`, shipped with `kwik-migrate`); the handbook page `migration-2.0.md` renders it.
 """
 
-from __future__ import annotations
-
 import importlib
 import importlib.util
 import inspect
@@ -222,7 +220,7 @@ def resolves(name: str) -> bool:
     """Return whether 2.0 has a name. An import that fails for another reason than the removal of it is an error."""
     try:
         resolve_defined(name)
-    except (LookupError, AttributeError):
+    except LookupError, AttributeError:
         return False
     except ImportError as error:
         if REMOVED_IN_2_0 not in str(error):

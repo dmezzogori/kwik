@@ -173,8 +173,10 @@ exclude = [
 line-length = 120
 indent-width = 4
 
-# Assume Python 3.12
-target-version = "py312"
+# Assume Python 3.14
+target-version = "py314"
+# An application runs kwik-migrate before it has moved to Python 3.14, and the load tests of bench are written for 3.12.
+per-file-target-version = { "tools/kwik-migrate/**" = "py312", "bench/**" = "py312" }
 
 # Fixture projects hold deliberately 1.x-style code that the migration tool analyzes.
 extend-exclude = ["tools/kwik-migrate/tests/fixtures"]
@@ -187,6 +189,9 @@ ignore = ["D203", "D212", "COM812", "TD002", "TD003", "CPY001"]
 fixable = ["ALL"]
 unfixable = []
 
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"__future__.annotations".msg = "Python 3.14 reads annotations when they are asked for: no import is needed."
+
 [tool.ruff.lint.per-file-ignores]
 "tests/*.py" = ["S101", "S105", "S106", "S107", "SLF001", "N805"]
 "*/tests/*.py" = ["S101", "S105", "S106", "S107", "S311", "SLF001", "N805"]
@@ -195,8 +200,9 @@ unfixable = []
 "src/kwik/schemas/*.py" = ["N805", "FBT001"]
 # LibCST visitors are named visit_*/leave_*.
 "tools/kwik-migrate/src/**" = ["N802"]
+"tools/kwik-migrate/**" = ["TID251"]
 "tools/kwik-migrate/src/kwik_migrate/cli.py" = ["T201"]
 "tools/kwik-migrate/src/kwik_migrate/recorder.py" = ["SLF001"]
 "scripts/**" = ["INP001", "T201"]
-"bench/**" = ["INP001", "T201"]
+"bench/**" = ["INP001", "T201", "TID251"]
 "tools/kwik-migrate/scripts/**" = ["INP001", "T201"]

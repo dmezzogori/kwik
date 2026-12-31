@@ -15,8 +15,6 @@ returns the headers of requests as a user.
 that the server may still run after the test has interrupted it.
 """
 
-from __future__ import annotations
-
 import asyncio
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any
@@ -62,7 +60,7 @@ END_STATEMENT = text(
 
 
 @asynccontextmanager
-async def running(app: FastAPI) -> AsyncGenerator[None, None]:
+async def running(app: FastAPI) -> AsyncGenerator[None]:
     """Run the lifespan of `app`, in a task of its own, around the block."""
     lifespan = LifespanTask(app)
     await lifespan.start()
@@ -166,7 +164,7 @@ class Forwarder:
 
 
 @asynccontextmanager
-async def forwarding(settings: BaseKwikSettings) -> AsyncGenerator[Forwarder, None]:
+async def forwarding(settings: BaseKwikSettings) -> AsyncGenerator[Forwarder]:
     """Give a `Forwarder` in front of the database of `settings`, and stop it after the block."""
     forwarder = Forwarder(settings)
     try:
@@ -207,7 +205,7 @@ async def end_statement(session: AsyncSession, statement: str) -> None:
 
 
 @pytest.fixture
-def count_statements(session: KwikAsyncSession) -> Generator[Callable[[], int], None, None]:
+def count_statements(session: KwikAsyncSession) -> Generator[Callable[[], int]]:
     """
     Return a callable giving the number of statements sent on the connection of `session` since the fixture started.
 

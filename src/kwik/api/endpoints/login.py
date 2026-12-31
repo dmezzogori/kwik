@@ -1,7 +1,5 @@
 """Authentication and login API endpoints."""
 
-from __future__ import annotations
-
 import json
 from datetime import UTC, datetime
 from functools import partial
@@ -242,7 +240,7 @@ async def _refresh_token_if_given(request: Request) -> RefreshRequest | None:
     """
     try:
         return RefreshRequest.model_validate(json.loads(await request.body()))
-    except (ValueError, RecursionError):
+    except ValueError, RecursionError:
         return None
 
 
@@ -250,7 +248,7 @@ def _session_named_by(refresh_token: str, settings: BaseKwikSettings) -> str | N
     """Return the id of the session of a refresh token, also of one that has expired, or None for a broken one."""
     try:
         return _decode_expired_refresh_token(token=refresh_token, settings=settings).sid
-    except (TokenValidationError, UnicodeEncodeError):
+    except TokenValidationError, UnicodeEncodeError:
         return None
 
 

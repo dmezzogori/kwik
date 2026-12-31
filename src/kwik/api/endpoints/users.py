@@ -1,7 +1,5 @@
 """User management API endpoints."""
 
-from __future__ import annotations
-
 from contextlib import nullcontext
 from functools import partial
 from typing import TYPE_CHECKING, Annotated, Any

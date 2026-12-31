@@ -1,7 +1,5 @@
 """Tests for the helpers and fixtures of the 2.0 test suite's support module."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING
 
 from sqlalchemy import select

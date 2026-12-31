@@ -1,7 +1,5 @@
 """Statements of SQLAlchemy with many rows work for each of kwik's models."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING
 
 import pytest

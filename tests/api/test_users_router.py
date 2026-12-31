@@ -9,8 +9,6 @@ This module contains comprehensive test cases for the users router endpoints inc
 - Validation and error handling
 """
 
-from __future__ import annotations
-
 import asyncio
 from http import HTTPStatus
 from typing import TYPE_CHECKING

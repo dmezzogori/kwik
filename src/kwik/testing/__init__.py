@@ -25,8 +25,6 @@ Example usage:
         response = await IdentityAwareTestClient(client).get_as(scenario.users["john"], "/api/protected")
 """
 
-from __future__ import annotations
-
 try:
     from .client import IdentityAwareTestClient, KwikClient
     from .connection_guard import is_in_application

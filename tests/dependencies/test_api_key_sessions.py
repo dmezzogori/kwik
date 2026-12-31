@@ -5,8 +5,6 @@ An application may override `_get_session`: with a session on another database, 
 `KwikAsyncSession`. Here two databases have a key with the same id, and that of kwik's own sessions must stay as it is.
 """
 
-from __future__ import annotations
-
 import asyncio
 import hashlib
 from contextlib import aclosing
@@ -97,7 +95,7 @@ def kwik_app(settings: BaseKwikSettings) -> Kwik:
 
 
 @pytest.fixture
-async def tenant(settings: BaseKwikSettings) -> AsyncGenerator[AsyncEngine, None]:
+async def tenant(settings: BaseKwikSettings) -> AsyncGenerator[AsyncEngine]:
     """Return an engine for a database of its own, with the tables of kwik and the key of the requests."""
     name = f"kwik_tenant_{uuid4().hex}"
     maintenance = create_async_engine(settings).execution_options(isolation_level="AUTOCOMMIT")
@@ -175,10 +173,10 @@ SESSIONS = {
 @pytest.fixture(params=SESSIONS)
 def client(
     request: pytest.FixtureRequest, concurrent_client: KwikClient, main: AsyncEngine, tenant: AsyncEngine
-) -> Generator[KwikClient, None, None]:
+) -> Generator[KwikClient]:
     """Return a client of the application with another session for each request."""
 
-    async def get_session() -> AsyncGenerator[AsyncSession, None]:
+    async def get_session() -> AsyncGenerator[AsyncSession]:
         async with aclosing(SESSIONS[request.param](main, tenant)) as session:
             yield session
 
@@ -238,7 +236,7 @@ async def test_a_transaction_that_has_begun_goes_on(
 ) -> None:
     """What the application did in it before the key was read is not committed, and the time is written in it."""
 
-    async def get_session() -> AsyncGenerator[AsyncSession, None]:
+    async def get_session() -> AsyncGenerator[AsyncSession]:
         async with kind(tenant) as session:
             await session.execute(SET_TENANT)
             yield session

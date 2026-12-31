@@ -6,8 +6,6 @@ Functions:
     watch_loop: Logs a warning, with the line, when something blocks the event loop.
 """
 
-from __future__ import annotations
-
 import os
 from functools import partial
 from typing import TYPE_CHECKING

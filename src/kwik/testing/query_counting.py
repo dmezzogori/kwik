@@ -1,7 +1,5 @@
 """Query-counting helpers for asserting database access patterns in tests."""
 
-from __future__ import annotations
-
 from contextlib import contextmanager
 from typing import TYPE_CHECKING
 
@@ -29,7 +27,7 @@ def _bind_of(target: AsyncSession | AsyncEngine | Connection | Engine) -> Connec
 @contextmanager
 def captured_statements(
     target: AsyncSession | AsyncEngine | Connection | Engine,
-) -> Generator[list[str], None, None]:
+) -> Generator[list[str]]:
     """
     Yield the live list of the statements sent to `target` while the block runs, in their order.
 
@@ -65,7 +63,7 @@ def captured_statements(
 
 
 @contextmanager
-def assert_max_queries(target: AsyncSession | AsyncEngine, max_queries: int) -> Generator[list[str], None, None]:
+def assert_max_queries(target: AsyncSession | AsyncEngine, max_queries: int) -> Generator[list[str]]:
     """
     Assert that the code in the block executes at most ``max_queries`` SQL statements.
 

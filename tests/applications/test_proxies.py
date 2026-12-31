@@ -1,7 +1,5 @@
 """Who the client is behind a number of proxies, and what kwik says about a proxy that it does not know."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING
 
 import httpx2

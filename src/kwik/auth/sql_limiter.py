@@ -1,7 +1,5 @@
 """A login limiter that counts in a table of the application, which all workers share."""
 
-from __future__ import annotations
-
 import asyncio
 import time
 from contextlib import asynccontextmanager
@@ -270,7 +268,7 @@ class SqlLoginLimiter(_CountingLimiter):
         }
 
     @asynccontextmanager
-    async def _session(self, attempt: LoginAttempt) -> AsyncGenerator[AsyncSession, None]:
+    async def _session(self, attempt: LoginAttempt) -> AsyncGenerator[AsyncSession]:
         """
         Open a session with a connection, commit it when the block completes, and close it.
 

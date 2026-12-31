@@ -1,7 +1,5 @@
 """Prove kwik commits the request session before the response is sent."""
 
-from __future__ import annotations
-
 from http import HTTPStatus
 from typing import TYPE_CHECKING
 from unittest.mock import MagicMock
@@ -63,10 +61,10 @@ async def _delete_role(engine: AsyncEngine, name: str) -> None:
         await cleanup.commit()
 
 
-def _fake_session_override(fake: MagicMock) -> Callable[[], AsyncGenerator[AsyncSession, None]]:
+def _fake_session_override(fake: MagicMock) -> Callable[[], AsyncGenerator[AsyncSession]]:
     """Build a ``_get_session`` override yielding ``fake``."""
 
-    async def override() -> AsyncGenerator[AsyncSession, None]:
+    async def override() -> AsyncGenerator[AsyncSession]:
         yield fake
 
     return override
@@ -148,7 +146,7 @@ async def test_streaming_write_committed_by_teardown(
 
     @router.get(PROBE_PATH)
     async def probe(session: Session) -> StreamingResponse:
-        async def body() -> AsyncGenerator[bytes, None]:
+        async def body() -> AsyncGenerator[bytes]:
             session.add(Role(name=name, is_active=True, creator_user_id=admin_user.id))
             yield b"x"
 

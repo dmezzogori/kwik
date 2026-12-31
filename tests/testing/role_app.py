@@ -5,8 +5,6 @@ An application for the tests of the test client: endpoints that read and write r
 is given, as an application's own store does.
 """
 
-from __future__ import annotations
-
 from datetime import datetime  # noqa: TC003 - SQLAlchemy resolves the mapped annotations at runtime
 from typing import TYPE_CHECKING
 

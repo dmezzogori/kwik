@@ -1,6 +1,6 @@
 """Pydantic schemas for orm and record info validation."""
 
-from datetime import datetime
+from datetime import datetime  # noqa: TC003 - pydantic resolves annotations at runtime
 from typing import Annotated, Self, TypeVar
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, model_validator

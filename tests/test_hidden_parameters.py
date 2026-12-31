@@ -1,7 +1,5 @@
 """What the errors of the database say of the rows that caused them: nothing, unless a setting shows it."""
 
-from __future__ import annotations
-
 import traceback
 from typing import TYPE_CHECKING
 

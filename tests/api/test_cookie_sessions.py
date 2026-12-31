@@ -5,8 +5,6 @@ Three objects of `CookieSessions` have a table each: one has both limits, and th
 that of the tests.
 """
 
-from __future__ import annotations
-
 import asyncio
 import hashlib
 from datetime import UTC, datetime, timedelta

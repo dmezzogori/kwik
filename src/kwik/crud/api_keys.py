@@ -1,7 +1,5 @@
 """API keys: what makes them, lists them and revokes them. `kwik.routers.ApiKeyRouter` checks them."""
 
-from __future__ import annotations
-
 import secrets
 from dataclasses import dataclass, field
 from datetime import UTC, datetime

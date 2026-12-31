@@ -5,8 +5,6 @@ Such a task goes on during every test, at moments that no test chooses. It keeps
 application made for itself, on the worker's database, with both clients.
 """
 
-from __future__ import annotations
-
 import asyncio
 from contextlib import asynccontextmanager
 from http import HTTPStatus
@@ -55,7 +53,7 @@ def application_with_job(settings: BaseKwikSettings, job: Job) -> Kwik:
     own_lifespan = kwik.app.router.lifespan_context
 
     @asynccontextmanager
-    async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
+    async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
         async with own_lifespan(app), anyio.create_task_group() as group:
             group.start_soon(job, app)
             yield
@@ -68,7 +66,7 @@ def application_with_job(settings: BaseKwikSettings, job: Job) -> Kwik:
 @pytest.fixture
 async def lifespans(
     kwik_schema: None,  # noqa: ARG001 - the tables
-) -> AsyncGenerator[LifespanRegistry, None]:
+) -> AsyncGenerator[LifespanRegistry]:
     """Return an empty registry, stopped after the test, which raises what made a job fail."""
     registry = LifespanRegistry()
     yield registry
@@ -87,7 +85,7 @@ def client_with_job(  # noqa: PLR0913, PLR0917 - fixtures
     """Return a function that makes the client of the fixture, of an application whose lifespan runs a job."""
 
     @asynccontextmanager
-    async def make(job: Job) -> AsyncGenerator[KwikClient, None]:
+    async def make(job: Job) -> AsyncGenerator[KwikClient]:
         kwik = application_with_job(settings, job)
         shared = {"lifespans": lifespans, "allowed_thread_prefixes": DEFAULT_ALLOWED_THREAD_PREFIXES}
         if request.param == "client":

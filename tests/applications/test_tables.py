@@ -4,8 +4,6 @@ The check at start that the tables of kwik have the unique indexes and constrain
 The tests use the database of `concurrent_client`, which is dropped after each of them, and change its tables.
 """
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING
 
 import pytest

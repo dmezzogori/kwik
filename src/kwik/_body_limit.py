@@ -9,8 +9,6 @@ Without such a header it notices a body that is too large only while it is read.
 then, the error comes out of the application, and `BodyLimitAnswerMiddleware` does what is left to do.
 """
 
-from __future__ import annotations
-
 from http import HTTPStatus
 from typing import TYPE_CHECKING
 

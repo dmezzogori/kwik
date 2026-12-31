@@ -5,8 +5,6 @@ Others go on being answered, and the auth session store gets one at a login. Whe
 afterwards, it has failed, and nothing that the caller does later writes its password.
 """
 
-from __future__ import annotations
-
 from http import HTTPStatus
 from typing import TYPE_CHECKING
 

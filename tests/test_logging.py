@@ -1,7 +1,5 @@
 """kwik takes away its own log handler and the default one of loguru, and leaves those of the application."""
 
-from __future__ import annotations
-
 import os
 import subprocess
 import sys

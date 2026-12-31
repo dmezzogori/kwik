@@ -1,7 +1,5 @@
 """The login limiter that counts in a table: the rule that it shares with the one in memory, and what is its own."""
 
-from __future__ import annotations
-
 import asyncio
 import time
 from datetime import UTC, datetime, timedelta

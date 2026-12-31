@@ -4,8 +4,6 @@ Routes for whoever watches the application: a container runtime, a proxy, or a p
 ``/health`` says that the process answers, and asks nobody. ``/ready`` says that the application can work.
 """
 
-from __future__ import annotations
-
 import asyncio
 import inspect
 import time

@@ -5,8 +5,6 @@ Each test builds a plain FastAPI application with kwik's exception handler and s
 application's sessions to the test's rolled-back session, and calls it with `KwikClient`.
 """
 
-from __future__ import annotations
-
 import hashlib
 import secrets
 from contextlib import nullcontext
@@ -147,7 +145,7 @@ def app(settings: BaseKwikSettings) -> FastAPI:
 
 
 @pytest.fixture
-async def client(app: FastAPI, session: KwikAsyncSession) -> AsyncGenerator[KwikClient, None]:
+async def client(app: FastAPI, session: KwikAsyncSession) -> AsyncGenerator[KwikClient]:
     """Return a client for `app`, its sessions bound to the test's session."""
     async with bind_app_sessions(app, session), KwikClient(app) as test_client:
         yield test_client

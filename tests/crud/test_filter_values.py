@@ -1,7 +1,5 @@
 """What a client may give as the value of a filter, for the types of PostgreSQL that are neither numbers nor texts."""
 
-from __future__ import annotations
-
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 

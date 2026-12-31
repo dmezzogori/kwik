@@ -9,8 +9,6 @@ signal hits instead of relying on a delay: the code sends it to its own thread, 
 only while the loop waits for I/O.
 """
 
-from __future__ import annotations
-
 import asyncio
 import contextlib
 import contextvars
@@ -162,7 +160,7 @@ def signal_before_the_loop_runs(monkeypatch: pytest.MonkeyPatch, signum: int) ->
 
 
 @pytest.fixture
-def set_signal_handler() -> Generator[SetSignalHandler, None, None]:
+def set_signal_handler() -> Generator[SetSignalHandler]:
     """
     Return a function that sets the handler of one of `SETTABLE_SIGNALS`; afterwards the previous ones are back.
 
@@ -219,7 +217,7 @@ def runner(settings: BaseKwikSettings) -> AsyncRunner:
 
 
 @pytest.fixture
-def role_name(runner: AsyncRunner, admin_user: User) -> Generator[str, None, None]:  # noqa: ARG001 - the tables
+def role_name(runner: AsyncRunner, admin_user: User) -> Generator[str]:  # noqa: ARG001 - the tables
     """Return the name for a role a test commits for real, and delete that role afterwards."""
     name = marker_name()
 
@@ -234,7 +232,7 @@ def role_name(runner: AsyncRunner, admin_user: User) -> Generator[str, None, Non
 
 
 @pytest.fixture
-def created_engines() -> Generator[list[Engine | AsyncEngine], None, None]:
+def created_engines() -> Generator[list[Engine | AsyncEngine]]:
     """Collect the engines kwik creates during the test."""
     engines: list[Engine | AsyncEngine] = []
     unregister = on_engine_created(engines.append)
@@ -251,7 +249,7 @@ async def seeded_role(role_factory: RoleFactory) -> Role:
 
 
 @pytest.fixture
-def settings_without_set_config(settings: BaseKwikSettings) -> Generator[BaseKwikSettings, None, None]:
+def settings_without_set_config(settings: BaseKwikSettings) -> Generator[BaseKwikSettings]:
     """Return the settings of a role that may not call `set_config`, as on some servers, in a database of its own."""
     name = f"kwik_test_denied_{uuid4().hex}"
     url = make_url(settings.SQLALCHEMY_DATABASE_URI).set(database=name)
@@ -1039,7 +1037,7 @@ def test_a_signal_while_the_handlers_are_put_back(
 
 
 @pytest.fixture
-def signal_at_point() -> Generator[Callable[[int], list[str]], None, None]:
+def signal_at_point() -> Generator[Callable[[int], list[str]]]:
     """
     Return a function that sends SIGALRM when the next run reaches the given one of its points, counted from 1.
 

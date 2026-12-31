@@ -5,8 +5,6 @@ An application has them when it gives ``Kwik`` a ``send_password_reset``. ``POST
 the token of the link, is there in any case.
 """
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING
 
 from fastapi import APIRouter, BackgroundTasks, Request

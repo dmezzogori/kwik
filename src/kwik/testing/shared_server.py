@@ -7,8 +7,6 @@ makes a database of its own there. The hooks do nothing in a run without the set
 fixture `postgres` starts a container when the first test needs it.
 """
 
-from __future__ import annotations
-
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 

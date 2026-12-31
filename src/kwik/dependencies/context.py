@@ -9,8 +9,6 @@ Exports:
 - UserContext: CRUD context dependency for authenticated requests
 """
 
-from __future__ import annotations
-
 from typing import Annotated
 
 from fastapi import Depends

@@ -1,10 +1,12 @@
 """Uvicorn worker configuration for Kwik framework."""
 
 import signal
-from types import FrameType
-from typing import Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar
 
 from uvicorn_worker import UvicornWorker
+
+if TYPE_CHECKING:
+    from types import FrameType
 
 GRACEFUL_SHUTDOWN_MARGIN = 5
 """Seconds left between uvicorn's shutdown deadline and gunicorn's SIGKILL.

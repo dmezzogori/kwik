@@ -1,7 +1,5 @@
 """Tests for the auth session service: open, refresh with rotation and reuse detection, revoke."""
 
-from __future__ import annotations
-
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta

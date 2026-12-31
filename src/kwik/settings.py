@@ -4,8 +4,6 @@ Simplified and opinionated configuration system for Kwik framework.
 This module provides a simple settings system that loads configuration from environment variables.
 """
 
-from __future__ import annotations
-
 import json
 import re
 import secrets

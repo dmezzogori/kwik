@@ -9,8 +9,6 @@ Covers the query patterns of the roles/permissions object graph:
 - deferral of the ``Role.user_count`` aggregate outside role reads.
 """
 
-from __future__ import annotations
-
 from contextlib import contextmanager
 from typing import TYPE_CHECKING
 
@@ -48,7 +46,7 @@ USER_COUNT_SQL = "count(users_roles.id)"
 
 
 @contextmanager
-def _captured_statements(session: KwikAsyncSession) -> Generator[list[str], None, None]:
+def _captured_statements(session: KwikAsyncSession) -> Generator[list[str]]:
     """Collect the text of every statement sent on the connection of `session` while the block runs."""
     connection = session.bind.sync_connection
     statements: list[str] = []

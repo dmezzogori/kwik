@@ -1,7 +1,5 @@
 """Who has written a row is noted on it, also when no CRUD class does that."""
 
-from __future__ import annotations
-
 from http import HTTPStatus
 from typing import TYPE_CHECKING
 
@@ -289,7 +287,7 @@ async def test_a_session_that_is_not_of_kwik(engine: object) -> None:
 @pytest.fixture
 async def client(
     settings: BaseKwikSettings, session: KwikAsyncSession, request: pytest.FixtureRequest
-) -> AsyncGenerator[KwikClient, None]:
+) -> AsyncGenerator[KwikClient]:
     """Return a client of an application whose routes write memos without a word of the user."""
     api_router = APIRouter()
     signed_in, with_key = AuthenticatedRouter(prefix="/memos"), ApiKeyRouter(prefix="/key")

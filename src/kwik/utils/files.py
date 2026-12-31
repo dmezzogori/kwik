@@ -1,7 +1,5 @@
 """Store the files that clients upload, and find, serve and delete them by the name that they got."""
 
-from __future__ import annotations
-
 import errno
 import os
 import re

@@ -1,7 +1,5 @@
 """The auth session store with a table: the contract that it shares with the one in memory, and what is its own."""
 
-from __future__ import annotations
-
 import asyncio
 from datetime import UTC, datetime, timedelta
 from http import HTTPStatus

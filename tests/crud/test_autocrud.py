@@ -6,8 +6,6 @@ even when the session already holds it. `create` and `update` flush, then reload
 so database-generated and undeferred columns are loaded.
 """
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING, Any, ClassVar
 
 import pytest

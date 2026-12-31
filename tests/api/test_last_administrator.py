@@ -5,8 +5,6 @@ An administrator here is an active user who holds `role_update` and `permission_
 one, only somebody with access to the database could give the right to anybody.
 """
 
-from __future__ import annotations
-
 import asyncio
 from http import HTTPStatus
 from typing import TYPE_CHECKING

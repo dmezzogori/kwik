@@ -14,8 +14,6 @@ The schemas write a name in lower case and without spaces around it. `create_if_
 name as it was given, and then as the schemas write it.
 """
 
-from __future__ import annotations
-
 from typing import ClassVar
 
 from sqlalchemy import inspect, select

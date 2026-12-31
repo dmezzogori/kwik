@@ -5,8 +5,6 @@ E-mail over SMTP, against a small server on the event loop of the test.
 one ends the connection, and `refusals` that to a recipient. What it takes is in `letters`.
 """
 
-from __future__ import annotations
-
 import asyncio
 import base64
 import pickle
@@ -135,7 +133,7 @@ def certificate(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, ssl.SSL
 
 
 @pytest.fixture
-async def relay(certificate: tuple[Path, ssl.SSLContext]) -> AsyncGenerator[Relay, None]:
+async def relay(certificate: tuple[Path, ssl.SSLContext]) -> AsyncGenerator[Relay]:
     """Run a relay that is not encrypted at first."""
     async with running_relay(Relay(certificate[1])) as relay:
         yield relay
@@ -148,7 +146,7 @@ def trusted(certificate: tuple[Path, ssl.SSLContext], monkeypatch: pytest.Monkey
 
 
 @asynccontextmanager
-async def running_relay(relay: Relay) -> AsyncGenerator[Relay, None]:
+async def running_relay(relay: Relay) -> AsyncGenerator[Relay]:
     """Let the relay listen around the block."""
     server = await asyncio.start_server(relay.serve, ADDRESS, 0, ssl=relay.certificate if relay.encrypted else None)
     relay.port = server.sockets[0].getsockname()[1]

@@ -6,8 +6,6 @@ Every coroutine test and every async fixture runs on one event loop per test ses
 packages for tests are older than kwik asks for; a coroutine that is never awaited fails its test.
 """
 
-from __future__ import annotations
-
 import asyncio
 import re
 from importlib.metadata import PackageNotFoundError, requires

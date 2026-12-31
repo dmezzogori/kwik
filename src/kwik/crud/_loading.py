@@ -9,8 +9,6 @@ next to each role, in the same statement, and set on the role as loaded.
 `reload_loaded` loads a relationship again after a change to the rows behind it, only when it is loaded.
 """
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING
 
 from sqlalchemy import inspect

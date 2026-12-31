@@ -6,8 +6,6 @@ impersonation, the privilege escalation guard, the self-update schema, list quer
 API documentation exposure and CORS origins.
 """
 
-from __future__ import annotations
-
 from http import HTTPStatus
 from typing import TYPE_CHECKING
 

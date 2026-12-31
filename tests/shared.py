@@ -1,7 +1,5 @@
 """Fixtures and helpers for the whole test suite, a plugin that the root conftest activates."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
@@ -31,7 +29,7 @@ def production_env(monkeypatch: pytest.MonkeyPatch) -> pytest.MonkeyPatch:
 
 
 @pytest.fixture
-def loguru_messages() -> Generator[list[str], None, None]:
+def loguru_messages() -> Generator[list[str]]:
     """Collect every message logged through loguru during the test, formatted with its traceback."""
     messages: list[str] = []
 

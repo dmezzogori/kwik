@@ -5,8 +5,6 @@ This package contains Pydantic models for request/response validation, data seri
 and API schema definitions across the kwik web framework.
 """
 
-from __future__ import annotations
-
 from .api_key import ApiKeyDefinition, ApiKeyIssued, ApiKeyProfile
 from .auth import PasswordResetRequest, RefreshRequest, ResetTokenCheck
 from .error import ErrorResponse

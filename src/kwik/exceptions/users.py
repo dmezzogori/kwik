@@ -1,7 +1,5 @@
 """Exception classes for users functionality."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING, Literal
 
 from fastapi import status

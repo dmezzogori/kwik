@@ -6,8 +6,6 @@ PostgreSQL container, and ``tests/auth/test_service.py`` requests it; overriding
 container out of this package.
 """
 
-from __future__ import annotations
-
 from datetime import UTC, datetime
 
 import pytest

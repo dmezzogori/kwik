@@ -1,7 +1,5 @@
 """Tests for the kwik pytest plugin's fixture wiring: the database starts only for tests that use it."""
 
-from __future__ import annotations
-
 import asyncio
 import tomllib
 from importlib import import_module
@@ -107,7 +105,7 @@ async def test_admin_user_holds_every_permission(session: KwikAsyncSession, admi
 
 
 @pytest.fixture
-async def pytester_database(engine: AsyncEngine) -> AsyncGenerator[str, None]:
+async def pytester_database(engine: AsyncEngine) -> AsyncGenerator[str]:
     """
     Create an empty database in this worker's container for one pytester run.
 
@@ -257,7 +255,7 @@ async def tables_of(engine: AsyncEngine) -> set[str]:
 
 
 @pytest.fixture
-async def pytester_engine(engine: AsyncEngine, pytester_database: str) -> AsyncGenerator[AsyncEngine, None]:
+async def pytester_engine(engine: AsyncEngine, pytester_database: str) -> AsyncGenerator[AsyncEngine]:
     """Return an engine on the empty database."""
     created = create_async_engine(engine.url.set(database=pytester_database))
     yield created

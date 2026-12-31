@@ -5,8 +5,6 @@ An application's lifespan runs once per worker, before its sessions are bound to
 application is put back; and a test that leaves dependency overrides, threads or asyncio tasks behind fails.
 """
 
-from __future__ import annotations
-
 import asyncio
 import contextlib
 import threading
@@ -76,7 +74,7 @@ def recording_app(events: list[str], *, name: str = "", fail_at: str | None = No
             raise RuntimeError(f"{name}{FAILURE}")  # noqa: EM102 - the name tells the failures apart
 
     @asynccontextmanager
-    async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
+    async def lifespan(_app: FastAPI) -> AsyncGenerator[None]:
         record(STARTUP)
         yield
         record(SHUTDOWN)
@@ -85,7 +83,7 @@ def recording_app(events: list[str], *, name: str = "", fail_at: str | None = No
 
 
 @pytest.fixture
-async def lifespans() -> AsyncGenerator[LifespanRegistry, None]:
+async def lifespans() -> AsyncGenerator[LifespanRegistry]:
     """Return an empty registry of lifespans, stopped after the test."""
     registry = LifespanRegistry()
     yield registry
@@ -110,7 +108,7 @@ def bind(session: KwikAsyncSession, lifespans: LifespanRegistry) -> Bind:
 
 
 @pytest.fixture
-def start_thread() -> Generator[Callable[[str], threading.Thread], None, None]:
+def start_thread() -> Generator[Callable[[str], threading.Thread]]:
     """Return a function that starts a thread with a given name, which runs until the test is over."""
     release = threading.Event()
     threads: list[threading.Thread] = []
@@ -242,7 +240,7 @@ async def test_a_lifespan_that_crashed_fails_the_next_client(bind: Bind) -> None
     crash = asyncio.Event()
 
     @asynccontextmanager
-    async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
+    async def lifespan(_app: FastAPI) -> AsyncGenerator[None]:
         async def fail_when_told() -> None:
             await crash.wait()
             raise ValueError(FAILURE)
@@ -277,7 +275,7 @@ async def test_a_lifespan_that_ended_by_itself_starts_anew(bind: Bind) -> None:
     crash = asyncio.Event()
 
     @asynccontextmanager
-    async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
+    async def lifespan(_app: FastAPI) -> AsyncGenerator[None]:
         async def fail_when_told() -> None:
             await crash.wait()
             raise ValueError(FAILURE)
@@ -304,7 +302,7 @@ def app_leaking_a_thread(start_thread: Callable[[str], threading.Thread], name: 
     """Return an application that starts a thread at `when`, its startup or its shutdown, which outlives it."""
 
     @asynccontextmanager
-    async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
+    async def lifespan(_app: FastAPI) -> AsyncGenerator[None]:
         if when == STARTUP:
             start_thread(name)
         yield
@@ -336,7 +334,7 @@ async def test_exit_reports_and_cancels_the_tasks_of_an_application() -> None:
         await asyncio.Event().wait()
 
     @asynccontextmanager
-    async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
+    async def lifespan(_app: FastAPI) -> AsyncGenerator[None]:
         tasks.append(asyncio.create_task(outlive_the_lifespan()))
         yield
 
@@ -354,7 +352,7 @@ async def test_exit_waits_for_what_is_about_to_end() -> None:
     tasks: list[asyncio.Task[object]] = []
 
     @asynccontextmanager
-    async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
+    async def lifespan(_app: FastAPI) -> AsyncGenerator[None]:
         async def end_slowly() -> None:
             try:
                 await asyncio.Event().wait()
@@ -519,7 +517,7 @@ async def test_the_tasks_and_threads_of_a_lifespan_pass(
     started = asyncio.Event()
 
     @asynccontextmanager
-    async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
+    async def lifespan(_app: FastAPI) -> AsyncGenerator[None]:
         start_thread(THREAD_NAME)
         async with anyio.create_task_group() as group:
 

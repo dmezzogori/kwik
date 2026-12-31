@@ -14,8 +14,6 @@ An application's lifespan runs once per worker: `LifespanRegistry` starts it for
 thread or task of the lifespan that still runs then is an error.
 """
 
-from __future__ import annotations
-
 import asyncio
 import threading
 from contextlib import aclosing, asynccontextmanager, contextmanager
@@ -157,7 +155,7 @@ class LifespanRegistry:
 
 
 @contextmanager
-def _started_threads(threads: set[threading.Thread]) -> Generator[None, None, None]:
+def _started_threads(threads: set[threading.Thread]) -> Generator[None]:
     """Add the threads that are started while the block runs to `threads`."""
     before = set(threading.enumerate())
     try:
@@ -177,7 +175,7 @@ def _clear_limiters(app: FastAPI) -> None:
 
 
 @contextmanager
-def _restored(app: FastAPI, problems: list[str]) -> Generator[None, None, None]:
+def _restored(app: FastAPI, problems: list[str]) -> Generator[None]:
     """
     Put back the state, the dependency overrides and the middleware stack of `app` when the block exits.
 
@@ -214,7 +212,7 @@ async def client_with_sessions(
     lifespans: LifespanRegistry,
     allowed_thread_prefixes: tuple[str, ...],
     raise_server_exceptions: bool = True,
-) -> AsyncGenerator[KwikClient, None]:
+) -> AsyncGenerator[KwikClient]:
     """
     Yield a client of `app` for one test, inside the block `sessions`, which sets the application's session factory.
 
@@ -254,7 +252,7 @@ async def bound_client(
     lifespans: LifespanRegistry,
     allowed_thread_prefixes: tuple[str, ...],
     raise_server_exceptions: bool = True,
-) -> AsyncGenerator[KwikClient, None]:
+) -> AsyncGenerator[KwikClient]:
     """
     Yield a client of `app` for one test, with the application's sessions on the connection of `session`.
 
@@ -279,7 +277,7 @@ async def bound_client(
 async def _kwik_lifespans(
     kwik_schema: None,  # noqa: ARG001 - so that the lifespans stop before the tables are dropped
     engine_registry: weakref.WeakSet[Engine | AsyncEngine],  # noqa: ARG001 - it has the engines the lifespans create
-) -> AsyncGenerator[LifespanRegistry, None]:
+) -> AsyncGenerator[LifespanRegistry]:
     """Hold the lifespans of the worker's applications; at the end of the test session, stop and check them."""
     lifespans = LifespanRegistry()
     try:
@@ -320,7 +318,7 @@ async def client(
     session: KwikAsyncSession,
     _kwik_lifespans: LifespanRegistry,
     kwik_allowed_thread_prefixes: tuple[str, ...],
-) -> AsyncGenerator[KwikClient, None]:
+) -> AsyncGenerator[KwikClient]:
     """
     Yield a client of `kwik_app` whose requests run on the connection of the test's `session`.
 
@@ -354,7 +352,7 @@ def sync_engine(
     settings: BaseKwikSettings,
     kwik_schema: None,  # noqa: ARG001 - the tables
     engine_registry: weakref.WeakSet[Engine | AsyncEngine],  # noqa: ARG001 - kwik's factory adds the engine to it
-) -> Generator[Engine, None, None]:
+) -> Generator[Engine]:
     """Return a sync engine for the test database, for code that stays sync."""
     engine = create_engine(settings)
     try:
@@ -368,7 +366,7 @@ def sync_session(
     sync_engine: Engine,
     admin_user: User,  # noqa: ARG001 - the baseline
     regular_user: User,  # noqa: ARG001 - the baseline
-) -> Generator[Session, None, None]:
+) -> Generator[Session]:
     """
     Yield a sync session whose work, commits included, is rolled back after the test, for code that stays sync.
 

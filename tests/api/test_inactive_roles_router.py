@@ -1,7 +1,5 @@
 """Through the API, a deactivated role is held by no one."""
 
-from __future__ import annotations
-
 from http import HTTPStatus
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast

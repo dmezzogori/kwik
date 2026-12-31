@@ -6,8 +6,6 @@ This module provides:
 - get_settings: the function behind it, for an application that annotates its own class of settings
 """
 
-from __future__ import annotations
-
 from typing import Annotated
 
 from fastapi import Depends

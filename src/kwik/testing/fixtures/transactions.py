@@ -1,7 +1,5 @@
 """Transaction helpers that keep test database work isolated and discarded."""
 
-from __future__ import annotations
-
 from contextlib import asynccontextmanager, contextmanager
 from typing import TYPE_CHECKING
 
@@ -33,7 +31,7 @@ _SYNC_LOCK_TIMEOUT = text("SET lock_timeout = '5s'")
 
 
 @asynccontextmanager
-async def rolled_back_session(engine: AsyncEngine) -> AsyncGenerator[KwikAsyncSession, None]:
+async def rolled_back_session(engine: AsyncEngine) -> AsyncGenerator[KwikAsyncSession]:
     """
     Yield a session whose work is always rolled back when the block exits.
 
@@ -98,7 +96,7 @@ def joined_session_factory(session: AsyncSession, *, needed_by: str) -> async_se
 
 
 @asynccontextmanager
-async def bind_app_sessions(app: FastAPI, session: AsyncSession) -> AsyncGenerator[None, None]:
+async def bind_app_sessions(app: FastAPI, session: AsyncSession) -> AsyncGenerator[None]:
     """
     Make the application's sessions join the connection of `session`, a session from `rolled_back_session`.
 
@@ -126,7 +124,7 @@ async def bind_app_sessions(app: FastAPI, session: AsyncSession) -> AsyncGenerat
 
 
 @asynccontextmanager
-async def joined_session(session: AsyncSession) -> AsyncGenerator[KwikAsyncSession, None]:
+async def joined_session(session: AsyncSession) -> AsyncGenerator[KwikAsyncSession]:
     """
     Yield a second session on the connection of `session`, a session from `rolled_back_session`.
 
@@ -147,7 +145,7 @@ async def joined_session(session: AsyncSession) -> AsyncGenerator[KwikAsyncSessi
 
 
 @contextmanager
-def rolled_back_sync_session(engine: Engine) -> Generator[Session, None, None]:
+def rolled_back_sync_session(engine: Engine) -> Generator[Session]:
     """
     Yield a sync session on a connection of its own, whose work is always rolled back when the block exits.
 

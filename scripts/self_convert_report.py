@@ -17,8 +17,6 @@ file that cannot be imported is listed with the number of its test functions, si
 The exit status is 1 when there are no results: no test ran, or a container of the tests did not start.
 """
 
-from __future__ import annotations
-
 import argparse
 import ast
 import json

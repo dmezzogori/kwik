@@ -1,7 +1,5 @@
 """Exception handlers for FastAPI error responses."""
 
-from __future__ import annotations
-
 import math
 from functools import partial
 from typing import TYPE_CHECKING, Any, Final, cast

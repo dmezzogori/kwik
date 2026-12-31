@@ -1,7 +1,5 @@
 """One log for kwik and the standard library: `capture_stdlib` takes what the others log, `forward_to_stdlib` gives."""
 
-from __future__ import annotations
-
 import io
 import logging
 import logging.config
@@ -44,7 +42,7 @@ NO_LEVEL_OF_STDLIB = 22
 
 
 @pytest.fixture(autouse=True)
-def both_logs(monkeypatch: pytest.MonkeyPatch) -> Generator[None, None, None]:
+def both_logs(monkeypatch: pytest.MonkeyPatch) -> Generator[None]:
     """Put the loggers of the standard library and the state of kwik's log back after the test."""
     loggers = [logging.getLogger(name) for name in ("", LIBRARY, *SERVERS)]
     before = [(each, each.handlers[:], each.level, each.propagate) for each in loggers]
@@ -59,7 +57,7 @@ def both_logs(monkeypatch: pytest.MonkeyPatch) -> Generator[None, None, None]:
 
 
 @pytest.fixture
-def records() -> Generator[list[Record], None, None]:
+def records() -> Generator[list[Record]]:
     """Collect the records of loguru, whatever their level."""
     collected: list[Record] = []
     handler = logger.add(lambda message: collected.append(message.record), level=0)
@@ -284,7 +282,7 @@ def test_the_filters_of_the_handler_count(library: logging.Logger, records: list
 
 
 @pytest.fixture
-def forwarded() -> Generator[list[logging.LogRecord], None, None]:
+def forwarded() -> Generator[list[logging.LogRecord]]:
     """Collect what arrives at the root logger of the standard library."""
     collected: list[logging.LogRecord] = []
     handler = logging.Handler()
@@ -452,7 +450,7 @@ POLL_SECONDS = 0.05
 
 
 @contextmanager
-def served(directory: Path, command: tuple[str, ...], **variables: str) -> Generator[tuple[str, Path], None, None]:
+def served(directory: Path, command: tuple[str, ...], **variables: str) -> Generator[tuple[str, Path]]:
     """Serve the application around the block; give its address and the file with everything that is written."""
     (directory / "main.py").write_text(APPLICATION)
     (directory / "serve.py").write_text(WITH_AN_OBJECT)

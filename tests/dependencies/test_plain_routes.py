@@ -4,8 +4,6 @@ Plain routes of Starlette on the routers that authenticate: they work, but nothi
 `route`, `websocket_route` and the methods behind them come from Starlette, and what they declare runs no dependency.
 """
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING
 
 import pytest

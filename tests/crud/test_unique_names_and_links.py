@@ -8,8 +8,6 @@ name or email exists, or the assignment is there already. Its transaction can go
 The tests use `concurrent_client`, so all that they write is on a database that is dropped after each of them.
 """
 
-from __future__ import annotations
-
 import asyncio
 from http import HTTPStatus
 from typing import TYPE_CHECKING

@@ -1,7 +1,5 @@
 """The 1.x module of the test client: it has no names in 2.0, and an import from it says what to use instead."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING
 
 from kwik._removed_names import removed_names

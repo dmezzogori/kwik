@@ -8,11 +8,11 @@ This module provides:
   made while streaming a body or in background tasks are committed, and their callbacks run, after it
 """
 
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator  # noqa: TC003 - FastAPI resolves annotations at runtime
 from typing import Annotated
 
 from fastapi import Depends
-from fastapi.requests import HTTPConnection
+from fastapi.requests import HTTPConnection  # noqa: TC002 - FastAPI resolves annotations at runtime
 from sqlalchemy.exc import PendingRollbackError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -22,7 +22,7 @@ from kwik.exceptions.auth import SessionRevokedError
 from kwik.logging import logger
 
 
-async def _get_session(request: HTTPConnection) -> AsyncGenerator[AsyncSession, None]:
+async def _get_session(request: HTTPConnection) -> AsyncGenerator[AsyncSession]:
     """
     Yield the session of a request or of a WebSocket, owning its whole lifecycle.
 
@@ -69,7 +69,7 @@ async def _get_session(request: HTTPConnection) -> AsyncGenerator[AsyncSession, 
 
 async def _commit_session(
     request: HTTPConnection, session: Annotated[AsyncSession, Depends(_get_session)]
-) -> AsyncGenerator[None, None]:
+) -> AsyncGenerator[None]:
     """
     Commit the request's session once the endpoint returns, before the response is sent.
 

@@ -4,8 +4,6 @@
 It gives back only the connection that it took itself: a transaction that the caller has begun stays as it is.
 """
 
-from __future__ import annotations
-
 import asyncio
 from typing import TYPE_CHECKING
 
@@ -74,7 +72,7 @@ def somebody_new() -> UserRegistration:
 
 
 @pytest.fixture
-async def separate_session(engine: AsyncEngine, regular_user: User) -> AsyncGenerator[KwikAsyncSession, None]:  # noqa: ARG001 - commits for real
+async def separate_session(engine: AsyncEngine, regular_user: User) -> AsyncGenerator[KwikAsyncSession]:  # noqa: ARG001 - commits for real
     """Yield a session with a connection of its own, as a request has one."""
     session = create_async_session(engine)
     try:

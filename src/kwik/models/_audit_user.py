@@ -6,8 +6,6 @@ when the keys that come from relationships are there too. ``propagate`` makes th
 is defined later.
 """
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING
 
 from sqlalchemy import event

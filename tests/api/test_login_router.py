@@ -9,8 +9,6 @@ This module contains comprehensive test cases for the login router endpoints inc
 - Auth sessions (login opens a session, /refresh rotates it, /logout revokes it)
 """
 
-from __future__ import annotations
-
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from http import HTTPStatus

@@ -1,7 +1,5 @@
 """A request that conflicts with other data in the database answers 409, unless somebody catches the error."""
 
-from __future__ import annotations
-
 import asyncio
 from http import HTTPStatus
 from typing import TYPE_CHECKING

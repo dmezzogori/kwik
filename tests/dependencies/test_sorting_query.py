@@ -1,7 +1,5 @@
 """Tests for sorting query dependency parsing."""
 
-from __future__ import annotations
-
 import pytest
 
 from kwik.dependencies.sorting_query import _parse_sorting_query

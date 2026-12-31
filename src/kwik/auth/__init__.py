@@ -13,8 +13,6 @@ A login limiter slows down the guessing of passwords, and two of them the reques
 Sign-in events tell a function of the application who signs in, who is refused, and which sessions end.
 """
 
-from __future__ import annotations
-
 from .checked import CheckedAccount, open_checked_session
 from .cookie_sessions import CookieSessionColumns, CookieSessions
 from .limiter import InMemoryLoginLimiter, LoginAttempt, LoginLimiter, limited_attempt

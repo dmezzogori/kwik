@@ -9,8 +9,6 @@ it from a proxy.
 They run with `pytest -m proxies`, and in a workflow of their own.
 """
 
-from __future__ import annotations
-
 import asyncio
 import json
 import re
@@ -137,7 +135,7 @@ def free_port() -> int:
 
 
 @contextmanager
-def container(image: str, files: dict[Path, str], port: int, command: str | None = None) -> Generator[None, None, None]:
+def container(image: str, files: dict[Path, str], port: int, command: str | None = None) -> Generator[None]:
     """Run a proxy with these files around the block, from the time when it listens on `port`."""
     proxy = DockerContainer(image).with_kwargs(network_mode="host")
     for path, inside in files.items():
@@ -156,7 +154,7 @@ def container(image: str, files: dict[Path, str], port: int, command: str | None
 
 
 @contextmanager
-def nginx(directory: Path, upstream: str, certificate: tuple[Path, Path]) -> Generator[tuple[int, int], None, None]:
+def nginx(directory: Path, upstream: str, certificate: tuple[Path, Path]) -> Generator[tuple[int, int]]:
     """Run nginx as the page says, and give its ports for http and https."""
     http, https = free_port(), free_port()
     replacements = {
@@ -176,7 +174,7 @@ def nginx(directory: Path, upstream: str, certificate: tuple[Path, Path]) -> Gen
 
 
 @contextmanager
-def caddy(directory: Path, upstream: str, _: tuple[Path, Path]) -> Generator[tuple[int, int], None, None]:
+def caddy(directory: Path, upstream: str, _: tuple[Path, Path]) -> Generator[tuple[int, int]]:
     """Run Caddy as the page says, but let it make the certificate itself and ask nobody for one."""
     http, https = free_port(), free_port()
     options = ["admin off", "local_certs", "skip_install_trust", f"default_bind {HOST}"]
@@ -188,7 +186,7 @@ def caddy(directory: Path, upstream: str, _: tuple[Path, Path]) -> Generator[tup
 
 
 @contextmanager
-def traefik(directory: Path, upstream: str, certificate: tuple[Path, Path]) -> Generator[tuple[int, int], None, None]:
+def traefik(directory: Path, upstream: str, certificate: tuple[Path, Path]) -> Generator[tuple[int, int]]:
     """Run Traefik as the page says."""
     http, https = free_port(), free_port()
     static, dynamic = directory / "traefik.yml", directory / "dynamic.yml"
@@ -221,7 +219,7 @@ def certificate(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, Path]:
 @pytest.fixture(scope="module", params=PROXIES)
 async def ports(
     request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactory, certificate: tuple[Path, Path]
-) -> AsyncGenerator[tuple[int, int, int], None]:
+) -> AsyncGenerator[tuple[int, int, int]]:
     """Run an application behind each proxy in turn, and give the ports of the proxy and of the application."""
     directory = tmp_path_factory.mktemp("proxy")
     with (
@@ -274,7 +272,7 @@ async def until_it_serves(client: httpx2.AsyncClient) -> None:
 
 
 @pytest.fixture
-async def client(ports: tuple[int, int, int]) -> AsyncGenerator[httpx2.AsyncClient, None]:
+async def client(ports: tuple[int, int, int]) -> AsyncGenerator[httpx2.AsyncClient]:
     """Return a client of the proxy."""
     async with client_for("https", ports[1]) as client:
         yield client

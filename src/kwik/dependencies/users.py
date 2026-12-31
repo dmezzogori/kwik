@@ -7,8 +7,6 @@ result. It never raises an authentication error: ``current_user`` and ``resolved
 whether the request is refused.
 """
 
-from __future__ import annotations
-
 from typing import Annotated
 
 from fastapi import Depends, Request

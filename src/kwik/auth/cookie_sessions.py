@@ -4,8 +4,6 @@ Sessions in a cookie, for people outside ``users``: the application has a table 
 `CookieSessions` works in the database session of the request. Only a hash of what is in the cookie is in the table.
 """
 
-from __future__ import annotations
-
 import hashlib
 import secrets
 from datetime import UTC, datetime, timedelta

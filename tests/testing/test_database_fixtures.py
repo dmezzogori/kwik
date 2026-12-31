@@ -6,8 +6,6 @@ seeded users exist and come back with their roles and permissions loaded; and a 
 query did not load raises when it is read.
 """
 
-from __future__ import annotations
-
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any

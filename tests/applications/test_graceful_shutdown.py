@@ -1,7 +1,5 @@
 """Uvicorn's graceful shutdown must end before gunicorn kills the worker, whichever signal has stopped the master."""
 
-from __future__ import annotations
-
 import os
 import re
 import signal
@@ -131,7 +129,7 @@ class ProductionServer:
         return int(found[1])
 
     @contextmanager
-    def running_request(self) -> Generator[Callable[[], bytes], None, None]:
+    def running_request(self) -> Generator[Callable[[], bytes]]:
         """Send a request, wait until the application has begun with it, and give what waits for the whole answer."""
         with socket.create_connection((HOST, self.port()), timeout=SERVER_TIMEOUT) as connection:
             connection.sendall(REQUEST)
@@ -140,9 +138,7 @@ class ProductionServer:
 
 
 @contextmanager
-def production_server(
-    directory: Path, application: str = APPLICATION, **variables: str
-) -> Generator[ProductionServer, None, None]:
+def production_server(directory: Path, application: str = APPLICATION, **variables: str) -> Generator[ProductionServer]:
     """Run gunicorn with kwik's workers around the block, in a process group of its own, and leave none of them."""
     (directory / "main.py").write_text(application)
     environment = os.environ | {

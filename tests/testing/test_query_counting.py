@@ -1,7 +1,5 @@
 """Tests for the assert_max_queries testing helper."""
 
-from __future__ import annotations
-
 from contextlib import contextmanager
 from typing import TYPE_CHECKING
 
@@ -146,7 +144,7 @@ class TestAssertMaxQueries:
 
 
 @contextmanager
-def _all_statements(session: KwikAsyncSession) -> Generator[list[str], None, None]:
+def _all_statements(session: KwikAsyncSession) -> Generator[list[str]]:
     """Capture every statement sent to the session's bind, transaction control included."""
     emitted: list[str] = []
     bind = session.get_bind()

@@ -1,7 +1,5 @@
 """Apps can exclude kwik's built-in routes to override or withdraw them."""
 
-from __future__ import annotations
-
 import pytest
 from fastapi import APIRouter, FastAPI
 from fastapi.routing import APIRoute

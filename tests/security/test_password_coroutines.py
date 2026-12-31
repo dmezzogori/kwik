@@ -1,7 +1,5 @@
 """The password coroutines hash and check without blocking the event loop."""
 
-from __future__ import annotations
-
 import asyncio
 import os
 import threading

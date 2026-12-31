@@ -1,7 +1,5 @@
 """Activate the kwik testing plugin for all tests, and the fixtures shared by the test suite."""
 
-from __future__ import annotations
-
 import pytest
 
 # Tests that several modules take over, whose asserts are to say what they have compared too.

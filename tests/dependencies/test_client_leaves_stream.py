@@ -1,7 +1,5 @@
 """What the request's session does when the client leaves a streaming response, and with a session that broke in it."""
 
-from __future__ import annotations
-
 import asyncio
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Any
@@ -92,7 +90,7 @@ async def test_client_that_leaves_during_a_statement_is_no_error(
 
     @router.get(STREAM_PATH)
     async def stream(session: Session) -> StreamingResponse:
-        async def body() -> AsyncGenerator[bytes, None]:
+        async def body() -> AsyncGenerator[bytes]:
             session.add(Role(name=kept, is_active=True, creator_user_id=admin_user.id))
             await session.commit()
             session.add(Role(name=lost, is_active=True, creator_user_id=admin_user.id))
@@ -151,7 +149,7 @@ async def test_stream_that_uses_a_broken_session_raises_its_error(settings: Base
 
     @router.get(STREAM_PATH)
     async def stream(session: Session) -> StreamingResponse:
-        async def body() -> AsyncGenerator[bytes, None]:
+        async def body() -> AsyncGenerator[bytes]:
             await break_session(session)
             yield b"x"
             await session.execute(text("SELECT 1"))

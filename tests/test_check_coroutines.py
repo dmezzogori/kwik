@@ -1,7 +1,5 @@
 """Tests for `scripts/check_coroutines.py`, which keeps the mypy findings that indicate a missed `await`."""
 
-from __future__ import annotations
-
 import os
 import subprocess
 import sys
