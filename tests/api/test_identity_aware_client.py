@@ -8,9 +8,9 @@ from kwik.testing import IdentityAwareTestClient
 
 if TYPE_CHECKING:
     from kwik.auth import InMemoryAuthSessionStore
-    from kwik.models import User
     from kwik.settings import BaseKwikSettings
     from kwik.testing.client import KwikClient
+    from tests.app_models import User
 
 
 class TestIdentityAwareClientAppState:

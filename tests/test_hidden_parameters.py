@@ -10,10 +10,10 @@ from sqlalchemy.exc import DBAPIError, IntegrityError
 from kwik.crud import Context, crud_users
 from kwik.database import create_async_engine, create_async_session, create_engine
 from kwik.exceptions import DuplicatedEntityError
-from kwik.models import User
 from kwik.runner import AsyncRunner
 from kwik.schemas import UserRegistration
 from kwik.settings import BaseKwikSettings
+from tests.app_models import User
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -231,7 +231,7 @@ async def test_a_refused_duplicate_names_the_constraint_and_not_the_row(settings
     finally:
         await engine.dispose()
 
-    assert "User: ix_users_email" in told(caught.value)
+    assert f"{User.__name__}: ix_users_email" in told(caught.value)
     assert EMAIL not in told(caught.value)
     assert BCRYPT_HASH not in told(caught.value)
 

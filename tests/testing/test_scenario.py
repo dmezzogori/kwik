@@ -9,17 +9,18 @@ from sqlalchemy import select
 from kwik.core.enum import Permissions
 from kwik.crud import CRUDPermissions, CRUDRoles, CRUDUsers
 from kwik.exceptions import DuplicatedEntityError
-from kwik.models import Permission, UserRole
+from kwik.models import UserRole
 from kwik.schemas import RoleProfile
 from kwik.testing import assert_max_queries
 from kwik.testing.scenario import Scenario, ScenarioResult
+from tests.app_models import Permission
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
     from kwik.crud import UserCtx
     from kwik.database import KwikAsyncSession
-    from kwik.models import User
+    from tests.app_models import User
 
 MANY_PERMISSIONS = 8
 EDITOR_PERMISSION = "posts:read"

@@ -15,10 +15,10 @@ from sqlalchemy import select
 from kwik.api.api import api_router
 from kwik.applications import Kwik
 from kwik.core.enum import Permissions
-from kwik.models import User
 from kwik.security import decode_token, generate_password_reset_token
 from kwik.settings import BaseKwikSettings
 from kwik.testing.client import KwikClient
+from tests.app_models import User
 
 if TYPE_CHECKING:
     from collections.abc import Callable

@@ -22,8 +22,8 @@ from kwik.applications import Kwik
 from kwik.auth import CookieSessionColumns, CookieSessions, cookie_sessions
 from kwik.dependencies import Session  # noqa: TC001 - FastAPI resolves annotations at runtime
 from kwik.exceptions import DuplicatedEntityError
-from kwik.models import User
 from kwik.routers import RouteAccess, route_access
+from tests.app_models import User
 from tests.support import WAIT_LIMIT, running
 
 if TYPE_CHECKING:

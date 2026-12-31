@@ -10,7 +10,7 @@ if TYPE_CHECKING:
 
     from fastapi import Request
 
-    from kwik.models import User
+    from kwik.models import UserColumns
 
 __all__ = ["PasswordReset", "PasswordResetLimiters"]
 
@@ -35,7 +35,7 @@ class PasswordReset:
     it can set the password.
     """
 
-    user: User
+    user: UserColumns
     token: str = field(repr=False)
     expires_at: datetime
     # Any, so that a type checker lets the function read what the settings class of the application adds.

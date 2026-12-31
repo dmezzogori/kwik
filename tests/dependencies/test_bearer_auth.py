@@ -24,8 +24,7 @@ from kwik.dependencies.permissions import has_permission
 from kwik.dependencies.token import _get_auth_session_store
 from kwik.exceptions import AccessDeniedError
 from kwik.exceptions.auth import InvalidBearerTokenError
-from kwik.models import User, UserRole
-from kwik.models.api_key import ApiKey
+from kwik.models import UserRole
 from kwik.routers import ApiKeyRouter, AuthenticatedRouter
 from kwik.security import (
     ALGORITHM,
@@ -36,6 +35,7 @@ from kwik.security import (
 )
 from kwik.testing.client import KwikClient
 from kwik.testing.fixtures import bind_app_sessions
+from tests.app_models import ApiKey, User
 from tests.support import running
 
 if TYPE_CHECKING:

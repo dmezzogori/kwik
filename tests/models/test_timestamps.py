@@ -6,8 +6,9 @@ from typing import TYPE_CHECKING
 from sqlalchemy import event, inspect, select, text, update
 from sqlalchemy.ext.asyncio import AsyncAttrs
 
-from kwik.models import Base, Role
+from kwik.models import Base
 from kwik.models.mixins import naive_utc_now
+from tests.app_models import Role
 from tests.shared import marker_name
 
 if TYPE_CHECKING:
@@ -15,7 +16,7 @@ if TYPE_CHECKING:
     from sqlalchemy.engine.interfaces import DBAPICursor, ExecutionContext
 
     from kwik.database import KwikAsyncSession
-    from kwik.models import User
+    from tests.app_models import User
 
 ONE_SECOND = 1
 BULK_ROW_COUNT = 3

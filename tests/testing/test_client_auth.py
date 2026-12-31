@@ -31,9 +31,9 @@ if TYPE_CHECKING:
 
     from kwik.applications import Kwik
     from kwik.database import KwikAsyncSession
-    from kwik.models import User
     from kwik.settings import BaseKwikSettings
     from kwik.testing.fixtures.factories import UserFactory
+    from tests.app_models import User
 
 
 @pytest.fixture(scope="session")

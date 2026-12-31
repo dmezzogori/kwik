@@ -16,17 +16,18 @@ from kwik.core.enum import PermissionNamesBase
 from kwik.crud import CRUDUsers, crud_users
 from kwik.dependencies import forbid_privilege_escalation, has_permission
 from kwik.exceptions import AccessDeniedError
-from kwik.models import Permission, RolePermission, UserRole
+from kwik.models import RolePermission, UserRole
 from kwik.testing import IdentityAwareTestClient
+from tests.app_models import Permission
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
 
     from kwik.crud import UserCtx
-    from kwik.models import User
     from kwik.settings import BaseKwikSettings
     from kwik.testing.client import KwikClient
     from kwik.testing.fixtures.factories import RoleFactory, UserFactory
+    from tests.app_models import User
     from tests.shared import ReplaceCRUDUsers
 
     type HolderFactory = Callable[..., Awaitable[User]]

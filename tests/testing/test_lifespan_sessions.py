@@ -14,10 +14,10 @@ import anyio
 import pytest
 from sqlalchemy import delete
 
-from kwik.models import Role
 from kwik.testing.fixtures import DEFAULT_ALLOWED_THREAD_PREFIXES, rolled_back_session
 from kwik.testing.fixtures.app_client import LifespanRegistry, bound_client
 from kwik.testing.fixtures.concurrent import client_on_a_clone
+from tests.app_models import Role
 from tests.shared import marker_name
 from tests.testing.role_app import ROLES_PATH, count_roles, count_roles_outside, role_application
 
@@ -31,9 +31,9 @@ if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncEngine
 
     from kwik.applications import Kwik
-    from kwik.models import User
     from kwik.settings import BaseKwikSettings
     from kwik.testing.client import KwikClient
+    from tests.app_models import User
 
     type Job = Callable[[FastAPI], Awaitable[None]]
     type ClientWithJob = Callable[[Job], AbstractAsyncContextManager[KwikClient]]

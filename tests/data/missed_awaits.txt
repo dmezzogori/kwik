@@ -33,7 +33,8 @@ from kwik.crud import AutoCRUD, UserCtx, crud_users, sort_query
 from kwik.dependencies import ListQuery, ParsedSortingQuery, Search, Session, Settings, UserContext
 from kwik.security import authenticate_from_token, check_password
 from kwik.exceptions import AccessDeniedError
-from kwik.models import Base, User
+from kwik.models import Base
+from kwik.models.plain import User
 from kwik.settings import BaseKwikSettings
 
 router = APIRouter()

@@ -22,7 +22,7 @@ from sqlalchemy import or_, select, update
 from kwik._security_core import hash_api_key
 from kwik.crud import Context, UserCtx
 from kwik.database import _commit_own_transaction, _session_itself, set_audit_user
-from kwik.models.api_key import ApiKey
+from kwik.models._registry import declared
 
 from .session import Session  # noqa: TC001
 from .token import _HttpRequest  # noqa: TC001
@@ -41,10 +41,14 @@ def _write_of_use(key_id: int, now: datetime) -> Update:
     Requests with one key come at the same time and must not wait for each other. So it leaves a row alone that another
     transaction holds, and a time that another request has written meanwhile.
     """
-    is_old = or_(ApiKey.last_used_at.is_(None), ApiKey.last_used_at <= now - LAST_USED_INTERVAL)
+    is_old = or_(declared.ApiKey.last_used_at.is_(None), declared.ApiKey.last_used_at <= now - LAST_USED_INTERVAL)
     # The lock that an update needs: it lets others insert rows that refer to the key.
-    free = select(ApiKey.id).where(ApiKey.id == key_id, is_old).with_for_update(skip_locked=True, key_share=True)
-    write = update(ApiKey).where(ApiKey.id == free.scalar_subquery()).values(last_used_at=now)
+    free = (
+        select(declared.ApiKey.id)
+        .where(declared.ApiKey.id == key_id, is_old)
+        .with_for_update(skip_locked=True, key_share=True)
+    )
+    write = update(declared.ApiKey).where(declared.ApiKey.id == free.scalar_subquery()).values(last_used_at=now)
     # A key that is loaded already stays as it is. SQLAlchemy could expire some of its values.
     return write.execution_options(synchronize_session=False)
 
@@ -104,7 +108,9 @@ async def _verify_api_key(
     key_hash = hash_api_key(x_api_key)
 
     has_begun = _session_itself(session).in_transaction()
-    api_key = (await session.execute(select(ApiKey).where(ApiKey.key_hash == key_hash))).scalar_one_or_none()
+    api_key = (
+        await session.execute(select(declared.ApiKey).where(declared.ApiKey.key_hash == key_hash))
+    ).scalar_one_or_none()
 
     if api_key is None:
         raise HTTPException(

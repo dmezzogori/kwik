@@ -8,9 +8,10 @@ from sqlalchemy import func, inspect, select
 from kwik._security_core import check_password
 from kwik.core.enum import Permissions
 from kwik.exceptions import DuplicatedEntityError
-from kwik.models import Role, RolePermission, User, UserRole
+from kwik.models import RolePermission, UserRole
 from kwik.schemas import RoleProfile
 from kwik.testing import assert_max_queries
+from tests.app_models import Role, User
 from tests.test_api_table import load_table
 
 if TYPE_CHECKING:

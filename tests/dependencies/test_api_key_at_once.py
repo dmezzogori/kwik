@@ -19,13 +19,13 @@ from sqlalchemy import select
 from kwik.applications import Kwik
 from kwik.dependencies.api_key import LAST_USED_INTERVAL, ApiKeyContext
 from kwik.exceptions import EntityNotFoundError
-from kwik.models import ApiKey
 from kwik.routers import ApiKeyRouter
+from tests.app_models import ApiKey
 
 if TYPE_CHECKING:
-    from kwik.models import User
     from kwik.settings import BaseKwikSettings
     from kwik.testing.client import KwikClient
+    from tests.app_models import User
 
 API = "/api/v1/keys"
 KEY = "the-key-of-an-integration"

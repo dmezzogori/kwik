@@ -7,15 +7,15 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError, OperationalError
 
-from kwik.models import Permission
 from kwik.testing.fixtures.transactions import joined_session, rolled_back_session
+from tests.app_models import Permission
 
 if TYPE_CHECKING:
     from contextlib import AbstractAsyncContextManager
 
     from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
-    from kwik.models import User
+    from tests.app_models import User
 
 
 def _unique_name() -> str:

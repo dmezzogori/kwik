@@ -17,8 +17,8 @@ from sqlalchemy.exc import InvalidRequestError
 
 from kwik.core.enum import Permissions
 from kwik.database import KwikAsyncSession, create_async_engine
-from kwik.models import Role, User
 from kwik.testing.fixtures import bind_app_sessions, core_fixtures, rolled_back_session, seed_admin_user
+from tests.app_models import Role, User
 from tests.support import admin_id
 from tests.testing.inner_run import LIMIT_SECONDS
 

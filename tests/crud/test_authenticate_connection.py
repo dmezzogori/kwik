@@ -15,9 +15,9 @@ import kwik.crud.users as users_module
 from kwik.crud import Context, crud_users
 from kwik.database import after_commit, create_async_session, create_async_session_factory
 from kwik.exceptions import AuthenticationFailedError
-from kwik.models import Role
 from kwik.schemas import UserPasswordChange, UserRegistration
 from kwik.security import generate_password_reset_token, verify_password_reset_token
+from tests.app_models import Role
 from tests.shared import marker_name
 
 if TYPE_CHECKING:
@@ -27,8 +27,8 @@ if TYPE_CHECKING:
 
     from kwik.crud import NoUserCtx
     from kwik.database import KwikAsyncSession
-    from kwik.models import User
     from kwik.settings import BaseKwikSettings
+    from tests.app_models import User
 
     type Write = Callable[[User, NoUserCtx], Awaitable[User]]
 

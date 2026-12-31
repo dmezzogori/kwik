@@ -14,8 +14,9 @@ from sqlalchemy import delete, update
 
 from kwik.core.enum import Permissions
 from kwik.crud import Context, crud_permissions, crud_roles, crud_users
-from kwik.models import Role, RolePermission, UserRole
+from kwik.models import RolePermission, UserRole
 from kwik.schemas import PermissionDefinition, RoleDefinition, UserRegistration
+from tests.app_models import Role
 from tests.support import admin_headers_for
 
 if TYPE_CHECKING:
@@ -25,11 +26,11 @@ if TYPE_CHECKING:
 
     from kwik.crud import MaybeUserCtx, UserCtx
     from kwik.database import KwikAsyncSession
-    from kwik.models import Permission, User
     from kwik.settings import BaseKwikSettings
     from kwik.testing import IdentityAwareTestClient
     from kwik.testing.client import KwikClient
     from kwik.testing.fixtures.factories import PermissionFactory, RoleFactory, UserFactory
+    from tests.app_models import Permission, User
     from tests.shared import ReplaceCRUDUsers
 
     type HolderFactory = Callable[..., Awaitable[User]]
@@ -425,6 +426,8 @@ def director_ids(replace_crud_users: ReplaceCRUDUsers) -> set[int]:
     # The last line is the way of kwik 2 to replace the class, which 3.0 refuses.
     example, assigned, cls = section.split("```python\n", 1)[1].split("```", 1)[0].partition("crud_users.__class__ = ")
     assert assigned
+    # The models too are those of kwik 2 there, and here those that the suite runs with.
+    example = example.replace("from kwik.models import", "from tests.app_models import")
     names: dict[str, Any] = {}
     exec(example, names)  # noqa: S102 - the handbook of this repository
     replace_crud_users(names[cls.strip()])

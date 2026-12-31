@@ -791,7 +791,7 @@ from fastapi import Response
 from kwik.crud import NewApiKey, crud_api_keys
 from kwik.dependencies import UserContext, current_token
 from kwik.exceptions import AccessDeniedError
-from kwik.models import ApiKey
+from kwik.models.plain import ApiKey
 from kwik.routers import AuthenticatedRouter
 from kwik.schemas import ApiKeyDefinition, ApiKeyIssued, ApiKeyProfile
 

@@ -50,7 +50,7 @@ if TYPE_CHECKING:
 
     from kwik.crud import NoUserCtx, UserCtx
     from kwik.database import KwikAsyncSession
-    from kwik.models import User
+    from kwik.models import UserColumns
     from kwik.testing.shared_server import SharedPostgres
 
 _REGULAR_EMAIL = "regular@example.com"
@@ -225,7 +225,7 @@ async def admin_user(
     settings: BaseKwikSettings,
     engine: AsyncEngine,
     kwik_schema: None,  # noqa: ARG001 - the tables
-) -> User:
+) -> UserColumns:
     """Seed the admin user, an admin role holding every permission, and their links; idempotent."""
     async with async_session_scope(session=create_async_session(engine), commit=True) as session:
         return await seed_admin_user(session=session, settings=settings)
@@ -235,7 +235,7 @@ async def admin_user(
 async def regular_user(
     engine: AsyncEngine,
     kwik_schema: None,  # noqa: ARG001 - the tables
-) -> User:
+) -> UserColumns:
     """Seed a regular user without roles; idempotent."""
     async with async_session_scope(session=create_async_session(engine), commit=True) as session:
         return await seed_regular_user(session=session, email=_REGULAR_EMAIL)
@@ -258,8 +258,8 @@ def _kwik_shared_users(request: pytest.FixtureRequest) -> Generator[None]:
 async def session(
     engine: AsyncEngine,
     kwik_schema: None,  # noqa: ARG001 - the tables
-    admin_user: User,  # noqa: ARG001 - the baseline
-    regular_user: User,  # noqa: ARG001 - the baseline
+    admin_user: UserColumns,  # noqa: ARG001 - the baseline
+    regular_user: UserColumns,  # noqa: ARG001 - the baseline
 ) -> AsyncGenerator[KwikAsyncSession]:
     """
     Yield a session whose work, commits included, is rolled back after the test.
@@ -291,6 +291,6 @@ def no_user_context(session: KwikAsyncSession) -> NoUserCtx:
 
 
 @pytest.fixture
-def admin_context(session: KwikAsyncSession, admin_user: User) -> UserCtx:
+def admin_context(session: KwikAsyncSession, admin_user: UserColumns) -> UserCtx:
     """Context with admin user for privileged CRUD operations."""
     return Context(session=session, user=admin_user)

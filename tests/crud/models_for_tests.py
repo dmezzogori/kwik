@@ -11,7 +11,8 @@ added to takes the bookmarks too.
 from sqlalchemy import ForeignKey, SmallInteger, String, Text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
-from kwik.models import Base, RecordInfoMixin, TimeStampsMixin, User
+from kwik.models import Base, RecordInfoMixin, TimeStampsMixin
+from tests.app_models import User
 
 # The value the database gives `Parent.notes` when a row is inserted without it.
 DEFAULT_NOTES = "no notes"

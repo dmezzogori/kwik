@@ -21,11 +21,11 @@ from tests.support import admin_headers_for
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from kwik.models import User
     from kwik.settings import BaseKwikSettings
     from kwik.testing import IdentityAwareTestClient
     from kwik.testing.client import KwikClient
     from kwik.testing.fixtures.factories import UserFactory
+    from tests.app_models import User
 
 # Constants for magic values to satisfy ruff linting
 TEST_USER_COUNTER_START = 1000

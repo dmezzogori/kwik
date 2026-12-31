@@ -32,9 +32,9 @@ if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
 
     from kwik.database import KwikAsyncSession
-    from kwik.models import User
     from kwik.settings import BaseKwikSettings
     from kwik.testing.fixtures.factories import UserFactory
+    from tests.app_models import User
 
 NAME = "2027"
 OTHER_NAME = "2028"

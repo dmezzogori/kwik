@@ -19,12 +19,13 @@ from sqlalchemy import delete, func, select, text
 from kwik import Kwik, api_router
 from kwik.core.enum import Permissions
 from kwik.crud import Context, crud_permissions, crud_roles, crud_users
-from kwik.models import Permission, Role, RolePermission, User, UserRole
+from kwik.models import RolePermission, UserRole
 from kwik.schemas import PermissionDefinition, RoleDefinition, RoleUpdate, UserPasswordChange, UserRegistration
 from kwik.seed import ADMIN_ROLE, register_first_administrator, seed_admin_user, seed_permissions
 from kwik.settings import BaseKwikSettings
 from kwik.testing import KwikClient, fixtures, seed
 from kwik.testing.query_counting import captured_statements
+from tests.app_models import Permission, Role, User
 from tests.support import running, until_one_waits
 
 if TYPE_CHECKING:

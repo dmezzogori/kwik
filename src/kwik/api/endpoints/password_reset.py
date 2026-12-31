@@ -21,13 +21,13 @@ from kwik.schemas import PasswordResetRequest, ResetTokenCheck  # noqa: TC001 - 
 from kwik.security import verify_password_reset_token
 
 if TYPE_CHECKING:
-    from kwik.models import User
+    from kwik.models import UserColumns
     from kwik.settings import BaseKwikSettings
 
 password_reset_router = APIRouter(prefix="/login", tags=["login"])
 
 
-async def _send_link(user: User | None, *, settings: BaseKwikSettings, request: Request) -> None:
+async def _send_link(user: UserColumns | None, *, settings: BaseKwikSettings, request: Request) -> None:
     """Give the application a link for `user` to send, unless there is no such account or it has got enough of them."""
     if user is None or not user.is_active:
         return

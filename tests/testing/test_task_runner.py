@@ -23,7 +23,7 @@ from uuid import uuid4
 import pytest
 from sqlalchemy import func, insert, select, text
 
-from kwik.models import Role
+from kwik.models.plain import Role
 from kwik.runner import AsyncRunner
 
 pytestmark = pytest.mark.usefixtures("task_runner")

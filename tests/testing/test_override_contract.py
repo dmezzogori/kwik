@@ -12,11 +12,11 @@ import pytest
 from sqlalchemy import func, inspect, select
 
 from kwik.database import create_async_session
-from kwik.models import Role, User
 from kwik.testing import IdentityAwareTestClient
 from kwik.testing import fixtures as fixtures_package
 from kwik.testing.fixtures import DEFAULT_ALLOWED_THREAD_PREFIXES, rolled_back_session
 from kwik.testing.seed import load_user
+from tests.app_models import Role, User
 from tests.testing.inner_run import LIMIT_SECONDS
 from tests.testing.role_app import (
     CALLER_PATH,
@@ -179,7 +179,7 @@ async def engine(settings):
 DATABASE_TEST = """
 from sqlalchemy import func, select
 
-from kwik.models import User
+from kwik.models.plain import User
 
 
 async def test_session(session, engine, settings, admin_user):

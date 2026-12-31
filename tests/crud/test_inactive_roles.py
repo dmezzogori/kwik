@@ -8,8 +8,8 @@ from kwik.testing.seed import load_user
 
 if TYPE_CHECKING:
     from kwik.crud import UserCtx
-    from kwik.models import Permission, Role, User
     from kwik.testing.fixtures.factories import UserFactory
+    from tests.app_models import Permission, Role, User
 
 PERMISSION_NAME = "inactive_role_probe"
 INACTIVE_ROLE = "probe-inactive"

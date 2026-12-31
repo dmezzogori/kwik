@@ -19,7 +19,7 @@ if TYPE_CHECKING:
     from fastapi import params
 
     from kwik.crud import MaybeUserCtx
-    from kwik.models import User
+    from kwik.models import UserColumns
     from kwik.settings import BaseKwikSettings
 
 
@@ -124,10 +124,10 @@ def declares_access(check: Callable[..., Any]) -> params.Depends:
 
 async def forbid_privilege_escalation(
     *,
-    actor: User,
+    actor: UserColumns,
     settings: BaseKwikSettings,
     context: MaybeUserCtx,
-    target: User | None = None,
+    target: UserColumns | None = None,
     permissions: Iterable[str] = (),
 ) -> None:
     """

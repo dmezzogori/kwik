@@ -18,8 +18,9 @@ from sqlalchemy.exc import InvalidRequestError
 from sqlalchemy.orm import selectinload
 
 from kwik.crud import crud_permissions, crud_roles, crud_users
-from kwik.models import Role, User, UserRole
+from kwik.models import UserRole
 from kwik.schemas import RoleDefinition, RoleProfile
+from tests.app_models import Role, User
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator

@@ -30,8 +30,8 @@ from kwik.settings import BaseKwikSettings
 
 if TYPE_CHECKING:
     from kwik.crud import NoUserCtx
-    from kwik.models import User
     from kwik.schemas import Token
+    from tests.app_models import User
 
 EMAIL = "test@example.com"
 PASSWORD_HASH = get_password_hash("initial-password-123")

@@ -238,7 +238,7 @@ async def burn_password_check_async(plain_password: str) -> None:
 
 def hash_api_key(key: str) -> str:
     """
-    Return the hash of an API key as `kwik.models.ApiKey` stores it: SHA-256, in hexadecimal digits.
+    Return the hash of an API key as a model with `ApiKeyColumns` stores it: SHA-256, in hexadecimal digits.
 
     A password needs a slow hash with a salt. A key that `kwik.crud.crud_api_keys` has issued needs neither, since it
     has 256 random bits; one of your own should have at least 128.

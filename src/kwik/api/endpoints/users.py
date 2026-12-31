@@ -45,7 +45,7 @@ from kwik.schemas import (
 from kwik.security import check_password
 
 if TYPE_CHECKING:
-    from kwik.models import Permission, Role, User
+    from kwik.models import PermissionColumns, RoleColumns, UserColumns
 
 users_router = AuthenticatedRouter(prefix="/users")
 
@@ -73,7 +73,7 @@ def _emit_password_changed(
     response_model=Paginated[UserProfile],
     dependencies=(has_permission(Permissions.user_read),),
 )
-async def read_users(q: ListQuery, context: UserContext) -> Page[User]:
+async def read_users(q: ListQuery, context: UserContext) -> Page[UserColumns]:
     """Retrieve users."""
     total, data = await crud_users.get_multi(context=context, **q)
     return {"total": total, "data": data}
@@ -84,7 +84,7 @@ async def read_users(q: ListQuery, context: UserContext) -> Page[User]:
     response_model=UserProfile,
     dependencies=(has_permission(Permissions.user_create),),
 )
-async def create_user(user_in: UserRegistration, context: UserContext) -> User:
+async def create_user(user_in: UserRegistration, context: UserContext) -> UserColumns:
     """
     Create new user.
 
@@ -100,7 +100,7 @@ async def create_user(user_in: UserRegistration, context: UserContext) -> User:
 
 
 @users_router.get("/me", response_model=UserProfile, dependencies=(signed_in_only(),))
-async def read_user_me(user: current_user) -> User:
+async def read_user_me(user: current_user) -> UserColumns:
     """Get current user."""
     return user
 
@@ -115,7 +115,7 @@ async def update_myself(
     request: Request = None,  # type: ignore[assignment]
     # For the event of a wrong password, which says in which session somebody has tried it.
     token: _TokenIfGiven = None,
-) -> User:
+) -> UserColumns:
     """
     Update details of the logged in user.
 
@@ -151,13 +151,13 @@ async def update_myself(
 
 
 @users_router.get("/me/permissions", response_model=list[PermissionProfile], dependencies=(signed_in_only(),))
-async def read_permissions_of_current_user(user: current_user, context: UserContext) -> list[Permission]:
+async def read_permissions_of_current_user(user: current_user, context: UserContext) -> list[PermissionColumns]:
     """Get all effective permissions of the current logged-in user."""
     return await crud_users.get_permissions(user=user, context=context)
 
 
 @users_router.get("/me/roles", response_model=list[RoleProfile], dependencies=(signed_in_only(),))
-async def read_roles_of_current_user(user: current_user, context: UserContext) -> list[Role]:
+async def read_roles_of_current_user(user: current_user, context: UserContext) -> list[RoleColumns]:
     """Get roles of the current logged-in user."""
     return await crud_users.get_roles(user=user, context=context)
 
@@ -170,7 +170,7 @@ async def update_my_password(  # noqa: PLR0913, PLR0917
     token: current_token,
     store: AuthSessions,
     request: Request = None,  # type: ignore[assignment]
-) -> User:
+) -> UserColumns:
     """
     Update current user's password and revoke their other sessions.
 
@@ -191,7 +191,7 @@ async def update_my_password(  # noqa: PLR0913, PLR0917
     response_model=UserProfile,
     dependencies=(has_permission(Permissions.user_read),),
 )
-async def read_user_by_id(user_id: int, context: UserContext) -> User:
+async def read_user_by_id(user_id: int, context: UserContext) -> UserColumns:
     """Get a specific user by id."""
     return await crud_users.get_if_exist(entity_id=user_id, context=context)
 
@@ -212,7 +212,7 @@ async def update_user(  # noqa: PLR0913, PLR0917
     token: _TokenIfGiven = None,
     # Without it there is no sign-in event.
     request: Request = None,  # type: ignore[assignment]
-) -> User:
+) -> UserColumns:
     """
     Update a user, and revoke the user's sessions when the update deactivates the account.
 
@@ -249,7 +249,7 @@ async def update_user(  # noqa: PLR0913, PLR0917
         has_permission(Permissions.permission_read),
     ),
 )
-async def read_user_permissions(user_id: int, context: UserContext) -> list[Permission]:
+async def read_user_permissions(user_id: int, context: UserContext) -> list[PermissionColumns]:
     """Get all effective permissions for a specific user."""
     user = await crud_users.get_if_exist(entity_id=user_id, context=context)
     return await crud_users.get_permissions(user=user, context=context)
@@ -265,7 +265,7 @@ async def read_user_permissions(user_id: int, context: UserContext) -> list[Perm
         ),
     ),
 )
-async def read_user_roles(user_id: int, context: UserContext) -> list[Role]:
+async def read_user_roles(user_id: int, context: UserContext) -> list[RoleColumns]:
     """Get all roles assigned to a specific user."""
     user = await crud_users.get_if_exist(entity_id=user_id, context=context)
     return await crud_users.get_roles(user=user, context=context)
@@ -283,7 +283,7 @@ async def update_password(  # noqa: PLR0913, PLR0917
     token: current_token,
     store: AuthSessions,
     request: Request = None,  # type: ignore[assignment]
-) -> User:
+) -> UserColumns:
     """Update user's password (admin operation) and revoke the user's sessions."""
     about = acting_on(user_id, account_id=context.user.id, token=token)
     # Only the limiter needs to know whose password it is, and it counts none of a user who does not exist.
@@ -315,7 +315,7 @@ async def admin_reset_password(  # noqa: PLR0913, PLR0917
     store: AuthSessions,
     # Without it there is no sign-in event.
     request: Request = None,  # type: ignore[assignment]
-) -> User:
+) -> UserColumns:
     """
     Reset user's password (admin operation, no old password required) and revoke the user's sessions.
 

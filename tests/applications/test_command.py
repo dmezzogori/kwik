@@ -11,6 +11,7 @@ import pytest
 
 from kwik import Kwik
 from kwik.__main__ import main
+from tests.app_models import OWN_MODELS
 
 if TYPE_CHECKING:
     from collections.abc import Generator
@@ -36,6 +37,7 @@ def give_arguments(monkeypatch: pytest.MonkeyPatch, *arguments: str) -> None:
     monkeypatch.setattr(sys, "path", sys.path.copy())
 
 
+@pytest.mark.skipif(OWN_MODELS, reason="kwik's own application has the plain models, which this process has not")
 def test_without_arguments_kwiks_own_application_starts(monkeypatch: pytest.MonkeyPatch, run: MagicMock) -> None:
     """`kwik` serves an application with kwik's own routes."""
     give_arguments(monkeypatch)

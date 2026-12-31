@@ -17,8 +17,8 @@ from sqlalchemy.orm import DeclarativeBase
 import kwik._security_core as security_core
 from kwik.auth import LoginAttempt, LoginLimitColumns, SqlLoginLimiter, sql_limiter
 from kwik.database import create_async_engine, create_async_session_factory
-from kwik.models import User
 from kwik.testing import IdentityAwareTestClient
+from tests.app_models import User
 from tests.limiter_rules import (
     ADDRESS,
     DAY,

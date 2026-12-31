@@ -32,9 +32,10 @@ from kwik.dependencies import (  # noqa: TC001 - FastAPI resolves endpoint annot
     current_user,
 )
 from kwik.exceptions import AccessDeniedError
-from kwik.models import Base, Role
+from kwik.models import Base
 from kwik.security import decode_token
 from kwik.testing import IdentityAwareTestClient
+from tests.app_models import Role
 from tests.shared import marker_name
 from tests.support import admin_headers_for
 from tests.testing.role_app import count_roles, count_roles_outside
@@ -44,9 +45,9 @@ if TYPE_CHECKING:
 
     from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
-    from kwik.models import User
     from kwik.settings import BaseKwikSettings
     from kwik.testing.client import KwikClient
+    from tests.app_models import User
 
     type Cancel = Callable[[Awaitable[object], asyncio.Event], Awaitable[None]]
 

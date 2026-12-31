@@ -15,7 +15,8 @@ from kwik.crud import crud_roles, crud_users
 from kwik.crud._names import exact_names
 from kwik.exceptions import AccessDeniedError, NoAdministratorLeftError
 from kwik.logging import logger
-from kwik.models import Permission, Role, RolePermission, User, UserRole
+from kwik.models import RolePermission, UserRole
+from kwik.models._registry import declared
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Iterable
@@ -23,6 +24,7 @@ if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
 
     from kwik.crud import MaybeUserCtx, UserCtx
+    from kwik.models import PermissionColumns, RoleColumns, UserColumns
     from kwik.settings import BaseKwikSettings
 
 __all__ = [
@@ -46,12 +48,12 @@ BEYOND_USER: Final = "The user holds permissions that you lack"
 INACTIVE_ROLE: Final = "An inactive role of the user grants permissions that you lack"
 
 
-async def administers_access(user: User, context: MaybeUserCtx) -> bool:
+async def administers_access(user: UserColumns, context: MaybeUserCtx) -> bool:
     """Return whether `user` holds the right to administer access control."""
     return await crud_users.has_permissions(user=user, permissions=ACCESS_ADMINISTRATION, context=context)
 
 
-async def _holds_exactly(user: User, names: set[str], context: MaybeUserCtx) -> bool:
+async def _holds_exactly(user: UserColumns, names: set[str], context: MaybeUserCtx) -> bool:
     """
     Return whether `user` holds the permissions with exactly these names.
 
@@ -63,10 +65,10 @@ async def _holds_exactly(user: User, names: set[str], context: MaybeUserCtx) -> 
 
 async def _refusal(  # noqa: PLR0913
     *,
-    actor: User,
+    actor: UserColumns,
     settings: BaseKwikSettings,
     context: MaybeUserCtx,
-    target: User | None = None,
+    target: UserColumns | None = None,
     permissions: Iterable[str] = (),
     subject: str = "permissions",
     detail: str = BEYOND_CALLER,
@@ -103,10 +105,10 @@ async def _refusal(  # noqa: PLR0913
 
 async def refuse_beyond(  # noqa: PLR0913
     *,
-    actor: User,
+    actor: UserColumns,
     settings: BaseKwikSettings,
     context: MaybeUserCtx,
-    target: User | None = None,
+    target: UserColumns | None = None,
     permissions: Iterable[str] = (),
     subject: str = "permissions",
     detail: str = BEYOND_CALLER,
@@ -139,7 +141,7 @@ async def refuse_beyond(  # noqa: PLR0913
 
 
 async def impersonation_may_go_on(
-    *, impersonator: User, target: User, settings: BaseKwikSettings, context: MaybeUserCtx
+    *, impersonator: UserColumns, target: UserColumns, settings: BaseKwikSettings, context: MaybeUserCtx
 ) -> bool:
     """
     Return whether what allowed an impersonation still holds.
@@ -156,7 +158,7 @@ async def impersonation_may_go_on(
 
 
 async def _may_take_the_right(
-    user: User | None, role: Role | None, permission: Permission | None, context: UserCtx
+    user: UserColumns | None, role: RoleColumns | None, permission: PermissionColumns | None, context: UserCtx
 ) -> bool:
     """Return whether somebody may hold the right to administer access control through one of these."""
     if user is not None:
@@ -171,13 +173,17 @@ async def _has_administrator(session: AsyncSession) -> bool:
     """Return whether an active user holds the right to administer access control through active roles."""
     statement = (
         select(UserRole.user_id)
-        .join(User, User.id == UserRole.user_id)
-        .join(Role, Role.id == UserRole.role_id)
-        .join(RolePermission, RolePermission.role_id == Role.id)
-        .join(Permission, Permission.id == RolePermission.permission_id)
-        .where(User.is_active.is_(True), Role.is_active.is_(True), Permission.name.in_(ACCESS_ADMINISTRATION))
+        .join(declared.User, declared.User.id == UserRole.user_id)
+        .join(declared.Role, declared.Role.id == UserRole.role_id)
+        .join(RolePermission, RolePermission.role_id == declared.Role.id)
+        .join(declared.Permission, declared.Permission.id == RolePermission.permission_id)
+        .where(
+            declared.User.is_active.is_(True),
+            declared.Role.is_active.is_(True),
+            declared.Permission.name.in_(ACCESS_ADMINISTRATION),
+        )
         .group_by(UserRole.user_id)
-        .having(func.count(Permission.name.distinct()) == len(ACCESS_ADMINISTRATION))
+        .having(func.count(declared.Permission.name.distinct()) == len(ACCESS_ADMINISTRATION))
         .limit(1)
     )
     return await session.scalar(statement) is not None
@@ -188,9 +194,9 @@ async def administrator_kept(
     *,
     settings: BaseKwikSettings | None,
     context: UserCtx,
-    user: User | None = None,
-    role: Role | None = None,
-    permission: Permission | None = None,
+    user: UserColumns | None = None,
+    role: RoleColumns | None = None,
+    permission: PermissionColumns | None = None,
 ) -> AsyncGenerator[None]:
     """
     Refuse the change in the block when it leaves nobody who can administer access control.
@@ -226,7 +232,7 @@ async def administrator_kept(
 
 
 def refuse_own_deactivation(
-    user: User, *, settings: BaseKwikSettings, context: UserCtx, impersonator_id: str | None
+    user: UserColumns, *, settings: BaseKwikSettings, context: UserCtx, impersonator_id: str | None
 ) -> None:
     """
     Refuse to deactivate the account with which the caller is signed in, their own one under an impersonation too.

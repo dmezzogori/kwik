@@ -21,9 +21,9 @@ from kwik.crud import Context, CRUDUsers, crud_users
 from kwik.dependencies import Session  # noqa: TC001 - FastAPI resolves endpoint annotations at runtime
 from kwik.exceptions import AuthenticationFailedError
 from kwik.exceptions.base import TokenValidationError
-from kwik.models import Role, User
 from kwik.schemas import UserPasswordChange
 from kwik.security import generate_password_reset_token, hash_password, verify_password, verify_password_reset_token
+from tests.app_models import Role, User
 from tests.shared import marker_name
 
 if TYPE_CHECKING:

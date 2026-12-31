@@ -23,8 +23,8 @@ if TYPE_CHECKING:
 
     from kwik.crud import UserCtx
     from kwik.database import KwikAsyncSession
-    from kwik.models import Role, User
     from kwik.testing.fixtures.factories import RoleFactory, UserFactory
+    from tests.app_models import Role, User
 
 ACTIVE_PERMISSION = "reports:read"
 INACTIVE_PERMISSION = "reports:write"

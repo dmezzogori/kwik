@@ -35,16 +35,16 @@ from kwik.testing.seed import ADMIN_ROLE, add_admin_role, load_role, load_user
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
 
-    from kwik.models import Permission, Role, User
+    from kwik.models import PermissionColumns, RoleColumns, UserColumns
 
 
 @dataclass
 class ScenarioResult:
     """Container for all entities created by a scenario build."""
 
-    users: dict[str, User] = field(default_factory=dict)
-    roles: dict[str, Role] = field(default_factory=dict)
-    permissions: dict[str, Permission] = field(default_factory=dict)
+    users: dict[str, UserColumns] = field(default_factory=dict)
+    roles: dict[str, RoleColumns] = field(default_factory=dict)
+    permissions: dict[str, PermissionColumns] = field(default_factory=dict)
 
 
 @dataclass
@@ -205,7 +205,7 @@ class Scenario:
 
         return self
 
-    async def build(self, *, session: AsyncSession, admin_user: User | None = None) -> ScenarioResult:  # noqa: C901, PLR0912
+    async def build(self, *, session: AsyncSession, admin_user: UserColumns | None = None) -> ScenarioResult:  # noqa: C901, PLR0912
         """
         Build the scenario by creating all specified entities, and load them with their relationships.
 

@@ -1,8 +1,12 @@
 """Database base configuration and declarative base."""
 
+from typing import TYPE_CHECKING, Any, ClassVar
+
 from sqlalchemy import MetaData
 from sqlalchemy.ext.asyncio import AsyncAttrs
-from sqlalchemy.orm import DeclarativeBase
+from sqlalchemy.orm import DeclarativeBase, declared_attr, registry
+
+from ._registry import note, refuse_other_base, refuse_unfit, table_to_note
 
 
 class Base(AsyncAttrs, DeclarativeBase):
@@ -18,6 +22,49 @@ class Base(AsyncAttrs, DeclarativeBase):
             "pk": "pk_%(table_name)s",
         }
     )
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:  # noqa: ANN401 - as SQLAlchemy takes them
+        """
+        Map a model, and look at one for a table of kwik before that, and note it afterwards.
+
+        Here and not in the mixins, whose turn comes after SQLAlchemy when a class names them after the base.
+        """
+        table = table_to_note(cls)
+        if table is not None:
+            refuse_unfit(cls, table, Base.metadata)
+        super().__init_subclass__(**kwargs)
+        if table is not None:
+            note(cls, table)
+
+
+if TYPE_CHECKING:
+
+    class KwikTable(Base):
+        """
+        What the columns of kwik's tables have in common, as a type checker sees it.
+
+        For that they are models: whatever kwik hands out with the type `UserColumns` is an object of a class on `Base`.
+        """
+
+        __abstract__ = True
+        __kwik_table__: ClassVar[str]
+
+else:
+
+    class KwikTable:
+        """What the columns of kwik's tables have in common: the name of the table, and that they need kwik's base."""
+
+        def __init_subclass__(cls, **kwargs: Any) -> None:  # noqa: ANN401 - as the other base takes them
+            """Refuse a class with another declarative base."""
+            if not issubclass(cls, Base) and isinstance(getattr(cls, "registry", None), registry):
+                refuse_other_base(cls)
+            super().__init_subclass__(**kwargs)
+
+        @declared_attr.directive
+        def _kwik_has_its_base(cls) -> None:  # noqa: N805 - as SQLAlchemy calls it
+            """Refuse the same when the other base comes first: SQLAlchemy reads this before it makes the table."""
+            if not issubclass(cls, Base):
+                refuse_other_base(cls)
 
 
 __all__ = ["Base"]

@@ -30,6 +30,55 @@ and for a function of kwik that has such a name:
 - On Python 3.14.0, `mock` with `autospec=True` on something of kwik fails for the same reason. It works on 3.14.4, so
   use the newest 3.14.
 
+## Models {#models}
+
+`User`, `Role`, `Permission` and `ApiKey` are classes of your application now. kwik has their columns, and no longer maps
+a table by itself. An application that adds nothing to them imports kwik's plain classes:
+
+```python
+# kwik 2.9
+from kwik.models import ApiKey, Permission, Role, User
+
+# kwik 3.0
+from kwik.models.plain import ApiKey, Permission, Role, User
+```
+
+The tables are the same, so this needs no migration of the database. An application that has columns of its own for a
+user declares the class in place of that import, and imports its own class wherever it imported the one of kwik:
+
+```python
+from sqlalchemy.orm import Mapped, mapped_column
+
+from kwik.models import Base, UserColumns
+from kwik.models.plain import ApiKey, Permission, Role
+
+
+class User(UserColumns, Base):
+    __tablename__ = "users"
+
+    company: Mapped[str] = mapped_column(server_default="")
+```
+
+- **Write it beside your models**, in a module that is imported before the application starts and before a task runs.
+  Each class is mapped when Python reads it, and those of `kwik.models.plain` when their name is imported. kwik looks
+  the class up when its own code runs.
+- **`User`, `Role` and `Permission` belong together**, and `ApiKey` needs the three. With only some of them an
+  application does not start, and the first `AsyncRunner.run` raises: a `ModelNotDeclaredError` has the lines to write.
+  `ApiKey` is needed when a route takes API keys. An application that uses none of the four imports none, and then has
+  none of their tables in `Base.metadata`.
+- **In the `env.py` of Alembic** import the module with the models, and call `check_models()` from `kwik.models` after
+  that. Without the classes, `alembic revision --autogenerate` would write a migration that drops their tables.
+- **There is one class for each table**, with the name of the table that kwik has, on `kwik.models.Base`. Anything else
+  is a `TypeError` when Python reads the class, and so is `kwik.models.plain.User` beside a `User` of your own. A class
+  that is derived from yours, as `Reader(User)`, is none for the table.
+- **`UserRole` and `RolePermission`** are still in `kwik.models`. They are mapped when the third of `User`, `Role` and
+  `Permission` is there, so import these before you use one of the two in a statement at the top of a module.
+- **A model with `AuthSessionColumns`** comes after the `User`.
+- **Your tests** import the module with the models in the `conftest.py`, as the fixtures of `kwik.testing` need them.
+
+For a type checker the functions of kwik return `UserColumns`, `RoleColumns` and so on, where they returned `User` and
+`Role`.
+
 ## Parts of kwik that you replace {#parts}
 
 An application whose users follow another rule set the class of `crud_users`. In 3.0 it gives kwik an instance of its
@@ -85,8 +134,13 @@ The table has each name that kwik 3.0 removes, with what to use instead. An impo
 | `kwik.crud.permissions.CRUDPermission` | `kwik.crud.CRUDPermissions` |
 | `kwik.crud.roles.CRUDRole` | `kwik.crud.CRUDRoles` |
 | `kwik.crud.users._CRUDUsers` | `kwik.crud.CRUDUsers` |
+| `kwik.models.api_key.ApiKey`, `kwik.models.ApiKey` | `kwik.models.plain.ApiKey` |
+| `kwik.models.user.Permission`, `kwik.models.Permission` | `kwik.models.plain.Permission` |
+| `kwik.models.user.Role`, `kwik.models.Role` | `kwik.models.plain.Role` |
+| `kwik.models.user.User`, `kwik.models.User` | `kwik.models.plain.User` |
 
-The methods of these classes are the same.
+The methods of the classes in `kwik.crud` are the same. For the four of `kwik.models`: where your application declares
+a class of its own, import that one and not the plain one, see [Models](#models).
 
 [using]: autocrud.md#replacing-in-tests
 [changelog]: https://github.com/dmezzogori/kwik/blob/main/CHANGELOG.md

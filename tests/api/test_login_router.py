@@ -32,11 +32,11 @@ from kwik.security import (
 
 if TYPE_CHECKING:
     from kwik.database import KwikAsyncSession
-    from kwik.models import User
     from kwik.settings import BaseKwikSettings
     from kwik.testing import IdentityAwareTestClient
     from kwik.testing.client import KwikClient
     from kwik.testing.fixtures.factories import UserFactory
+    from tests.app_models import User
 
 # Constants for magic values
 MIN_JWT_TOKEN_LENGTH = 50

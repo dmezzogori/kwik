@@ -10,17 +10,20 @@ from datetime import datetime  # noqa: TC003
 from typing import TYPE_CHECKING
 
 from sqlalchemy import DateTime, ForeignKey, String, func
-from sqlalchemy.orm import Mapped, mapped_column, relationship
+from sqlalchemy.orm import Mapped, declared_attr, mapped_column, relationship
 
-from .base import Base
+from kwik._removed_names import removed_names
+
+from ._registry import noted
+from .base import KwikTable
 
 if TYPE_CHECKING:
-    from .user import User
+    from .user import UserColumns
 
 
-class ApiKey(Base):
+class ApiKeyColumns(KwikTable):
     """
-    Persistent API key record.
+    The columns of a persistent API key record, for a model with the table ``api_keys``.
 
     Keys are stored as SHA-256 hashes. The plaintext key is returned
     exactly once at creation time and never persisted. The ``key_suffix``
@@ -41,11 +44,11 @@ class ApiKey(Base):
             transaction holds the row. A request that fails then counts too, unless the
             session was in a transaction already.
         created_at: Auto-set on row creation.
-        user: Relationship to the owning ``User``.
+        user: Relationship to the owning user.
 
     """
 
-    __tablename__ = "api_keys"
+    __kwik_table__ = "api_keys"
 
     id: Mapped[int] = mapped_column(primary_key=True)
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), nullable=False, index=True)
@@ -58,7 +61,13 @@ class ApiKey(Base):
     last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
 
-    user: Mapped[User] = relationship("User", lazy="joined")
+    @declared_attr
+    def user(cls) -> Mapped[UserColumns]:  # noqa: N805 - as SQLAlchemy calls it
+        """Return the relationship to the user whose permissions the key has."""
+        return relationship(lambda: noted("users"), lazy="joined")
 
 
-__all__ = ["ApiKey"]
+__all__ = ["ApiKeyColumns"]
+
+if not TYPE_CHECKING:
+    __getattr__ = removed_names(__name__, in_3_0={"ApiKey": "kwik.models.plain.ApiKey"})

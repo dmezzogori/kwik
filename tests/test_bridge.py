@@ -21,8 +21,8 @@ from kwik.concurrency import run_blocking
 from kwik.crud import Context, crud_users
 from kwik.database import after_commit, create_async_session
 from kwik.exceptions import InactiveUserError, KwikError
-from kwik.models import Role, User
 from kwik.security import decode_token
+from tests.app_models import Role, User
 from tests.crud.models_for_tests import Child, Parent
 from tests.shared import MARKER_PREFIX, marker_name
 

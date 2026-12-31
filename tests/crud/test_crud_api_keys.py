@@ -16,12 +16,12 @@ from kwik.applications import Kwik
 from kwik.crud import Context, NewApiKey, crud_api_keys
 from kwik.dependencies import ApiKeyContext, Session  # noqa: TC001 - FastAPI resolves endpoint annotations at runtime
 from kwik.exceptions import BadRequestError, EntityNotFoundError
-from kwik.models import ApiKey, User
 from kwik.routers import ApiKeyRouter
 from kwik.schemas import ApiKeyDefinition, ApiKeyIssued, ApiKeyProfile
 from kwik.security import hash_api_key
 from kwik.testing.client import KwikClient
 from kwik.testing.fixtures import bind_app_sessions
+from tests.app_models import ApiKey, User
 
 if TYPE_CHECKING:
     from kwik.database import KwikAsyncSession

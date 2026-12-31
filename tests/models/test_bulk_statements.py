@@ -5,8 +5,9 @@ from typing import TYPE_CHECKING
 import pytest
 from sqlalchemy import insert, inspect, select, update
 
-from kwik.models import ApiKey, Permission, Role, RolePermission, User, UserRole
+from kwik.models import RolePermission, UserRole
 from kwik.security import get_password_hash
+from tests.app_models import ApiKey, Permission, Role, User
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence

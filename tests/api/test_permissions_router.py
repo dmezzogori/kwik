@@ -12,9 +12,9 @@ from http import HTTPStatus
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from kwik.models import User
     from kwik.testing import IdentityAwareTestClient
     from kwik.testing.client import KwikClient
+    from tests.app_models import User
 
 # Constants for magic values to satisfy ruff linting
 NONEXISTENT_PERMISSION_ID = 99999

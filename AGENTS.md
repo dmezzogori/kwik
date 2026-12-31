@@ -69,6 +69,9 @@ uv run pytest tests/crud/test_crud_users.py
 # Run specific test method
 uv run pytest tests/crud/test_crud_users.py::TestUserCRUD::test_create_user
 
+# Run all tests with the classes of an application for kwik's tables, as CI does after the plain ones
+KWIK_TEST_MODELS=own uv run pytest
+
 # Run the proxies of the handbook's page, which are left out by default (needs Docker)
 uv run pytest -m proxies -n 0 --no-cov
 
@@ -89,6 +92,7 @@ uv run pytest --no-cov --disable-warnings --tb=short
 ```
 tests/
 ├── conftest.py    # The testing plugin and fixtures of this suite
+├── app_models.py  # The classes for kwik's tables, from which every test imports User, Role, Permission and ApiKey
 ├── shared.py      # marker_name() and other helpers that tests import
 ├── support.py     # Helpers for applications and sessions in tests
 ├── api/           # Endpoints of the built-in routers
@@ -97,6 +101,7 @@ tests/
 ├── crud/          # AutoCRUD and the CRUD classes of users, roles, permissions
 ├── dependencies/  # Sessions, commits, bearer and API key authentication, list queries
 ├── models/        # Models
+├── own_models/    # Declaring classes for kwik's tables, and kwik with those of an application
 ├── proxies/       # The configurations of the handbook's proxy.md, with nginx, Caddy and Traefik in containers
 ├── security/      # Tokens and passwords
 ├── testing/       # The testing plugin, clients, scenarios and factories

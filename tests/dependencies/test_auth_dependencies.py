@@ -29,11 +29,11 @@ from kwik.dependencies import (
 )
 from kwik.dependencies.api_key import _verify_api_key
 from kwik.exceptions import AccessDeniedError, KwikError, kwik_exception_handler
-from kwik.models import ApiKey
 from kwik.security import create_token, decode_token
 from kwik.testing import Scenario, using
 from kwik.testing.client import KwikClient
 from kwik.testing.fixtures import bind_app_sessions
+from tests.app_models import ApiKey
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Callable, Iterator, Sequence
@@ -42,9 +42,9 @@ if TYPE_CHECKING:
 
     from kwik.auth import AuthSession
     from kwik.database import KwikAsyncSession
-    from kwik.models import Permission, User
     from kwik.settings import BaseKwikSettings
     from kwik.testing.fixtures.factories import PermissionFactory, UserFactory
+    from tests.app_models import Permission, User
 
 TOKEN_PATH = "/token"
 ME_PATH = "/me"

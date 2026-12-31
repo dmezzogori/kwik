@@ -20,7 +20,8 @@ from kwik._access import ACCESS_ADMINISTRATION
 from kwik.core.enum import Permissions
 from kwik.crud import Context, crud_roles, crud_users
 from kwik.logging import logger
-from kwik.models import Permission, Role, RolePermission, User
+from kwik.models import RolePermission
+from kwik.models._registry import declared
 from kwik.schemas import PermissionDefinition, RoleDefinition, RoleUpdate, UserRegistration
 from kwik.settings import BaseKwikSettings, _plain
 
@@ -31,6 +32,7 @@ if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
 
     from kwik.crud import UserCtx
+    from kwik.models import RoleColumns, UserColumns
 
 __all__ = ["ADMIN_ROLE", "register_first_administrator", "seed_admin_user", "seed_permissions"]
 
@@ -45,18 +47,22 @@ _CHANGE_IT = (
 _DEFAULT_PASSWORD = BaseKwikSettings.model_fields["FIRST_SUPERUSER_PASSWORD"].default
 
 
-async def load_user(session: AsyncSession, user_id: int) -> User:
+async def load_user(session: AsyncSession, user_id: int) -> UserColumns:
     """Load the user with its roles, their permissions and user counts, replacing whatever the session holds for it."""
     statement = (
-        select(User)
-        .where(User.id == user_id)
-        .options(selectinload(User.roles).options(selectinload(Role.permissions), undefer(Role.user_count)))
+        select(declared.User)
+        .where(declared.User.id == user_id)
+        .options(
+            selectinload(declared.User.roles).options(
+                selectinload(declared.Role.permissions), undefer(declared.Role.user_count)
+            )
+        )
         .execution_options(populate_existing=True)
     )
     return (await session.scalars(statement)).one()
 
 
-async def add_admin_role(context: UserCtx) -> Role:
+async def add_admin_role(context: UserCtx) -> RoleColumns:
     """
     Return the `admin` role holding every built-in permission that the database has, as the context's user.
 
@@ -67,8 +73,8 @@ async def add_admin_role(context: UserCtx) -> Role:
     role = await crud_roles.create_if_not_exist(
         obj_in=RoleDefinition(name=ADMIN_ROLE, is_active=True), context=context, filters={"name": ADMIN_ROLE}
     )
-    built_in = select(literal(role.id), Permission.id, literal(context.user.id)).where(
-        Permission.name.in_([permission.value for permission in Permissions])
+    built_in = select(literal(role.id), declared.Permission.id, literal(context.user.id)).where(
+        declared.Permission.name.in_([permission.value for permission in Permissions])
     )
     await context.session.execute(
         insert(RolePermission)
@@ -82,13 +88,15 @@ def _may_administer(role_condition: ColumnElement[bool]) -> ColumnElement[bool]:
     """Return the condition that a user holds the right to administer, through roles that fulfil `role_condition`."""
     return and_(
         *(
-            User.roles.any(and_(Role.permissions.any(Permission.name == permission.value), role_condition))
+            declared.User.roles.any(
+                and_(declared.Role.permissions.any(declared.Permission.name == permission.value), role_condition)
+            )
             for permission in ACCESS_ADMINISTRATION
         )
     )
 
 
-async def _find_admin(session: AsyncSession, settings: BaseKwikSettings) -> tuple[User, str] | None:
+async def _find_admin(session: AsyncSession, settings: BaseKwikSettings) -> tuple[UserColumns, str] | None:
     """
     Return the user who counts as the administrator, and by what; None when there is nobody.
 
@@ -100,17 +108,19 @@ async def _find_admin(session: AsyncSession, settings: BaseKwikSettings) -> tupl
         return user, "has the email FIRST_SUPERUSER"
     for condition, reason in (
         (_may_administer(true()), f"holds {' and '.join(ACCESS_ADMINISTRATION)}"),
-        (User.roles.any(Role.name == ADMIN_ROLE), f"has the role `{ADMIN_ROLE}`"),
+        (declared.User.roles.any(declared.Role.name == ADMIN_ROLE), f"has the role `{ADMIN_ROLE}`"),
     ):
-        user = await session.scalar(select(User).where(condition).order_by(User.id).limit(1))
+        user = await session.scalar(select(declared.User).where(condition).order_by(declared.User.id).limit(1))
         if user is not None:
             return user, reason
     return None
 
 
-async def _log_found_admin(session: AsyncSession, admin: User, reason: str) -> None:
+async def _log_found_admin(session: AsyncSession, admin: UserColumns, reason: str) -> None:
     """Log that `admin` was found in place of a new administrator: as a warning when nobody can administer."""
-    can_administer = select(User.id).where(User.is_active, _may_administer(Role.is_active)).limit(1)
+    can_administer = (
+        select(declared.User.id).where(declared.User.is_active, _may_administer(declared.Role.is_active)).limit(1)
+    )
     if await session.scalar(can_administer) is not None:
         logger.info("No administrator created: user {} {}.", admin.id, reason)
         return
@@ -128,7 +138,7 @@ def _has_default_password(settings: BaseKwikSettings) -> bool:
     return _plain(settings.FIRST_SUPERUSER_PASSWORD) == _DEFAULT_PASSWORD
 
 
-async def _register_first_administrator(session: AsyncSession, settings: BaseKwikSettings) -> User:
+async def _register_first_administrator(session: AsyncSession, settings: BaseKwikSettings) -> UserColumns:
     """
     Create the user of the first administrator, without a role.
 
@@ -181,13 +191,17 @@ async def seed_permissions(names: Iterable[str], *, context: UserCtx) -> None:
     wanted = dict.fromkeys(PermissionDefinition(name=name).name for name in names)
     if not wanted:
         return
-    existing = set(await context.session.scalars(select(Permission.name).where(Permission.name.in_(wanted))))
+    existing = set(
+        await context.session.scalars(select(declared.Permission.name).where(declared.Permission.name.in_(wanted)))
+    )
     rows = [{"name": name, "creator_user_id": context.user.id} for name in wanted if name not in existing]
     if rows:
-        await context.session.execute(insert(Permission).values(rows).on_conflict_do_nothing(index_elements=["name"]))
+        await context.session.execute(
+            insert(declared.Permission).values(rows).on_conflict_do_nothing(index_elements=["name"])
+        )
 
 
-async def register_first_administrator(session: AsyncSession, settings: BaseKwikSettings) -> User | None:
+async def register_first_administrator(session: AsyncSession, settings: BaseKwikSettings) -> UserColumns | None:
     """
     Create the first user of an empty database, and return them; None when the database has a user already.
 
@@ -206,7 +220,7 @@ async def register_first_administrator(session: AsyncSession, settings: BaseKwik
 
     """
     await session.execute(select(func.pg_advisory_xact_lock(_SEED_LOCK)))
-    if await session.scalar(select(User.id).limit(1)) is not None:
+    if await session.scalar(select(declared.User.id).limit(1)) is not None:
         logger.info("No first administrator created: the database has users.")
         return None
     user = await _register_first_administrator(session, settings)
@@ -220,7 +234,7 @@ async def register_first_administrator(session: AsyncSession, settings: BaseKwik
     return user
 
 
-async def seed_admin_user(session: AsyncSession, settings: BaseKwikSettings) -> User:
+async def seed_admin_user(session: AsyncSession, settings: BaseKwikSettings) -> UserColumns:
     """
     Create the built-in permissions and the first administrator, where they are missing, and return the administrator.
 

@@ -11,11 +11,11 @@ from sqlalchemy.ext.asyncio import create_async_engine
 
 from kwik.core.enum import Permissions
 from kwik.crud import Context, crud_permissions, crud_users
-from kwik.models import Permission
 from kwik.schemas import PermissionDefinition
 from kwik.testing.fixtures import seed_admin_user
 from kwik.testing.seed import load_user
 from tests.api_table import TOOL_ROOT, load_table
+from tests.app_models import Permission
 from tests.testing.inner_run import INI, LIMIT_SECONDS
 
 if TYPE_CHECKING:
@@ -26,8 +26,8 @@ if TYPE_CHECKING:
 
     from kwik.crud import NoUserCtx
     from kwik.database import KwikAsyncSession
-    from kwik.models import User
     from kwik.settings import BaseKwikSettings
+    from tests.app_models import User
 
 REGULAR_USER_EMAIL = "regular@example.com"
 # The packages whose public names the API table lists.
@@ -126,6 +126,7 @@ def _database_conftest(settings: BaseKwikSettings, database: str) -> str:
     return f"""
 import pytest
 
+from kwik.models.plain import ApiKey, Permission, Role, User
 from kwik.settings import BaseKwikSettings
 
 pytest_plugins = ("kwik.testing.fixtures",)

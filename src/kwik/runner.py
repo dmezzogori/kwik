@@ -25,6 +25,7 @@ from kwik._callables import describe_callable
 from kwik.core.password_policy import configure_password_policy
 from kwik.database import async_session_scope, create_async_engine, create_async_session
 from kwik.logging import logger
+from kwik.models import check_models
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Awaitable, Callable, Generator
@@ -504,9 +505,13 @@ class AsyncRunner:
         RuntimeError
             When an event loop is running in this thread, or this is an AnyIO worker thread, where FastAPI runs sync
             request handlers. ``coro_fn`` is not called.
+        ModelNotDeclaredError
+            When the application has some of the classes `User`, `Role` and `Permission`, and not all of them.
+            ``coro_fn`` is not called.
 
         """
         _refuse_where_a_loop_runs()
+        check_models()
         current = _Run()
         try:
             with current.signal_handlers():

@@ -124,6 +124,7 @@ import kwik
 for info in pkgutil.walk_packages(kwik.__path__, "kwik."):
     importlib.import_module(info.name)
 
+from kwik.models.plain import ApiKey, Permission, Role, User
 from kwik import crud
 for name, kind in {names!r}:
     given = type("Own" + kind, (getattr(crud, kind),), {{}})()
@@ -135,6 +136,7 @@ for name, kind in {names!r}:
 
 GIVE_TWICE = """
 from kwik.crud import CRUDUsers, crud_users, use_crud_users
+from kwik.models.plain import ApiKey, Permission, Role, User
 
 class AppUsers(CRUDUsers):
     async def get_by_email(self, *, email, context):
@@ -151,6 +153,7 @@ except RuntimeError as error:
 
 APPLICATION = """
 from kwik.crud import CRUDUsers, use_crud_users
+from kwik.models.plain import ApiKey, Permission, Role, User
 
 class AppUsers(CRUDUsers):
     pass
@@ -160,6 +163,7 @@ crud_users = use_crud_users(AppUsers())
 
 GIVE_TOO_LATE = """
 from kwik.crud import CRUDUsers, crud_users, use_crud_users
+from kwik.models.plain import ApiKey, Permission, Role, User
 
 crud_users.model
 try:

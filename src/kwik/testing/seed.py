@@ -15,30 +15,30 @@ from sqlalchemy import select
 from sqlalchemy.orm import selectinload, undefer
 
 from kwik.crud import Context, crud_users
-from kwik.models import Role
+from kwik.models._registry import declared
 from kwik.schemas import UserRegistration
 from kwik.seed import ADMIN_ROLE, add_admin_role, load_user, seed_admin_user
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
 
-    from kwik.models import User
+    from kwik.models import RoleColumns, UserColumns
 
 __all__ = ["ADMIN_ROLE", "add_admin_role", "load_role", "load_user", "seed_admin_user", "seed_regular_user"]
 
 
-async def load_role(session: AsyncSession, role_id: int) -> Role:
+async def load_role(session: AsyncSession, role_id: int) -> RoleColumns:
     """Load the role with its permissions and its user count, replacing whatever the session holds for it."""
     statement = (
-        select(Role)
-        .where(Role.id == role_id)
-        .options(selectinload(Role.permissions), undefer(Role.user_count))
+        select(declared.Role)
+        .where(declared.Role.id == role_id)
+        .options(selectinload(declared.Role.permissions), undefer(declared.Role.user_count))
         .execution_options(populate_existing=True)
     )
     return (await session.scalars(statement)).one()
 
 
-async def seed_regular_user(*, session: AsyncSession, email: str) -> User:
+async def seed_regular_user(*, session: AsyncSession, email: str) -> UserColumns:
     """Create an active regular user without roles, with the email ``email``. Idempotent."""
     regular_user = await crud_users.create_if_not_exist(
         obj_in=UserRegistration(

@@ -10,9 +10,9 @@ from kwik.api import build_api_router
 from tests.support import admin_headers_for
 
 if TYPE_CHECKING:
-    from kwik.models import User
     from kwik.testing.client import KwikClient
     from kwik.testing.fixtures.factories import RoleFactory
+    from tests.app_models import User
 
 API = "/api/v1"
 TOO_LARGE = 99999999999999

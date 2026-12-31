@@ -58,6 +58,10 @@ jobs:
 
     - name: Run tests
       run: uv run pytest
+
+    # The same tests with the classes of an application for kwik's tables, see tests/app_models.py.
+    - name: Run tests with models of an application
+      run: KWIK_TEST_MODELS=own uv run pytest
         
     - name: Upload coverage reports to Codecov
       uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32 # v7

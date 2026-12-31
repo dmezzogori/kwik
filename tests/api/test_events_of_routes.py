@@ -32,9 +32,9 @@ from kwik.dependencies import (  # noqa: TC001 - as above
     current_user,
 )
 from kwik.exceptions import AccessDeniedError, AuthenticationFailedError
-from kwik.models import User
 from kwik.schemas import AdminPasswordReset, UserPasswordChange, UserProfileUpdate
 from kwik.security import create_refresh_token, generate_password_reset_token
+from tests.app_models import User
 from tests.shared import marker_name
 
 if TYPE_CHECKING:

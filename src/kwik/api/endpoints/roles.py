@@ -25,12 +25,12 @@ from kwik.schemas import (
 from ._names import without_name
 
 if TYPE_CHECKING:
-    from kwik.models import Permission, Role, User
+    from kwik.models import PermissionColumns, RoleColumns, UserColumns
 
 roles_router = AuthenticatedRouter(prefix="/roles")
 
 
-async def _forbid_granting(role: Role, context: UserContext, settings: Settings) -> None:
+async def _forbid_granting(role: RoleColumns, context: UserContext, settings: Settings) -> None:
     """
     Refuse to hand out `role` when it grants permissions the caller lacks.
 
@@ -49,7 +49,7 @@ async def _forbid_granting(role: Role, context: UserContext, settings: Settings)
     )
 
 
-async def _forbid_changing(role: Role, context: UserContext, settings: Settings) -> None:
+async def _forbid_changing(role: RoleColumns, context: UserContext, settings: Settings) -> None:
     """
     Refuse to rename `role`, to switch it off or to take away what it gives, when it grants what the caller lacks.
 
@@ -69,7 +69,7 @@ async def _forbid_changing(role: Role, context: UserContext, settings: Settings)
     response_model=Paginated[RoleProfile],
     dependencies=(has_permission(Permissions.role_read),),
 )
-async def read_roles(q: ListQuery, context: UserContext) -> Page[Role]:
+async def read_roles(q: ListQuery, context: UserContext) -> Page[RoleColumns]:
     """Retrieve roles."""
     total, data = await crud_roles.get_multi(context=context, **q)
     return {"total": total, "data": data}
@@ -80,7 +80,7 @@ async def read_roles(q: ListQuery, context: UserContext) -> Page[Role]:
     response_model=RoleProfile,
     dependencies=(has_permission(Permissions.role_create),),
 )
-async def create_role(role_in: RoleDefinition, context: UserContext) -> Role:
+async def create_role(role_in: RoleDefinition, context: UserContext) -> RoleColumns:
     """Create new role."""
     role = await crud_roles.get_by_name(name=role_in.name, context=context)
     if role is not None:
@@ -94,7 +94,7 @@ async def create_role(role_in: RoleDefinition, context: UserContext) -> Role:
     response_model=RoleProfile,
     dependencies=(has_permission(Permissions.role_read),),
 )
-async def read_role_by_id(role_id: int, context: UserContext) -> Role:
+async def read_role_by_id(role_id: int, context: UserContext) -> RoleColumns:
     """Get a specific role by id."""
     return await crud_roles.get_if_exist(entity_id=role_id, context=context)
 
@@ -104,7 +104,7 @@ async def read_role_by_id(role_id: int, context: UserContext) -> Role:
     response_model=RoleProfile,
     dependencies=(has_permission(Permissions.role_update),),
 )
-async def update_role(role_id: int, role_in: RoleUpdate, context: UserContext, settings: Settings) -> Role:
+async def update_role(role_id: int, role_in: RoleUpdate, context: UserContext, settings: Settings) -> RoleColumns:
     """
     Update a role.
 
@@ -135,7 +135,7 @@ async def update_role(role_id: int, role_in: RoleUpdate, context: UserContext, s
     response_model=RoleProfile,
     dependencies=(has_permission(Permissions.role_delete),),
 )
-async def delete_role(role_id: int, context: UserContext) -> Role:
+async def delete_role(role_id: int, context: UserContext) -> RoleColumns:
     """Delete a role."""
     role = await crud_roles.get_if_exist(entity_id=role_id, context=context)
     return await crud_roles.delete(entity_id=role.id, context=context)
@@ -151,7 +151,7 @@ async def delete_role(role_id: int, context: UserContext) -> Role:
         ),
     ),
 )
-async def read_permissions_by_role(role_id: int, context: UserContext) -> list[Permission]:
+async def read_permissions_by_role(role_id: int, context: UserContext) -> list[PermissionColumns]:
     """Get permissions associated to a role."""
     role = await crud_roles.get_if_exist(entity_id=role_id, context=context)
     return await crud_roles.get_permissions_assigned_to(role=role, context=context)
@@ -167,7 +167,7 @@ async def read_permissions_by_role(role_id: int, context: UserContext) -> list[P
         ),
     ),
 )
-async def read_available_permissions_for_role(role_id: int, context: UserContext) -> list[Permission]:
+async def read_available_permissions_for_role(role_id: int, context: UserContext) -> list[PermissionColumns]:
     """Get all permissions available to assign to the given role."""
     role = await crud_roles.get_if_exist(entity_id=role_id, context=context)
     return await crud_roles.get_permissions_assignable_to(role=role, context=context)
@@ -183,7 +183,7 @@ async def read_available_permissions_for_role(role_id: int, context: UserContext
         ),
     ),
 )
-async def users_with_role(role_id: int, context: UserContext) -> list[User]:
+async def users_with_role(role_id: int, context: UserContext) -> list[UserColumns]:
     """Get users associated to a role."""
     role = await crud_roles.get_if_exist(entity_id=role_id, context=context)
     return await crud_roles.get_users_with(role=role, context=context)
@@ -199,7 +199,7 @@ async def users_with_role(role_id: int, context: UserContext) -> list[User]:
         ),
     ),
 )
-async def available_users_for_role(role_id: int, context: UserContext) -> list[User]:
+async def available_users_for_role(role_id: int, context: UserContext) -> list[UserColumns]:
     """Get users available to assign to a role."""
     return await crud_roles.get_users_without(role_id=role_id, context=context)
 
@@ -214,7 +214,9 @@ async def available_users_for_role(role_id: int, context: UserContext) -> list[U
         ),
     ),
 )
-async def assign_permission_to_role(role_id: int, assignment: RolePermissionAssignment, context: UserContext) -> Role:
+async def assign_permission_to_role(
+    role_id: int, assignment: RolePermissionAssignment, context: UserContext
+) -> RoleColumns:
     """
     Assign a permission to a role.
 
@@ -251,7 +253,7 @@ async def remove_permission_from_role(
     context: UserContext,
     # An application that calls this function without it, as it could before, can take the last administrator.
     settings: _SettingsIfGiven = None,
-) -> Role:
+) -> RoleColumns:
     """
     Remove a permission from a role.
 
@@ -285,7 +287,7 @@ async def assign_user_to_role(
     assignment: RoleUserAssignment,
     context: UserContext,
     settings: Settings,
-) -> Role:
+) -> RoleColumns:
     """
     Assign a user to a role.
 
@@ -314,7 +316,7 @@ async def assign_user_to_role(
         ),
     ),
 )
-async def remove_user_from_role(role_id: int, user_id: int, context: UserContext, settings: Settings) -> Role:
+async def remove_user_from_role(role_id: int, user_id: int, context: UserContext, settings: Settings) -> RoleColumns:
     """
     Remove a user from a role.
 
@@ -346,7 +348,7 @@ async def remove_user_from_role(role_id: int, user_id: int, context: UserContext
         ),
     ),
 )
-async def remove_all_permissions_from_role(role_id: int, context: UserContext, settings: Settings) -> Role:
+async def remove_all_permissions_from_role(role_id: int, context: UserContext, settings: Settings) -> RoleColumns:
     """
     Remove all permission associations from a role.
 
@@ -378,7 +380,7 @@ async def remove_all_permissions_from_role(role_id: int, context: UserContext, s
         ),
     ),
 )
-async def remove_all_users_from_role(role_id: int, context: UserContext, settings: Settings) -> Role:
+async def remove_all_users_from_role(role_id: int, context: UserContext, settings: Settings) -> RoleColumns:
     """
     Remove all user associations from a role.
 

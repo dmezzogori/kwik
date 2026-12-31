@@ -20,11 +20,11 @@ from sqlalchemy import text
 from kwik.api.api import api_router
 from kwik.applications import Kwik
 from kwik.auth import InMemoryLoginLimiter
-from kwik.models import Role
 from kwik.security import decode_token
 from kwik.testing import IdentityAwareTestClient
 from kwik.testing.fixtures import DEFAULT_ALLOWED_THREAD_PREFIXES
 from kwik.testing.fixtures.app_client import LifespanRegistry, bound_client
+from tests.app_models import Role
 from tests.testing.inner_run import LIMIT_SECONDS
 from tests.testing.role_app import (
     CRASH_PATH,
@@ -46,9 +46,9 @@ if TYPE_CHECKING:
 
     from kwik.auth import InMemoryAuthSessionStore, PasswordReset
     from kwik.database import KwikAsyncSession
-    from kwik.models import User
     from kwik.settings import BaseKwikSettings
     from kwik.testing.client import KwikClient
+    from tests.app_models import User
 
     type Bind = Callable[..., AbstractAsyncContextManager[KwikClient]]
 
@@ -625,7 +625,7 @@ from fastapi import APIRouter, Request
 from sqlalchemy import delete, select
 
 from kwik.applications import Kwik
-from kwik.models import Role
+from kwik.models.plain import Role
 
 NAME = "kwik-test-commit:left-behind"
 router = APIRouter()

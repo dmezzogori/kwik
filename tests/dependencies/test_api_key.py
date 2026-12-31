@@ -14,13 +14,13 @@ from kwik.database import KwikAsyncSession
 from kwik.dependencies.api_key import ApiKeyContext, verify_api_key
 from kwik.dependencies.permissions import has_permission
 from kwik.exceptions import KwikError, kwik_exception_handler
-from kwik.models.api_key import ApiKey
-from kwik.models.user import Permission, Role, RolePermission, User, UserRole
+from kwik.models.user import RolePermission, UserRole
 from kwik.routers import ApiKeyRouter
 from kwik.security import hash_password
 from kwik.settings import BaseKwikSettings
 from kwik.testing.client import KwikClient
 from kwik.testing.fixtures import bind_app_sessions
+from tests.app_models import ApiKey, Permission, Role, User
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Callable

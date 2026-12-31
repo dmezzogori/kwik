@@ -25,7 +25,8 @@ from sqlalchemy import inspect, literal, select
 from kwik._parts import PARTS, Part, handle_of
 from kwik._removed_names import removed_names
 from kwik.exceptions import DuplicatedEntityError
-from kwik.models import Permission, Role, RolePermission, User, UserRole
+from kwik.models import RoleColumns, RolePermission, UserRole
+from kwik.models._registry import declared
 from kwik.schemas import RoleDefinition, RoleUpdate
 
 from ._duplicates import refuse_duplicate
@@ -38,11 +39,13 @@ from .context import UserCtx
 if TYPE_CHECKING:
     from sqlalchemy import Select
 
+    from kwik.models import PermissionColumns, UserColumns
+
 # The collections of a role that an assignment or a removal can leave stale.
 _ROLE_COLLECTIONS = ("users", "permissions")
 
 
-class CRUDRoles(AutoCRUD[UserCtx, Role, RoleDefinition, RoleUpdate, int]):
+class CRUDRoles(AutoCRUD[UserCtx, RoleColumns, RoleDefinition, RoleUpdate, int]):
     """CRUD operations for roles with user and permission management."""
 
     # Expose only safe/public fields for list filtering/sorting
@@ -52,27 +55,31 @@ class CRUDRoles(AutoCRUD[UserCtx, Role, RoleDefinition, RoleUpdate, int]):
     # roles the class runs goes through `_all`, which selects the current count next to each role, so no
     # ``select_options`` are needed for it.
 
-    async def _all(self, statement: Select[Role], context: UserCtx) -> list[Role]:
+    async def _all(self, statement: Select[RoleColumns], context: UserCtx) -> list[RoleColumns]:
         """Run `statement`, a select of roles, and return each role once, with its current ``user_count`` loaded."""
         return await roles_with_user_count(context.session, statement)
 
-    async def _get(self, entity_id: int, context: UserCtx) -> Role | None:
+    async def _get(self, entity_id: int, context: UserCtx) -> RoleColumns | None:
         """
         Read the role with ID `entity_id`, with its current ``user_count`` loaded, in one query.
 
         `get` reads through it. The role is selected even when the session holds it, so the count is current; what
         else it has loaded stays as it was. ``select_options`` apply to the select.
         """
-        if is_out_of_range(entity_id, Role.id.type):
+        if is_out_of_range(entity_id, declared.Role.id.type):
             return None
-        statement = select(Role).where(Role.id == literal(entity_id, Role.id.type)).options(*self.select_options)
+        statement = (
+            select(declared.Role)
+            .where(declared.Role.id == literal(entity_id, declared.Role.id.type))
+            .options(*self.select_options)
+        )
         return one_or_none(await self._all(statement, context))
 
     def _filters_to_try(self, filters: dict[str, str]) -> list[dict[str, str]]:
         """Look for a name as it was given, and then as the schemas write it."""
         return by_each_spelling(filters)
 
-    async def _reload_role(self, role: Role, context: UserCtx) -> Role:
+    async def _reload_role(self, role: RoleColumns, context: UserCtx) -> RoleColumns:
         """
         Return `role` reloaded, and with the collections it had loaded loaded again.
 
@@ -86,7 +93,7 @@ class CRUDRoles(AutoCRUD[UserCtx, Role, RoleDefinition, RoleUpdate, int]):
             await context.session.refresh(reloaded, loaded)
         return reloaded
 
-    async def create(self, *, obj_in: RoleDefinition, context: UserCtx) -> Role:
+    async def create(self, *, obj_in: RoleDefinition, context: UserCtx) -> RoleColumns:
         """
         Create a role as `AutoCRUD.create` does.
 
@@ -94,10 +101,10 @@ class CRUDRoles(AutoCRUD[UserCtx, Role, RoleDefinition, RoleUpdate, int]):
             DuplicatedEntityError: If a role of the name exists
 
         """
-        async with refuse_duplicate(context.session, Role):
+        async with refuse_duplicate(context.session, declared.Role):
             return await super().create(obj_in=obj_in, context=context)
 
-    async def update(self, *, entity_id: int, obj_in: RoleUpdate, context: UserCtx) -> Role:
+    async def update(self, *, entity_id: int, obj_in: RoleUpdate, context: UserCtx) -> RoleColumns:
         """
         Update a role as `AutoCRUD.update` does.
 
@@ -106,53 +113,53 @@ class CRUDRoles(AutoCRUD[UserCtx, Role, RoleDefinition, RoleUpdate, int]):
             DuplicatedEntityError: If another role has the new name
 
         """
-        async with refuse_duplicate(context.session, Role):
+        async with refuse_duplicate(context.session, declared.Role):
             return await super().update(entity_id=entity_id, obj_in=obj_in, context=context)
 
-    async def get_by_name(self, *, name: str, context: UserCtx) -> Role | None:
+    async def get_by_name(self, *, name: str, context: UserCtx) -> RoleColumns | None:
         """Get role by name, written as in the database or as for `create`, with its current ``user_count`` loaded."""
         return await self._find_by_filters({"name": name}, context)
 
-    async def get_users_with(self, *, role: Role, context: UserCtx) -> list[User]:
+    async def get_users_with(self, *, role: RoleColumns, context: UserCtx) -> list[UserColumns]:
         """Get all users associated with a specific role, in assignment order, in one query."""
         stmt = (
-            select(User)
-            .join(UserRole, UserRole.user_id == User.id)
+            select(declared.User)
+            .join(UserRole, UserRole.user_id == declared.User.id)
             .where(UserRole.role_id == role.id)
             .order_by(UserRole.id)
         )
         return list((await context.session.scalars(stmt)).all())
 
-    async def get_users_without(self, *, role_id: int, context: UserCtx) -> list[User]:
+    async def get_users_without(self, *, role_id: int, context: UserCtx) -> list[UserColumns]:
         """
         Get all users not involved in the given role, each once, including users with no role.
 
         Nobody is involved in a role that does not exist, so then they are all users.
         """
-        stmt = select(User)
+        stmt = select(declared.User)
         if not is_out_of_range(role_id, UserRole.role_id.type):
             involved = select(UserRole.user_id).where(UserRole.role_id == role_id)
-            stmt = stmt.where(User.id.not_in(involved))
+            stmt = stmt.where(declared.User.id.not_in(involved))
         return list((await context.session.scalars(stmt)).all())
 
-    async def get_permissions_assigned_to(self, *, role: Role, context: UserCtx) -> list[Permission]:
+    async def get_permissions_assigned_to(self, *, role: RoleColumns, context: UserCtx) -> list[PermissionColumns]:
         """Get all permissions assigned to a specific role, in assignment order, in one query."""
         stmt = (
-            select(Permission)
-            .join(RolePermission, RolePermission.permission_id == Permission.id)
+            select(declared.Permission)
+            .join(RolePermission, RolePermission.permission_id == declared.Permission.id)
             .where(RolePermission.role_id == role.id)
             .order_by(RolePermission.id)
         )
         return list((await context.session.scalars(stmt)).all())
 
-    async def get_permissions_assignable_to(self, *, role: Role, context: UserCtx) -> list[Permission]:
+    async def get_permissions_assignable_to(self, *, role: RoleColumns, context: UserCtx) -> list[PermissionColumns]:
         """Get all permissions not assigned to the specified role."""
         # Get all permissions that are NOT assigned to this specific role
         assigned_permission_ids = select(RolePermission.permission_id).where(RolePermission.role_id == role.id)
-        stmt = select(Permission).where(Permission.id.not_in(assigned_permission_ids))
+        stmt = select(declared.Permission).where(declared.Permission.id.not_in(assigned_permission_ids))
         return list((await context.session.scalars(stmt)).all())
 
-    async def remove_all_users(self, *, role: Role, context: UserCtx) -> Role:
+    async def remove_all_users(self, *, role: RoleColumns, context: UserCtx) -> RoleColumns:
         """Remove all user associated with the role."""
         # Remove all user-role associations for this role
         stmt = select(UserRole).where(UserRole.role_id == role.id)
@@ -162,11 +169,13 @@ class CRUDRoles(AutoCRUD[UserCtx, Role, RoleDefinition, RoleUpdate, int]):
             await context.session.delete(user_role_db)
         await context.session.flush()
         for obj in list(context.session.identity_map.values()):
-            if isinstance(obj, User) and inspect(obj).identity[0] in removed_user_ids:
+            if isinstance(obj, declared.User) and inspect(obj).identity[0] in removed_user_ids:
                 await reload_loaded(context.session, obj, "roles")
         return await self._reload_role(role, context)
 
-    async def assign_permission(self, *, role: Role, permission: Permission, context: UserCtx) -> Role:
+    async def assign_permission(
+        self, *, role: RoleColumns, permission: PermissionColumns, context: UserCtx
+    ) -> RoleColumns:
         """Assign a permission to a role. Idempotent operation."""
         # Check if association already exists
         stmt = select(RolePermission).where(
@@ -189,7 +198,9 @@ class CRUDRoles(AutoCRUD[UserCtx, Role, RoleDefinition, RoleUpdate, int]):
 
         return await self._reload_role(role, context)
 
-    async def remove_permission(self, *, role: Role, permission: Permission, context: UserCtx) -> Role:
+    async def remove_permission(
+        self, *, role: RoleColumns, permission: PermissionColumns, context: UserCtx
+    ) -> RoleColumns:
         """Remove a permission from a role. Idempotent operation."""
         # Find and remove the association
         stmt = select(RolePermission).where(
@@ -205,7 +216,7 @@ class CRUDRoles(AutoCRUD[UserCtx, Role, RoleDefinition, RoleUpdate, int]):
 
         return await self._reload_role(role, context)
 
-    async def assign_user(self, *, role: Role, user: User, context: UserCtx) -> Role:
+    async def assign_user(self, *, role: RoleColumns, user: UserColumns, context: UserCtx) -> RoleColumns:
         """
         Assign a user to a role. Idempotent operation.
 
@@ -233,7 +244,7 @@ class CRUDRoles(AutoCRUD[UserCtx, Role, RoleDefinition, RoleUpdate, int]):
 
         return await self._reload_role(role, context)
 
-    async def remove_user(self, *, role: Role, user: User, context: UserCtx) -> Role:
+    async def remove_user(self, *, role: RoleColumns, user: UserColumns, context: UserCtx) -> RoleColumns:
         """Remove a user from a role. Idempotent operation."""
         # Find and remove the association
         stmt = select(UserRole).where(
@@ -249,7 +260,7 @@ class CRUDRoles(AutoCRUD[UserCtx, Role, RoleDefinition, RoleUpdate, int]):
 
         return await self._reload_role(role, context)
 
-    async def remove_all_permissions(self, *, role: Role, context: UserCtx) -> Role:
+    async def remove_all_permissions(self, *, role: RoleColumns, context: UserCtx) -> RoleColumns:
         """Remove all permission associations from a role."""
         # Remove all role-permission associations for this role
         stmt = select(RolePermission).where(RolePermission.role_id == role.id)
@@ -259,7 +270,7 @@ class CRUDRoles(AutoCRUD[UserCtx, Role, RoleDefinition, RoleUpdate, int]):
             await context.session.delete(role_permission)
         await context.session.flush()
         for obj in list(context.session.identity_map.values()):
-            if isinstance(obj, Permission) and inspect(obj).identity[0] in removed_permission_ids:
+            if isinstance(obj, declared.Permission) and inspect(obj).identity[0] in removed_permission_ids:
                 await reload_loaded(context.session, obj, "roles")
         return await self._reload_role(role, context)
 

@@ -18,9 +18,9 @@ from kwik.dependencies import (  # noqa: TC001 - FastAPI resolves endpoint annot
 from kwik.dependencies.api_key import verify_api_key
 from kwik.dependencies.token import get_token
 from kwik.dependencies.users import _get_current_user
-from kwik.models import Role
 from kwik.routers import ApiKeyRouter, AuthenticatedRouter
 from kwik.security import authenticate_from_token
+from tests.app_models import Role
 from tests.shared import marker_name
 from tests.support import converse, running
 
@@ -31,8 +31,8 @@ if TYPE_CHECKING:
     from starlette.requests import HTTPConnection
     from starlette.types import Message
 
-    from kwik.models import User
     from kwik.settings import BaseKwikSettings
+    from tests.app_models import User
 
 SOCKET_PATH = "/socket"
 GUARDED_PREFIX = "/guarded"

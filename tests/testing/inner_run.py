@@ -20,6 +20,8 @@ import os
 
 import pytest
 
+from kwik.models.plain import ApiKey, Permission, Role, User
+
 pytest_plugins = ("kwik.testing.fixtures",)
 
 

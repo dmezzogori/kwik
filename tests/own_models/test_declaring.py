@@ -1,0 +1,664 @@
+"""
+Tests of how an application declares the classes for kwik's tables: what kwik notes, what it refuses, and when.
+
+What is declared belongs to the process, so each test runs a script in a process of its own, where every warning is an
+error. They need neither a database nor one of the two sets of models, and run with both.
+"""
+
+import subprocess
+import sys
+from typing import NamedTuple
+
+import pytest
+
+from tests.testing.inner_run import LIMIT_SECONDS
+
+IMPORTS = """
+import asyncio
+from fastapi import APIRouter
+from sqlalchemy import ForeignKey, MetaData, select
+from sqlalchemy.orm import DeclarativeBase, Mapped, configure_mappers, mapped_column, relationship, selectinload
+from kwik.models import (
+    ApiKeyColumns, Base, ModelNotDeclaredError, PermissionColumns, RoleColumns, RolePermission, UserColumns, UserRole,
+    check_models,
+)
+from kwik.models._registry import declared, noted
+
+THREE = {"users", "roles", "permissions", "users_roles", "roles_permissions"}
+
+def tables():
+    return set(Base.metadata.tables)
+
+def mapped():
+    return {mapper.class_.__name__ for mapper in Base.registry.mappers}
+
+def refusal(kind, call):
+    try:
+        call()
+    except kind as error:
+        assert type(error) is kind, repr(error)
+        return str(error)
+    raise AssertionError("nothing was refused")
+
+"""
+
+APPLICATION = """
+import kwik.routers
+from kwik import Kwik
+from kwik.settings import BaseKwikSettings
+
+# Nothing answers there: the application starts all the same, and logs it.
+settings = BaseKwikSettings(
+    SECRET_KEY="a-secret-key-that-is-only-for-this-test", POSTGRES_SERVER="127.0.0.1", POSTGRES_PORT="1",
+    POSTGRES_DB="none", POSTGRES_USER="none", POSTGRES_PASSWORD="none", _env_file=None,
+)
+
+async def ping() -> str:
+    return "pong"
+
+def application(router=None):
+    if router is None:
+        router = APIRouter()
+        router.get("/ping")(ping)
+    return Kwik(settings=settings, api_router=router)
+
+def start(kwik_app):
+    async def once():
+        async with kwik_app.app.router.lifespan_context(kwik_app.app):
+            pass
+    asyncio.run(once())
+
+"""
+
+USER = """
+class User(UserColumns, Base):
+    __tablename__ = "users"
+"""
+ROLE = """
+class Role(RoleColumns, Base):
+    __tablename__ = "roles"
+"""
+PERMISSION = """
+class Permission(PermissionColumns, Base):
+    __tablename__ = "permissions"
+"""
+
+
+def run_python(script: str) -> str:
+    """Run the script in a new interpreter where warnings are errors, and return what it prints."""
+    done = subprocess.run(  # noqa: S603 - the script is this module's own
+        [sys.executable, "-W", "error", "-c", IMPORTS + script],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=LIMIT_SECONDS,
+    )
+    assert done.returncode == 0, done.stderr
+    return done.stdout.strip()
+
+
+class TestWhatIsNoted:
+    """Which classes kwik takes for its tables, and what SQLAlchemy maps with them."""
+
+    def test_nothing_is_there_without_a_class(self) -> None:
+        """An application that uses none of kwik's tables has none in its metadata, whatever it imports of kwik."""
+        run_python("""
+import importlib, pkgutil, kwik
+for info in pkgutil.walk_packages(kwik.__path__, "kwik."):
+    if info.name != "kwik.models.plain":
+        importlib.import_module(info.name)
+
+class Project(Base):
+    __tablename__ = "projects"
+    id: Mapped[int] = mapped_column(primary_key=True)
+
+check_models()
+configure_mappers()
+assert tables() == {"projects"}
+assert mapped() == {"Project"}
+""")
+
+    @pytest.mark.parametrize("bases", ["UserColumns, Base", "Base, UserColumns"])
+    def test_the_order_of_the_bases_does_not_matter(self, bases: str) -> None:
+        """The class is noted, with its columns and those of kwik."""
+        run_python(f"""
+from kwik.models.plain import Permission, Role
+
+class Account({bases}):
+    __tablename__ = "users"
+    company: Mapped[str] = mapped_column(server_default="")
+
+assert declared.User is Account
+assert {{"email", "hashed_password", "company"}} <= set(Account.__table__.c.keys())
+assert Account.roles.property.mapper.class_ is Role
+""")
+
+    @pytest.mark.parametrize("last", ["User", "Role", "Permission"])
+    def test_the_associations_come_with_the_third_class(self, last: str) -> None:
+        """Whichever it is; `user_count` is there then, and every relationship leads to the noted class."""
+        classes = {"User": USER, "Role": ROLE, "Permission": PERMISSION}
+        third = classes.pop(last)
+        run_python(f"""
+{"".join(classes.values())}
+assert not tables() & {{"users_roles", "roles_permissions"}}
+{third}
+assert tables() == THREE
+configure_mappers()
+assert "user_count" in Role.__mapper__.column_attrs
+assert Role.users.property.mapper.class_ is User
+assert Role.permissions.property.mapper.class_ is Permission
+assert User.roles.property.mapper.class_ is Role
+assert Permission.roles.property.mapper.class_ is Role
+""")
+
+    def test_a_class_derived_from_the_noted_one_is_none_for_the_table(self) -> None:
+        """`Reader(User)` with a table of its own leaves `User` what it was."""
+        run_python(f"""
+{USER}
+class Reader(User):
+    __tablename__ = "readers"
+    id: Mapped[int] = mapped_column(ForeignKey("users.id"), primary_key=True)
+    card: Mapped[str]
+{ROLE}{PERMISSION}
+assert declared.User is User
+configure_mappers()
+assert Reader.__mapper__.inherits is User.__mapper__
+assert Reader.roles.property.mapper.class_ is Role
+""")
+
+    def test_an_abstract_class_and_a_mixin_are_none_for_the_table(self) -> None:
+        """The class derived from them is."""
+        run_python(f"""
+class WithCompany(UserColumns):
+    company: Mapped[str] = mapped_column(server_default="")
+
+class Abstract(WithCompany, Base):
+    __abstract__ = True
+
+assert not tables()
+
+class User(Abstract):
+    __tablename__ = "users"
+{ROLE}{PERMISSION}
+assert declared.User is User
+assert "company" in User.__table__.c
+""")
+
+    def test_a_table_in_place_of_the_name_of_one(self) -> None:
+        """A `__table__` of the right name does as well as a `__tablename__`."""
+        run_python("""
+from sqlalchemy import Boolean, Column, Integer, String, Table
+from kwik.models.plain import Permission, Role
+
+class User(UserColumns, Base):
+    __table__ = Table(
+        "users", Base.metadata, Column("id", Integer, primary_key=True), Column("is_active", Boolean),
+        *(Column(name, String) for name in ("name", "surname", "email", "hashed_password")),
+    )
+
+assert declared.User is User
+configure_mappers()
+""")
+
+    def test_the_schema_of_the_metadata(self) -> None:
+        """An application may give all tables a schema, in `Base.metadata` and in the class."""
+        run_python(f"""
+Base.metadata.schema = "app"
+
+class User(UserColumns, Base):
+    __tablename__ = "users"
+    __table_args__ = {{"schema": "app"}}
+{ROLE}{PERMISSION}
+assert tables() == {{f"app.{{name}}" for name in THREE}}
+configure_mappers()
+assert User.roles.property.mapper.class_ is Role
+""")
+
+    def test_auth_sessions_need_the_user_only(self) -> None:
+        """`AuthSessionColumns` raises without a user, and the same model can be read once there is one."""
+        run_python(f"""
+from kwik.auth import AuthSessionColumns
+
+def declare():
+    class UserSession(AuthSessionColumns, Base):
+        __tablename__ = "user_sessions"
+    return UserSession
+
+assert "from kwik.models.plain import User" in refusal(ModelNotDeclaredError, declare)
+{USER}
+column = declare().__table__.c.user_id
+assert [key.column for key in column.foreign_keys] == [User.__table__.c.id]
+""")
+
+
+class TestPlain:
+    """`kwik.models.plain`, where a class is mapped when somebody asks for it."""
+
+    def test_one_name_maps_one_table(self) -> None:
+        """The others may be the application's."""
+        run_python("""
+from kwik.models.plain import Role
+
+assert tables() == {"roles"}
+assert mapped() == {"Role"}
+from kwik.models import plain
+assert plain.Role is Role
+assert (Role.__module__, Role.__qualname__, bool(Role.__doc__)) == ("kwik.models.plain", "Role", True)
+""")
+
+    def test_a_star_import_maps_all_four(self) -> None:
+        """With the two associations."""
+        run_python("""
+from kwik.models.plain import *
+
+assert tables() == THREE | {"api_keys"}
+assert [declared.User, declared.Role, declared.Permission, declared.ApiKey] == [User, Role, Permission, ApiKey]
+configure_mappers()
+assert ApiKey.user.property.mapper.class_ is User
+""")
+
+    def test_looking_at_the_module_maps_nothing(self) -> None:
+        """What pytest, `inspect` and `mock` ask for is missing, as from every module."""
+        run_python("""
+import inspect
+from kwik.models import plain
+
+inspect.getmembers(plain)
+for name in ("_mock_name", "__wrapped__", "pytest_plugins", "user"):
+    assert not hasattr(plain, name)
+    assert not hasattr(declared, name)
+assert not tables()
+""")
+
+    def test_two_threads_get_one_class(self) -> None:
+        """The second one waits for the first."""
+        run_python("""
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
+from kwik.models import plain
+
+together = Barrier(8)
+
+def read(_):
+    together.wait()
+    return plain.User
+
+with ThreadPoolExecutor(8) as threads:
+    assert set(threads.map(read, range(8))) == {plain.User}
+""")
+
+
+class Refused(NamedTuple):
+    """A class that kwik refuses, with the texts that its error has."""
+
+    name: str
+    before: str
+    declaration: str
+    texts: tuple[str, ...]
+
+
+REFUSED = [
+    Refused(
+        "another table name",
+        "",
+        """
+class Customer(UserColumns, Base):
+    __tablename__ = "customers"
+""",
+        ("Customer", '__tablename__ = "users"', "'customers'"),
+    ),
+    Refused(
+        "another table name, with the bases the other way round",
+        "",
+        """
+class Customer(Base, UserColumns):
+    __tablename__ = "customers"
+""",
+        ("Customer", '__tablename__ = "users"', "'customers'"),
+    ),
+    Refused(
+        "no table name",
+        "",
+        """
+class Customer(UserColumns, Base):
+    pass
+""",
+        ("Customer", '__tablename__ = "users"'),
+    ),
+    Refused(
+        "another schema",
+        "",
+        """
+class User(UserColumns, Base):
+    __tablename__ = "users"
+    __table_args__ = {"schema": "app"}
+""",
+        ("User", "'app'", "Base.metadata.schema"),
+    ),
+    Refused(
+        "another schema, beside an index",
+        "",
+        """
+class User(UserColumns, Base):
+    __tablename__ = "users"
+    __table_args__ = (UniqueConstraint("name", "surname"), {"schema": "app"})
+""",
+        ("User", "'app'", "Base.metadata.schema"),
+    ),
+    Refused(
+        "another declarative base",
+        "class Other(DeclarativeBase): pass",
+        """
+class User(UserColumns, Other):
+    __tablename__ = "users"
+""",
+        ("User", "kwik.models.Base"),
+    ),
+    Refused(
+        "another declarative base, which comes first",
+        "class Other(DeclarativeBase): pass",
+        """
+class User(Other, UserColumns):
+    __tablename__ = "users"
+""",
+        ("User", "kwik.models.Base"),
+    ),
+    Refused(
+        "a base with a metadata of its own",
+        """
+class Other(Base):
+    __abstract__ = True
+    metadata = MetaData()
+""",
+        """
+class User(UserColumns, Other):
+    __tablename__ = "users"
+""",
+        ("User", "kwik.models.Base", "metadata"),
+    ),
+]
+
+
+class TestWhatIsRefused:
+    """The errors when Python reads a class, which leave nothing behind."""
+
+    @pytest.mark.parametrize("refused", REFUSED, ids=lambda refused: refused.name)
+    def test_a_class_that_cannot_be_the_one(self, refused: Refused) -> None:
+        """A `TypeError` says what to write, and afterwards the right class can be read."""
+        text = run_python(f"""
+from sqlalchemy import UniqueConstraint
+Other = None
+{refused.before}
+def declare():
+    {refused.declaration.replace(chr(10), chr(10) + "    ")}
+
+print(refusal(TypeError, declare))
+for base in (Base, Other or Base):
+    assert not base.metadata.tables
+assert not mapped()
+assert refusal(ModelNotDeclaredError, lambda: noted("users"))
+check_models()
+{USER}{ROLE}{PERMISSION}
+assert declared.User is User
+configure_mappers()
+""")
+
+        for part in refused.texts:
+            assert part in text
+
+    @pytest.mark.parametrize("bases", ["UserColumns, Base", "Base, UserColumns"])
+    def test_a_second_class_for_a_table(self, bases: str) -> None:
+        """The error names both, and the first one stays what it was."""
+        text = run_python(f"""
+{USER}{ROLE}{PERMISSION}
+def declare():
+    class Account({bases}):
+        __tablename__ = "users"
+
+print(refusal(TypeError, declare))
+assert declared.User is User
+assert mapped() == {{"User", "Role", "Permission", "UserRole", "RolePermission"}}
+configure_mappers()
+""")
+
+        assert "__main__.User" in text
+        assert "Account" in text
+
+    def test_the_plain_class_after_one_of_the_application(self) -> None:
+        """It is a second class too, each time that somebody asks for it."""
+        text = run_python(f"""
+{USER}
+from kwik.models import plain
+first = refusal(TypeError, lambda: plain.User)
+assert first == refusal(TypeError, lambda: plain.User)
+print(first)
+assert tables() == {{"users"}}
+""")
+
+        assert "__main__.User" in text
+        assert "kwik.models.plain.User" in text
+
+
+class TestWhatIsMissing:
+    """A lookup without a class, which can be repeated and repaired."""
+
+    @pytest.mark.parametrize(
+        ("name", "table"), [("User", "users"), ("Role", "roles"), ("Permission", "permissions"), ("ApiKey", "api_keys")]
+    )
+    def test_none_of_the_classes(self, name: str, table: str) -> None:
+        """The error has both lines that help."""
+        text = run_python(f"print(refusal(ModelNotDeclaredError, lambda: declared.{name}))")
+
+        assert f"class {name}({name}Columns, Base)" in text
+        assert f'__tablename__ = "{table}"' in text
+        assert f"from kwik.models.plain import {name}" in text
+
+    @pytest.mark.parametrize("there", [("User",), ("Role",), ("Permission",), ("User", "Permission"), ("ApiKey",)])
+    def test_some_of_those_that_belong_together(self, there: tuple[str, ...]) -> None:
+        """The error names those that are missing, and no other, in a check and in a lookup."""
+        text = run_python(f"""
+from kwik.models.plain import {", ".join(there)}
+text = refusal(ModelNotDeclaredError, check_models)
+assert text == refusal(ModelNotDeclaredError, lambda: declared.{there[0]})
+print(text)
+""")
+
+        for name in ("User", "Role", "Permission"):
+            assert (f"class {name}({name}Columns, Base)" in text) == (name not in there)
+        assert "import " + ", ".join(name for name in ("User", "Role", "Permission") if name not in there) in text
+
+    @pytest.mark.parametrize("model", ["User", "Role", "Permission"])
+    @pytest.mark.parametrize(
+        "use",
+        [
+            "lambda: model(name='a')",
+            "lambda: selectinload(model.permissions if model.__name__ == 'Role' else model.roles)",
+            "lambda: Task(title='a')",
+            "configure_mappers",
+        ],
+        ids=["an object", "an option", "a model of the application", "all mappers"],
+    )
+    def test_sqlalchemy_can_go_on_after_the_error(self, model: str, use: str) -> None:
+        """What makes SQLAlchemy set up its mappers raises kwik's error, twice, and works when the others are there."""
+        classes = {"User": USER, "Role": ROLE, "Permission": PERMISSION}
+        first = classes.pop(model)
+        run_python(f"""
+{first}
+class Note(Base):
+    __tablename__ = "notes"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    task_id: Mapped[int] = mapped_column(ForeignKey("tasks.id"))
+
+class Task(Base):
+    __tablename__ = "tasks"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    title: Mapped[str]
+    notes: Mapped[list[Note]] = relationship()
+
+model = {model}
+use = {use}
+assert refusal(ModelNotDeclaredError, use) == refusal(ModelNotDeclaredError, use)
+{"".join(classes.values())}
+use()
+Task(title="a", notes=[Note()])
+""")
+
+    def test_a_key_without_a_user(self) -> None:
+        """`ApiKey` has a relationship to the user, so it alone must not fix an error in the mappers either."""
+        run_python(f"""
+from kwik.models.plain import ApiKey
+
+assert refusal(ModelNotDeclaredError, ApiKey) == refusal(ModelNotDeclaredError, ApiKey)
+{USER}{ROLE}{PERMISSION}
+assert ApiKey(user=User(name="a")).user.name == "a"
+""")
+
+    @pytest.mark.parametrize("module", ["kwik.models", "kwik.models.user", "kwik.models.api_key"])
+    def test_the_old_names(self, module: str) -> None:
+        """The error for one says what to import."""
+        names = {
+            "kwik.models": ("User", "Role", "Permission", "ApiKey"),
+            "kwik.models.user": ("User", "Role", "Permission"),
+            "kwik.models.api_key": ("ApiKey",),
+        }[module]
+        run_python(f"""
+import {module} as module
+for name in {names!r}:
+    text = refusal(ImportError, lambda: getattr(module, name))
+    assert f"use kwik.models.plain.{{name}};" in text and "migration-3.0" in text
+assert not tables()
+""")
+
+
+class TestTheStart:
+    """What `Kwik` and `AsyncRunner` ask for when they start."""
+
+    def test_an_application_without_kwiks_tables(self) -> None:
+        """It starts, and after that a class for one of them comes too late."""
+        text = run_python(f"""{APPLICATION}
+start(application())
+print(refusal(RuntimeError, lambda: exec('''{USER}''')))
+assert not tables() and not mapped()
+from kwik.models import plain
+assert "has started" in refusal(RuntimeError, lambda: plain.User)
+""")
+
+        assert "User" in text
+        assert "has started" in text
+
+    def test_no_question_about_tables_that_are_not_there(self) -> None:
+        """The check of their unique names sends no statement when no class is noted."""
+        run_python("""
+from kwik.applications._tables import _read_missing_names
+
+assert not _read_missing_names(connection=None)
+""")
+
+    def test_an_application_with_some_of_the_classes(self) -> None:
+        """It does not start, and does when the others are there. The constructor asks for nothing."""
+        run_python(f"""{APPLICATION}{USER}
+kwik_app = application()
+assert refusal(ModelNotDeclaredError, lambda: start(kwik_app)) == refusal(ModelNotDeclaredError, check_models)
+{ROLE}{PERMISSION}
+start(kwik_app)
+""")
+
+    @pytest.mark.parametrize(
+        "route",
+        [
+            "router = kwik.routers.AuthenticatedRouter(prefix='/mine'); router.get('/all')(ping)",
+            """
+from kwik.dependencies import current_user
+async def mine(user: current_user) -> str: return ''
+router = APIRouter(); router.get('/mine')(mine)
+""",
+            """
+from kwik.dependencies import has_permission
+router = APIRouter(); router.get('/mine', dependencies=[has_permission('a:b')])(ping)
+""",
+        ],
+        ids=["a router", "a parameter", "a permission"],
+    )
+    def test_a_route_that_asks_who_is_calling(self, route: str) -> None:
+        """Without a class for users the application does not start, and the error names the route."""
+        text = run_python(f"""{APPLICATION}
+{route}
+kwik_app = application(router)
+print(refusal(ModelNotDeclaredError, lambda: start(kwik_app)))
+{USER}{ROLE}{PERMISSION}
+start(kwik_app)
+""")
+
+        assert "from kwik.models.plain import User" in text
+        assert "/mine" in text
+
+    def test_a_router_with_keys_that_comes_after_the_constructor(self) -> None:
+        """The start sees it, and asks for the class of the keys."""
+        text = run_python(f"""{APPLICATION}{USER}{ROLE}{PERMISSION}
+kwik_app = application()
+router = kwik.routers.ApiKeyRouter(prefix="/stock")
+router.get("/all")(ping)
+kwik_app.app.include_router(router)
+print(refusal(ModelNotDeclaredError, lambda: start(kwik_app)))
+from kwik.models.plain import ApiKey
+start(kwik_app)
+""")
+
+        assert "from kwik.models.plain import ApiKey" in text
+        assert "/stock" in text
+
+    def test_the_command_kwik(self) -> None:
+        """Without an argument it serves kwik's own application with the plain classes, and else it takes none."""
+        run_python(f"""{APPLICATION}
+import sys
+from unittest import mock
+from kwik import __main__ as command
+
+with mock.patch.object(command, "run") as run:
+    sys.argv = ["kwik", "app.main:kwik_app"]
+    command.main()
+    assert not tables()
+    sys.argv = ["kwik"]
+    command.main()
+assert tables() == THREE | {{"api_keys"}}
+start(run.call_args.args[0])
+""")
+
+    def test_a_table_that_has_a_class_when_the_application_starts(self) -> None:
+        """A second class for it is what it was before, and a class derived from the first one is allowed."""
+        run_python(f"""{APPLICATION}{USER}{ROLE}{PERMISSION}
+start(application())
+assert "__main__.User" in refusal(TypeError, lambda: exec('''{USER}'''))
+
+class Reader(User):
+    __mapper_args__ = {{"polymorphic_identity": "reader"}}
+
+assert "has started" in refusal(RuntimeError, lambda: __import__("kwik.models.plain").models.plain.ApiKey)
+""")
+
+    def test_the_first_run_of_a_runner(self) -> None:
+        """It asks for the classes that are missing, before it makes a loop, and leaves the error to be repaired."""
+        run_python(f"""{APPLICATION}{USER}
+from kwik.runner import AsyncRunner
+calls = []
+
+async def work():
+    calls.append(1)
+
+runner = AsyncRunner(lambda: settings)
+assert refusal(ModelNotDeclaredError, lambda: runner.run(work)) == refusal(ModelNotDeclaredError, check_models)
+assert calls == []
+{ROLE}{PERMISSION}
+runner.run(work)
+assert calls == [1]
+""")
+
+    def test_a_runner_without_kwiks_tables(self) -> None:
+        """It runs, and a class may still come."""
+        run_python(f"""{APPLICATION}
+from kwik.runner import AsyncRunner
+
+AsyncRunner(lambda: settings).run(ping)
+{USER}{ROLE}{PERMISSION}
+assert declared.User is User
+""")

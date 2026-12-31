@@ -50,7 +50,7 @@ if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
 
     from kwik.auth import AuthSession, AuthSessionStore
-    from kwik.models import User
+    from kwik.models import UserColumns
     from kwik.settings import BaseKwikSettings
 
 login_router = APIRouter(prefix="/login", tags=["login"])
@@ -87,7 +87,7 @@ class _AccountChangedError(AuthenticationFailedError):
 
 
 async def _open_session_after_check(
-    user: User, *, had_begun: bool, settings: BaseKwikSettings, session: AsyncSession, store: AuthSessionStore
+    user: UserColumns, *, had_begun: bool, settings: BaseKwikSettings, session: AsyncSession, store: AuthSessionStore
 ) -> IssuedSession:
     """
     Open a session for `user`, whose password was checked, which takes long.
@@ -383,7 +383,7 @@ async def logout(  # noqa: PLR0913, PLR0917
 
 
 @login_router.post("/test-token", response_model=UserProfile, dependencies=(signed_in_only(),))
-async def test_token(user: current_user) -> User:
+async def test_token(user: current_user) -> UserColumns:
     """Test access token."""
     return user
 

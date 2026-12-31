@@ -30,7 +30,7 @@ if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
 
     from kwik.exceptions import KwikError
-    from kwik.models import User
+    from kwik.models import UserColumns
     from kwik.settings import BaseKwikSettings
 
     from .store import AuthSession, AuthSessionStore
@@ -54,7 +54,7 @@ class CheckedAccount:
     password_fingerprint: str
 
     @classmethod
-    async def of(cls, user: User, session: AsyncSession) -> CheckedAccount:
+    async def of(cls, user: UserColumns, session: AsyncSession) -> CheckedAccount:
         """
         Return the account of `user`, as ``crud_users.authenticate`` has given it.
 

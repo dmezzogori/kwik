@@ -38,6 +38,7 @@ from tests.api_table import (
     read_table,
     replaced_classes,
 )
+from tests.app_models import OWN_MODELS
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -58,6 +59,7 @@ if not TOOL_ROOT.is_dir():
     pytest.skip("kwik-migrate is not part of this source distribution", allow_module_level=True)
 
 FIXTURES_MODULE = "kwik.testing.fixtures"
+PLAIN_MODELS = "kwik.models.plain."
 FATES = frozenset({"coroutine", "unchanged", "renamed", "retyped", "removed", "new"})
 KINDS = frozenset({"function", "method", "class", "instance", "attribute", "module", "fixture"})
 FIXTURE_SCOPES = frozenset({"function", "class", "module", "package", "session"})
@@ -212,10 +214,11 @@ def is_importable(name: str) -> bool:
     """
     Return whether the name of a row is a path that an import can reach.
 
-    Two kinds are not: an attribute of `app.state` is set on each application, and a closure is made by each call of
-    the function around it.
+    Three kinds are not: an attribute of `app.state` is set on each application, a closure is made by each call of the
+    function around it, and one of kwik's plain models would be a second class for its table when the suite runs with
+    those of an application.
     """
-    return not name.startswith(APP_STATE) and LOCALS not in name
+    return not name.startswith(APP_STATE) and LOCALS not in name and not (OWN_MODELS and name.startswith(PLAIN_MODELS))
 
 
 def resolves(name: str) -> bool:
@@ -381,7 +384,7 @@ def check_kept_row(symbol: dict[str, Any]) -> None:
 def test_rows_resolve_against_the_code() -> None:
     """Each path of a row that is not removed leads to what kwik has, as described, and none of a removed one does."""
     for symbol in load_table()["symbol"]:
-        if symbol["replacement"]:
+        if symbol["replacement"] and is_importable(symbol["replacement"]):
             resolve_public(symbol["replacement"])
         if symbol["fate"] == "removed":
             check_removed_row(symbol)
@@ -401,7 +404,8 @@ def test_a_removed_row_whose_name_exists_is_found() -> None:
 
 def test_names_that_cannot_be_imported() -> None:
     """The rows left out are those of `app.state` and one closure, which is a coroutine; none of them has an alias."""
-    left_out = [symbol for symbol in load_table()["symbol"] if not is_importable(symbol["name"])]
+    symbols = [symbol for symbol in load_table()["symbol"] if not symbol["name"].startswith(PLAIN_MODELS)]
+    left_out = [symbol for symbol in symbols if not is_importable(symbol["name"])]
     assert not any(symbol["aliases"] for symbol in left_out)
     (closure,) = [symbol for symbol in left_out if not symbol["name"].startswith(APP_STATE)]
 

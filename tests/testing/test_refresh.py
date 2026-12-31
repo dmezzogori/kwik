@@ -26,10 +26,10 @@ from sqlalchemy.orm import (
 )
 from sqlalchemy.orm.exc import DetachedInstanceError
 
-from kwik.models import Permission, Role
 from kwik.testing import is_refresh
 from kwik.testing.client import fail_on_pending_changes
 from kwik.testing.refresh import refresh_held_objects
+from tests.app_models import Permission, Role
 from tests.crud.models_for_tests import Child, Parent
 
 if TYPE_CHECKING:
@@ -39,7 +39,7 @@ if TYPE_CHECKING:
     from sqlalchemy.orm import ORMExecuteState
 
     from kwik.database import KwikAsyncSession
-    from kwik.models import User
+    from tests.app_models import User
 
 OLD = "old"
 NEW = "new"

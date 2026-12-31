@@ -42,6 +42,7 @@ from kwik.dependencies.api_key import _verify_api_key
 from kwik.dependencies.context import _get_no_user_context, _get_user_context
 from kwik.dependencies.session import _commit_session, _get_session
 from kwik.dependencies.token import _get_auth_session_store
+from kwik.dependencies.users import _bearer_user
 from kwik.exceptions import (
     KwikError,
     integrity_error_handler,
@@ -53,6 +54,7 @@ from kwik.exceptions import (
 )
 from kwik.exceptions.handler import _invalid_request_handler
 from kwik.logging import _take_servers_again, logger
+from kwik.models._registry import check_models, close, require
 from kwik.routers import route_access
 from kwik.settings import redacted_settings_dump
 
@@ -237,6 +239,32 @@ def _refuse_undeclared_access(app: FastAPI) -> None:
         raise TypeError(msg)
 
 
+def _refuse_missing_models(app: FastAPI) -> None:
+    """
+    Raise `ModelNotDeclaredError` for a table of kwik that the application needs and has no class for.
+
+    Here and not in the constructor, after which an application may include more routes. A class for a table that has
+    none by now is refused from now on: this check would have missed it.
+    """
+    check_models()
+    asking: dict[str, list[str]] = {"users": [], "api_keys": []}
+    for path, route in iter_all_routes(app):
+        dependant: Dependant | None = getattr(route, "dependant", None)
+        if dependant is None:
+            continue
+        calls = [each.call for each in with_dependencies(dependant)]
+        # What asks for the user of a token goes through the first one, at some depth.
+        for table, known in (("users", _bearer_user), ("api_keys", _verify_api_key)):
+            if any(call is known for call in calls):
+                asking[table].append(path)
+    for table, paths in asking.items():
+        if paths:
+            others = f" and {len(paths) - 1} more" if len(paths) > 1 else ""
+            asks = "who is calling" if table == "users" else "for an API key"
+            require(table, f"the application cannot start: the route {paths[0]}{others} asks {asks}")
+    close()
+
+
 def _packages_of(app: FastAPI) -> set[str]:
     """
     Return the packages in which the endpoints of an application are.
@@ -268,7 +296,9 @@ def _make_lifespan(
     the application startup and shutdown lifecycle. Startup first refuses, with
     a `TypeError`, endpoints and dependencies that get a database session, a
     context or the auth session store and are not ``async def``, and, where it is
-    asked to, routes that do not say who may call them. It then creates
+    asked to, routes that do not say who may call them, and with a
+    `ModelNotDeclaredError` a table of kwik that has no class and that a route
+    or another class needs. It then creates
     the async database engine and session factory, storing the factory and the
     settings in the app state, and seeds the database if a seeding coroutine
     function is provided. However the lifespan ends (a failed or cancelled
@@ -298,6 +328,7 @@ def _make_lifespan(
         _refuse_sync_functions(app)
         if require_declared_access:
             _refuse_undeclared_access(app)
+        _refuse_missing_models(app)
         engine = create_async_engine(settings)
         try:
             warn_if_pool_exceeds_connections(settings)

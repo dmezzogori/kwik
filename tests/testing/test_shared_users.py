@@ -18,7 +18,7 @@ if TYPE_CHECKING:
     import pytest
     from sqlalchemy.ext.asyncio import AsyncEngine
 
-    from kwik.models import User
+    from tests.app_models import User
 
 NEW = "kwik-test-shared"
 
@@ -30,7 +30,7 @@ import pytest
 from sqlalchemy import inspect, update
 from sqlalchemy.orm import Session
 
-from kwik.models import ApiKey, User
+from kwik.models.plain import ApiKey, User
 
 left_open = []
 

@@ -25,7 +25,7 @@ import pytest
 from sqlalchemy import select
 
 from kwik.crud import Context, crud_permissions, crud_roles, crud_users
-from kwik.models import Permission, Role
+from kwik.models._registry import declared
 from kwik.schemas import PermissionDefinition, RoleDefinition, UserRegistration
 from kwik.testing.seed import ADMIN_ROLE, add_admin_role, load_role, load_user
 
@@ -35,19 +35,19 @@ if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
 
     from kwik.crud import UserCtx
-    from kwik.models import User
+    from kwik.models import PermissionColumns, RoleColumns, UserColumns
 
 __all__ = ["permission_factory", "role_factory", "user_factory"]
 
-type UserFactory = Callable[..., Coroutine[Any, Any, User]]
-type RoleFactory = Callable[..., Coroutine[Any, Any, Role]]
-type PermissionFactory = Callable[..., Coroutine[Any, Any, Permission]]
+type UserFactory = Callable[..., Coroutine[Any, Any, UserColumns]]
+type RoleFactory = Callable[..., Coroutine[Any, Any, RoleColumns]]
+type PermissionFactory = Callable[..., Coroutine[Any, Any, PermissionColumns]]
 
 # The number in the second name that a factory makes up.
 _SECOND = 2
 
 
-async def _free_name(session: AsyncSession, model: type[Role | Permission], default: str) -> str:
+async def _free_name(session: AsyncSession, model: type[RoleColumns | PermissionColumns], default: str) -> str:
     """Return `default`, or where a row of `model` has it, `default` with the first number from two on that is free."""
     taken = set(await session.scalars(select(model.name).where(model.name.startswith(default, autoescape=True))))
     if default not in taken:
@@ -80,7 +80,7 @@ def user_factory(admin_context: UserCtx) -> UserFactory:
         is_active: bool = True,
         admin: bool = False,
         roles: list[str] | None = None,
-    ) -> User:
+    ) -> UserColumns:
         """Create a test user with the specified parameters."""
         if email is None:
             email = f"{name.lower()}@test.com"
@@ -136,10 +136,10 @@ def role_factory(admin_context: UserCtx) -> RoleFactory:
         name: str | None = None,
         is_active: bool = True,
         permissions: list[str] | None = None,
-    ) -> Role:
+    ) -> RoleColumns:
         """Create a test role with the specified parameters."""
         if name is None:
-            name = await _free_name(admin_context.session, Role, "test_role")
+            name = await _free_name(admin_context.session, declared.Role, "test_role")
         names = dict.fromkeys(permissions or [])  # each name once, in order
         held = [
             await crud_permissions.create_if_not_exist(
@@ -170,10 +170,10 @@ def permission_factory(admin_context: UserCtx) -> PermissionFactory:
 
     """
 
-    async def _create_permission(*, name: str | None = None) -> Permission:
+    async def _create_permission(*, name: str | None = None) -> PermissionColumns:
         """Create a test permission with the specified name."""
         if name is None:
-            name = await _free_name(admin_context.session, Permission, "test_permission")
+            name = await _free_name(admin_context.session, declared.Permission, "test_permission")
         return await crud_permissions.create(obj_in=PermissionDefinition(name=name), context=admin_context)
 
     return _create_permission

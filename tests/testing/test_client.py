@@ -17,10 +17,10 @@ from starlette.middleware.base import BaseHTTPMiddleware
 
 from kwik.auth import InMemoryAuthSessionStore
 from kwik.database import after_commit
-from kwik.models import Role
 from kwik.runner import AsyncRunner
 from kwik.testing import IdentityAwareTestClient
 from kwik.testing.client import CLIENT_ADDRESS, KwikClient
+from tests.app_models import Role
 from tests.testing.role_app import (
     ACT_PATH,
     ASLEEP_PATH,
@@ -47,8 +47,8 @@ if TYPE_CHECKING:
 
     from kwik.applications import Kwik
     from kwik.database import KwikAsyncSession
-    from kwik.models import User
     from kwik.settings import BaseKwikSettings
+    from tests.app_models import User
 
 OLD = "kwik-test-client-old"
 NEW = "kwik-test-client-new"
@@ -247,7 +247,7 @@ class TestPendingChanges:
         """An object that was added and not flushed is named."""
         session.add(Role(name=NEW, is_active=True, creator_user_id=admin_user.id))
 
-        with pytest.raises(pytest.fail.Exception, match=rf"(?s){UNFLUSHED}.*added: Role"):
+        with pytest.raises(pytest.fail.Exception, match=rf"(?s){UNFLUSHED}.*added: {Role.__name__}"):
             await client.get(HEALTH_PATH)
 
         await session.flush()
@@ -259,7 +259,7 @@ class TestPendingChanges:
         """An object marked for deletion and not flushed is named by its key."""
         await session.delete(role)
 
-        with pytest.raises(pytest.fail.Exception, match=rf"(?s){UNFLUSHED}.*deleted: Role \({role.id}\)"):
+        with pytest.raises(pytest.fail.Exception, match=rf"(?s){UNFLUSHED}.*deleted: {Role.__name__} \({role.id}\)"):
             await client.get(HEALTH_PATH)
 
     async def test_a_modified_object_fails_the_request(
@@ -268,7 +268,9 @@ class TestPendingChanges:
         """A changed object is named with the attributes that changed, and the application is not called."""
         role.name = NEW
 
-        with pytest.raises(pytest.fail.Exception, match=rf"(?s){UNFLUSHED}.*modified: Role \({role.id}\): name"):
+        with pytest.raises(
+            pytest.fail.Exception, match=rf"(?s){UNFLUSHED}.*modified: {Role.__name__} \({role.id}\): name"
+        ):
             await client.put(f"{ROLES_PATH}/{role.id}", params={"name": ADDED})
 
         assert role.name == NEW
@@ -285,8 +287,8 @@ class TestPendingChanges:
         with pytest.raises(pytest.fail.Exception) as raised:
             await client.get(HEALTH_PATH)
 
-        assert "added: Role" in str(raised.value)
-        assert f"modified: Role ({role.id}): is_active" in str(raised.value)
+        assert f"added: {Role.__name__}" in str(raised.value)
+        assert f"modified: {Role.__name__} ({role.id}): is_active" in str(raised.value)
 
     async def test_an_assignment_that_changes_nothing_passes(self, client: KwikClient, role: Role) -> None:
         """Assigning the value an attribute has already is no change."""

@@ -21,7 +21,7 @@ if TYPE_CHECKING:
     from sqlalchemy import ColumnElement
 
     from kwik.database import KwikAsyncSession
-    from kwik.models import User
+    from tests.app_models import User
 
 
 class _LocalBase(DeclarativeBase):

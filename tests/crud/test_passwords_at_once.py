@@ -21,7 +21,7 @@ from kwik.crud import Context, CRUDUsers, crud_users
 from kwik.database import KwikAsyncSession, after_commit
 from kwik.exceptions import AuthenticationFailedError, InactiveUserError, UserNotFoundError
 from kwik.exceptions.base import TokenValidationError
-from kwik.models import Role, User, UserRole
+from kwik.models import UserRole
 from kwik.schemas import UserPasswordChange, UserProfileUpdate
 from kwik.security import (
     generate_password_reset_token,
@@ -32,6 +32,7 @@ from kwik.security import (
 )
 from kwik.testing import IdentityAwareTestClient
 from kwik.testing.query_counting import captured_statements
+from tests.app_models import Role, User
 from tests.crud.models_for_tests import Bookmark, Reader
 from tests.shared import marker_name
 

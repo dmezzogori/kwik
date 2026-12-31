@@ -2,6 +2,9 @@
 
 import pytest
 
+# Every test runs with a class for each of kwik's tables, whether or not it imports one.
+import tests.app_models  # noqa: F401
+
 # Tests that several modules take over, whose asserts are to say what they have compared too.
 pytest.register_assert_rewrite("tests.limiter_rules", "tests.store_rules")
 

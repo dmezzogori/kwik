@@ -38,8 +38,8 @@ from sqlalchemy.pool import NullPool, Pool
 import kwik.runner
 from kwik.concurrency import run_blocking
 from kwik.database import KwikAsyncSession, after_commit, create_engine, on_engine_created
-from kwik.models import Role
 from kwik.runner import AsyncRunner
+from tests.app_models import Role
 from tests.shared import marker_name
 from tests.support import end_statement
 
@@ -51,9 +51,9 @@ if TYPE_CHECKING:
     from sqlalchemy.engine.interfaces import DBAPIConnection
     from sqlalchemy.ext.asyncio import AsyncEngine
 
-    from kwik.models import User
     from kwik.settings import BaseKwikSettings
     from kwik.testing.fixtures.factories import RoleFactory
+    from tests.app_models import User
 
 type SignalHandler = Callable[[int, FrameType | None], object] | signal.Handlers
 type SetSignalHandler = Callable[[int, SignalHandler], None]

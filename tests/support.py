@@ -22,11 +22,11 @@ from typing import TYPE_CHECKING, Any
 import pytest
 from sqlalchemy import select, text
 
-from kwik.models import User
 from kwik.testing import IdentityAwareTestClient
 from kwik.testing.fixtures.core_fixtures import _ADMIN_EMAIL
 from kwik.testing.lifespan import LifespanTask
 from kwik.testing.query_counting import captured_statements
+from tests.app_models import User
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Callable, Generator, Mapping

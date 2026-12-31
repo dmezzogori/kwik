@@ -43,8 +43,8 @@ if TYPE_CHECKING:
     import httpx2
 
     from kwik.auth import AuthSession
-    from kwik.models import User
     from kwik.settings import BaseKwikSettings
+    from tests.app_models import User
 
 COOKIE = "myapp_refresh"
 API = "/api/v1"

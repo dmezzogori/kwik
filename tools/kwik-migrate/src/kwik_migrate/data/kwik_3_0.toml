@@ -156,6 +156,214 @@ blocking = false
 note = ""
 
 [[symbol]]
+name = "kwik.dependencies.context._get_user_context"
+kind = "function"
+fate = "coroutine"
+aliases = ["kwik.dependencies.context.get_user_context", "kwik.dependencies.get_user_context"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "The same function as before, which has a public name now"
+
+[[symbol]]
+name = "kwik.dependencies.users._get_current_user"
+kind = "function"
+fate = "coroutine"
+aliases = ["kwik.dependencies.users.get_current_user", "kwik.dependencies.get_current_user"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "The same function as before, which has a public name now"
+
+[[symbol]]
+name = "kwik.models.ApiKeyColumns"
+kind = "class"
+fate = "new"
+aliases = ["kwik.models.api_key.ApiKeyColumns"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "The columns of the table api_keys, for a class of the application: class ApiKey(ApiKeyColumns, Base)"
+
+[[symbol]]
+name = "kwik.models.ModelNotDeclaredError"
+kind = "class"
+fate = "new"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "A RuntimeError: kwik needs a class for one of its tables, and the application has neither declared nor imported it"
+
+[[symbol]]
+name = "kwik.models.PermissionColumns"
+kind = "class"
+fate = "new"
+aliases = ["kwik.models.user.PermissionColumns"]
+instance_of = ""
+bases = ["kwik.models.mixins.RecordInfoMixin"]
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "The columns of the table permissions, for a class of the application: class Permission(PermissionColumns, Base)"
+
+[[symbol]]
+name = "kwik.models.RoleColumns"
+kind = "class"
+fate = "new"
+aliases = ["kwik.models.user.RoleColumns"]
+instance_of = ""
+bases = ["kwik.models.mixins.RecordInfoMixin"]
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "The columns of the table roles, for a class of the application: class Role(RoleColumns, Base)"
+
+[[symbol]]
+name = "kwik.models.UserColumns"
+kind = "class"
+fate = "new"
+aliases = ["kwik.models.user.UserColumns"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "The columns of the table users, for a class of the application: class User(UserColumns, Base)"
+
+[[symbol]]
+name = "kwik.models.api_key.ApiKey"
+kind = "class"
+fate = "removed"
+aliases = ["kwik.models.ApiKey"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = "kwik.models.plain.ApiKey"
+context_manager = false
+blocking = false
+note = "An application that declares a class of its own from kwik.models.ApiKeyColumns imports that one"
+
+[[symbol]]
+name = "kwik.models.check_models"
+kind = "function"
+fate = "new"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Raises when some of User, Role and Permission are declared and not all, for the env.py of Alembic"
+
+[[symbol]]
+name = "kwik.models.plain.ApiKey"
+kind = "class"
+fate = "new"
+aliases = []
+instance_of = ""
+bases = ["kwik.models.api_key.ApiKeyColumns", "kwik.models.base.Base"]
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "kwik's own class without additions; importing the name maps the table"
+
+[[symbol]]
+name = "kwik.models.plain.Permission"
+kind = "class"
+fate = "new"
+aliases = []
+instance_of = ""
+bases = ["kwik.models.user.PermissionColumns", "kwik.models.base.Base"]
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "kwik's own class without additions; importing the name maps the table"
+
+[[symbol]]
+name = "kwik.models.plain.Role"
+kind = "class"
+fate = "new"
+aliases = []
+instance_of = ""
+bases = ["kwik.models.user.RoleColumns", "kwik.models.base.Base"]
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "kwik's own class without additions; importing the name maps the table"
+
+[[symbol]]
+name = "kwik.models.plain.User"
+kind = "class"
+fate = "new"
+aliases = []
+instance_of = ""
+bases = ["kwik.models.user.UserColumns", "kwik.models.base.Base"]
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "kwik's own class without additions; importing the name maps the table"
+
+[[symbol]]
+name = "kwik.models.user.Permission"
+kind = "class"
+fate = "removed"
+aliases = ["kwik.models.Permission"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = "kwik.models.plain.Permission"
+context_manager = false
+blocking = false
+note = "An application that declares a class of its own from kwik.models.PermissionColumns imports that one"
+
+[[symbol]]
+name = "kwik.models.user.Role"
+kind = "class"
+fate = "removed"
+aliases = ["kwik.models.Role"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = "kwik.models.plain.Role"
+context_manager = false
+blocking = false
+note = "An application that declares a class of its own from kwik.models.RoleColumns imports that one"
+
+[[symbol]]
+name = "kwik.models.user.User"
+kind = "class"
+fate = "removed"
+aliases = ["kwik.models.User"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = "kwik.models.plain.User"
+context_manager = false
+blocking = false
+note = "An application that declares a class of its own from kwik.models.UserColumns imports that one"
+
+[[symbol]]
 name = "kwik.testing.using"
 kind = "function"
 fate = "new"

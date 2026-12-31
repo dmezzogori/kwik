@@ -8,7 +8,7 @@ from sqlalchemy import DateTime, ForeignKey, String, delete, func, or_, select, 
 from sqlalchemy.orm import Mapped, declared_attr, mapped_column
 
 from kwik.auth._records import AuthSession, _whole_seconds
-from kwik.models import User
+from kwik.models._registry import noted
 
 from .sql_limiter import _mapper_of
 
@@ -56,12 +56,12 @@ class AuthSessionColumns:
     @declared_attr
     def user_id(cls) -> Mapped[int]:  # noqa: N805 - as SQLAlchemy calls it
         """Return the column with the account that the session is for."""
-        return mapped_column(ForeignKey(User.__table__.c.id, ondelete="CASCADE"), index=True)
+        return mapped_column(ForeignKey(noted("users").__table__.c.id, ondelete="CASCADE"), index=True)
 
     @declared_attr
     def impersonator_user_id(cls) -> Mapped[int | None]:  # noqa: N805 - as above
         """Return the column with the account of whoever impersonates the user, if somebody does."""
-        return mapped_column(ForeignKey(User.__table__.c.id, ondelete="CASCADE"), index=True)
+        return mapped_column(ForeignKey(noted("users").__table__.c.id, ondelete="CASCADE"), index=True)
 
     def as_auth_session(self) -> AuthSession:
         """Return the record that kwik knows, for a method of a derived store."""

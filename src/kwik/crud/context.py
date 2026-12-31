@@ -18,11 +18,11 @@ from sqlalchemy.orm import Session
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
 
-    from kwik.models import User
+    from kwik.models import UserColumns
 
 
 @dataclass(slots=True, frozen=True)
-class Context[U: (None, User, User | None)]:
+class Context[U: (None, UserColumns, UserColumns | None)]:
     """
     A context object that holds database session and user information meant to be used at the CRUD layer level.
 
@@ -64,6 +64,6 @@ class Context[U: (None, User, User | None)]:
             raise TypeError(msg)
 
 
-type UserCtx = Context[User]
-type MaybeUserCtx = Context[User | None]
+type UserCtx = Context[UserColumns]
+type MaybeUserCtx = Context[UserColumns | None]
 type NoUserCtx = Context[None]

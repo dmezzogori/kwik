@@ -6,8 +6,9 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.orm import selectinload
 
-from kwik.models import Role, RolePermission
+from kwik.models import RolePermission
 from kwik.testing.seed import ADMIN_ROLE
+from tests.app_models import Role
 from tests.support import admin_headers_for
 from tests.testing.inner_run import CONFTEST, DATABASE_VARIABLE, HOST_VARIABLE, INI, PORT_VARIABLE
 from tests.testing.role_app import role_application
@@ -15,10 +16,10 @@ from tests.testing.role_app import role_application
 if TYPE_CHECKING:
     from kwik.applications import Kwik
     from kwik.database import KwikAsyncSession
-    from kwik.models import User
     from kwik.settings import BaseKwikSettings
     from kwik.testing.client import KwikClient
     from kwik.testing.fixtures.factories import PermissionFactory
+    from tests.app_models import User
 
 ROLE_NAME = "kwik-test-role"
 PERMISSION_NAMES = ["kwik-test:read", "kwik-test:write"]

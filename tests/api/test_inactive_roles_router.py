@@ -7,8 +7,8 @@ from typing import TYPE_CHECKING, cast
 from kwik.core.enum import Permissions
 
 if TYPE_CHECKING:
-    from kwik.models import User
     from kwik.testing import IdentityAwareTestClient
+    from tests.app_models import User
 
 API = "/api/v1"
 ROLE_NAME = "probe-inactive-reader"

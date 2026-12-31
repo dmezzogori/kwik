@@ -36,8 +36,8 @@ from tests.support import admin_headers_for, running
 if TYPE_CHECKING:
     from starlette.requests import Request
 
-    from kwik.models import User
     from kwik.settings import BaseKwikSettings
+    from tests.app_models import User
 
 PATH = "/loans"
 READ, WRITE, EXPORT = "loan_read", "loan_write", "loan_export"

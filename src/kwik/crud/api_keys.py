@@ -11,7 +11,7 @@ from kwik._parts import PARTS, Part, handle_of
 from kwik._removed_names import removed_names
 from kwik._security_core import hash_api_key
 from kwik.exceptions import BadRequestError, EntityNotFoundError
-from kwik.models import ApiKey
+from kwik.models._registry import declared
 
 from ._query import is_out_of_range
 
@@ -19,6 +19,8 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from sqlalchemy import ColumnElement
+
+    from kwik.models import ApiKeyColumns
 
     from .context import Context
 
@@ -33,7 +35,7 @@ _LONGEST_PREFIX = 8
 class NewApiKey:
     """A key that was just issued: its row, and the key itself, which is stored nowhere."""
 
-    api_key: ApiKey
+    api_key: ApiKeyColumns
     key: str = field(repr=False)
 
 
@@ -86,7 +88,7 @@ class CRUDApiKeys:
                 msg = "The expiry has passed"
                 raise BadRequestError(msg)
         key = prefix + secrets.token_urlsafe(_RANDOM_BYTES)
-        api_key = ApiKey(
+        api_key = declared.ApiKey(
             user_id=user_id,
             name=name,
             prefix=prefix,
@@ -98,15 +100,15 @@ class CRUDApiKeys:
         await context.session.flush()
         return NewApiKey(api_key, key)
 
-    async def keys_of(self, *, user_id: int, context: Context) -> list[ApiKey]:
+    async def keys_of(self, *, user_id: int, context: Context) -> list[ApiKeyColumns]:
         """Return the keys of a user, the newest first, with those that are revoked or have expired."""
-        if is_out_of_range(user_id, ApiKey.user_id.type):
+        if is_out_of_range(user_id, declared.ApiKey.user_id.type):
             return []
-        statement = select(ApiKey).where(ApiKey.user_id == user_id)
-        newest_first = statement.order_by(ApiKey.created_at.desc(), ApiKey.id.desc())
+        statement = select(declared.ApiKey).where(declared.ApiKey.user_id == user_id)
+        newest_first = statement.order_by(declared.ApiKey.created_at.desc(), declared.ApiKey.id.desc())
         return list((await context.session.scalars(newest_first)).all())
 
-    async def revoke(self, *, key_id: int, user_id: int, context: Context) -> ApiKey:
+    async def revoke(self, *, key_id: int, user_id: int, context: Context) -> ApiKeyColumns:
         """
         Revoke a key of the user, which stops working with the commit, and return it.
 
@@ -116,11 +118,11 @@ class CRUDApiKeys:
             EntityNotFoundError: If there is no such key, or if it belongs to somebody else
 
         """
-        if is_out_of_range(user_id, ApiKey.user_id.type):
+        if is_out_of_range(user_id, declared.ApiKey.user_id.type):
             raise self._no_such_key()
-        return await self._revoke(key_id, context, ApiKey.user_id == user_id)
+        return await self._revoke(key_id, context, declared.ApiKey.user_id == user_id)
 
-    async def revoke_any(self, *, key_id: int, context: Context) -> ApiKey:
+    async def revoke_any(self, *, key_id: int, context: Context) -> ApiKeyColumns:
         """
         Revoke a key, whoever it belongs to, for somebody who administers them; as `revoke` in all else.
 
@@ -136,25 +138,27 @@ class CRUDApiKeys:
 
         For an account that somebody else has had: a new password ends its sessions, and not its keys.
         """
-        if is_out_of_range(user_id, ApiKey.user_id.type):
+        if is_out_of_range(user_id, declared.ApiKey.user_id.type):
             return 0
-        not_revoked = ApiKey.revoked_at.is_(None)
-        return len(await self._revoke_those(context, ApiKey.user_id == user_id, not_revoked))
+        not_revoked = declared.ApiKey.revoked_at.is_(None)
+        return len(await self._revoke_those(context, declared.ApiKey.user_id == user_id, not_revoked))
 
-    async def _revoke(self, key_id: int, context: Context, *conditions: ColumnElement[bool]) -> ApiKey:
+    async def _revoke(self, key_id: int, context: Context, *conditions: ColumnElement[bool]) -> ApiKeyColumns:
         """Revoke the key with this id, if it meets the conditions, and return it."""
-        if is_out_of_range(key_id, ApiKey.id.type):
+        if is_out_of_range(key_id, declared.ApiKey.id.type):
             raise self._no_such_key()
-        revoked = await self._revoke_those(context, ApiKey.id == key_id, *conditions)
+        revoked = await self._revoke_those(context, declared.ApiKey.id == key_id, *conditions)
         if not revoked:
             raise self._no_such_key()
         return revoked[0]
 
-    async def _revoke_those(self, context: Context, *conditions: ColumnElement[bool]) -> Sequence[ApiKey]:
+    async def _revoke_those(self, context: Context, *conditions: ColumnElement[bool]) -> Sequence[ApiKeyColumns]:
         """Lock the keys that meet the conditions, and set when each was revoked unless that is known."""
         # Only the keys are locked: their user comes with an outer join, for which PostgreSQL has no lock. The order
         # keeps two calls from waiting for each other.
-        locked = select(ApiKey).where(*conditions).order_by(ApiKey.id).with_for_update(of=ApiKey)
+        locked = (
+            select(declared.ApiKey).where(*conditions).order_by(declared.ApiKey.id).with_for_update(of=declared.ApiKey)
+        )
         # What the session has read before may be older than the lock. What it has changed is written first, or the
         # statement would overwrite it, also on the user of a key.
         await context.session.flush()

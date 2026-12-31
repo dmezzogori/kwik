@@ -17,10 +17,10 @@ import pytest
 from kwik.core.enum import Permissions
 
 if TYPE_CHECKING:
-    from kwik.models import User
     from kwik.testing import IdentityAwareTestClient
     from kwik.testing.client import KwikClient
     from kwik.testing.fixtures.factories import RoleFactory
+    from tests.app_models import User
 
 
 NONEXISTENT_ROLE_ID = 99999

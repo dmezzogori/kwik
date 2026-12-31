@@ -13,8 +13,8 @@ from sqlalchemy.exc import DBAPIError, PendingRollbackError
 from kwik.applications import Kwik
 from kwik.database import create_async_session
 from kwik.dependencies import Session  # noqa: TC001 - FastAPI resolves endpoint annotations at runtime
-from kwik.models import Role
 from kwik.testing.client import KwikClient
+from tests.app_models import Role
 from tests.shared import marker_name
 from tests.support import end_statement, running
 
@@ -25,8 +25,8 @@ if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
     from starlette.types import Message
 
-    from kwik.models import User
     from kwik.settings import BaseKwikSettings
+    from tests.app_models import User
 
 STREAM_PATH = "/stream"
 SLOW_STATEMENT = "SELECT pg_sleep(30)"

@@ -14,9 +14,9 @@ from sqlalchemy import event, func, select
 from kwik.database import after_commit
 from kwik.dependencies import Session  # noqa: TC001 - FastAPI resolves endpoint annotations at runtime
 from kwik.dependencies.session import _commit_session
-from kwik.models import Role
 from kwik.testing.client import KwikClient
 from kwik.testing.fixtures import bind_app_sessions
+from tests.app_models import Role
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
@@ -24,7 +24,7 @@ if TYPE_CHECKING:
     from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
     from kwik.database import KwikAsyncSession
-    from kwik.models import User
+    from tests.app_models import User
 
 PROBE_PATH = "/probe"
 PROBE_ROLE = "kwik-test-after-commit"

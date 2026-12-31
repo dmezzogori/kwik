@@ -4,7 +4,7 @@ from typing import TYPE_CHECKING
 
 from sqlalchemy import select
 
-from kwik.models import User
+from tests.app_models import User
 
 if TYPE_CHECKING:
     from collections.abc import Callable

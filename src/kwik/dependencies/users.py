@@ -16,7 +16,7 @@ from kwik.database import set_audit_user
 from kwik.exceptions import AccessDeniedError
 from kwik.exceptions.auth import InvalidBearerTokenError, MissingBearerTokenError
 from kwik.exceptions.base import KwikError
-from kwik.models import User
+from kwik.models import UserColumns
 from kwik.security import _assert_acting_account_active
 
 from .session import Session  # noqa: TC001
@@ -24,7 +24,7 @@ from .settings import Settings  # noqa: TC001
 from .token import _BearerPayload  # noqa: TC001
 
 
-async def _bearer_user(payload: _BearerPayload, session: Session, settings: Settings) -> User | KwikError | None:
+async def _bearer_user(payload: _BearerPayload, session: Session, settings: Settings) -> UserColumns | KwikError | None:
     """
     Load the user of the request's bearer token, once per request.
 
@@ -51,10 +51,10 @@ async def _bearer_user(payload: _BearerPayload, session: Session, settings: Sett
     return user
 
 
-_BearerUser = Annotated[User | KwikError | None, Depends(_bearer_user)]
+_BearerUser = Annotated[UserColumns | KwikError | None, Depends(_bearer_user)]
 
 
-def _require(user: User | KwikError | None) -> User:
+def _require(user: UserColumns | KwikError | None) -> UserColumns:
     """
     Return ``user``, or raise the error that refuses the request.
 
@@ -70,7 +70,7 @@ def _require(user: User | KwikError | None) -> User:
     return user
 
 
-async def _get_current_user(user: _BearerUser) -> User:
+async def _get_current_user(user: _BearerUser) -> UserColumns:
     """
     Get the user of the request's bearer token.
 
@@ -93,7 +93,7 @@ async def _get_current_user(user: _BearerUser) -> User:
     return _require(user)
 
 
-async def _resolve_current_user(request: Request, user: _BearerUser) -> User:
+async def _resolve_current_user(request: Request, user: _BearerUser) -> UserColumns:
     """
     Resolve the current user from either an API key or a bearer token.
 
@@ -120,7 +120,11 @@ async def _resolve_current_user(request: Request, user: _BearerUser) -> User:
     return _require(user)
 
 
-current_user = Annotated[User, Depends(_get_current_user)]
-resolved_user = Annotated[User, Depends(_resolve_current_user)]
+# For the type of an application: `Annotated[User, Depends(get_current_user)]`. It is the same function, so an override
+# in `app.dependency_overrides` counts for both.
+get_current_user = _get_current_user
 
-__all__ = ["current_user", "resolved_user"]
+current_user = Annotated[UserColumns, Depends(_get_current_user)]
+resolved_user = Annotated[UserColumns, Depends(_resolve_current_user)]
+
+__all__ = ["current_user", "get_current_user", "resolved_user"]

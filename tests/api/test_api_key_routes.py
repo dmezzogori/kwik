@@ -19,8 +19,8 @@ if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
 
     from kwik.database import KwikAsyncSession
-    from kwik.models import User
     from kwik.settings import BaseKwikSettings
+    from tests.app_models import User
 
 PAGE = Path(__file__).parents[2] / "docs" / "handbook" / "docs" / "authentication.md"
 EXAMPLE = re.compile(r"\{#issuing-api-keys\}.*?```python\n(.*?)```", re.DOTALL)
@@ -34,7 +34,8 @@ async def users(settings: BaseKwikSettings, session: KwikAsyncSession) -> AsyncG
     found = EXAMPLE.search(PAGE.read_text("utf-8"))
     assert found is not None
     page: dict[str, Any] = {"__name__": "example"}
-    exec(compile(found[1], str(PAGE), "exec"), page)  # noqa: S102 - an example of kwik's own handbook
+    example = found[1].replace("from kwik.models.plain import", "from tests.app_models import")
+    exec(compile(example, str(PAGE), "exec"), page)  # noqa: S102 - an example of kwik's own handbook
     router = APIRouter()
     router.include_router(page["keys_router"])
     app = Kwik(settings=settings, api_router=router).app

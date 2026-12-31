@@ -72,11 +72,11 @@ from kwik.exceptions import (
     value_error_handler,
 )
 from kwik.logging import logger
-from kwik.models import Role
 from kwik.schemas import RoleDefinition, UserRegistration
 from kwik.settings import BaseKwikSettings, redacted_settings_dump
 from kwik.testing.client import KwikClient
 from kwik.testing.lifespan import LifespanTask
+from tests.app_models import Role
 from tests.shared import marker_name
 from tests.support import running
 
@@ -88,7 +88,7 @@ if TYPE_CHECKING:
     from sqlalchemy.engine import URL, Connection, Engine
 
     from kwik.auth import AuthSessionStore
-    from kwik.models import User
+    from tests.app_models import User
 
 PING_PATH = "/ping"
 DATABASE_PATH = "/database"

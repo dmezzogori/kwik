@@ -6,6 +6,7 @@ and seems to work, but nothing keeps a name or an assignment from being written 
 another name, as one from a migration written by hand, kwik does not know the refusal for a duplicate.
 """
 
+from functools import cache
 from typing import TYPE_CHECKING
 
 from sqlalchemy import text
@@ -13,18 +14,13 @@ from sqlalchemy import text
 from kwik._removed_names import MIGRATION_GUIDE
 from kwik.crud._duplicates import _unique_names
 from kwik.logging import logger
-from kwik.models import Permission, Role, RolePermission, User, UserRole
+from kwik.models import RolePermission, UserRole
+from kwik.models._registry import declared, has_models
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from sqlalchemy import Connection
-
-_NAMES = [
-    (model.__tablename__, name)
-    for model in (Permission, Role, RolePermission, User, UserRole)
-    for name in sorted(_unique_names(model))
-]
 
 # `to_regclass` finds a table by the search path, as a statement does, and gives null for none. An application without
 # the tables of kwik may have a `roles` or `permissions` of its own, so nothing is missing unless all of them exist. A
@@ -41,9 +37,22 @@ _MISSING_NAMES = text("""
 """)
 
 
+@cache
+def _names() -> list[tuple[str, str]]:
+    """Return the unique indexes and constraints of kwik's tables for users, roles and permissions, with the tables."""
+    models = (declared.Permission, declared.Role, RolePermission, declared.User, UserRole)
+    return [(model.__tablename__, name) for model in models for name in sorted(_unique_names(model))]
+
+
 def _read_missing_names(connection: Connection) -> Sequence[str]:
-    """Return the unique indexes and constraints that the tables of kwik lack: none unless all the tables exist."""
-    parameters = {"tables": [table for table, _ in _NAMES], "names": [name for _, name in _NAMES]}
+    """
+    Return the unique indexes and constraints that the tables of kwik lack: none unless all the tables exist.
+
+    An application without a class for any of them is not asked for them.
+    """
+    if not has_models():
+        return ()
+    parameters = {"tables": [table for table, _ in _names()], "names": [name for _, name in _names()]}
     return connection.scalars(_MISSING_NAMES, parameters).all()
 
 

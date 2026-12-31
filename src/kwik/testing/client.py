@@ -55,7 +55,7 @@ if TYPE_CHECKING:
     from starlette.types import ASGIApp
 
     from kwik.auth import AuthSessionStore
-    from kwik.models import User
+    from kwik.models import UserColumns
 
 BASE_URL = "http://testserver"
 USER_AGENT = "testclient"
@@ -449,7 +449,7 @@ class IdentityAwareTestClient:
             raise RuntimeError(msg)
         return async_session_scope(session=self._client.app.state.SessionLocal(), commit=True)
 
-    async def token_for(self, user: User, *, impersonator: User | None = None) -> str:
+    async def token_for(self, user: UserColumns, *, impersonator: UserColumns | None = None) -> str:
         """
         Return a bearer token for ``user``, cached per user id, and per id of the ``impersonator`` where one is given.
 
@@ -522,10 +522,10 @@ class IdentityAwareTestClient:
     async def _make_authenticated_request(
         self,
         method: str,
-        user: User,
+        user: UserColumns,
         url: str,
         *,
-        impersonator: User | None = None,
+        impersonator: UserColumns | None = None,
         **kwargs: Any,  # noqa: ANN401 - forwarded to the method of the client, whose arguments they are
     ) -> httpx2.Response:
         """
@@ -558,10 +558,10 @@ class IdentityAwareTestClient:
 
     async def get_as(
         self,
-        user: User,
+        user: UserColumns,
         url: str,
         *,
-        impersonator: User | None = None,
+        impersonator: UserColumns | None = None,
         **kwargs: Any,  # noqa: ANN401 - as above
     ) -> httpx2.Response:
         """
@@ -584,10 +584,10 @@ class IdentityAwareTestClient:
 
     async def post_as(
         self,
-        user: User,
+        user: UserColumns,
         url: str,
         *,
-        impersonator: User | None = None,
+        impersonator: UserColumns | None = None,
         **kwargs: Any,  # noqa: ANN401 - as above
     ) -> httpx2.Response:
         """
@@ -610,10 +610,10 @@ class IdentityAwareTestClient:
 
     async def put_as(
         self,
-        user: User,
+        user: UserColumns,
         url: str,
         *,
-        impersonator: User | None = None,
+        impersonator: UserColumns | None = None,
         **kwargs: Any,  # noqa: ANN401 - as above
     ) -> httpx2.Response:
         """
@@ -633,10 +633,10 @@ class IdentityAwareTestClient:
 
     async def patch_as(
         self,
-        user: User,
+        user: UserColumns,
         url: str,
         *,
-        impersonator: User | None = None,
+        impersonator: UserColumns | None = None,
         **kwargs: Any,  # noqa: ANN401 - as above
     ) -> httpx2.Response:
         """
@@ -656,10 +656,10 @@ class IdentityAwareTestClient:
 
     async def delete_as(
         self,
-        user: User,
+        user: UserColumns,
         url: str,
         *,
-        impersonator: User | None = None,
+        impersonator: UserColumns | None = None,
         **kwargs: Any,  # noqa: ANN401 - as above
     ) -> httpx2.Response:
         """

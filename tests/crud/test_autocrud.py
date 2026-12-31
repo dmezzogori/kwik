@@ -16,9 +16,10 @@ from sqlalchemy.orm import joinedload, raiseload, selectinload, undefer
 from kwik.crud import ALL_FIELDS, AutoCRUD, Context, NoUserCtx
 from kwik.crud._query import is_out_of_range
 from kwik.exceptions import BadRequestError, DuplicatedEntityError, EntityNotFoundError
-from kwik.models import Base, User
+from kwik.models import Base
 from kwik.schemas import UserProfileUpdate, UserRegistration
 from kwik.testing.query_counting import captured_statements
+from tests.app_models import User
 from tests.crud.models_for_tests import DEFAULT_NOTES, Book, Child, Parent, Seat, Shelf
 
 if TYPE_CHECKING:

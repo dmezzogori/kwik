@@ -38,9 +38,9 @@ from kwik.security import SECONDS_PER_MINUTE, decode_token
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterator
 
-    from kwik.models import User
     from kwik.schemas import Token
     from kwik.settings import BaseKwikSettings
+    from tests.app_models import User
 
 USER_ID = 7
 ADMIN_ID = 1

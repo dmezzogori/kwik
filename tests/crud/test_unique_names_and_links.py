@@ -20,7 +20,7 @@ from kwik.crud import Context, crud_permissions, crud_roles, crud_users
 from kwik.crud._duplicates import refuse_duplicate
 from kwik.database import KwikAsyncSession
 from kwik.exceptions import DuplicatedEntityError
-from kwik.models import Permission, Role, RolePermission, User, UserRole
+from kwik.models import RolePermission, UserRole
 from kwik.schemas import (
     PermissionDefinition,
     PermissionUpdate,
@@ -30,6 +30,7 @@ from kwik.schemas import (
     UserRegistration,
 )
 from kwik.testing import IdentityAwareTestClient
+from tests.app_models import Permission, Role, User
 from tests.support import until_one_waits
 
 if TYPE_CHECKING:

@@ -20,7 +20,8 @@ from sqlalchemy import inspect, select
 
 from kwik._parts import PARTS, Part, handle_of
 from kwik._removed_names import removed_names
-from kwik.models import Permission, Role, RolePermission
+from kwik.models import PermissionColumns, RolePermission
+from kwik.models._registry import declared
 from kwik.schemas import PermissionDefinition, PermissionUpdate
 
 from ._duplicates import refuse_duplicate
@@ -29,8 +30,11 @@ from ._names import by_each_spelling
 from .autocrud import AutoCRUD
 from .context import UserCtx
 
+if TYPE_CHECKING:
+    from kwik.models import RoleColumns
 
-class CRUDPermissions(AutoCRUD[UserCtx, Permission, PermissionDefinition, PermissionUpdate, int]):
+
+class CRUDPermissions(AutoCRUD[UserCtx, PermissionColumns, PermissionDefinition, PermissionUpdate, int]):
     """CRUD operations for permissions with role association management."""
 
     # Expose only safe/public fields for list filtering/sorting
@@ -40,11 +44,11 @@ class CRUDPermissions(AutoCRUD[UserCtx, Permission, PermissionDefinition, Permis
         """Look for a name as it was given, and then as the schemas write it."""
         return by_each_spelling(filters)
 
-    async def get_by_name(self, *, name: str, context: UserCtx) -> Permission | None:
+    async def get_by_name(self, *, name: str, context: UserCtx) -> PermissionColumns | None:
         """Get a permission by name, written as in the database or as for `create`, if any."""
         return await self._find_by_filters({"name": name}, context)
 
-    async def create(self, *, obj_in: PermissionDefinition, context: UserCtx) -> Permission:
+    async def create(self, *, obj_in: PermissionDefinition, context: UserCtx) -> PermissionColumns:
         """
         Create a permission as `AutoCRUD.create` does.
 
@@ -52,10 +56,10 @@ class CRUDPermissions(AutoCRUD[UserCtx, Permission, PermissionDefinition, Permis
             DuplicatedEntityError: If a permission of the name exists
 
         """
-        async with refuse_duplicate(context.session, Permission):
+        async with refuse_duplicate(context.session, declared.Permission):
             return await super().create(obj_in=obj_in, context=context)
 
-    async def update(self, *, entity_id: int, obj_in: PermissionUpdate, context: UserCtx) -> Permission:
+    async def update(self, *, entity_id: int, obj_in: PermissionUpdate, context: UserCtx) -> PermissionColumns:
         """
         Update a permission as `AutoCRUD.update` does.
 
@@ -64,7 +68,7 @@ class CRUDPermissions(AutoCRUD[UserCtx, Permission, PermissionDefinition, Permis
             DuplicatedEntityError: If another permission has the new name
 
         """
-        async with refuse_duplicate(context.session, Permission):
+        async with refuse_duplicate(context.session, declared.Permission):
             return await super().update(entity_id=entity_id, obj_in=obj_in, context=context)
 
     async def _get_role_associations(self, *, permission_id: int, context: UserCtx) -> list[RolePermission]:
@@ -72,7 +76,7 @@ class CRUDPermissions(AutoCRUD[UserCtx, Permission, PermissionDefinition, Permis
         stmt = select(RolePermission).where(RolePermission.permission_id == permission_id)
         return list((await context.session.scalars(stmt)).all())
 
-    async def purge_all_roles(self, *, permission_id: int, context: UserCtx) -> Permission:
+    async def purge_all_roles(self, *, permission_id: int, context: UserCtx) -> PermissionColumns:
         """
         Remove a permission from every role that has it, and return it; the permission itself stays.
 
@@ -93,11 +97,11 @@ class CRUDPermissions(AutoCRUD[UserCtx, Permission, PermissionDefinition, Permis
         await context.session.flush()
         await reload_loaded(context.session, permission, "roles")
         for obj in list(context.session.identity_map.values()):
-            if isinstance(obj, Role) and inspect(obj).identity[0] in removed_role_ids:
+            if isinstance(obj, declared.Role) and inspect(obj).identity[0] in removed_role_ids:
                 await reload_loaded(context.session, obj, "permissions")
         return permission
 
-    async def delete(self, *, entity_id: int, context: UserCtx) -> Permission:
+    async def delete(self, *, entity_id: int, context: UserCtx) -> PermissionColumns:
         """
         Delete a permission by id.
 
@@ -110,21 +114,21 @@ class CRUDPermissions(AutoCRUD[UserCtx, Permission, PermissionDefinition, Permis
         await self.purge_all_roles(permission_id=entity_id, context=context)
         return await super().delete(entity_id=entity_id, context=context)
 
-    async def get_roles_assigned_to(self, *, permission: Permission, context: UserCtx) -> list[Role]:
+    async def get_roles_assigned_to(self, *, permission: PermissionColumns, context: UserCtx) -> list[RoleColumns]:
         """Get all roles assigned to a specific permission, in assignment order, in one query."""
         stmt = (
-            select(Role)
-            .join(RolePermission, RolePermission.role_id == Role.id)
+            select(declared.Role)
+            .join(RolePermission, RolePermission.role_id == declared.Role.id)
             .where(RolePermission.permission_id == permission.id)
             .order_by(RolePermission.id)
         )
         return await roles_with_user_count(context.session, stmt)
 
-    async def get_roles_assignable_to(self, *, permission: Permission, context: UserCtx) -> list[Role]:
+    async def get_roles_assignable_to(self, *, permission: PermissionColumns, context: UserCtx) -> list[RoleColumns]:
         """Get all roles not assigned to the specified permission."""
         # Get all roles that do not have a role-permission association with this permission
         assigned_role_ids_subq = select(RolePermission.role_id).where(RolePermission.permission_id == permission.id)
-        stmt = select(Role).where(Role.id.notin_(assigned_role_ids_subq))
+        stmt = select(declared.Role).where(declared.Role.id.notin_(assigned_role_ids_subq))
         return await roles_with_user_count(context.session, stmt)
 
 

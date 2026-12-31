@@ -53,6 +53,7 @@ from kwik.crud._query import (  # noqa: F401
 from kwik.exceptions import BadRequestError, DuplicatedEntityError, EntityNotFoundError
 from kwik.logging import logger
 from kwik.models import Base
+from kwik.models._registry import declared_model
 
 from ._duplicates import refuse_duplicate
 from ._loading import one_or_none
@@ -133,7 +134,9 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
         The model type is automatically extracted from the generic type parameters.
         """
         # Extract the types of the context and of the model from the generic parameters
-        ctx_type, self.model, *_ = _type_parameters(type(self))
+        ctx_type, model, *_ = _type_parameters(type(self))
+        # kwik's own classes name the columns of a table, and work with the class that the application has declared.
+        self.model = declared_model(model)
 
         # Check for audit trail fields using SQLAlchemy introspection
         model_columns = inspect(self.model).columns

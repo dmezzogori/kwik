@@ -15,8 +15,8 @@ from sqlalchemy.orm import selectinload
 
 from kwik.core.enum import Permissions
 from kwik.crud import AutoCRUD, NoUserCtx, crud_roles, crud_users
-from kwik.models import ApiKey, Permission, Role, User
 from kwik.schemas import RoleUpdate, UserProfileUpdate, UserRegistration
+from tests.app_models import ApiKey, Permission, Role, User
 from tests.shared import marker_name
 
 if TYPE_CHECKING:

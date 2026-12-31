@@ -30,10 +30,10 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
     from kwik.database import KwikAsyncSession
-    from kwik.models import User
     from kwik.settings import BaseKwikSettings
     from kwik.testing.client import KwikClient
     from kwik.testing.fixtures.factories import UserFactory
+    from tests.app_models import User
 
 PREFIX = "/api/v1/login"
 ASK = f"{PREFIX}/request-password-reset"

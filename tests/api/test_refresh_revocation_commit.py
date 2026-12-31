@@ -20,9 +20,10 @@ from kwik.auth import InMemoryAuthSessionStore, open_session, revoke_session
 from kwik.database import create_async_session
 from kwik.dependencies import Session  # noqa: TC001 - FastAPI resolves the override's annotation at runtime
 from kwik.dependencies.token import _get_auth_session_store
-from kwik.models import Base, Role
+from kwik.models import Base
 from kwik.security import decode_token
 from kwik.testing.client import KwikClient
+from tests.app_models import Role
 from tests.shared import marker_name
 from tests.support import running
 
@@ -33,9 +34,9 @@ if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
     from kwik.auth import AuthSession
-    from kwik.models import User
     from kwik.schemas import Token
     from kwik.settings import BaseKwikSettings
+    from tests.app_models import User
 
 REFRESH_URL = "/api/v1/login/refresh"
 NO_GRACE_SECONDS = 0

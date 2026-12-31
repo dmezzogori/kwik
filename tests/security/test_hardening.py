@@ -18,7 +18,6 @@ from kwik.auth import AuthSession, InMemoryAuthSessionStore, revoke_user_session
 from kwik.crud.autocrud import _is_sensitive_column, sort_query
 from kwik.database import create_async_engine, create_engine
 from kwik.exceptions import BadRequestError, KwikError, kwik_exception_handler, value_error_handler
-from kwik.models import User
 from kwik.security import (
     create_refresh_token,
     create_token,
@@ -27,6 +26,7 @@ from kwik.security import (
     verify_password_reset_token,
 )
 from kwik.settings import REDACTED, SECRET_KEY_MIN_BYTES, BaseKwikSettings, redacted_settings_dump
+from tests.app_models import User
 
 if TYPE_CHECKING:
     from kwik.crud import NoUserCtx

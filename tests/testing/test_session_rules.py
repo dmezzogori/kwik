@@ -40,7 +40,8 @@ from kwik.dependencies import (  # noqa: TC001 - FastAPI resolves endpoint annot
     Session,
 )
 from kwik.exceptions import AccessDeniedError, AuthenticationFailedError
-from kwik.models import Base, Role
+from kwik.models import Base
+from tests.app_models import Role
 from tests.testing.role_app import count_roles
 
 if TYPE_CHECKING:
@@ -49,10 +50,10 @@ if TYPE_CHECKING:
 
     from kwik.auth import InMemoryAuthSessionStore
     from kwik.database import KwikAsyncSession
-    from kwik.models import User
     from kwik.settings import BaseKwikSettings
     from kwik.testing.client import KwikClient
     from kwik.testing.fixtures.factories import PermissionFactory
+    from tests.app_models import User
 
 ROLES_PATH = "/api/v1/roles"
 OWN_PATH = "/api/v1/own"
@@ -64,7 +65,7 @@ MAX_LENGTH = 200
 NO_ROLE = 0
 ONE_ROLE = 1
 UNFLUSHED = "not flushed"
-NOT_LOADED = "'Role.permissions' is not available due to lazy='raise'"
+NOT_LOADED = f"'{Role.__name__}.permissions' is not available due to lazy='raise'"
 STILL_RUNNING = r"PUT {path} is still running.*await the request first"
 # How PostgreSQL refuses to end a savepoint that went away with an older one.
 SAVEPOINT_IS_GONE = (
@@ -183,7 +184,7 @@ async def test_rule_1_a_change_is_flushed_before_a_request(
 ) -> None:
     """A change that is not flushed fails the test before the application is called; after a flush it is served."""
     role.name = NEW_NAME
-    with pytest.raises(pytest.fail.Exception, match=rf"(?s){UNFLUSHED}.*modified: Role \({role.id}\): name"):
+    with pytest.raises(pytest.fail.Exception, match=rf"(?s){UNFLUSHED}.*modified: {Role.__name__} \({role.id}\): name"):
         await client.get(f"{ROLES_PATH}/{role.id}", headers=admin_headers)
 
     await session.flush()

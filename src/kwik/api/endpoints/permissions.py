@@ -15,12 +15,12 @@ from kwik.schemas import Page, Paginated, PermissionDefinition, PermissionProfil
 from ._names import without_name
 
 if TYPE_CHECKING:
-    from kwik.models import Permission, Role
+    from kwik.models import PermissionColumns, RoleColumns
 
 permissions_router = AuthenticatedRouter(prefix="/permissions")
 
 
-async def _forbid_taking(permission_id: int, context: UserContext, settings: Settings) -> Permission:
+async def _forbid_taking(permission_id: int, context: UserContext, settings: Settings) -> PermissionColumns:
     """
     Return a permission, or refuse to take it away from the roles that have it when the caller lacks it.
 
@@ -52,7 +52,7 @@ async def _forbid_taking(permission_id: int, context: UserContext, settings: Set
     response_model=Paginated[PermissionProfile],
     dependencies=(has_permission(Permissions.permission_read),),
 )
-async def read_permissions(q: ListQuery, context: UserContext) -> Page[Permission]:
+async def read_permissions(q: ListQuery, context: UserContext) -> Page[PermissionColumns]:
     """Retrieve permissions."""
     total, data = await crud_permissions.get_multi(context=context, **q)
     return {"total": total, "data": data}
@@ -63,7 +63,7 @@ async def read_permissions(q: ListQuery, context: UserContext) -> Page[Permissio
     response_model=PermissionProfile,
     dependencies=(has_permission(Permissions.permission_create),),
 )
-async def create_permission(permission_in: PermissionDefinition, context: UserContext) -> Permission:
+async def create_permission(permission_in: PermissionDefinition, context: UserContext) -> PermissionColumns:
     """Create new permission."""
     permission = await crud_permissions.get_by_name(name=permission_in.name, context=context)
     if permission is not None:
@@ -77,7 +77,7 @@ async def create_permission(permission_in: PermissionDefinition, context: UserCo
     response_model=PermissionProfile,
     dependencies=(has_permission(Permissions.permission_read),),
 )
-async def read_permission_by_id(permission_id: int, context: UserContext) -> Permission:
+async def read_permission_by_id(permission_id: int, context: UserContext) -> PermissionColumns:
     """Get a specific permission by id."""
     return await crud_permissions.get_if_exist(entity_id=permission_id, context=context)
 
@@ -93,7 +93,7 @@ async def update_permission(
     context: UserContext,
     # An application that calls this function without it, as it could before, can take the last administrator.
     settings: _SettingsIfGiven = None,
-) -> Permission:
+) -> PermissionColumns:
     """
     Update a permission.
 
@@ -133,7 +133,7 @@ async def update_permission(
         ),
     ),
 )
-async def read_roles_by_permission(permission_id: int, context: UserContext) -> list[Role]:
+async def read_roles_by_permission(permission_id: int, context: UserContext) -> list[RoleColumns]:
     """Get roles associated to a permission."""
     permission = await crud_permissions.get_if_exist(entity_id=permission_id, context=context)
     return await crud_permissions.get_roles_assigned_to(permission=permission, context=context)
@@ -149,7 +149,7 @@ async def read_roles_by_permission(permission_id: int, context: UserContext) -> 
         ),
     ),
 )
-async def read_available_roles_for_permission(permission_id: int, context: UserContext) -> list[Role]:
+async def read_available_roles_for_permission(permission_id: int, context: UserContext) -> list[RoleColumns]:
     """Get all roles available to assign to the given permission."""
     permission = await crud_permissions.get_if_exist(entity_id=permission_id, context=context)
     return await crud_permissions.get_roles_assignable_to(permission=permission, context=context)
@@ -160,7 +160,7 @@ async def read_available_roles_for_permission(permission_id: int, context: UserC
     response_model=PermissionProfile,
     dependencies=(has_permission(Permissions.permission_delete),),
 )
-async def purge_all_roles(permission_id: int, context: UserContext, settings: Settings) -> Permission:
+async def purge_all_roles(permission_id: int, context: UserContext, settings: Settings) -> PermissionColumns:
     """
     Remove all existing associations of a permission to any role.
 
@@ -185,7 +185,7 @@ async def purge_all_roles(permission_id: int, context: UserContext, settings: Se
     response_model=PermissionProfile,
     dependencies=(has_permission(Permissions.permission_delete),),
 )
-async def delete_permission(permission_id: int, context: UserContext, settings: Settings) -> Permission:
+async def delete_permission(permission_id: int, context: UserContext, settings: Settings) -> PermissionColumns:
     """
     Delete a permission and remove all existing associations of it to any role.
 

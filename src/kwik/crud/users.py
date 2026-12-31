@@ -17,6 +17,7 @@ then as the schemas write it. `get_by_email`, and with it the login, compares ex
 """
 
 from contextlib import suppress
+from functools import cache
 from typing import TYPE_CHECKING, ClassVar, Final, NamedTuple, cast
 
 from sqlalchemy import and_, column, event, func, inspect, select, table, update
@@ -32,7 +33,8 @@ from kwik.database import _connection_given_back, _session_itself
 from kwik.exceptions import AuthenticationFailedError, InactiveUserError, UserNotFoundError
 from kwik.exceptions.base import TokenValidationError
 from kwik.logging import logger
-from kwik.models import Permission, Role, RolePermission, User, UserRole
+from kwik.models import RolePermission, UserColumns, UserRole
+from kwik.models._registry import declared
 from kwik.schemas import UserPasswordChange, UserProfileUpdate, UserRegistration
 
 from ._duplicates import refuse_duplicate
@@ -44,22 +46,37 @@ from .context import MaybeUserCtx
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-    from sqlalchemy import ColumnElement, Row, Select
+    from sqlalchemy import ColumnElement, FromClause, Label, Row, Select
     from sqlalchemy.ext.asyncio import AsyncSession
     from sqlalchemy.orm import Session, UOWTransaction
 
+    from kwik.models import PermissionColumns, RoleColumns
+
 # In the `info` of a session: the id of the user whose reset token was checked last, and the hash that it was made for.
 _CHECKED_RESET_KEY = "kwik_checked_reset"
-# What `_UserRow` reads. PostgreSQL gives a whole row the type of the table or view that it comes from. So nothing has
-# to name that, with its schema and quotes, or needs the system columns, which a view has not.
-_ROW = User.__table__.alias("kwik_user")
 _TYPES = table("pg_type", column("oid"), column("typrelid"), schema="pg_catalog")
-_RELATION = select(_TYPES.c.typrelid).where(_TYPES.c.oid == func.pg_typeof(_ROW.table_valued())).correlate(_ROW)
-# Whether PostgreSQL allows `SELECT ... FOR UPDATE` on the row, policies aside.
-_MAY_UPDATE = and_(
-    func.current_setting("transaction_read_only") == "off",
-    func.has_any_column_privilege(_RELATION.scalar_subquery(), "UPDATE"),
-).label("may_update")
+
+
+class _UserRead(NamedTuple):
+    """What `_UserRow` reads."""
+
+    row: FromClause
+    # Whether PostgreSQL allows `SELECT ... FOR UPDATE` on the row, policies aside.
+    may_update: Label[bool]
+
+
+@cache
+def _user_read() -> _UserRead:
+    """Return the parts of the statement of `_UserRow`, made at the first use, when the class for users is there."""
+    row = declared.User.__table__.alias("kwik_user")
+    # PostgreSQL gives a whole row the type of the table or view that it comes from. So nothing has to name that, with
+    # its schema and quotes, or needs the system columns, which a view has not.
+    relation = select(_TYPES.c.typrelid).where(_TYPES.c.oid == func.pg_typeof(row.table_valued())).correlate(row)
+    may_update = and_(
+        func.current_setting("transaction_read_only") == "off",
+        func.has_any_column_privilege(relation.scalar_subquery(), "UPDATE"),
+    ).label("may_update")
+    return _UserRead(row, may_update)
 
 
 class _Account(NamedTuple):
@@ -78,7 +95,7 @@ class _RowLocked(BaseException):
     """
 
 
-async def _hold_account(user: User, session: AsyncSession, *, changes_email: bool = False) -> _Account:
+async def _hold_account(user: UserColumns, session: AsyncSession, *, changes_email: bool = False) -> _Account:
     """
     Lock the row of `user` until the transaction ends, and return what it has now, whatever the object has loaded.
 
@@ -98,10 +115,10 @@ async def _hold_account(user: User, session: AsyncSession, *, changes_email: boo
     session = _session_itself(session)
     # What the caller has changed counts, also in a session without autoflush.
     await session.flush()
-    held = user if user in session else await session.get(User, user.id)
+    held = user if user in session else await session.get(declared.User, user.id)
     if held is None:
         raise UserNotFoundError
-    users = User.__table__
+    users = declared.User.__table__
     statement = select(users.c.is_active, users.c.hashed_password).where(users.c.id == user.id)
     # As the update that follows locks it. For a password, rows that refer to the user can still be added. The email has
     # a unique index, so its update waits for those who have added such rows: better here, before this holds anything.
@@ -109,7 +126,7 @@ async def _hold_account(user: User, session: AsyncSession, *, changes_email: boo
     rows: list[Row] = []
 
     def lock(flushing: Session, _flush_context: UOWTransaction, _instances: object) -> None:
-        connection = flushing.connection(bind_arguments={"mapper": inspect(User)})
+        connection = flushing.connection(bind_arguments={"mapper": inspect(declared.User)})
         rows.extend(connection.execute(statement))
         raise _RowLocked
 
@@ -143,20 +160,21 @@ class _UserRow:
 
     async def _fetch(self, *further: ColumnElement[bool], lock: bool = False) -> Row | None:
         """Return whether the user is active, the hash of the password, and what else is asked for."""
-        statement = select(_ROW.c.is_active, _ROW.c.hashed_password, *further).where(_ROW.c.id == self._user_id)
+        columns = _user_read().row.c
+        statement = select(columns.is_active, columns.hashed_password, *further).where(columns.id == self._user_id)
         if lock:
             statement = statement.with_for_update(key_share=True)
 
         def fetch(session: Session) -> Row | None:
             # The statement is for a `get_bind` that goes by its kind.
-            connection = connection_of_a_flush(session, mapper=inspect(User), clause=update(User))
+            connection = connection_of_a_flush(session, mapper=inspect(declared.User), clause=update(declared.User))
             return connection.execute(statement).one_or_none()
 
         return await self._session.run_sync(fetch)
 
     async def read(self) -> Row | None:
         """Return what the row has now, or None when it is gone."""
-        row = await self._fetch(_MAY_UPDATE)
+        row = await self._fetch(_user_read().may_update)
         self._can_be_locked = row is not None and row.may_update
         return row
 
@@ -193,7 +211,7 @@ async def _read_again(session: AsyncSession, *user_ids: int) -> None:
     """
     holder = _session_itself(session)
     for user_id in user_ids:
-        held = holder.identity_map.get(identity_key(User, user_id))
+        held = holder.identity_map.get(identity_key(declared.User, user_id))
         if held is None:
             continue
         if held in holder.dirty:
@@ -204,7 +222,7 @@ async def _read_again(session: AsyncSession, *user_ids: int) -> None:
             holder.expunge(held)
 
 
-def _expect_reset(user: User, session: AsyncSession) -> None:
+def _expect_reset(user: UserColumns, session: AsyncSession) -> None:
     """Let resets of `user` in `session` replace only the password that they have now, which a reset token is for."""
     _session_itself(session).info[_CHECKED_RESET_KEY] = (user.id, user.hashed_password)
 
@@ -214,25 +232,25 @@ def _account_of_reset(session: AsyncSession) -> int | None:
     return _session_itself(session).info.get(_CHECKED_RESET_KEY, (None,))[0]
 
 
-def _forget_reset_token(session: AsyncSession, user: User | None = None) -> None:
+def _forget_reset_token(session: AsyncSession, user: UserColumns | None = None) -> None:
     """Undo `_expect_reset`, for whichever user, or only if it was for `user`."""
     info = _session_itself(session).info
     if user is None or info.get(_CHECKED_RESET_KEY, (None,))[0] == user.id:
         info.pop(_CHECKED_RESET_KEY, None)
 
 
-def _grants(user: User) -> Select[str, bool]:
+def _grants(user: UserColumns) -> Select[str, bool]:
     """Return the select of the names that the roles of `user` grant, each with whether the role is active."""
     return (
-        select(Permission.name, Role.is_active)
-        .join(RolePermission, RolePermission.permission_id == Permission.id)
-        .join(Role, Role.id == RolePermission.role_id)
-        .join(UserRole, UserRole.role_id == Role.id)
+        select(declared.Permission.name, declared.Role.is_active)
+        .join(RolePermission, RolePermission.permission_id == declared.Permission.id)
+        .join(declared.Role, declared.Role.id == RolePermission.role_id)
+        .join(UserRole, UserRole.role_id == declared.Role.id)
         .where(UserRole.user_id == user.id)
     )
 
 
-class CRUDUsers(AutoCRUD[MaybeUserCtx, User, UserRegistration, UserProfileUpdate, int]):
+class CRUDUsers(AutoCRUD[MaybeUserCtx, UserColumns, UserRegistration, UserProfileUpdate, int]):
     """
     CRUD operations for users with authentication and authorization support.
 
@@ -248,17 +266,17 @@ class CRUDUsers(AutoCRUD[MaybeUserCtx, User, UserRegistration, UserProfileUpdate
         """Look for an email as it was given, and then as the schemas write it."""
         return by_each_spelling(filters, "email", email_spelling)
 
-    async def _find_by_filters(self, filters: dict[str, str], context: MaybeUserCtx) -> User | None:
+    async def _find_by_filters(self, filters: dict[str, str], context: MaybeUserCtx) -> UserColumns | None:
         """Look for the user as `create_if_not_exist` describes; `create` hashes the password after it."""
         async with _connection_given_back(context.session):
             return await super()._find_by_filters(filters, context)
 
-    async def get_by_email(self, *, email: str, context: MaybeUserCtx) -> User | None:
+    async def get_by_email(self, *, email: str, context: MaybeUserCtx) -> UserColumns | None:
         """Get user by email address, which is compared exactly with the one that is stored."""
-        stmt = select(User).where(User.email == email)
+        stmt = select(declared.User).where(declared.User.email == email)
         return (await context.session.execute(stmt)).scalar_one_or_none()
 
-    async def create(self, *, obj_in: UserRegistration, context: MaybeUserCtx) -> User:
+    async def create(self, *, obj_in: UserRegistration, context: MaybeUserCtx) -> UserColumns:
         """
         Create new user with hashed password, flush it, and return it reloaded with ``select_options``.
 
@@ -271,20 +289,20 @@ class CRUDUsers(AutoCRUD[MaybeUserCtx, User, UserRegistration, UserProfileUpdate
             DuplicatedEntityError: If a user with the email exists
 
         """
-        db_obj = User(
+        db_obj = declared.User(
             name=obj_in.name,
             surname=obj_in.surname,
             email=obj_in.email,
             is_active=obj_in.is_active,
             hashed_password=await hash_password(obj_in.password),
         )
-        async with refuse_duplicate(context.session, User):
+        async with refuse_duplicate(context.session, declared.User):
             context.session.add(db_obj)
             await context.session.flush()
 
         return await self._reload(db_obj, context)
 
-    async def update(self, *, entity_id: int, obj_in: UserProfileUpdate, context: MaybeUserCtx) -> User:
+    async def update(self, *, entity_id: int, obj_in: UserProfileUpdate, context: MaybeUserCtx) -> UserColumns:
         """
         Update a user as `AutoCRUD.update` does.
 
@@ -293,10 +311,10 @@ class CRUDUsers(AutoCRUD[MaybeUserCtx, User, UserRegistration, UserProfileUpdate
             DuplicatedEntityError: If another user has the new email
 
         """
-        async with refuse_duplicate(context.session, User):
+        async with refuse_duplicate(context.session, declared.User):
             return await super().update(entity_id=entity_id, obj_in=obj_in, context=context)
 
-    async def authenticate(self, *, email: str, password: str, context: MaybeUserCtx) -> User:
+    async def authenticate(self, *, email: str, password: str, context: MaybeUserCtx) -> UserColumns:
         """
         Authenticate a user with email and password.
 
@@ -328,7 +346,7 @@ class CRUDUsers(AutoCRUD[MaybeUserCtx, User, UserRegistration, UserProfileUpdate
 
         return user
 
-    async def change_password(self, *, user_id: int, obj_in: UserPasswordChange, context: MaybeUserCtx) -> User:
+    async def change_password(self, *, user_id: int, obj_in: UserPasswordChange, context: MaybeUserCtx) -> UserColumns:
         """
         Change user password after validating old password, and flush it.
 
@@ -361,7 +379,7 @@ class CRUDUsers(AutoCRUD[MaybeUserCtx, User, UserRegistration, UserProfileUpdate
 
         return await self._write_password(user_db, hashed_password, context)
 
-    async def reset_password(self, *, email: str, password: str, context: MaybeUserCtx) -> User:
+    async def reset_password(self, *, email: str, password: str, context: MaybeUserCtx) -> UserColumns:
         """
         Reset user password by email, and flush it.
 
@@ -381,7 +399,7 @@ class CRUDUsers(AutoCRUD[MaybeUserCtx, User, UserRegistration, UserProfileUpdate
 
         return await self._reset(user_db, password, context)
 
-    async def admin_reset_password(self, *, user_id: int, password: str, context: MaybeUserCtx) -> User:
+    async def admin_reset_password(self, *, user_id: int, password: str, context: MaybeUserCtx) -> UserColumns:
         """
         Reset user password by user ID (admin operation, no old password required), as `reset_password` does.
 
@@ -396,7 +414,7 @@ class CRUDUsers(AutoCRUD[MaybeUserCtx, User, UserRegistration, UserProfileUpdate
 
         return await self._reset(user_db, password, context)
 
-    async def _reset(self, user_db: User | None, password: str, context: MaybeUserCtx) -> User:
+    async def _reset(self, user_db: UserColumns | None, password: str, context: MaybeUserCtx) -> UserColumns:
         """Give the user a password without asking for the old one."""
         if user_db is None:
             raise UserNotFoundError
@@ -415,7 +433,7 @@ class CRUDUsers(AutoCRUD[MaybeUserCtx, User, UserRegistration, UserProfileUpdate
         return await self._write_password(user_db, hashed_password, context)
 
     @staticmethod
-    async def _write_password(user_db: User, hashed_password: str, context: MaybeUserCtx) -> User:
+    async def _write_password(user_db: UserColumns, hashed_password: str, context: MaybeUserCtx) -> UserColumns:
         """Write the hash of the new password, after `_hold_account` and a look at what it has returned."""
         user_db.hashed_password = hashed_password
         await context.session.flush()
@@ -424,13 +442,13 @@ class CRUDUsers(AutoCRUD[MaybeUserCtx, User, UserRegistration, UserProfileUpdate
         return user_db
 
     @staticmethod
-    def is_active(user: User) -> User:
+    def is_active(user: UserColumns) -> UserColumns:
         """Check if user is active, raise exception if not."""
         if not user.is_active:
             raise InactiveUserError
         return user
 
-    async def permission_names(self, *, user: User, context: MaybeUserCtx) -> frozenset[str]:
+    async def permission_names(self, *, user: UserColumns, context: MaybeUserCtx) -> frozenset[str]:
         """
         Return the names of the permissions that the user holds: here those that active roles grant.
 
@@ -442,9 +460,9 @@ class CRUDUsers(AutoCRUD[MaybeUserCtx, User, UserRegistration, UserProfileUpdate
         A deactivated role is held by no one, so its permissions do not count. One query over the association tables,
         through the context's session, whatever the user object has loaded and whichever session it belongs to.
         """
-        return frozenset(await context.session.scalars(_grants(user).where(Role.is_active.is_(True))))
+        return frozenset(await context.session.scalars(_grants(user).where(declared.Role.is_active.is_(True))))
 
-    async def dormant_permission_names(self, *, user: User, context: MaybeUserCtx) -> frozenset[str]:
+    async def dormant_permission_names(self, *, user: UserColumns, context: MaybeUserCtx) -> frozenset[str]:
         """
         Return the names of the permissions that the user would hold again without being given them: of inactive roles.
 
@@ -454,7 +472,7 @@ class CRUDUsers(AutoCRUD[MaybeUserCtx, User, UserRegistration, UserProfileUpdate
         has rows of them, override this one as well, to return an empty set. Do not add to what `super()` returns here:
         the guard would read active and inactive roles one after the other, and miss one that is switched in between.
         """
-        return frozenset(await context.session.scalars(_grants(user).where(Role.is_active.is_(False))))
+        return frozenset(await context.session.scalars(_grants(user).where(declared.Role.is_active.is_(False))))
 
     def _is_kwiks_own(self, name: str) -> bool:
         """Return whether nobody has replaced the method `name`, in a class or on the instance."""
@@ -464,7 +482,7 @@ class CRUDUsers(AutoCRUD[MaybeUserCtx, User, UserRegistration, UserProfileUpdate
         """Return whether the roles alone say what a user may do, so that a query can find everybody with a right."""
         return self._is_kwiks_own("permission_names") and self._is_kwiks_own("has_permissions")
 
-    async def _names_that_protect(self, *, user: User, context: MaybeUserCtx) -> tuple[set[str], set[str]]:
+    async def _names_that_protect(self, *, user: UserColumns, context: MaybeUserCtx) -> tuple[set[str], set[str]]:
         """
         Return the names of the permissions that the account of the user has, and others that it would have again.
 
@@ -489,7 +507,7 @@ class CRUDUsers(AutoCRUD[MaybeUserCtx, User, UserRegistration, UserProfileUpdate
             held |= {permission.name for permission in await self.get_permissions(user=user, context=context)}
         return held, granted - held
 
-    async def has_permissions(self, *, user: User, permissions: Sequence[str], context: MaybeUserCtx) -> bool:
+    async def has_permissions(self, *, user: UserColumns, permissions: Sequence[str], context: MaybeUserCtx) -> bool:
         """
         Check if the user has all the permissions provided: they are among those that `permission_names` gives.
 
@@ -513,15 +531,17 @@ class CRUDUsers(AutoCRUD[MaybeUserCtx, User, UserRegistration, UserProfileUpdate
         others = {name for name, spelling in spellings.items() if spelling != name}
         if not others:
             return names
-        exist = set(await context.session.scalars(select(Permission.name).where(Permission.name.in_(others))))
+        exist = set(
+            await context.session.scalars(select(declared.Permission.name).where(declared.Permission.name.in_(others)))
+        )
         return {spellings[name] if name in others - exist else name for name in names}
 
-    async def has_roles(self, *, user: User, roles: Sequence[str], context: MaybeUserCtx) -> bool:
+    async def has_roles(self, *, user: UserColumns, roles: Sequence[str], context: MaybeUserCtx) -> bool:
         """Check if the user holds all the roles provided; inactive roles are held by no one."""
         user_role_names = {role.name for role in await self.get_roles(user=user, context=context)}
         return all(role in user_role_names for role in roles)
 
-    async def get_permissions(self, *, user: User, context: MaybeUserCtx) -> list[Permission]:
+    async def get_permissions(self, *, user: UserColumns, context: MaybeUserCtx) -> list[PermissionColumns]:
         """
         Get all permissions that the user holds, each once.
 
@@ -531,19 +551,23 @@ class CRUDUsers(AutoCRUD[MaybeUserCtx, User, UserRegistration, UserProfileUpdate
         """
         if self._is_kwiks_own("permission_names"):
             stmt = (
-                select(Permission)
-                .join(RolePermission, RolePermission.permission_id == Permission.id)
+                select(declared.Permission)
+                .join(RolePermission, RolePermission.permission_id == declared.Permission.id)
                 .join(UserRole, UserRole.role_id == RolePermission.role_id)
-                .join(Role, Role.id == UserRole.role_id)
-                .where(UserRole.user_id == user.id, Role.is_active.is_(True))
+                .join(declared.Role, declared.Role.id == UserRole.role_id)
+                .where(UserRole.user_id == user.id, declared.Role.is_active.is_(True))
                 .order_by(UserRole.id, RolePermission.id)
             )
         else:
             names = await self.permission_names(user=user, context=context)
-            stmt = select(Permission).where(Permission.name.in_(names)).order_by(Permission.name)
+            stmt = (
+                select(declared.Permission)
+                .where(declared.Permission.name.in_(names))
+                .order_by(declared.Permission.name)
+            )
         return list((await context.session.scalars(stmt)).unique().all())
 
-    async def get_roles(self, *, user: User, context: MaybeUserCtx) -> list[Role]:
+    async def get_roles(self, *, user: UserColumns, context: MaybeUserCtx) -> list[RoleColumns]:
         """
         Get the roles the user holds: the active roles assigned to them, in assignment order.
 
@@ -552,9 +576,9 @@ class CRUDUsers(AutoCRUD[MaybeUserCtx, User, UserRegistration, UserProfileUpdate
         assignment list, for screens that manage assignments.
         """
         stmt = (
-            select(Role)
-            .join(UserRole, UserRole.role_id == Role.id)
-            .where(UserRole.user_id == user.id, Role.is_active.is_(True))
+            select(declared.Role)
+            .join(UserRole, UserRole.role_id == declared.Role.id)
+            .where(UserRole.user_id == user.id, declared.Role.is_active.is_(True))
             .order_by(UserRole.id)
         )
         return await roles_with_user_count(context.session, stmt)

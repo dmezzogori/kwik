@@ -15,8 +15,8 @@ from kwik.database import create_async_session
 from kwik.dependencies import Session  # noqa: TC001 - FastAPI resolves endpoint annotations at runtime
 from kwik.dependencies.session import _commit_session, _get_session
 from kwik.exceptions import InvalidBearerTokenError, SessionRevokedError
-from kwik.models import Role
 from kwik.testing.client import KwikClient
+from tests.app_models import Role
 from tests.shared import marker_name
 from tests.support import running
 
@@ -26,8 +26,8 @@ if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncEngine
     from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-    from kwik.models import User
     from kwik.settings import BaseKwikSettings
+    from tests.app_models import User
 
 PROBE_PATH = "/probe"
 

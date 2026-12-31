@@ -15,9 +15,10 @@ from sqlalchemy import delete, func, select, text
 from kwik.api.endpoints.roles import remove_permission_from_role
 from kwik.core.enum import Permissions
 from kwik.crud import CRUDUsers, crud_users
-from kwik.models import Permission, Role, RolePermission, User, UserRole
+from kwik.models import RolePermission, UserRole
 from kwik.seed import ADMIN_ROLE
 from kwik.testing import IdentityAwareTestClient, Scenario, captured_statements
+from tests.app_models import Permission, Role, User
 from tests.support import POLL_SECONDS, WAIT_LIMIT
 
 if TYPE_CHECKING:

@@ -42,11 +42,12 @@ from kwik.crud import Context, CRUDUsers, crud_users
 from kwik.database import KwikAsyncSession
 from kwik.dependencies import AuthSessions, NoUserContext, Settings  # noqa: TC001 - as above
 from kwik.exceptions import AuthenticationFailedError
-from kwik.models import Role, User, UserRole
+from kwik.models import UserRole
 from kwik.schemas import Token
 from kwik.security import hash_password, verify_password
 from kwik.testing import IdentityAwareTestClient
 from kwik.testing.query_counting import captured_statements
+from tests.app_models import Role, User
 from tests.shared import marker_name
 from tests.support import WAIT_LIMIT, until_one_waits
 

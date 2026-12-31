@@ -7,10 +7,10 @@ import pytest
 from sqlalchemy import event, select, text
 
 import kwik.testing
-from kwik.models import User
 from kwik.testing import assert_max_queries, captured_statements
 from kwik.testing.connection_guard import is_in_application
 from kwik.testing.refresh import refresh_held_objects
+from tests.app_models import User
 from tests.testing.role_app import ROLES_PATH
 
 if TYPE_CHECKING:
@@ -21,8 +21,8 @@ if TYPE_CHECKING:
 
     from kwik.applications import Kwik
     from kwik.database import KwikAsyncSession
-    from kwik.models import Role
     from kwik.testing.client import KwikClient
+    from tests.app_models import Role
 
 NO_QUERIES = 0
 ONE_QUERY = 1

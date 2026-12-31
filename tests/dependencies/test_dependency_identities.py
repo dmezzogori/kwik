@@ -97,7 +97,9 @@ PUBLIC_NAMES = {
     "current_user",
     "declares_access",
     "forbid_privilege_escalation",
+    "get_current_user",
     "get_settings",
+    "get_user_context",
     "has_any_permission",
     "has_permission",
     "resolved_user",
@@ -189,7 +191,7 @@ def test_bearer_scheme_is_an_http_bearer_without_auto_error() -> None:
 
 
 def test_package_exports_the_public_names() -> None:
-    """The package exports the names it has exported since 1.x, and no others."""
+    """The package exports the names of the handbook, and no others."""
     assert set(dependencies.__all__) == PUBLIC_NAMES
     for name in PUBLIC_NAMES:
         assert hasattr(dependencies, name)

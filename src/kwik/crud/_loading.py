@@ -15,7 +15,7 @@ from sqlalchemy import inspect
 from sqlalchemy.exc import MultipleResultsFound
 from sqlalchemy.orm.attributes import set_committed_value
 
-from kwik.models import Role
+from kwik.models._registry import declared
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -23,6 +23,7 @@ if TYPE_CHECKING:
     from sqlalchemy import Select
     from sqlalchemy.ext.asyncio import AsyncSession
 
+    from kwik.models import RoleColumns
     from kwik.models.base import Base
 
 __all__ = ["one_or_none", "reload_loaded", "roles_with_user_count"]
@@ -44,14 +45,14 @@ def one_or_none[T](objects: Sequence[T]) -> T | None:
     return objects[0] if objects else None
 
 
-async def roles_with_user_count(session: AsyncSession, statement: Select[Role]) -> list[Role]:
+async def roles_with_user_count(session: AsyncSession, statement: Select[RoleColumns]) -> list[RoleColumns]:
     """
     Run `statement`, a select of roles, and return each role once, with its current ``user_count`` loaded.
 
     One statement: the count is selected next to each role. A role the session already holds gets the current count,
     and keeps everything else it has loaded as it was.
     """
-    rows = (await session.execute(statement.add_columns(Role.user_count))).unique().all()
+    rows = (await session.execute(statement.add_columns(declared.Role.user_count))).unique().all()
     for role, user_count in rows:
         set_committed_value(role, _USER_COUNT, user_count)
     return [role for role, _ in rows]

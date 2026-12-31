@@ -5,11 +5,11 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from kwik.models import ApiKey
+from tests.app_models import ApiKey
 
 if TYPE_CHECKING:
     from kwik.database import KwikAsyncSession
-    from kwik.models import User
+    from tests.app_models import User
 
 DEFAULT_PREFIX = "kwik_"
 OWN_PREFIX = "acme_"

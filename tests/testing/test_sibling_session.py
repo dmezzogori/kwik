@@ -14,10 +14,10 @@ import pytest
 from sqlalchemy import select, update
 from sqlalchemy.orm.exc import DetachedInstanceError
 
-from kwik.models import Role
 from kwik.runner import AsyncRunner
 from kwik.testing import IdentityAwareTestClient, KwikClient
 from kwik.testing.fixtures.transactions import bind_app_sessions, joined_session, rolled_back_session
+from tests.app_models import Role
 from tests.testing.role_app import ACT_PATH, CALLER_PATH, HEALTH_PATH, HEALTHY, ROLES_PATH, count_roles
 
 if TYPE_CHECKING:
@@ -28,7 +28,7 @@ if TYPE_CHECKING:
 
     from kwik.applications import Kwik
     from kwik.database import KwikAsyncSession
-    from kwik.models import User
+    from tests.app_models import User
 
     type Sibling = AbstractAsyncContextManager[KwikAsyncSession]
     type Use = Callable[[KwikAsyncSession, Role], Awaitable[object]]
@@ -170,7 +170,7 @@ class TestRequestsInsideTheBlock:
         """The failure lists them as it lists those of the test's session."""
         async with sibling_session as sibling:
             sibling.add(another(role))
-            with pytest.raises(pytest.fail.Exception, match=r"(?s)sibling session.*added: Role"):
+            with pytest.raises(pytest.fail.Exception, match=rf"(?s)sibling session.*added: {Role.__name__}"):
                 await client.get(HEALTH_PATH)
 
     async def test_a_request_as_a_user_is_refused_before_its_token_is_made(

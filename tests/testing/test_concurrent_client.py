@@ -20,11 +20,11 @@ from sqlalchemy.pool import NullPool
 
 from kwik.applications import Kwik
 from kwik.database import create_async_engine, on_engine_created
-from kwik.models import User
 from kwik.testing import IdentityAwareTestClient, leaks
 from kwik.testing.fixtures import DEFAULT_ALLOWED_THREAD_PREFIXES, concurrent, rolled_back_session
 from kwik.testing.fixtures.app_client import LifespanRegistry, bound_client
 from kwik.testing.fixtures.concurrent import client_on_a_clone
+from tests.app_models import User
 from tests.shared import marker_name
 from tests.testing.inner_run import INI, LIMIT_SECONDS
 from tests.testing.role_app import (
@@ -631,6 +631,7 @@ INNER_CONFTEST = """
 import pytest
 
 from kwik.database import create_async_engine
+from kwik.models.plain import ApiKey, Permission, Role, User
 from kwik.settings import BaseKwikSettings
 
 pytest_plugins = ("kwik.testing.fixtures",)
@@ -653,7 +654,7 @@ import asyncio
 from sqlalchemy import func, select
 
 from kwik.testing import IdentityAwareTestClient
-from kwik.models import Role, User
+from kwik.models.plain import Role, User
 
 NAME = "kwik-test-inner"
 
@@ -712,7 +713,7 @@ from sqlalchemy import func, select
 
 from kwik.applications import Kwik
 from kwik.testing import leaks
-from kwik.models import Role
+from kwik.models.plain import Role
 
 leaks._LEAK_GRACE = 30.0
 NAME = "kwik-test-late"

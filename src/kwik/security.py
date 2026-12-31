@@ -42,7 +42,7 @@ if TYPE_CHECKING:
     from kwik import schemas
     from kwik.auth import AuthSessionStore
     from kwik.crud import MaybeUserCtx
-    from kwik.models import User
+    from kwik.models import UserColumns
     from kwik.settings import BaseKwikSettings
 
 __all__ = [
@@ -122,7 +122,7 @@ async def verify_password_reset_token(token: str, settings: BaseKwikSettings, co
 
 
 async def _assert_acting_account_active(
-    *, user: User, payload: schemas.TokenPayload, session: AsyncSession, settings: BaseKwikSettings
+    *, user: UserColumns, payload: schemas.TokenPayload, session: AsyncSession, settings: BaseKwikSettings
 ) -> None:
     """
     Refuse a bearer token whose acting account is inactive, has changed its password or may not impersonate any more.
@@ -160,7 +160,7 @@ async def authenticate_from_token(
     settings: BaseKwikSettings,
     session: AsyncSession,
     store: AuthSessionStore | None = None,
-) -> User:
+) -> UserColumns:
     """
     Validate a JWT token and return the corresponding user.
 
@@ -196,7 +196,7 @@ async def authenticate_from_payload(
     settings: BaseKwikSettings,
     session: AsyncSession,
     store: AuthSessionStore | None,
-) -> User:
+) -> UserColumns:
     """
     Check the payload of a token that was decoded before, against the accounts of now, and return its user.
 

@@ -129,6 +129,8 @@ ignore_missing_imports = true
 branch = true
 # Code run in SQLAlchemy's greenlets and in worker threads is measured too.
 concurrency = ["greenlet", "thread"]
+# And that of the processes that tests start, as those of tests/own_models/test_declaring.py.
+patch = ["subprocess"]
 omit = [
     "tests/*",
     "src/kwik/applications/uvicorn.py",

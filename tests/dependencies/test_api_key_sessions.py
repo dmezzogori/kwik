@@ -22,8 +22,9 @@ from kwik.database import KwikAsyncSession, create_async_engine, create_async_se
 from kwik.dependencies.api_key import ApiKeyContext  # noqa: TC001 - FastAPI resolves annotations at runtime
 from kwik.dependencies.session import _get_session
 from kwik.exceptions import EntityNotFoundError
-from kwik.models import ApiKey, Base, User
+from kwik.models import Base
 from kwik.routers import ApiKeyRouter
+from tests.app_models import ApiKey, User
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Generator

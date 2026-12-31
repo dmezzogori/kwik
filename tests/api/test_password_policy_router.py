@@ -19,9 +19,9 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Generator
 
     from kwik.database import KwikAsyncSession
-    from kwik.models import User
     from kwik.settings import BaseKwikSettings
     from kwik.testing import IdentityAwareTestClient
+    from tests.app_models import User
 
 API = "/api/v1"
 SHORT = "a" * (DEFAULT_PASSWORD_MIN_LENGTH - 1)

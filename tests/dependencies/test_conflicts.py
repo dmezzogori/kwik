@@ -15,8 +15,9 @@ from starlette.testclient import TestClient, WebSocketDenialResponse
 from kwik.applications import Kwik
 from kwik.dependencies import Session  # noqa: TC001 - FastAPI resolves endpoint annotations at runtime
 from kwik.exceptions import integrity_error_handler, stale_data_error_handler
-from kwik.models import Role, UserRole
+from kwik.models import UserRole
 from kwik.testing.client import KwikClient
+from tests.app_models import Role
 from tests.crud.models_for_tests import Parent
 from tests.support import admin_headers_for, running, until_one_waits
 
@@ -25,9 +26,9 @@ if TYPE_CHECKING:
 
     from fastapi import Response
 
-    from kwik.models import User
     from kwik.settings import BaseKwikSettings
     from kwik.testing.fixtures.factories import RoleFactory
+    from tests.app_models import User
 
 ROLES_PATH = "/api/v1/roles/"
 CONFLICTS = {"detail": "The request conflicts with other data"}

@@ -17,16 +17,16 @@ from kwik.core.enum import Permissions
 from kwik.crud import CRUDUsers, crud_users
 from kwik.dependencies import forbid_privilege_escalation, has_any_permission, has_permission
 from kwik.exceptions import AccessDeniedError
-from kwik.models import Permission, Role
 from kwik.schemas import UserRegistration
 from kwik.testing import Scenario, captured_statements
+from tests.app_models import Permission, Role
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from kwik.crud import MaybeUserCtx, UserCtx
-    from kwik.models import User
     from kwik.settings import BaseKwikSettings
+    from tests.app_models import User
     from tests.shared import ReplaceCRUDUsers
 
 READ = "shelf_read"

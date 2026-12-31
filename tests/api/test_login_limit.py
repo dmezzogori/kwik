@@ -24,10 +24,10 @@ if TYPE_CHECKING:
     import httpx2
 
     from kwik.database import KwikAsyncSession
-    from kwik.models import User
     from kwik.settings import BaseKwikSettings
     from kwik.testing.client import KwikClient
     from kwik.testing.fixtures.factories import UserFactory
+    from tests.app_models import User
 
     type Guess = Callable[[str], Awaitable[httpx2.Response]]
 

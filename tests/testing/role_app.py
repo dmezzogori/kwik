@@ -19,7 +19,8 @@ from kwik.dependencies import (  # noqa: TC001 - FastAPI resolves endpoint annot
     current_token,
     current_user,
 )
-from kwik.models import Base, Role
+from kwik.models import Base
+from tests.app_models import Role
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession

@@ -87,6 +87,10 @@ def main() -> None:
     application = _application_argument()
     if application is None:
         # Default mode: no command-line arguments provided
+        # The application is kwik's own here, and so are its models. That of a project has its own or imports these, so
+        # nothing is imported for it
+        from kwik.models.plain import ApiKey, Permission, Role, User  # noqa: F401, PLC0415
+
         # Create default settings with development configuration
         settings = BaseKwikSettings()
 

@@ -9,7 +9,8 @@ and `Label` has neither.
 from sqlalchemy import BigInteger, Column, ForeignKey, String, Table
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
-from kwik.models import Base, RecordInfoMixin, User
+from kwik.models import Base, RecordInfoMixin
+from tests.app_models import User  # noqa: TC001 - SQLAlchemy reads the annotations of a model
 
 ledger_labels = Table(
     "kwik_test_ledger_label",

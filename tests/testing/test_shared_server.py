@@ -43,6 +43,8 @@ import docker
 import pytest
 from sqlalchemy import text
 
+from kwik.models.plain import ApiKey, Permission, Role, User
+
 pytest_plugins = ("kwik.testing.fixtures",)
 
 
@@ -93,7 +95,7 @@ async def kwik_schema(engine):
 TWO_TESTS = """
 from http import HTTPStatus
 
-from kwik.models import Role
+from kwik.models.plain import Role
 from kwik.testing import IdentityAwareTestClient
 
 

@@ -1,25 +1,37 @@
 """
 Data models package for kwik framework.
 
-This package contains SQLAlchemy models for user management
-functionality within the kwik web framework.
+It has the columns of kwik's tables for users, roles, permissions and API keys, from which the application declares its
+classes: ``class User(UserColumns, Base)``. `kwik.models.plain` has a class without additions for each of them.
 """
 
+from typing import TYPE_CHECKING
+
+from kwik._removed_names import removed_names
+
 from . import _audit_user  # noqa: F401 - its events belong to every model
-from .api_key import ApiKey
+from ._registry import ModelNotDeclaredError, check_models
+from .api_key import ApiKeyColumns
 from .base import Base
 from .mixins import RecordInfoMixin, TimeStampsMixin, UserMixin
-from .user import Permission, Role, RolePermission, User, UserRole
+from .user import PermissionColumns, RoleColumns, RolePermission, UserColumns, UserRole
 
 __all__ = [
-    "ApiKey",
+    "ApiKeyColumns",
     "Base",
-    "Permission",
+    "ModelNotDeclaredError",
+    "PermissionColumns",
     "RecordInfoMixin",
-    "Role",
+    "RoleColumns",
     "RolePermission",
     "TimeStampsMixin",
-    "User",
+    "UserColumns",
     "UserMixin",
     "UserRole",
+    "check_models",
 ]
+
+if not TYPE_CHECKING:
+    __getattr__ = removed_names(
+        __name__, in_3_0={name: f"kwik.models.plain.{name}" for name in ("ApiKey", "Permission", "Role", "User")}
+    )

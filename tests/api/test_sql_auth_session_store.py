@@ -12,8 +12,9 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 from kwik.auth import AuthSession, AuthSessionColumns, SqlAuthSessionStore, issue_session, open_session
-from kwik.models import Base, User
+from kwik.models import Base
 from kwik.security import decode_token
+from tests.app_models import User
 from tests.store_rules import EXPIRES, LATER, NOW, People, StoreRules, record_of
 
 if TYPE_CHECKING:

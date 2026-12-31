@@ -33,8 +33,8 @@ from kwik.database import (
     on_engine_created,
     session_scope,
 )
-from kwik.models import Role
 from kwik.settings import BaseKwikSettings
+from tests.app_models import Role
 from tests.shared import marker_name
 
 if TYPE_CHECKING:
@@ -42,7 +42,7 @@ if TYPE_CHECKING:
 
     from sqlalchemy.engine import Engine
 
-    from kwik.models import User
+    from tests.app_models import User
 
 POOL_SIZE = 3
 MAX_OVERFLOW = 2
