@@ -37,7 +37,7 @@ src/kwik/
 └── settings.py    # Application settings and configuration
 ```
 
-`tools/kwik-migrate` has its own `pyproject.toml` and its own tests. It is not published: users run it from the repository at kwik's tag. A change of kwik's public API also needs a change of its table, `tools/kwik-migrate/src/kwik_migrate/data/kwik_2_0.toml`, which `tests/test_api_table.py` checks.
+`tools/kwik-migrate` has its own `pyproject.toml` and its own tests. It is not published: users run it from the repository at kwik's tag. A change of kwik's public API also needs a change of its table, `tools/kwik-migrate/src/kwik_migrate/data/kwik_3_0.toml`, which `tests/test_api_table.py` checks.
 
 ## Common Commands
 
