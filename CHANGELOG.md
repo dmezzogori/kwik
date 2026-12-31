@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **Python 3.14 is the minimum.**
+- **Python 3.14 is the minimum.** With it `greenlet` 3.2.3 and `psycopg` 3.2.10 are the lowest versions, the first with wheels for it, and the extra `testing` asks for `pytest` 8.4.2 or later, since an older one cannot collect kwik's fixtures.
 
 ## [2.9.0] - 2026-12-30
 

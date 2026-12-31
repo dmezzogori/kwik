@@ -30,12 +30,13 @@ dependencies = [
     "anyio>=4",
     "bcrypt>=5.0.0,<6",
     "fastapi[standard]>=0.164.0,<1",
-    "greenlet>=3.0",
+    # 3.2.3 and psycopg 3.2.10 are the first with wheels for Python 3.14.
+    "greenlet>=3.2.3",
     "gunicorn>=26.2.1,<28",
     "httptools>=0.8.0,<0.10",
     # Comes with pydantic[email] too; `kwik.mail` calls it.
     "idna>=3.0",
-    "psycopg[binary]>=3.2,<4",
+    "psycopg[binary]>=3.2.10,<4",
     "pydantic[email]>=2.12,<3.0.0",
     "pyjwt>=2.15.0",
     # 2.1.7 made `SessionTransaction.connections` public, which the testing plugin reads. The error of
@@ -51,7 +52,8 @@ dependencies = [
 # What `kwik.testing` imports and the rest of kwik does not.
 testing = [
     "httpx2>=2.18",
-    "pytest>=8.0.0",
+    # An older one evaluates the annotations of fixtures, which name what kwik imports for type checkers only.
+    "pytest>=8.4.2",
     "pytest-asyncio>=1.2",
     "testcontainers>=4.15.0",
 ]
