@@ -22,18 +22,34 @@ def read_table(path: Path) -> dict[str, Any]:
         return tomllib.load(handle)
 
 
+def rows_by_key(section: str, rows: list[dict[str, Any]]) -> dict[str | tuple[str, str], dict[str, Any]]:
+    """
+    Return the rows of one section of one table by what tells them apart.
+
+    That is the `name`, and the class and the method for the rows of SQLAlchemy's classes, which have no name. Two rows
+    of one key raise `ValueError`: the later one would drop the earlier one without a word.
+    """
+    keyed: dict[str | tuple[str, str], dict[str, Any]] = {}
+    for row in rows:
+        key = row["name"] if "name" in row else (row["owner"], row["method"])
+        if key in keyed:
+            msg = f"two rows of {section} in one table: {key}"
+            raise ValueError(msg)
+        keyed[key] = row
+    return keyed
+
+
 def overlay(table: dict[str, Any], later: dict[str, Any]) -> dict[str, Any]:
     """
     Return `table` with the rows of `later` laid over it.
 
-    A row of `later` replaces the whole row of the same section and `name`, or is added. The rows of the methods of
-    SQLAlchemy's classes have no name, and `later` has none of them.
+    A row of `later` replaces the whole row of the same section and key, or is added.
     """
     merged = dict(table)
     for section, rows in later.items():
-        by_name = {row["name"]: row for row in table.get(section, [])}
-        by_name.update({row["name"]: row for row in rows})
-        merged[section] = list(by_name.values())
+        by_key = rows_by_key(section, table.get(section, []))
+        by_key.update(rows_by_key(section, rows))
+        merged[section] = list(by_key.values())
     return merged
 
 

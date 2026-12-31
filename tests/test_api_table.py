@@ -552,6 +552,21 @@ def test_rows_of_3_0_replace_those_of_2_0() -> None:
     assert lost_paths(table_2_0, table) == ["kwik.gone"]
 
 
+@pytest.mark.parametrize("twice_in", ["the table", "the later table"])
+@pytest.mark.parametrize(
+    ("section", "row"),
+    [("symbol", symbol_row("kwik.a.gone", "removed")), ("asyncsession", {"owner": "AsyncSession", "method": "add"})],
+)
+def test_two_rows_of_one_name_in_one_table_are_an_error(twice_in: str, section: str, row: dict[str, Any]) -> None:
+    """Laying one table over another never drops one of two rows of the same table without a word."""
+    once = {section: [row]}
+    twice = {section: [row, row]}
+    table, later = (twice, once) if twice_in == "the table" else (once, twice)
+
+    with pytest.raises(ValueError, match=f"two rows of {section}"):
+        overlay(table, later)
+
+
 def lost_paths(table_2_0: dict[str, Any], table: dict[str, Any]) -> list[str]:
     """Return the paths that the table of 2.0 has and that no row of `table` has."""
     return sorted(all_names(table_2_0) - all_names(table))
