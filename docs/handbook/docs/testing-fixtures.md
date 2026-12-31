@@ -113,7 +113,7 @@ Provides a `KwikAsyncSession` per test whose work is always rolled back. It is `
 - The application's sessions join the same connection, so [six rules](testing.md#session-rules) apply to a test that sends requests
 - A statement that waits more than five seconds for a lock fails
 - The test fails if it leaves asyncio tasks running
-- It seeds `admin_user` and `regular_user`, unless the application has no class for kwik's tables, so every database test sees the same seeded baseline whichever fixtures it asks for and in whatever order tests run on a worker. An override of `admin_user` or `regular_user` must not itself depend on `session`, or pytest reports an error
+- It depends on `admin_user` and `regular_user`, so every database test sees the same seeded baseline whichever fixtures it asks for and in whatever order tests run on a worker. An override of `admin_user` or `regular_user` must not itself depend on `session`, or pytest reports a mismatch of scopes. In an application [without kwik's tables](migration-3.0.md#models) nothing is seeded, unless it overrides the two: each is then an object that raises `ModelNotDeclaredError` when a test reads or sets an attribute of it
 
 A test that touches the database without requesting `session`, a client or a factory must request `session` itself, or the seeded users and the schema may not exist.
 

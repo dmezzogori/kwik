@@ -23,8 +23,10 @@ pytest-xdist it has to name another database for each worker. |
 | `admin_user`, `regular_user` | session | Seeded once, idempotently, and shared: every test of a worker gets the same \
 two detached objects. What a test changes on them is put back after it, also when a session took one in because an \
 object that refers to it was added; only a user that nothing but `request.getfixturevalue` asks for is not put back. \
-An override may return any committed user. Without a class for kwik's tables they raise, and \
-`session`, `sync_session` and `concurrent_client`, which seed them otherwise, do without. |
+An override may return any committed user. `session`, `sync_session` and `concurrent_client` request \
+both. Without a class for kwik's tables nothing is seeded: each of the two is an object that raises \
+`ModelNotDeclaredError` when a test reads or sets an attribute of it, and `admin_context` and the factories raise at \
+once. |
 | `session` | function | Rolled back after the test; an override makes it with `rolled_back_session(engine)`. The \
 application gets sessions of its own on the same connection, from which the six rules below follow. A statement of \
 either fails when it waits more than five seconds for a lock. The test fails if it leaves asyncio tasks \
@@ -99,7 +101,6 @@ from kwik.testing.fixtures.bcrypt_memo import _kwik_bcrypt_memo, _kwik_bcrypt_me
 from kwik.testing.fixtures.concurrent import concurrent_client
 from kwik.testing.fixtures.core_fixtures import (
     _kwik_shared_users,  # noqa: F401
-    _kwik_users,  # noqa: F401
     admin_context,
     admin_user,
     engine,

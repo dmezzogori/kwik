@@ -30,7 +30,8 @@ from typing import TYPE_CHECKING
 from kwik.core.enum import Permissions
 from kwik.crud import Context, crud_permissions, crud_roles, crud_users
 from kwik.schemas import PermissionDefinition, RoleDefinition, UserRegistration
-from kwik.testing.seed import ADMIN_ROLE, add_admin_role, load_role, load_user, refuse_without_models
+from kwik.testing._missing_users import refuse_without_models
+from kwik.testing.seed import ADMIN_ROLE, add_admin_role, load_role, load_user
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession

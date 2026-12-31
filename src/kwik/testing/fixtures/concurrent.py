@@ -35,6 +35,7 @@ if TYPE_CHECKING:
     from sqlalchemy.pool import ConnectionPoolEntry, Pool
 
     from kwik.applications import Kwik
+    from kwik.models import UserColumns
     from kwik.settings import BaseKwikSettings
     from kwik.testing.client import KwikClient
     from kwik.testing.fixtures.app_client import LifespanRegistry
@@ -258,7 +259,8 @@ async def concurrent_client(  # noqa: PLR0913, PLR0917 - fixtures
     settings: BaseKwikSettings,
     engine: AsyncEngine,
     kwik_schema: None,  # noqa: ARG001 - the tables
-    _kwik_users: None,
+    admin_user: UserColumns,  # noqa: ARG001 - the baseline
+    regular_user: UserColumns,  # noqa: ARG001 - the baseline
     engine_registry: weakref.WeakSet[Engine | AsyncEngine],
     _kwik_lifespans: LifespanRegistry,
     kwik_allowed_thread_prefixes: tuple[str, ...],

@@ -2,7 +2,7 @@
 
 import asyncio
 from importlib import import_module
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 from uuid import uuid4
 
 import pytest
@@ -472,7 +472,23 @@ async def test_requests_at_the_same_time(concurrent_client):
     assert [answer.status_code for answer in answers] == [200, 200]
 
 
-@pytest.mark.parametrize("name", ["admin_user", "regular_user", "admin_context", "user_factory", "role_factory"])
+@pytest.mark.parametrize("name", ["admin_user", "regular_user"])
+def test_a_missing_user_raises_when_it_is_used(request, session, name):
+    user = request.getfixturevalue(name)
+    assert repr(user) == f"<no {name}: the application has no class for kwik's users>"
+    assert not hasattr(user, "_mock_name")
+    for use in (lambda: user.id, lambda: setattr(user, "name", "a"), lambda: delattr(user, "name")):
+        with pytest.raises(ModelNotDeclaredError, match=f"^{name} .* without kwik's tables") as raised:
+            use()
+        assert "from kwik.models.plain import User" in str(raised.value)
+
+
+async def test_a_request_as_a_missing_user(identity_aware_client, admin_user):
+    with pytest.raises(ModelNotDeclaredError, match="^admin_user"):
+        await identity_aware_client.get_as(admin_user, PATH)
+
+
+@pytest.mark.parametrize("name", ["admin_context", "user_factory", "role_factory", "permission_factory"])
 def test_what_needs_a_user(request, name):
     with pytest.raises(ModelNotDeclaredError, match="without kwik's tables") as raised:
         request.getfixturevalue(name)
@@ -488,14 +504,167 @@ async def test_a_scenario(session):
 def test_an_application_without_kwiks_tables(
     pytester: Pytester, settings: BaseKwikSettings, pytester_database: str
 ) -> None:
-    """Its tests have the sessions and the clients, and only what hands out a user of kwik's raises."""
+    """Its tests have the sessions and the clients, and only a use of kwik's users raises."""
     pytester.makeini(INI)
     pytester.makeconftest(_database_conftest(settings, pytester_database, models="") + PROJECT_APP_CONFTEST)
     pytester.makepyfile(PROJECT_TESTS)
 
     result = pytester.runpytest_subprocess("-p", "no:cacheprovider", timeout=LIMIT_SECONDS)
 
-    result.assert_outcomes(passed=10)
+    result.assert_outcomes(passed=12)
+
+
+# The seed for an override of one of the shared users.
+OWN_USERS_CONFTEST = """
+from sqlalchemy import select
+
+from kwik.database import async_session_scope, create_async_session
+from kwik.testing.seed import seed_regular_user
+
+
+async def seeded(engine, email):
+    async with async_session_scope(session=create_async_session(engine), commit=True) as session:
+        return await seed_regular_user(session=session, email=email)
+"""
+
+
+class SharedUsersCase(NamedTuple):
+    """What an application has in its conftest and in a test module, and how many tests pass."""
+
+    conftest: str
+    tests: str
+    passed: int
+
+
+SHARED_USERS_CASES = {
+    "an override with parameters": SharedUsersCase(
+        """
+@pytest.fixture(scope="session", params=["a@example.com", "b@example.com"])
+async def admin_user(request, engine, kwik_schema):
+    return await seeded(engine, request.param)
+""",
+        """
+async def test_the_session_alone(session):
+    pass
+
+
+def test_the_sync_session_alone(sync_session):
+    pass
+""",
+        4,
+    ),
+    "parameters from the test": SharedUsersCase(
+        """
+@pytest.fixture(scope="session")
+async def regular_user(request, engine, kwik_schema):
+    return await seeded(engine, request.param)
+""",
+        """
+import pytest
+from sqlalchemy import select
+
+from kwik.models.plain import User
+
+
+@pytest.mark.parametrize("regular_user", ["a@example.com", "b@example.com"], indirect=True)
+async def test_the_session_alone(session):
+    assert await session.scalar(select(User).where(User.email == "a@example.com")) is not None
+""",
+        2,
+    ),
+    "data of the session scope that needs the administrator": SharedUsersCase(
+        """
+@pytest.fixture(scope="session")
+async def administrator_id(engine, kwik_schema, settings):
+    async with async_session_scope(session=create_async_session(engine), commit=False) as session:
+        return (await session.scalars(select(User.id).where(User.email == settings.FIRST_SUPERUSER))).one()
+
+
+@pytest.fixture
+def item(administrator_id):
+    return administrator_id
+""",
+        """
+async def test_the_item(session, item):
+    assert item
+""",
+        1,
+    ),
+}
+
+
+@pytest.mark.parametrize("name", SHARED_USERS_CASES)
+def test_the_shared_users_are_arguments_of_the_session(
+    pytester: Pytester, settings: BaseKwikSettings, pytester_database: str, name: str
+) -> None:
+    """Pytest sees them, so it sets them up with the session scope and knows their parameters."""
+    case = SHARED_USERS_CASES[name]
+    pytester.makeini(INI)
+    pytester.makeconftest(_database_conftest(settings, pytester_database) + OWN_USERS_CONFTEST + case.conftest)
+    pytester.makepyfile(case.tests)
+
+    result = pytester.runpytest_subprocess("-p", "no:cacheprovider", timeout=LIMIT_SECONDS)
+
+    result.assert_outcomes(passed=case.passed)
+
+
+OWN_PEOPLE_CONFTEST = """
+from sqlalchemy.orm import Mapped, mapped_column
+
+from kwik.database import async_session_scope, create_async_session
+from kwik.models import Base
+
+
+class Person(Base):
+    __tablename__ = "people"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str]
+
+
+async def add_person(engine, name):
+    async with async_session_scope(session=create_async_session(engine), commit=True) as session:
+        person = Person(name=name)
+        session.add(person)
+    return person
+
+
+@pytest.fixture(scope="session")
+async def admin_user(engine, kwik_schema):
+    return await add_person(engine, "admin")
+
+
+@pytest.fixture(scope="session")
+async def regular_user(engine, kwik_schema):
+    return await add_person(engine, "regular")
+"""
+
+OWN_PEOPLE_TESTS = """
+from conftest import Person
+from sqlalchemy import select
+
+
+async def test_the_session_alone(session):
+    assert sorted(await session.scalars(select(Person.name))) == ["admin", "regular"]
+
+
+async def test_the_context(admin_context, admin_user):
+    assert admin_context.user is admin_user
+    assert admin_user.name == "admin"
+"""
+
+
+def test_an_application_with_users_of_its_own_table(
+    pytester: Pytester, settings: BaseKwikSettings, pytester_database: str
+) -> None:
+    """Without a class for kwik's tables too, `session` seeds what the application has put in place of the two users."""
+    pytester.makeini(INI)
+    pytester.makeconftest(_database_conftest(settings, pytester_database, models="") + OWN_PEOPLE_CONFTEST)
+    pytester.makepyfile(OWN_PEOPLE_TESTS)
+
+    result = pytester.runpytest_subprocess("-p", "no:cacheprovider", timeout=LIMIT_SECONDS)
+
+    result.assert_outcomes(passed=2)
 
 
 # A directory's ``kwik_app``: a route answers with a dependency the test can override.

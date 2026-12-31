@@ -5,8 +5,8 @@ A release of SQLAlchemy can change these names, also one that kwik's requirement
 what it knows raises `RuntimeError`, which names the versions and says what to do. It never goes on with a guess.
 
 `is_flushing` is for `kwik.bridge`, `connection_of_a_flush` for the login, `has_free_connection` for the login limiter
-and the cookie sessions, `cuts_or_merges_rows` and `locks_rows` for the lists of the CRUD classes, and the others are
-for the testing plugin.
+and the cookie sessions, `has_begun_to_map` for the columns of kwik's tables, `cuts_or_merges_rows` and `locks_rows` for
+the lists of the CRUD classes, and the others are for the testing plugin.
 """
 
 from functools import cache, wraps
@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any, NoReturn
 
 import sqlalchemy
 from sqlalchemy import Transaction, event, null
-from sqlalchemy.orm import SessionTransaction, column_property, query_expression
+from sqlalchemy.orm import ClassManager, SessionTransaction, attributes, column_property, query_expression
 from sqlalchemy.pool import QueuePool
 from sqlalchemy.sql.selectable import ForUpdateArg
 
@@ -80,6 +80,22 @@ def has_free_connection(pool: Pool) -> bool:
         _fail_changed("QueuePool._max_overflow")
     # A limit below zero is none.
     return pool.checkedin() > 0 or limit < 0 or pool.overflow() < limit
+
+
+def has_begun_to_map(cls: type) -> bool:
+    """
+    Return whether SQLAlchemy maps `cls` or has begun to, and not only reads it, as a mixin.
+
+    Reads `attributes.opt_manager_of_class`. `sqlalchemy.inspect` knows a class when it is mapped, and not while its
+    attributes are read, which is when kwik asks.
+    """
+    find = getattr(attributes, "opt_manager_of_class", None)
+    if find is None:
+        _fail_changed("attributes.opt_manager_of_class")
+    manager = find(cls)
+    if manager is not None and not isinstance(manager, ClassManager):
+        _fail_changed("attributes.opt_manager_of_class")
+    return manager is not None
 
 
 def connection_of_a_flush(session: Session, **bind_arguments: object) -> Connection:

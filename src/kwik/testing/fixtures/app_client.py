@@ -46,6 +46,7 @@ if TYPE_CHECKING:
     from sqlalchemy.orm import Session
 
     from kwik.database import KwikAsyncSession
+    from kwik.models import UserColumns
     from kwik.settings import BaseKwikSettings
 
 
@@ -363,7 +364,8 @@ def sync_engine(
 @pytest.fixture
 def sync_session(
     sync_engine: Engine,
-    _kwik_users: None,
+    admin_user: UserColumns,  # noqa: ARG001 - the baseline
+    regular_user: UserColumns,  # noqa: ARG001 - the baseline
 ) -> Generator[Session]:
     """
     Yield a sync session whose work, commits included, is rolled back after the test, for code that stays sync.

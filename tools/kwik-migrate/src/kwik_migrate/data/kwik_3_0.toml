@@ -364,19 +364,6 @@ blocking = false
 note = "An application that declares a class of its own from kwik.models.UserColumns imports that one"
 
 [[symbol]]
-name = "kwik.testing.fixtures._kwik_users"
-kind = "fixture"
-fate = "new"
-aliases = []
-instance_of = ""
-bases = []
-added_params = []
-replacement = ""
-context_manager = false
-blocking = false
-note = "Internal; seeds admin_user and regular_user for a test with the database, unless the application has no class for them"
-
-[[symbol]]
 name = "kwik.testing.using"
 kind = "function"
 fate = "new"
@@ -388,11 +375,3 @@ replacement = ""
 context_manager = false
 blocking = false
 note = "A context manager; replaces parts of kwik, as crud_users, for the length of a block"
-
-[[fixture]]
-name = "_kwik_users"
-scope = "function"
-async = false
-type = "None"
-fate = "new"
-note = "Internal, requested by session, sync_session and concurrent_client; does nothing without a class for users"

@@ -84,8 +84,9 @@ class User(UserColumns, Base):
   `Permission` is there, so import these before you use one of the two in a statement at the top of a module.
 - **A model with `AuthSessionColumns`** comes after the `User`.
 - **Your tests** import the module with the models in the `conftest.py`, as the fixtures of `kwik.testing` need them.
-  In an application without kwik's tables `session` and `client` work without the seeded users, and `admin_user`,
-  `regular_user`, `admin_context` and the factories raise a `ModelNotDeclaredError`.
+  In an application without kwik's tables `session` and `client` work without the seeded users. A test that reads or
+  sets an attribute of `admin_user` or `regular_user` gets a `ModelNotDeclaredError` then, and `admin_context`, the
+  factories and `Scenario` raise it at once. An override of the two users works there too.
 
 For a type checker the functions of kwik return `UserColumns`, `RoleColumns` and so on, where they returned `User` and
 `Role`.

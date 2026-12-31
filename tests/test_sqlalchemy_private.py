@@ -20,7 +20,9 @@ from sqlalchemy.orm import (
     Mapped,
     Session,
     SessionTransaction,
+    attributes,
     column_property,
+    declared_attr,
     mapped_column,
     query_expression,
 )
@@ -224,6 +226,38 @@ def test_a_missing_method_is_refused(session: Session, monkeypatch: pytest.Monke
 
     with pytest.raises(RuntimeError, match=has_changed(f"SessionTransaction.{name}")):
         watch_calls(session)
+
+
+def test_a_class_is_being_mapped_from_the_first_look_on() -> None:
+    """A mixin is not, and the class that takes its columns is, while SQLAlchemy reads them and afterwards."""
+    seen = {}
+
+    class Marked:
+        """A mixin that looks at each class that reads its directive."""
+
+        @declared_attr.directive
+        def _look(cls) -> None:
+            """Note what is known of the class."""
+            seen[cls] = private.has_begun_to_map(cls)
+
+    class MappedItem(Marked, Base):
+        """The class that is mapped."""
+
+        __tablename__ = "kwik_test_private_mapped"
+        id: Mapped[int] = mapped_column(primary_key=True)
+
+    assert seen == {MappedItem: True}
+    assert private.has_begun_to_map(MappedItem)
+    assert not private.has_begun_to_map(Marked)
+
+
+@pytest.mark.parametrize("found", [None, lambda _cls: 1], ids=["gone", "another answer"])
+def test_a_changed_look_at_a_class_is_refused(monkeypatch: pytest.MonkeyPatch, found: object) -> None:
+    """Without it kwik cannot tell a class from a mixin, and says so."""
+    monkeypatch.setattr(attributes, "opt_manager_of_class", found)
+
+    with pytest.raises(RuntimeError, match=has_changed("attributes.opt_manager_of_class")):
+        private.has_begun_to_map(Item)
 
 
 def go_past(name: str) -> Callable[..., object]:

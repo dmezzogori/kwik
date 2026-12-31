@@ -15,7 +15,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import selectinload, undefer
 
 from kwik.crud import Context, crud_users
-from kwik.models._registry import ModelNotDeclaredError, declared, has_models, what_to_write
+from kwik.models._registry import declared
 from kwik.schemas import UserRegistration
 from kwik.seed import ADMIN_ROLE, add_admin_role, load_user, seed_admin_user
 
@@ -25,24 +25,6 @@ if TYPE_CHECKING:
     from kwik.models import RoleColumns, UserColumns
 
 __all__ = ["ADMIN_ROLE", "add_admin_role", "load_role", "load_user", "seed_admin_user", "seed_regular_user"]
-
-
-def refuse_without_models(what: str) -> None:
-    """
-    Raise for `what`, which hands out users, in the tests of an application that has no class for kwik's tables.
-
-    Raises:
-        ModelNotDeclaredError: If there is none. The text is also for somebody who does without them on purpose.
-
-    """
-    if not has_models():
-        msg = (
-            f"{what} works with the users of kwik, and the application has no class for their table. The tests of an "
-            "application without kwik's tables have `session`, `client` and the other fixtures that need no user. "
-            "If yours has users of kwik, import the module with your models in the conftest.py. "
-            f"{what_to_write('users', 'roles', 'permissions')}"
-        )
-        raise ModelNotDeclaredError(msg)
 
 
 async def load_role(session: AsyncSession, role_id: int) -> RoleColumns:

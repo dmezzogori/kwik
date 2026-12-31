@@ -4,7 +4,9 @@ from typing import TYPE_CHECKING, Any, ClassVar
 
 from sqlalchemy import MetaData
 from sqlalchemy.ext.asyncio import AsyncAttrs
-from sqlalchemy.orm import DeclarativeBase, attributes, declared_attr, registry
+from sqlalchemy.orm import DeclarativeBase, declared_attr, registry
+
+from kwik._sqlalchemy_private import has_begun_to_map
 
 from ._registry import note, refuse_other_base, refuse_unfit, table_to_note
 
@@ -67,7 +69,7 @@ else:
 
             `inspect` and `mock` read it from the mixins too, which SQLAlchemy has not begun to map.
             """
-            if not issubclass(cls, Base) and attributes.opt_manager_of_class(cls) is not None:
+            if not issubclass(cls, Base) and has_begun_to_map(cls):
                 refuse_other_base(cls)
 
 
