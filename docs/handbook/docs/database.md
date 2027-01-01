@@ -200,7 +200,7 @@ A session with two engines commits on one connection after the other. If the sec
 
 ## Who created and changed a row {#audit-user}
 
-A model with `RecordInfoMixin` has the columns `creator_user_id` and `last_modifier_user_id`. [AutoCRUD](autocrud.md#context-audit) sets them from its context. A row that your code adds to the session itself has nobody, unless Kwik knows who is at work:
+A model with `RecordInfoMixin` has the columns `creator_user_id` and `last_modifier_user_id`. [AutoCRUD](autocrud.md#context-audit) sets them from its context, and so does `crud_api_keys` for a [class for API keys](authentication.md#api-key-columns) that has them. A row that your code adds to the session itself has nobody, unless Kwik knows who is at work:
 
 ```shell
 KWIK_RECORD_AUDIT_USER=on

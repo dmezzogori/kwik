@@ -52,9 +52,14 @@ def _write_of_use(key_id: int, now: datetime) -> Update:
         .where(declared.ApiKey.id == key_id, is_old)
         .with_for_update(skip_locked=True, key_share=True)
     )
-    # A use is no change of the key. An update would set the time of the last change by itself, unless it is given.
+    # A use is no change of the key. An update sets a column that has an `onupdate` by itself, unless it gets a value.
+    # Another time of the last change, as one that is computed, is left out: an update may not be able to set it.
     columns = inspect(declared.ApiKey).columns
-    unchanged = {name: columns[name] for name in ("last_modification_time",) if name in columns}
+    unchanged = {
+        name: columns[name]
+        for name in ("last_modification_time",)
+        if getattr(columns.get(name), "onupdate", None) is not None
+    }
     write = (
         update(declared.ApiKey)
         .where(declared.ApiKey.id == free.scalar_subquery())

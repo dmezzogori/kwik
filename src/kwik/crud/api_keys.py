@@ -25,7 +25,7 @@ if TYPE_CHECKING:
     from fastapi.requests import HTTPConnection
     from sqlalchemy import ColumnElement
 
-    from .context import MaybeUserCtx
+    from .context import Context
 
 # 256 bits, which nobody can try out. So the hash needs no salt, and no work that makes it slow.
 _RANDOM_BYTES = 32
@@ -82,7 +82,7 @@ class CRUDApiKeys[K: ApiKeyColumns = ApiKeyColumns]:
         *,
         name: str,
         user_id: int,
-        context: MaybeUserCtx,
+        context: Context[Any],
         prefix: str = "kwik_",
         expires_at: datetime | None = None,
         columns: Mapping[str, object] | None = None,
@@ -139,7 +139,7 @@ class CRUDApiKeys[K: ApiKeyColumns = ApiKeyColumns]:
         await context.session.flush()
         return NewApiKey(api_key, key)
 
-    def _who_writes(self, column: str, context: MaybeUserCtx) -> dict[str, int]:
+    def _who_writes(self, column: str, context: Context[Any]) -> dict[str, int]:
         """Return who writes a key, as a value for an audit column of the class, as `who_writes` does."""
         return who_writes(column, kept=column in inspect(self.model).columns, context=context)
 
@@ -174,7 +174,7 @@ class CRUDApiKeys[K: ApiKeyColumns = ApiKeyColumns]:
 
         """
 
-    async def keys_of(self, *, user_id: int, context: MaybeUserCtx) -> list[K]:
+    async def keys_of(self, *, user_id: int, context: Context[Any]) -> list[K]:
         """Return the keys of a user, the newest first, with those that are revoked or have expired."""
         if is_out_of_range(user_id, self.model.user_id.type):
             return []
@@ -182,7 +182,7 @@ class CRUDApiKeys[K: ApiKeyColumns = ApiKeyColumns]:
         newest_first = statement.order_by(self.model.created_at.desc(), self.model.id.desc())
         return list((await context.session.scalars(newest_first)).all())
 
-    async def revoke(self, *, key_id: int, user_id: int, context: MaybeUserCtx) -> K:
+    async def revoke(self, *, key_id: int, user_id: int, context: Context[Any]) -> K:
         """
         Revoke a key of the user, which stops working with the commit, and return it.
 
@@ -196,7 +196,7 @@ class CRUDApiKeys[K: ApiKeyColumns = ApiKeyColumns]:
             raise self._no_such_key()
         return await self._revoke(key_id, context, self.model.user_id == user_id)
 
-    async def revoke_any(self, *, key_id: int, context: MaybeUserCtx) -> K:
+    async def revoke_any(self, *, key_id: int, context: Context[Any]) -> K:
         """
         Revoke a key, whoever it belongs to, for somebody who administers them; as `revoke` in all else.
 
@@ -206,7 +206,7 @@ class CRUDApiKeys[K: ApiKeyColumns = ApiKeyColumns]:
         """
         return await self._revoke(key_id, context)
 
-    async def revoke_all_of(self, *, user_id: int, context: MaybeUserCtx) -> int:
+    async def revoke_all_of(self, *, user_id: int, context: Context[Any]) -> int:
         """
         Revoke all keys of a user, and return how many were not revoked before.
 
@@ -217,7 +217,7 @@ class CRUDApiKeys[K: ApiKeyColumns = ApiKeyColumns]:
         not_revoked = self.model.revoked_at.is_(None)
         return len(await self._revoke_those(context, self.model.user_id == user_id, not_revoked))
 
-    async def _revoke(self, key_id: int, context: MaybeUserCtx, *conditions: ColumnElement[bool]) -> K:
+    async def _revoke(self, key_id: int, context: Context[Any], *conditions: ColumnElement[bool]) -> K:
         """Revoke the key with this id, if it meets the conditions, and return it."""
         if is_out_of_range(key_id, self.model.id.type):
             raise self._no_such_key()
@@ -226,7 +226,7 @@ class CRUDApiKeys[K: ApiKeyColumns = ApiKeyColumns]:
             raise self._no_such_key()
         return revoked[0]
 
-    async def _revoke_those(self, context: MaybeUserCtx, *conditions: ColumnElement[bool]) -> Sequence[K]:
+    async def _revoke_those(self, context: Context[Any], *conditions: ColumnElement[bool]) -> Sequence[K]:
         """Lock the keys that meet the conditions, and set when each was revoked unless that is known."""
         # Only the keys are locked: their user comes with an outer join, for which PostgreSQL has no lock. The order
         # keeps two calls from waiting for each other.

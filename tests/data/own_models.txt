@@ -7,7 +7,7 @@ It is no Python file, so that the checks of kwik's own sources do not find what 
 # So that a generic class of kwik without type arguments is an error, as with `mypy --strict`, unless it has defaults.
 # mypy: disallow-any-generics
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta
 from functools import partial
 from typing import Annotated, Any, assert_type
@@ -319,6 +319,64 @@ async def keys_without_a_user(context: NoUserCtx) -> None:
     await crud_api_keys.revoke_all_of(user_id=1, context=context)
 
 
+# An override says of its context what an override of the other CRUD classes says: with a user of kwik or of its own.
+class KeysOfUsers(CRUDApiKeys):
+    """An application that asks for a user in each method for keys."""
+
+    async def issue(
+        self,
+        *,
+        name: str,
+        user_id: int,
+        context: UserCtx,
+        prefix: str = "kwik_",
+        expires_at: datetime | None = None,
+        columns: Mapping[str, object] | None = None,
+    ) -> NewApiKey[ApiKeyColumns]:
+        return await super().issue(name=name, user_id=user_id, context=context)
+
+    async def keys_of(self, *, user_id: int, context: UserCtx) -> list[ApiKeyColumns]:
+        return await super().keys_of(user_id=user_id, context=context)
+
+    async def revoke(self, *, key_id: int, user_id: int, context: UserCtx) -> ApiKeyColumns:
+        return await super().revoke(key_id=key_id, user_id=user_id, context=context)
+
+    async def revoke_any(self, *, key_id: int, context: UserCtx) -> ApiKeyColumns:
+        return await super().revoke_any(key_id=key_id, context=context)
+
+    async def revoke_all_of(self, *, user_id: int, context: UserCtx) -> int:
+        return await super().revoke_all_of(user_id=user_id, context=context)
+
+
+class KeysOfAppUsers(CRUDApiKeys[ApiKey]):
+    """One that reads a column of its own user."""
+
+    async def issue(
+        self,
+        *,
+        name: str,
+        user_id: int,
+        context: AppUserCtx,
+        prefix: str = "kwik_",
+        expires_at: datetime | None = None,
+        columns: Mapping[str, object] | None = None,
+    ) -> NewApiKey[ApiKey]:
+        assert_type(context.user.company, str)
+        return await super().issue(name=name, user_id=user_id, context=context)
+
+    async def keys_of(self, *, user_id: int, context: AppUserCtx) -> list[ApiKey]:
+        return await super().keys_of(user_id=user_id, context=context)
+
+    async def revoke(self, *, key_id: int, user_id: int, context: AppUserCtx) -> ApiKey:
+        return await super().revoke(key_id=key_id, user_id=user_id, context=context)
+
+    async def revoke_any(self, *, key_id: int, context: AppUserCtx) -> ApiKey:
+        return await super().revoke_any(key_id=key_id, context=context)
+
+    async def revoke_all_of(self, *, user_id: int, context: AppUserCtx) -> int:
+        return await super().revoke_all_of(user_id=user_id, context=context)
+
+
 async def with_any_context(context: Context) -> Context:
     """A function that says nothing of the user takes each context, and may read whatever the user has."""
     assert_type(context.user, Any)
@@ -365,7 +423,12 @@ def the_links() -> LinkedLogins:
 
 def gates() -> list[params.Depends]:
     """Put the gates of kwik in a list."""
-    return [assert_type(has_permission("project_read"), params.Depends), has_any_permission("project_read")]
+    assert_type(has_permission("project_read"), Any)
+    return [has_permission("project_read"), has_any_permission("project_read")]
+
+
+def gated(_one: None = has_permission("project_read"), _any: None = has_any_permission("project_read")) -> None:
+    """Gate a route by the default value of a parameter, as with FastAPI's `Depends`."""
 
 
 async def seed(session: AsyncSession, app_settings: BaseKwikSettings) -> None:
