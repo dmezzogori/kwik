@@ -51,7 +51,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **A strict type checker asks for no type arguments where they say nothing.** `def make_store(...) -> SqlAuthSessionStore:` needs none any more, and neither do `CookieSessions` and `LinkedLogins`: without them such a class is about whatever class of yours it is given. `has_permission` and `has_any_permission` are declared to return `params.Depends`, and the methods of `CRUDApiKeys` that take a context say that any context will do. Pyright in strict mode reported each of them as partially unknown.
+- **A strict type checker asks for no type arguments where they say nothing.** `def make_store(...) -> SqlAuthSessionStore:` needs none any more, and neither do `CookieSessions` and `LinkedLogins`: without them such a class is about whatever class of yours it is given. `Context` alone is a context whose `user` may be anything, as it was without the strict mode. `has_permission` and `has_any_permission` are declared to return `params.Depends`, and the methods of `CRUDApiKeys` that take a context say that any context will do. Pyright in strict mode reported each of them as partially unknown.
 
 ## [2.9.0] - 2026-12-30
 

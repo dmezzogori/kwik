@@ -319,6 +319,19 @@ async def keys_without_a_user(context: NoUserCtx) -> None:
     await crud_api_keys.revoke_all_of(user_id=1, context=context)
 
 
+async def with_any_context(context: Context) -> Context:
+    """A function that says nothing of the user takes each context, and may read whatever the user has."""
+    assert_type(context.user, Any)
+    print(context.user.id)
+    return context
+
+
+async def hand_on(mine: AppUserContext, somebody: AppMaybeUserCtx, nobody: NoUserCtx) -> None:
+    """Hand each kind of context to it."""
+    for context in (mine, somebody, nobody):
+        await with_any_context(context)
+
+
 class UserSession(AuthSessionColumns, Base):
     """The sessions of the application."""
 

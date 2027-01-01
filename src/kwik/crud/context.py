@@ -14,7 +14,7 @@ has an alias for that: ``type UserCtx = Context[User]``. Such a context fits whe
 """
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Generic, TypeVar
+from typing import TYPE_CHECKING, Any, Generic, TypeVar
 
 from sqlalchemy.orm import Session
 
@@ -27,11 +27,13 @@ if TYPE_CHECKING:
 # Not in brackets after the name of the class, as everywhere else in kwik, since these cannot say that a parameter is
 # covariant. mypy finds that out. pyright takes a frozen dataclass as invariant from Python 3.13 on, and would refuse a
 # context that has a user where one is wanted that may have none.
-U_co = TypeVar("U_co", bound=UserColumns | None, covariant=True)
+# `Context` without a type argument says nothing of the user. With another default than `Any` a type checker would
+# refuse `context.user.id` in a function that takes such a context.
+U_co = TypeVar("U_co", bound=UserColumns | None, covariant=True, default=Any)
 
 
 @dataclass(slots=True, frozen=True)
-class Context(Generic[U_co]):  # noqa: UP046 - as above
+class Context(Generic[U_co]):
     """
     A context object that holds database session and user information meant to be used at the CRUD layer level.
 
