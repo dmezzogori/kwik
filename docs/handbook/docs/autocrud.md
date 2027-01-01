@@ -298,12 +298,16 @@ class ProductCRUD(AutoCRUD[UserCtx, Product, ProductCreate, ProductUpdate, int])
 
 The methods of Kwik that list users, roles or permissions by what they have to do with each other apply the options of the class for the rows that they return: `crud_roles.get_users_with()` and `get_users_without()` those of `crud_users`, `crud_users.get_roles()` those of `crud_roles`, and so on. So do the routes that answer with them, as `GET /roles/{id}/users`. Options that leave rows out, as `with_loader_criteria`, leave them out of these lists too. They do not change what somebody may do: `has_permissions()`, `has_roles()` and the [escalation guard](authentication.md#escalation-guard) count every row.
 
-`update()` reads the object again and unloads every relationship that `select_options` does not name, also one that a query of your own had loaded before. If a response contains it, name it in `select_options`, or load it again after the update with `await context.session.refresh(product, ["creator"])`. An update that replaces a whole collection needs that collection in `select_options` too.
+`update()` reads the row again after the write and unloads every relationship of its object that `select_options` does not name, also one that a query of your own had loaded before. If a response contains it, name it in `select_options`, or load it again after the update with `await context.session.refresh(product, ["creator"])`. An update that replaces a whole collection needs that collection in `select_options` too.
 
 What `get()` does with an object that the session already holds depends on the options:
 
 - Without `select_options` it returns the held object and sends no query.
-- With them it reads the row again. The object then has the current values of the row and the relationships that the options name; others that it had loaded are unloaded. Changes that you made to it are flushed first, so they stay.
+- With them it reads the row again. The object then has the current values of the row and the relationships that the options name; others that it had loaded are unloaded. Changes that you made to it are flushed first, so they stay. If the row is gone, or the options leave it out, the answer is `None`, and the object keeps what it had.
+
+`get()` and `update()` read only that one row again. The options may reach other rows that the session holds, such as the user in `product.creator`. These keep the relationships that they have loaded and the changes that are not saved yet. They also keep the values of their columns, when somebody else has changed the row since: `await context.session.refresh(product.creator)` reads one again, and unloads its relationships.
+
+A rule about rights may go by such rows, as a `permission_names` that reads `user.roles`. In a session that stays open for long it sees them as they were. Before you ask it again there, call [`authenticate_from_payload`](authentication.md#open-connections), which reads everything again that the options of `crud_users` reach, or take a new session.
 
 ## Allowed Fields for List Queries {#allowed-fields}
 

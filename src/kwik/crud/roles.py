@@ -7,7 +7,8 @@ context's session. Every read that returns roles gives each its current ``user_c
 for a role the session already holds, without unloading what else it has loaded. An operation that adds or removes a
 role's users or permissions returns the role reloaded, and loads again every collection of the role, users and
 permissions involved that the session holds loaded, so none of them is left stale; a collection that is not loaded
-stays unloaded.
+stays unloaded. `update` unloads the collections of its role that ``select_options`` do not name, and leaves the users
+and permissions in them as they are.
 
 Names are unique, and so are assignments. `create` and `update` raise ``DuplicatedEntityError`` for a name that another
 role has, and an assignment that exists already is left as it is, also when another transaction makes it at the same
@@ -86,9 +87,9 @@ class CRUDRoles[R: RoleColumns = RoleColumns](AutoCRUD[UserCtx, R, RoleDefinitio
         """
         Return `role` reloaded, and with the collections it had loaded loaded again.
 
-        The reload refreshes the role's columns and its ``user_count``, and unloads its collections; the ones it had
-        loaded are then refreshed, which leaves the users and permissions they hold as they were. The collections the
-        role had not loaded stay unloaded.
+        The reload reads the role's columns and its ``user_count`` again, and unloads the collections that
+        ``select_options`` do not name; the ones it had loaded are then refreshed. Both leave the users and permissions
+        they hold as they were. A collection that the role had not loaded stays unloaded, unless the options name it.
         """
         loaded = [name for name in _ROLE_COLLECTIONS if name not in inspect(role).unloaded]
         reloaded = await self._reload(role, context)

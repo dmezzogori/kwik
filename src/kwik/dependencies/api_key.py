@@ -93,7 +93,8 @@ async def _verify_api_key(
     The user comes with the key, in one query. ``crud_users.get`` is asked for
     them as for a bearer token, so somebody whom a rule of the application
     hides there does not come in with a key either. It sends a query only when
-    `crud_users` has ``select_options``.
+    `crud_users` has ``select_options``: the user is read again with them, and
+    nothing else that the session holds.
 
     On success, stores the resolved user on ``request.state.api_key_user``,
     and returns a ``Context(session, user)`` for the CRUD services the endpoint

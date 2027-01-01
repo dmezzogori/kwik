@@ -8,32 +8,53 @@ next to each role, in the same statement, and set on the role as loaded.
 
 `reload_loaded` loads a relationship again after a change to the rows behind it, only when it is loaded.
 
+`read_again` reads one row of which the session may hold the object, as `held_object` finds it. ``populate_existing``
+would give that object the values of the database too, but it also reads every other row again that the options reach,
+and unloads what those have loaded. So the object forgets what it has loaded, by `loaded_of`, and the statement loads
+it like any other attribute that is missing.
+
 `options_of` gives the ``select_options`` of the class for the rows that another one reads: `crud_roles` lists users,
 and `crud_users` roles. They are asked for at each read, since a test may replace the object.
 """
 
-from typing import TYPE_CHECKING
+from contextlib import suppress
+from typing import TYPE_CHECKING, Any, NamedTuple
 
-from sqlalchemy import inspect
+from sqlalchemy import event, inspect
 from sqlalchemy.exc import MultipleResultsFound
 from sqlalchemy.orm.attributes import set_committed_value
+from sqlalchemy.orm.collections import collection_adapter
 
 from kwik._parts import PARTS
+from kwik._sqlalchemy_private import note_unsaved, unsaved_changes
+from kwik.database import _session_itself
 from kwik.models._registry import declared
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Awaitable, Callable, Sequence
 
     from sqlalchemy import Select
     from sqlalchemy.ext.asyncio import AsyncSession
+    from sqlalchemy.orm import ORMExecuteState, Session, SessionTransaction
     from sqlalchemy.sql.base import ExecutableOption
+    from sqlalchemy.types import TypeEngine
 
     from kwik.models import RoleColumns
     from kwik.models.base import Base
 
-__all__ = ["one_or_none", "options_of", "reload_loaded", "roles_with_user_count"]
+__all__ = [
+    "held_object",
+    "loaded_of",
+    "one_or_none",
+    "options_of",
+    "read_again",
+    "reload_loaded",
+    "roles_with_user_count",
+]
 
 _USER_COUNT = "user_count"
+# The execution option by which `read_again` knows its statement.
+_READ_AGAIN = "kwik_read_again"
 
 
 def one_or_none[T](objects: Sequence[T]) -> T | None:
@@ -72,3 +93,125 @@ async def reload_loaded(session: AsyncSession, instance: Base, attribute: str) -
     """Load `attribute` of `instance` again when the session holds the instance with the attribute loaded."""
     if instance in session and attribute not in inspect(instance).unloaded:
         await session.refresh(instance, [attribute])
+
+
+def loaded_of(held: object) -> dict[str, Any]:
+    """
+    Return what an object has loaded, by the names of its columns and relationships, for `set_committed_value`.
+
+    Of a collection these are its items at this moment, since the collection itself may be changed later. One that is
+    write-only or dynamic is never loaded: SQLAlchemy only notes there that something was added, and it is left out.
+    """
+    state = inspect(held)
+    relationships = state.mapper.relationships
+    loaded = {}
+    for name, value in state.dict.items():
+        if name in relationships and relationships[name].uselist:
+            with suppress(AttributeError):  # no adapter, so no collection
+                loaded[name] = list(collection_adapter(value))
+        elif name in state.mapper.column_attrs or name in relationships:
+            loaded[name] = value
+    return loaded
+
+
+def _as_in_a_key(value: object, column_type: TypeEngine[Any]) -> object:
+    """Return `value` as an object has it in a column of this type, if it is a text or has to be one, as from a path."""
+    try:
+        wanted = column_type.python_type
+        return wanted(value) if isinstance(value, str) or wanted is str else value
+    except ArithmeticError, AttributeError, NotImplementedError, TypeError, ValueError:
+        return value
+
+
+def held_object[M: Base](session: AsyncSession, model: type[M], key: Sequence[object]) -> M | None:
+    """
+    Return the object of `model` that `session` holds for the primary key `key`, or None.
+
+    The statement for the row converts each value as its column needs it, and so does this: ``"7"`` finds the object
+    with 7. What cannot be converted finds nothing, and the statement says what is wrong with it.
+    """
+    mapper = inspect(model)
+    values = tuple(_as_in_a_key(value, column.type) for column, value in zip(mapper.primary_key, key, strict=True))
+    try:
+        held = _session_itself(session).identity_map.get(mapper.identity_key_from_primary_key(values))
+    except TypeError:  # a value that is not hashable
+        return None
+    return held if isinstance(held, model) else None
+
+
+class _Forgotten(NamedTuple):
+    """What an object had when `_forget` took it away."""
+
+    loaded: dict[str, Any]
+    # The value of before for each attribute that was changed and not flushed yet.
+    unsaved: dict[str, Any]
+    transaction: SessionTransaction | None
+
+
+def _forget(held: object, session: Session) -> _Forgotten:
+    """
+    Expire all that `held` has loaded, and return it.
+
+    By name: an expiry of the whole object goes on to those behind a relationship with ``cascade="all"``.
+    """
+    loaded = loaded_of(held)
+    # What was added to a write-only relationship is not loaded, and stays where it is.
+    unsaved = {name: was for name, was in unsaved_changes(held).items() if name in loaded}
+    session.expire(held, list(loaded))
+    return _Forgotten(loaded, unsaved, session.get_transaction())
+
+
+def _give_back(held: object, session: Session, forgotten: _Forgotten) -> None:
+    """Let `held` have again what `_forget` took away, also what was not saved, which the next flush writes."""
+    if forgotten.transaction not in {None, session.get_transaction()}:
+        # The transaction is over. A rollback has expired every object, and what this one had may never have
+        # been committed.
+        return
+    for name, value in forgotten.loaded.items():
+        set_committed_value(held, name, value)
+        if name in forgotten.unsaved:
+            note_unsaved(held, name, forgotten.unsaved[name])
+
+
+async def read_again[M: Base](
+    session: AsyncSession, held: M | None, statement: Select[M], read: Callable[[Select[M]], Awaitable[Sequence[M]]]
+) -> M | None:
+    """
+    Return the one object that `read` gets with `statement`, or None, and read no other object of `session` again.
+
+    `held` is the object that the session has for the row. It gets every value from the database, and a relationship or
+    a deferred column that the statement does not load is unloaded. With autoflush on, what was not saved is flushed
+    first; with autoflush off it is lost. When no row comes, or `read` raises, `held` has again what it had.
+
+    It forgets what it has in the moment in which the session runs the statement, and not before: an override of `_all`
+    may read the user of the context to make the statement, and that user can be `held`.
+
+    Raises:
+        MultipleResultsFound: If there is more than one object
+
+    """
+    if held is None:
+        return one_or_none(await read(statement))
+    sync_session = _session_itself(session).sync_session
+    mark = object()
+    forgotten: list[_Forgotten] = []
+
+    def forget(state: ORMExecuteState) -> None:
+        """Let `held` forget, once: the statements that load relationships have the option too."""
+        if forgotten or state.is_relationship_load or state.execution_options.get(_READ_AGAIN) is not mark:
+            return
+        # The session itself flushes only after this.
+        if sync_session.autoflush:
+            sync_session.flush()
+        if held in sync_session:
+            forgotten.append(_forget(held, sync_session))
+
+    found: M | None = None
+    event.listen(sync_session, "do_orm_execute", forget)
+    try:
+        found = one_or_none(await read(statement.execution_options(**{_READ_AGAIN: mark})))
+    finally:
+        event.remove(sync_session, "do_orm_execute", forget)
+        if forgotten and found is not held:
+            _give_back(held, sync_session, forgotten[0])
+    return found

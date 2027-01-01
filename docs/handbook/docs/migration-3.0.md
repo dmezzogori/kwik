@@ -198,6 +198,18 @@ The `select_options` of `crud_users`, `crud_roles` and `crud_permissions` count 
 and for the lists of users, roles and permissions [that belong to each other][select-options], as `GET /roles/{id}/users`.
 Each of these sends the statements that the options need. Options that leave rows out leave them out there too.
 
+`get` with `select_options`, `create` and `update` read [only their own row][select-options] again. kwik 2.9 read every
+row again that the options reach, and unloaded the relationships of these rows that the options do not name. What changes
+for a related row that the session holds already:
+
+- **It keeps what it has loaded**, and a change that is not saved yet, also with autoflush off. A `refresh` that loads
+  such a relationship again after an update still works, and is no longer needed.
+- **It keeps the values of its columns too**, when somebody else has written them since. Where your code calls `get` to
+  see the current values of a related row, write `await session.refresh(row)` for that row, which unloads its relationships.
+- **A rule about rights that reads related rows**, as a `permission_names` that goes by `user.roles`, sees them as the
+  session holds them. This matters where a session stays open for long, as in a stream: ask again through
+  [`authenticate_from_payload`][open-connections], which reads them all again, or take a new session for each check.
+
 The user of an API key is the one that `crud_users.get` finds, with options or without. If your class hides somebody in an
 override of it, their key is a 401 now, where it worked before. [Overriding Methods][overriding] says which
 ways to sign in ask `get`. It gets a context without a user there, as with a bearer token: a rule in it that reads
@@ -358,6 +370,7 @@ a class of its own, import that one and not the plain one, see [Models](#models)
 [after-commit]: database.md#after-commit
 [declared-columns]: autocrud.md#declared-columns
 [inviting]: authentication.md#inviting
+[open-connections]: authentication.md#open-connections
 [overriding]: autocrud.md#overriding
 [own-models]: own-models.md
 [own-schemas]: writing-endpoints.md#own-schemas

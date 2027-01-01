@@ -57,7 +57,7 @@ from kwik.models._registry import declared_model
 
 from ._duplicates import refuse_duplicate
 from ._generics import ModelAttribute, resolved, types_for, types_given_to
-from ._loading import one_or_none
+from ._loading import held_object, one_or_none, read_again
 from ._values import who_writes
 from .context import Context
 
@@ -251,21 +251,29 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
                 f"{self.model.__name__}, and is not in list_expressions",
             )
 
-    def _reload_statement(self, primary_key: Sequence[object]) -> Select[ModelType]:
+    def _row_statement(self, primary_key: Sequence[object], options: Sequence[ExecutableOption]) -> Select[ModelType]:
         """
-        Return a select of the row with `primary_key` that applies `select_options` and `populate_existing`.
+        Return a select of the row with `primary_key` that applies `options`.
 
-        The options load the attributes they name that an object the session holds has not loaded; `populate_existing`
-        also refreshes the attributes it has loaded, and, with autoflush off, overwrites its pending changes. Each key
-        value is bound with its column's type, so a value of another type is converted as `AsyncSession.get` does.
+        Each key value is bound with its column's type, so a value of another type is converted as `AsyncSession.get`
+        does.
         """
         columns = inspect(self.model).primary_key
         return (
             select(self.model)
             .where(*(column == literal(value, column.type) for column, value in zip(columns, primary_key, strict=True)))
-            .options(*self.select_options)
-            .execution_options(populate_existing=True)
+            .options(*options)
         )
+
+    def _reload_statement(self, primary_key: Sequence[object]) -> Select[ModelType]:
+        """
+        Return a select of the row with `primary_key` that applies `select_options` and `populate_existing`.
+
+        For what decides about rights, which may go by related rows: every row that the options reach is read again,
+        also when the session holds it. That unloads what the options do not name from each of them, and, with
+        autoflush off, overwrites their pending changes.
+        """
+        return self._row_statement(primary_key, self.select_options).execution_options(populate_existing=True)
 
     def _check_field(self, use: str, field: str) -> None:
         """
@@ -303,14 +311,21 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
 
         Every select of whole rows the class runs goes through it, so a subclass can override it to load what the
         objects need with the same statement.
+
+        An override may read ``context.user`` before its statement, to narrow it. When `get` or `update` reads the row
+        of that very user, its object has nothing loaded from the statement on, until the row has come. So an override
+        that reads the user **after** its statement fails when that user is the row and no row has come: take what you
+        need of the user into a variable before.
         """
         return list((await context.session.scalars(statement)).unique().all())
 
     async def _reload(self, db_obj: ModelType, context: Ctx) -> ModelType:
         """Reload a flushed object with `select_options`, loading its database-generated columns."""
         identity = inspect(db_obj).identity  # set by the flush
-        statement = self._reload_statement(identity)  # type: ignore[arg-type]
-        reloaded = one_or_none(await self._all(statement, context))
+        statement = self._row_statement(identity, self.select_options)  # type: ignore[arg-type]
+        # Not `db_obj` itself, which may be of another session: this one reads its own object of the row.
+        held = held_object(context.session, self.model, identity)  # type: ignore[arg-type]
+        reloaded = await read_again(context.session, held, statement, lambda each: self._all(each, context))
         if reloaded is None:
             msg = "No row was found when one was required"
             raise NoResultFound(msg)
@@ -323,12 +338,19 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
         An ID that the column of the primary key cannot hold has no record: the answer is None, without a query.
 
         Without ``select_options`` an object the session already holds is returned without a query. With them, the
-        row is selected with the options and ``populate_existing``: the options load what a held object has not
-        loaded, and ``populate_existing`` refreshes what it has, so the object matches the row. A loaded relationship
-        that the options do not name is unloaded, as `update` describes. With autoflush on, the held object's pending
-        changes are flushed first and survive; with autoflush off, the reload overwrites them.
-        A subclass that reads the row another way overrides `_get`, and may differ from this: `CRUDRoles` reads a held
-        role without ``populate_existing`` and refreshes only its ``user_count``.
+        row is selected with the options, and a held object is read again, so that it matches the row. A loaded
+        relationship that the options do not name is unloaded, as `update` describes. With autoflush on, the held
+        object's pending changes are flushed first and survive; with autoflush off, the reload overwrites them. When no
+        row is found, the held object keeps what it had, pending changes too.
+
+        Only this row is read again. Another object of the session keeps its columns, also when somebody else has
+        changed its row since, and what it has loaded: ``await session.refresh(other)`` reads its columns again, and
+        unloads its relationships. An ID of another type finds the held object where Python converts it, as ``"7"`` for
+        7. Otherwise, as with a date that is given as a text, the object gets what the options load and is not read
+        again.
+
+        A subclass that reads the row another way overrides `_get`, and may differ from this: `CRUDRoles` leaves a held
+        role as it is and refreshes only its ``user_count``.
         """
         return await self._get(entity_id, context)
 
@@ -355,8 +377,10 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
             return None
         if not self.select_options:
             return await context.session.get(self.model, entity_id)
-        statement = self._reload_statement(self._key_values(entity_id))
-        return one_or_none(await self._all(statement, context))
+        key = self._key_values(entity_id)
+        statement = self._row_statement(key, self.select_options)
+        held = held_object(context.session, self.model, key)
+        return await read_again(context.session, held, statement, lambda each: self._all(each, context))
 
     async def get_multi(
         self,
@@ -696,9 +720,9 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
         """
         Create record if it doesn't exist, or return existing record; either comes with ``select_options`` loaded.
 
-        The lookup applies ``select_options`` without ``populate_existing``: a found row that the session already
-        holds gets the attributes the options load that it had not loaded, and keeps the attributes it had loaded as
-        they were.
+        The lookup applies ``select_options`` and, unlike `get`, reads nothing again: a found row that the session
+        already holds gets the attributes the options load that it had not loaded, and keeps the attributes it had
+        loaded as they were.
 
         The lookup runs again when `create` raises ``DuplicatedEntityError`` for what another transaction has created
         since: a name in `crud_roles` and `crud_permissions`, an email in `crud_users`.
@@ -728,13 +752,17 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
         example) scopes ``update`` too; with ``select_options`` that fetch loads them, before the reload does again.
         An update that replaces a whole collection needs that collection loaded first: name it in ``select_options``.
 
-        The reload unloads every relationship that was loaded before, except those that ``select_options`` name or that
-        the mapping itself loads. It does the same to the objects in the relationships that the options name: with
-        ``selectinload(User.roles)`` alone, the roles come back without their permissions. So name all that you read
-        after the update in ``select_options``, or load it again with a select that has the loader option.
+        The reload unloads every relationship of the object that was loaded before, except those that
+        ``select_options`` name or that the mapping itself loads. So name all that you read after the update in
+        ``select_options``, or load it again with a select that has the loader option. The other objects of the session
+        stay as they are, also those in the relationships that the options name: with ``selectinload(User.roles)``
+        alone, a role that the session held with its permissions still has them, and one that it did not hold comes
+        without.
 
         Raises:
             DuplicatedEntityError: As `create`
+            NoResultFound: If the options leave the row out after the update, as a ``with_loader_criteria`` may for the
+                new values. The update is flushed then
 
         """
         db_obj = await self.get_if_exist(entity_id=entity_id, context=context)

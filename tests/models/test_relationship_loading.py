@@ -3,7 +3,7 @@ What a query did not load is not loaded when it is read: the relationships of kw
 
 `User.roles`, `Role.permissions`, `Role.users` and `Permission.roles` are mapped with `lazy="raise"`, so a query names
 what it needs with a loader option, or `session.refresh(obj, ["roles"])` loads it later. An update through CRUD unloads
-what its `select_options` do not name. `ApiKey.user` comes with its key.
+what its `select_options` do not name of the row itself, and nothing of another one. `ApiKey.user` comes with its key.
 """
 
 from typing import TYPE_CHECKING, ClassVar
@@ -216,10 +216,10 @@ async def test_an_update_loads_what_select_options_name(
 
 
 @pytest.mark.parametrize("operation", ["get", "update"])
-async def test_select_options_that_name_the_roles_unload_their_permissions(
+async def test_select_options_that_name_the_roles_leave_their_permissions_loaded(
     session: KwikAsyncSession, no_user_context: NoUserCtx, admin_user: User, operation: str
 ) -> None:
-    """The options do not name the permissions, so the roles come back without them. `get` with options reloads too."""
+    """The options do not name the permissions, and the roles are other rows: they keep what they have loaded."""
     user = await _admin_with_permissions(session, admin_user)
     crud = UsersWithRoles()
 
@@ -229,5 +229,4 @@ async def test_select_options_that_name_the_roles_unload_their_permissions(
         await crud.update(entity_id=user.id, obj_in=UserProfileUpdate(name=NEW_NAME), context=no_user_context)
 
     assert [role.id for role in user.roles] == [role.id for role in admin_user.roles]
-    with pytest.raises(InvalidRequestError, match=RAISES):
-        _ = user.permissions
+    assert {permission.name for permission in user.permissions} == EVERY_PERMISSION

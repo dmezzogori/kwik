@@ -6,15 +6,18 @@ from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from http import HTTPStatus
 from typing import TYPE_CHECKING
+from unittest.mock import MagicMock, Mock
 
 import jwt
 import pytest
 from fastapi import APIRouter, Depends
 from sqlalchemy import delete, select, update
+from sqlalchemy.orm import selectinload
 
 from kwik.applications import Kwik
 from kwik.auth import InMemoryAuthSessionStore, issue_session, open_session, revoke_session
 from kwik.core.enum import Permissions
+from kwik.crud import Context, CRUDUsers, crud_permissions, crud_roles, crud_users
 from kwik.dependencies import (  # noqa: TC001 - FastAPI resolves annotations at runtime
     current_token,
     current_user,
@@ -24,8 +27,9 @@ from kwik.dependencies.permissions import has_permission
 from kwik.dependencies.token import _get_auth_session_store
 from kwik.exceptions import AccessDeniedError
 from kwik.exceptions.auth import InvalidBearerTokenError
-from kwik.models import UserRole
+from kwik.models import RolePermission, UserRole
 from kwik.routers import ApiKeyRouter, AuthenticatedRouter
+from kwik.schemas import PermissionDefinition, RoleDefinition
 from kwik.security import (
     ALGORITHM,
     authenticate_from_payload,
@@ -33,21 +37,29 @@ from kwik.security import (
     create_token,
     decode_token,
 )
+from kwik.testing import using
 from kwik.testing.client import KwikClient
 from kwik.testing.fixtures import bind_app_sessions
-from tests.app_models import ApiKey, User
+from tests.app_models import ApiKey, Role, User
 from tests.support import running
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Callable
 
     from httpx2 import Response
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+    from sqlalchemy.sql.dml import UpdateBase
 
+    from kwik.crud import MaybeUserCtx
     from kwik.database import KwikAsyncSession
     from kwik.schemas import Token, TokenPayload
     from kwik.settings import BaseKwikSettings
     from kwik.testing.fixtures.factories import UserFactory
+    from tests.shared import ReplaceCRUDUsers
 
+    type Sessions = async_sessionmaker[KwikAsyncSession]
+
+READ = "shelf:read"
 PROBE_PATH = "/probe"
 ME_PATH = "/probe/me"
 ADMIN_PATH = "/admin-only"
@@ -619,6 +631,147 @@ async def test_a_payload_is_refused_when_the_impersonator_loses_the_permission(
 
     with pytest.raises(InvalidBearerTokenError):
         await authenticate_from_payload(payload=payload, settings=settings, session=session, store=None)
+
+
+class UsersByTheirRoles(CRUDUsers[User]):
+    """The rule of an application that goes by what the options have loaded."""
+
+    select_options = (selectinload(User.roles).selectinload(Role.permissions),)
+
+    async def permission_names(self, *, user: User, context: MaybeUserCtx) -> frozenset[str]:  # noqa: ARG002
+        """Return what the active roles grant, as the objects say."""
+        return frozenset(each.name for role in user.roles if role.is_active for each in role.permissions)
+
+
+@pytest.fixture
+def sessions(concurrent_client: KwikClient) -> Sessions:
+    """Return the factory of sessions on a database of the test, each with a connection of its own."""
+    return concurrent_client.app.state.SessionLocal
+
+
+@pytest.fixture
+async def readers(sessions: Sessions, admin_user: User, regular_user: User) -> int:
+    """Return the id of a role that gives the two users the right to read."""
+    async with sessions.begin() as session:
+        context = Context(session=session, user=admin_user)
+        role = await crud_roles.create(obj_in=RoleDefinition(name="readers", is_active=True), context=context)
+        permission = await crud_permissions.create(obj_in=PermissionDefinition(name=READ), context=context)
+        await crud_roles.assign_permission(role=role, permission=permission, context=context)
+        for user in (admin_user, regular_user):
+            await crud_roles.assign_user(role=role, user=user, context=context)
+        return role.id
+
+
+# What takes the right from the user, by the id of the role and that of the user.
+TAKES_THE_RIGHT: dict[str, Callable[[int, int], UpdateBase]] = {
+    "the permission from the role": lambda role_id, _: delete(RolePermission).where(RolePermission.role_id == role_id),
+    "the role from everybody": lambda role_id, _: update(Role).where(Role.id == role_id).values(is_active=False),
+    "the user from the role": lambda role_id, user_id: delete(UserRole).where(
+        UserRole.role_id == role_id, UserRole.user_id == user_id
+    ),
+}
+
+
+@pytest.mark.parametrize("taken", TAKES_THE_RIGHT)
+async def test_a_second_check_in_one_session_sees_what_was_taken(  # noqa: PLR0913, PLR0917 - fixtures
+    settings: BaseKwikSettings,
+    sessions: Sessions,
+    readers: int,
+    regular_user: User,
+    replace_crud_users: ReplaceCRUDUsers,
+    taken: str,
+) -> None:
+    """A rule that reads what the options have loaded goes by what somebody else has committed since."""
+    replace_crud_users(UsersByTheirRoles)
+    payload = _payload_of(create_token(user_id=regular_user.id, settings=settings), settings)
+
+    async with sessions() as session:
+        context = Context(session=session, user=None)
+        user = await authenticate_from_payload(payload=payload, settings=settings, session=session, store=None)
+        assert await crud_users.has_permissions(user=user, permissions=[READ], context=context)
+
+        async with sessions.begin() as other:
+            await other.execute(TAKES_THE_RIGHT[taken](readers, regular_user.id))
+
+        again = await authenticate_from_payload(payload=payload, settings=settings, session=session, store=None)
+        assert again is user
+        assert not await crud_users.has_permissions(user=again, permissions=[READ], context=context)
+
+
+@pytest.mark.parametrize("held", ["by itself", "through another user"])
+@pytest.mark.parametrize("taken", ["the permission from the role", "the role from everybody"])
+async def test_a_first_check_sees_what_was_taken_from_a_role_that_the_session_holds(  # noqa: PLR0913, PLR0917 - fixtures
+    settings: BaseKwikSettings,
+    sessions: Sessions,
+    readers: int,
+    admin_user: User,
+    regular_user: User,
+    replace_crud_users: ReplaceCRUDUsers,
+    taken: str,
+    held: str,
+) -> None:
+    """The session does not know the account yet, and has read its role before the right was taken."""
+    replace_crud_users(UsersByTheirRoles)
+    payload = _payload_of(create_token(user_id=regular_user.id, settings=settings), settings)
+
+    async with sessions() as session:
+        context = Context(session=session, user=None)
+        if held == "by itself":
+            role = await session.get_one(Role, readers, options=[selectinload(Role.permissions)])
+        else:
+            somebody_else = await crud_users.get_if_exist(entity_id=admin_user.id, context=context)
+            (role,) = [each for each in somebody_else.roles if each.id == readers]
+        assert [each.name for each in role.permissions] == [READ]
+
+        async with sessions.begin() as other:
+            await other.execute(TAKES_THE_RIGHT[taken](readers, regular_user.id))
+
+        user = await authenticate_from_payload(payload=payload, settings=settings, session=session, store=None)
+        assert role in user.roles
+        assert not await crud_users.has_permissions(user=user, permissions=[READ], context=context)
+
+
+@pytest.mark.parametrize(("users", "first", "second"), [(CRUDUsers, 1, 1), (UsersByTheirRoles, 2, 5)])
+async def test_the_statements_of_a_check(  # noqa: PLR0913, PLR0917 - fixtures
+    settings: BaseKwikSettings,
+    session: KwikAsyncSession,
+    regular_user: User,
+    replace_crud_users: ReplaceCRUDUsers,
+    count_statements: Callable[[], int],
+    users: type[CRUDUsers],
+    first: int,
+    second: int,
+) -> None:
+    """With an empty session, as at the start of a request, it reads the account once, and the options are all else."""
+    replace_crud_users(users)
+    payload = _payload_of(create_token(user_id=regular_user.id, settings=settings), settings)
+    session.expunge_all()
+    sent = []
+
+    for _ in range(2):
+        before = count_statements()
+        user = await authenticate_from_payload(payload=payload, settings=settings, session=session, store=None)
+        assert user in session
+        sent.append(count_statements() - before)
+
+    assert sent == [first, second]
+
+
+@pytest.mark.parametrize("mock", [Mock, MagicMock])
+async def test_a_mock_in_the_place_of_the_users_is_asked_for_the_account_alone(
+    settings: BaseKwikSettings, session: KwikAsyncSession, regular_user: User, mock: type[Mock]
+) -> None:
+    """What it has as its options is another mock, by which nothing is read."""
+    payload = _payload_of(create_token(user_id=regular_user.id, settings=settings), settings)
+    held = await session.get_one(User, regular_user.id)
+    users = mock(spec=CRUDUsers)
+    users.get.return_value = held
+
+    with using(crud_users=users):
+        user = await authenticate_from_payload(payload=payload, settings=settings, session=session, store=None)
+
+    assert user is held
+    users._all.assert_not_called()
 
 
 @pytest.mark.parametrize(("router_class", "tokened"), [(AuthenticatedRouter, True), (ApiKeyRouter, False)])

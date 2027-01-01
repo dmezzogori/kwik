@@ -13,7 +13,8 @@ session already holds. ``await session.refresh(user, ["roles"])`` loads the role
 ``user.permissions`` still raises after it. ``crud_users.get_permissions`` and ``crud_users.get_roles`` run a query and
 need nothing loaded; they go by the active roles only, while ``user.roles`` has the inactive ones too.
 
-An update through CRUD unloads the relationships that its ``select_options`` do not name: see ``AutoCRUD.update``.
+An update through CRUD unloads the relationships of the updated object that its ``select_options`` do not name, and none
+of another object: see ``AutoCRUD.update``.
 
 The relationships are also ``viewonly``: a change to one of them is not saved. ``crud_roles`` assigns and removes.
 

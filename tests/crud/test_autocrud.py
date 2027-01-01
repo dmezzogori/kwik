@@ -3,7 +3,8 @@ Tests for `AutoCRUD`: coroutine operations with explicit reload semantics.
 
 Without `select_options`, `get` answers from the identity map. With them, `get` reloads the object with the options,
 even when the session already holds it. `create` and `update` flush, then reload what they return with the options,
-so database-generated and undeferred columns are loaded.
+so database-generated and undeferred columns are loaded. What this does to other objects of the session is in
+`test_reading_a_row_again`.
 """
 
 from typing import TYPE_CHECKING, Any, ClassVar
@@ -210,8 +211,8 @@ async def test_get_with_options_applies_them_to_a_held_object(context: NoUserCtx
     """
     `get` with `select_options` reloads an object the session holds.
 
-    The options load what they name, and `populate_existing` refreshes the attributes already loaded: a name changed
-    in the database behind the session's back is read again.
+    The options load what they name, and the attributes that are loaded already are read again: a name changed in the
+    database behind the session's back is there.
     """
     parent = await _parent_with_children(context.session)
     held = (await context.session.scalars(select(Parent).where(Parent.id == parent.id))).one()

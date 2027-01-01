@@ -838,6 +838,45 @@ class TestWhatIsLoaded:
         ]
         assert (held, rest) == (("bakers", 2, [READ]), [])
 
+    async def test_a_rule_by_a_column_of_a_role_sees_a_role_written_past_the_session(
+        self,
+        session: KwikAsyncSession,
+        staff: dict[str, User],
+        role_factory: RoleFactory,
+        replace_crud_users: ReplaceCRUDUsers,
+    ) -> None:
+        """The session holds the role as it was, and the guard goes by what the statement has written."""
+        role = await role_factory(name=CLERK)
+        await crud_roles.assign_user(
+            role=role, user=staff[JUNIOR], context=Context(session=session, user=staff[MANAGER])
+        )
+
+        class ByRole(CRUDUsers[User]):
+            select_options = (selectinload(User.roles),)
+
+            async def permission_names(self, *, user: User, context: MaybeUserCtx) -> frozenset[str]:  # noqa: ARG002
+                return frozenset(name for each in user.roles for name in LEVELS.get(each.name, ()))
+
+            async def update(self, *, entity_id: int, obj_in: UserProfileUpdate, context: MaybeUserCtx) -> User:
+                user = await super().update(entity_id=entity_id, obj_in=obj_in, context=context)
+                await context.session.execute(
+                    update(Role).where(Role.id == role.id).values(name=MANAGER),
+                    execution_options={"synchronize_session": False},
+                )
+                return user
+
+        replace_crud_users(ByRole)
+
+        with pytest.raises(AccessDeniedError):
+            await crud_users.update(
+                entity_id=staff[JUNIOR].id,
+                obj_in=UserProfileUpdate(name="New"),
+                context=Context(session=session, user=staff[CLERK]),
+            )
+
+        assert role.name == CLERK
+        assert await session.scalar(select(Role.__table__.c.name).where(Role.__table__.c.id == role.id)) == CLERK
+
 
 class TestAfterARefusal:
     """A caller that goes on has the objects that it had before, with nothing of what was undone."""

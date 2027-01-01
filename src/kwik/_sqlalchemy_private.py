@@ -6,8 +6,8 @@ what it knows raises `RuntimeError`, which names the versions and says what to d
 
 `is_flushing` is for `kwik.bridge`, `where_a_flush_writes` and `connection_of_a_flush` for the login and the links to
 external logins, `has_free_connection` for the login limiter and the cookie sessions, `has_begun_to_map` for the columns
-of kwik's tables, `cuts_or_merges_rows` and `locks_rows` for the lists of the CRUD classes, and the others are for the
-testing plugin.
+of kwik's tables, `cuts_or_merges_rows` and `locks_rows` for the lists of the CRUD classes, `unsaved_changes` and
+`note_unsaved` for the reads of a row that the session holds, and the others are for the testing plugin.
 """
 
 from contextlib import contextmanager
@@ -15,7 +15,7 @@ from functools import cache, wraps
 from typing import TYPE_CHECKING, Any, NoReturn
 
 import sqlalchemy
-from sqlalchemy import Transaction, event, null
+from sqlalchemy import Transaction, event, inspect, null
 from sqlalchemy.orm import ClassManager, SessionTransaction, attributes, column_property, query_expression
 from sqlalchemy.pool import QueuePool
 from sqlalchemy.sql.selectable import ForUpdateArg
@@ -192,6 +192,34 @@ class _GuardedCalls:
     def on_end(self, _session: Session, _transaction: SessionTransaction) -> None:
         """Check with what a transaction ended."""
         self.expect(*_ENDS)
+
+
+def unsaved_changes(held: object) -> dict[str, Any]:
+    """
+    Return the attributes of `held` that were changed since the last flush, each with the value that it had before.
+
+    Reads `InstanceState.committed_state`. `AttributeState.history`, which is public, does not say of every attribute
+    what it had, and loses the order of a collection. Of a collection the value is the list of its items.
+    """
+    committed = getattr(inspect(held), "committed_state", None)
+    if not isinstance(committed, dict):
+        _fail_changed("InstanceState.committed_state")
+    return dict(committed)
+
+
+def note_unsaved(held: object, name: str, before: object) -> None:
+    """
+    Let the attribute `name` of `held`, which has a value, count as changed from `before`, as `unsaved_changes` says it.
+
+    Writes `InstanceState.committed_state`. Setting the attribute would do it too, and run the validators and the
+    listeners of the application once more: a prefix is written twice then, and an object is in the collection on the
+    other side of a relationship twice.
+    """
+    attributes.flag_modified(held, name)
+    committed = getattr(inspect(held), "committed_state", None)
+    if not isinstance(committed, dict) or name not in committed:
+        _fail_changed("InstanceState.committed_state")
+    committed[name] = before
 
 
 def guard_transactions(session: Session, *, before_use: Callable[[], None], before_end: Callable[[], None]) -> None:

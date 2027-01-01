@@ -24,6 +24,7 @@ then as the schemas write it. `get_by_email`, and with it the login, compares ex
 
 import asyncio
 from annotationlib import Format
+from collections.abc import Collection
 from contextlib import asynccontextmanager, contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -36,7 +37,6 @@ from sqlalchemy import event, inspect, select
 from sqlalchemy.exc import InvalidRequestError
 from sqlalchemy.orm import aliased
 from sqlalchemy.orm.attributes import flag_dirty, set_committed_value
-from sqlalchemy.orm.collections import collection_adapter
 from sqlalchemy.orm.util import identity_key
 
 from kwik._parts import PARTS, Part, handle_of
@@ -60,16 +60,16 @@ from kwik.schemas import UserPasswordChange, UserProfileUpdate, UserRegistration
 from kwik.settings import _current_settings, _require_settings
 
 from ._duplicates import refuse_duplicate, savepoint
-from ._loading import one_or_none, options_of, roles_with_user_count
+from ._loading import loaded_of, one_or_none, options_of, roles_with_user_count
 from ._names import ExactName, by_each_spelling, email_spelling, exact_names, schema_spelling
 from ._query import is_out_of_range
 from ._values import values_from
 from ._written_rows import ReadParts, WrittenRow, named, read_parts
 from .autocrud import AutoCRUD
-from .context import MaybeUserCtx
+from .context import Context, MaybeUserCtx
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Callable, Collection, Generator, Mapping, Sequence
+    from collections.abc import AsyncGenerator, Callable, Generator, Mapping, Sequence
     from datetime import datetime
 
     from pydantic import BaseModel
@@ -228,22 +228,35 @@ class _UserRow(WrittenRow):
 
 async def _read_again(session: AsyncSession, *user_ids: int) -> None:
     """
-    Read again what the check of an account compares, for each of the users that `session` holds.
+    Read again what the check of an account goes by, for each of the users, unless `session` holds nothing at all.
 
-    `get` gives such a user as they were read before. A user whose row is gone leaves the session. What the caller has
-    set on the user and not flushed yet is flushed first, since the refresh would drop it, and so counts.
+    `get` gives a user whom the session holds as they were read before. So what the check compares is refreshed. A user
+    whose row is gone leaves the session. What the caller has set on the user and not flushed yet is flushed first,
+    since the refresh would drop it, and so counts.
+
+    A rule of the application may go by what the ``select_options`` load, as the permissions of a role, and `get` leaves
+    related rows that the session holds as they are. So these are read again too, also for a user whom the session does
+    not hold: it may have read the role through somebody else. Without options, and with an empty session, as at the
+    start of a request, nothing more is sent.
     """
     holder = _session_itself(session)
+    users, context = _part.current(), Context(session=session, user=None)
+    # A mock has another mock there, which is true and says nothing.
+    has_options = isinstance(users.select_options, Collection) and len(users.select_options) > 0
+    reads_related = has_options and bool(list(holder.identity_map.keys()))
     for user_id in user_ids:
         held = holder.identity_map.get(identity_key(declared.User, user_id))
-        if held is None:
-            continue
-        if held in holder.dirty:
-            await holder.flush()
-        try:
-            await holder.refresh(held, ["is_active", "hashed_password"])
-        except InvalidRequestError:  # "Could not refresh instance"
-            holder.expunge(held)
+        if held is not None:
+            if held in holder.dirty:
+                await holder.flush()
+            try:
+                await holder.refresh(held, ["is_active", "hashed_password"])
+            except InvalidRequestError:  # "Could not refresh instance"
+                holder.expunge(held)
+                continue
+        if reads_related and not is_out_of_range(user_id, declared.User.id.type):
+            with _nothing_unloaded(holder):
+                await users._all(users._reload_statement((user_id,)), context)  # noqa: SLF001
 
 
 def _expect_reset(user: UserColumns, session: AsyncSession) -> None:
@@ -295,27 +308,8 @@ def _key_of(user: UserColumns) -> tuple[Any, ...]:
     return tuple(inspect(user).identity or (user.id,))
 
 
-def _loaded_of(held: object) -> dict[str, Any]:
-    """
-    Return what an object has loaded, by the names of its columns and relationships, for `set_committed_value`.
-
-    Of a collection these are its items at this moment, since the collection itself may be changed later. One that is
-    write-only or dynamic is never loaded: SQLAlchemy only notes there that something was added, and it is left out.
-    """
-    state = inspect(held)
-    relationships = state.mapper.relationships
-    loaded = {}
-    for name, value in state.dict.items():
-        if name in relationships and relationships[name].uselist:
-            with suppress(AttributeError):  # no adapter, so no collection
-                loaded[name] = list(collection_adapter(value))
-        elif name in state.mapper.column_attrs or name in relationships:
-            loaded[name] = value
-    return loaded
-
-
 def _is_the_same(now: object, before: object) -> bool:
-    """Return whether two values of `_loaded_of` for a relationship have the same objects, without comparing these."""
+    """Return whether two values of `loaded_of` for a relationship have the same objects, without comparing these."""
     if isinstance(now, list) and isinstance(before, list):
         return len(now) == len(before) and all(one is other for one, other in zip(now, before, strict=True))
     return now is before
@@ -326,10 +320,12 @@ def _nothing_unloaded(session: AsyncSession) -> Generator[None]:
     """
     Give the objects of `session` back what they had loaded before the block and have no longer after it.
 
-    A select that reads rows again unloads the relationships that its options do not name, also of the objects in those
-    that they name.
+    For the reads that decide about rights. A rule of the application may go by any row that the options reach, and a
+    statement may have written one past the session, so these reads get each of them again on purpose, where `get` and
+    `update` read only their own row. That unloads the relationships that the options do not name, also of the objects
+    in those that they name, and whoever has called a write or a check goes on with these objects.
     """
-    loaded = [(held, _loaded_of(held)) for held in session.identity_map.values()]
+    loaded = [(held, loaded_of(held)) for held in session.identity_map.values()]
     try:
         yield
     finally:
@@ -349,7 +345,7 @@ async def _put_back(session: AsyncSession, held: object, before: dict[str, Any] 
         if sends:
             await session.refresh(held)
         return
-    now, relationships = _loaded_of(held), inspect(held).mapper.relationships
+    now, relationships = loaded_of(held), inspect(held).mapper.relationships
     # An equal value that is another object was read since, and a comparison of values may be anything.
     columns = [name for name in before if name not in relationships]
     if any(name not in now or now[name] is not before[name] for name in columns):
@@ -376,7 +372,7 @@ async def _undone_in_objects(session: AsyncSession) -> AsyncGenerator[None]:
     if not session.in_transaction():
         await session.begin()
     transaction = session.sync_session.get_transaction()
-    loaded = {inspect(held): (held, _loaded_of(held)) for held in session.identity_map.values()}
+    loaded = {inspect(held): (held, loaded_of(held)) for held in session.identity_map.values()}
     try:
         yield
     except BaseException as error:
