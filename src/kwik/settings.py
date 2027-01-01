@@ -10,7 +10,7 @@ import re
 import secrets
 from http.cookies import CookieError, SimpleCookie
 from threading import RLock
-from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Final, Literal, Self, cast
+from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Final, Literal, Self, SupportsIndex, cast
 from urllib.parse import quote
 
 from pydantic import (
@@ -777,6 +777,10 @@ class _HandsOnSettings(_HandsOn):
     def __deepcopy__(self, memo: dict[int, Any]) -> BaseKwikSettings:
         """Return a copy of the settings and of what they hold."""
         return copy.deepcopy(self._kwik_part.current(), memo)
+
+    def __reduce_ex__(self, protocol: SupportsIndex, /) -> str | tuple[Any, ...]:
+        """Let `pickle` take the settings: where that is read, as in another process, an instance of them comes out."""
+        return self._kwik_part.current().__reduce_ex__(protocol)
 
     def __repr__(self) -> str:
         """Return the `repr` of the settings, which hides the secrets."""

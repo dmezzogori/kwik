@@ -303,6 +303,7 @@ settings = use_settings(Settings)
 - **Read a value where you need it.** `LIMIT = settings.LIMIT` at the top of a module makes the settings at the import, and keeps the value of the process for every application.
 - **Call it once, in a module that the others import.** A second call is a `RuntimeError`. So is one after a function for files has read the environment, and the error has the file and the line of that.
 - **An argument wins**: `Kwik(settings=...)`, `AsyncRunner(Settings)` and the others work as they do without `use_settings`. `Kwik` and `AsyncRunner` need the one or the other, and raise a `TypeError` without both. `Kwik` keeps its settings for its life. The object that `use_settings` has returned counts as no argument, so `Kwik(settings=settings, ...)` is the same as `Kwik(...)`. A copy of it, as `copy.deepcopy(settings)` makes one, is an instance of `Settings` of its own, and is an argument.
+- **What comes out of a pickle is such an instance too**, with the values that were in use when it was made. So a process pool or a queue takes `settings` as an argument. A pickle has the secrets of the settings as they are, so keep it where you would keep these.
 
 The dependency `Settings` gives an endpoint the same settings, those of the application that serves it:
 

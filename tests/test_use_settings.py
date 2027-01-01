@@ -11,6 +11,7 @@ import copy
 import functools
 import inspect
 import io
+import pickle
 import subprocess
 import sys
 import threading
@@ -114,6 +115,12 @@ def _password_policy() -> Generator[None]:
 def make_settings() -> Settings:
     """Return settings, as a function of an application does whose class nobody knows before."""
     return Settings()
+
+
+def pickled(given: Settings, protocol: int | None = None) -> Settings:
+    """Return what comes out of a pickle, in which a process pool or a queue hands on its arguments."""
+    (out,) = pickle.loads(pickle.dumps((given,), protocol))  # noqa: S301 - made in this line
+    return out
 
 
 def unmade() -> NoReturn:
@@ -371,7 +378,7 @@ class TestTheObject:
         with using(settings=Settings()), pytest.raises(TypeError, match="unhashable"):
             hash(own)
 
-    @pytest.mark.parametrize("copied", [copy.copy, copy.deepcopy])
+    @pytest.mark.parametrize("copied", [copy.copy, copy.deepcopy, pickled])
     def test_a_copy_is_one_of_the_settings_in_use(self, own: Settings, copied: Callable[[Settings], Settings]) -> None:
         """A change of it changes nothing else, and it is an argument as every other instance."""
         with using(settings=SettingsWithAHash(COMPANY=GIVEN)):
@@ -382,6 +389,17 @@ class TestTheObject:
         assert (type(of_the_block), of_the_block.COMPANY) == (SettingsWithAHash, GIVEN)
         assert (type(copy_of_it), own.COMPANY) == (Settings, PROCESS)
         assert Kwik(settings=copy_of_it, api_router=APIRouter()).settings is copy_of_it
+
+    @pytest.mark.usefixtures("part")
+    @pytest.mark.parametrize("make", [Settings, make_settings])
+    def test_a_pickle_makes_them_as_a_read_does(self, make: Callable[[], Settings]) -> None:
+        """In every protocol what comes out is an instance, as another process needs it, which has no such object."""
+        own = use_settings(make)
+
+        for protocol in range(pickle.HIGHEST_PROTOCOL + 1):
+            out = pickled(own, protocol)
+            assert type(out) is Settings
+            assert out == own
 
     def test_its_class_is_known_before_anything_is_made(self, part: _SettingsPart) -> None:
         """Neither that nor a question of pytest makes the settings, which may lack a variable then."""
