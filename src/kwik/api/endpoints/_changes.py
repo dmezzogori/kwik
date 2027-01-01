@@ -115,8 +115,8 @@ def switched_to(update: BaseModel, written: Mapping[str, object]) -> bool | None
     value = written["is_active"]
     if value not in (True, False, None):  # a 1 and a 0 are equal to the first two
         msg = (
-            f"{type(update).__name__} writes a {type(value).__name__} for 'is_active', and not True or False: look at "
-            "its serializer"
+            f"{type(update).__name__} writes a value of type {type(value).__name__} for 'is_active', and not True or "
+            "False: look at its serializer"
         )
         raise TypeError(msg)
     return bool(value)

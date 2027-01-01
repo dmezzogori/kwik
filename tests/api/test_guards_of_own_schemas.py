@@ -182,7 +182,7 @@ async def test_a_text_for_it_is_an_error(
 
     async with serving(router, settings, session) as client:
         for name, path in (("AsAText", f"/roles/{role.id}"), ("UserAsAText", f"/users/{helper.id}")):
-            with pytest.raises(TypeError, match=f"^{name} writes a str for 'is_active'.* True or False"):
+            with pytest.raises(TypeError, match=f"^{name} writes a value of type str for 'is_active'.* True or False"):
                 await client.put_as(helper, f"{API}{path}", json={"is_active": is_active})
 
 
