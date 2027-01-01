@@ -407,7 +407,7 @@ assert "roles" not in inspect(User).attrs
 
     @pytest.mark.parametrize("name", ["company", "permissions"])
     def test_a_table_that_is_read_from_the_database(self, name: str) -> None:
-        """The class is mapped when SQLAlchemy has read the table, and is looked at then."""
+        """SQLAlchemy maps the class when it has read the table: if it is refused then, it is no longer noted."""
         run_python(f"""
 from sqlalchemy import Column, String, Table, create_engine, inspect
 from sqlalchemy.ext.declarative import DeferredReflection
@@ -424,6 +424,7 @@ class User(UserColumns, DeferredReflection, Base):
 
 if "{name}" == "permissions":
     assert "User maps 'permissions' itself" in refusal(TypeError, lambda: DeferredReflection.prepare(engine))
+    refusal(ModelNotDeclaredError, lambda: noted("users"))
 else:
     DeferredReflection.prepare(engine)
     configure_mappers()

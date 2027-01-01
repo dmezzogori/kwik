@@ -311,6 +311,8 @@ def _refuse_other_attributes(mapper: Mapper[Any], cls: type) -> None:
             msg = f"{msg}. The column in the database can keep its name, as with other_name = {other}"
         elif isinstance(mapped, SynonymProperty) and isinstance(own, declared_attr):
             msg = f'{msg}. Declare {name!r} as a relationship again, and make the other one its synonym("{name}")'
+        # With `DeferredReflection` the class is noted before it is mapped.
+        _noted.classes.pop(table, None)
         raise TypeError(msg)
 
 
