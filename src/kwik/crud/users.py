@@ -880,7 +880,8 @@ class CRUDUsers[U: UserColumns = UserColumns](AutoCRUD[MaybeUserCtx, U, UserRegi
         goes by its own, as one does that a test or a script makes and gives to nobody.
         """
         in_use = _part.in_use()
-        return self if in_use is None or not in_use._has_a_rule_of_its_own() else in_use  # noqa: SLF001
+        # A mock answers with another mock, which is true and says nothing.
+        return self if in_use is None or in_use._has_a_rule_of_its_own() is not True else in_use  # noqa: SLF001
 
     def _looks_at_rights(self, context: MaybeUserCtx) -> bool:
         """

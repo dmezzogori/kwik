@@ -11,6 +11,7 @@ from annotationlib import Format
 from contextlib import suppress
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Any, Final
+from unittest.mock import MagicMock, Mock
 
 import pytest
 from sqlalchemy import event, insert, select, update
@@ -1169,6 +1170,20 @@ class TestAnotherObject:
         context, sent = Context(session=session, user=staff[CLERK]), UserProfileUpdate(surname=MANAGER)
 
         with using(crud_users=CRUDUsers[User]()):
+            with pytest.raises(AccessDeniedError):
+                await ByLevel().update(entity_id=staff[JUNIOR].id, obj_in=sent, context=context)
+            updated = await self.ForImports().update(entity_id=staff[JUNIOR].id, obj_in=sent, context=context)
+
+        assert updated.surname == MANAGER
+
+    @pytest.mark.parametrize("mock", [Mock, MagicMock])
+    async def test_a_mock_in_use_has_no_rule(
+        self, session: KwikAsyncSession, staff: dict[str, User], mock: type[Mock]
+    ) -> None:
+        """Whatever it answers when it is asked, a real object goes by its own rule beside it."""
+        context, sent = Context(session=session, user=staff[CLERK]), UserProfileUpdate(surname=MANAGER)
+
+        with using(crud_users=mock(spec=CRUDUsers)):
             with pytest.raises(AccessDeniedError):
                 await ByLevel().update(entity_id=staff[JUNIOR].id, obj_in=sent, context=context)
             updated = await self.ForImports().update(entity_id=staff[JUNIOR].id, obj_in=sent, context=context)
