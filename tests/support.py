@@ -6,8 +6,8 @@ Helpers and fixtures of the 2.0 test suite, a plugin that its root conftest acti
 `count_statements` counts the statements a test sends to the database through the `session` fixture's connection,
 leaving out the refresh statements (see `kwik.testing.is_refresh`) and SAVEPOINT control.
 
-`running` runs an application's lifespan around a block. `converse` sends texts to a WebSocket. `admin_headers_for`
-returns the headers of requests as a user.
+`running` runs an application's lifespan around a block, and `serving` gives a client of an application with a router.
+`converse` sends texts to a WebSocket. `admin_headers_for` returns the headers of requests as a user.
 
 `Forwarder` is a port in front of the database that can hang, as a network does that loses everything.
 
@@ -22,7 +22,9 @@ from typing import TYPE_CHECKING, Any
 import pytest
 from sqlalchemy import select, text
 
-from kwik.testing import IdentityAwareTestClient
+from kwik.applications import Kwik
+from kwik.testing import IdentityAwareTestClient, KwikClient
+from kwik.testing.fixtures import bind_app_sessions
 from kwik.testing.fixtures.core_fixtures import _ADMIN_EMAIL
 from kwik.testing.lifespan import LifespanTask
 from kwik.testing.query_counting import captured_statements
@@ -31,13 +33,12 @@ from tests.app_models import User
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Callable, Generator, Mapping
 
-    from fastapi import FastAPI
+    from fastapi import APIRouter, FastAPI
     from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
     from starlette.types import ASGIApp, Message
 
     from kwik.database import KwikAsyncSession
     from kwik.settings import BaseKwikSettings
-    from kwik.testing.client import KwikClient
     from kwik.testing.fixtures.factories import UserFactory
 
 __all__ = ["count_statements", "inactive_user"]
@@ -68,6 +69,16 @@ async def running(app: FastAPI) -> AsyncGenerator[None]:
         yield
     finally:
         await lifespan.stop()
+
+
+@asynccontextmanager
+async def serving(
+    router: APIRouter, settings: BaseKwikSettings, session: KwikAsyncSession
+) -> AsyncGenerator[IdentityAwareTestClient]:
+    """Give a client of an application with `router`, whose sessions are on the connection of `session`."""
+    app = Kwik(settings=settings, api_router=router).app
+    async with running(app), bind_app_sessions(app, session), KwikClient(app) as client:
+        yield IdentityAwareTestClient(client)
 
 
 async def converse(

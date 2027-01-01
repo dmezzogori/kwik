@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Annotated, Any
 from fastapi import Depends, Request
 
 from kwik._access import administrator_kept, refuse_own_deactivation
+from kwik.api.endpoints._changes import changes_of_oneself
 from kwik.api.endpoints._events import acting_on
 from kwik.api.endpoints._password import limited_password
 from kwik.auth.limiter import _limiter_of
@@ -14,6 +15,7 @@ from kwik.auth.service import _revoke_user_sessions
 from kwik.auth.sign_in_events import _emit_after_commit, emit_sign_in_event
 from kwik.core.enum import Permissions
 from kwik.crud import crud_users
+from kwik.crud._values import values_from
 from kwik.crud.users import _hold_account
 from kwik.dependencies import (
     AuthSessions,
@@ -50,6 +52,14 @@ if TYPE_CHECKING:
 users_router = AuthenticatedRouter(prefix="/users")
 
 _TokenIfGiven = Annotated[TokenPayload | None, Depends(get_token)]
+
+
+async def _get_update_schema() -> type[UserProfileUpdate]:
+    """Return the schema for the update of a user. `build_api_router` asks another function for that of its router."""
+    return UserProfileUpdate
+
+
+_UpdateSchema = Annotated[type[UserProfileUpdate], Depends(_get_update_schema)]
 
 # The sign-in event for a wrong password of somebody who is signed in.
 _REFUSED = "password_refused"
@@ -106,7 +116,7 @@ async def read_user_me(user: current_user) -> UserColumns:
 
 
 @users_router.put("/me", response_model=UserProfile, dependencies=(signed_in_only(),))
-async def update_myself(
+async def update_myself(  # noqa: PLR0913, PLR0917
     user: current_user,
     user_in: UserSelfUpdate,
     context: UserContext,
@@ -115,6 +125,9 @@ async def update_myself(
     request: Request = None,  # type: ignore[assignment]
     # For the event of a wrong password, which says in which session somebody has tried it.
     token: _TokenIfGiven = None,
+    # What `crud_users.update` gets, with the fields that were sent. A route of an application that calls this function
+    # with a schema of its own gives it the one for an update too, which has every field of the first.
+    update_schema: _UpdateSchema = UserProfileUpdate,
 ) -> UserColumns:
     """
     Update details of the logged in user.
@@ -125,7 +138,10 @@ async def update_myself(
         DuplicatedEntityError: If another user has the email.
 
     """
-    if user_in.email is not None and user_in.email != user.email:
+    # The docstring is in the OpenAPI document, so this is not: the email that would be written decides, and a schema
+    # with ``is_active``, or with a field that `update_schema` does not have, is a `TypeError`.
+    changes, written = changes_of_oneself(user_in, update_schema, crud_users.model)
+    if written.get("email", user.email) != user.email:
         checked = user.hashed_password
         refusal = AccessDeniedError(detail="Changing the email requires the current password")
         if user_in.current_password is None:
@@ -146,7 +162,6 @@ async def update_myself(
         if now.was_deactivated or now.hashed_password != checked:
             await emit_sign_in_event(request, _REFUSED, **about, reason="changed")
             raise refusal
-    changes = UserProfileUpdate(**user_in.model_dump(exclude_unset=True, exclude={"current_password"}))
     return await crud_users.update(entity_id=user.id, obj_in=changes, context=context)
 
 
@@ -224,7 +239,7 @@ async def update_user(  # noqa: PLR0913, PLR0917
 
     """
     target = await crud_users.get_if_exist(entity_id=user_id, context=context)
-    deactivates = user_in.is_active is False
+    deactivates = values_from(user_in, crud_users.model, exclude_unset=True).get("is_active") is False
     was_active = target.is_active
     if deactivates:
         impersonator_id = None if token is None else token.kwik_impersonate

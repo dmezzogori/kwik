@@ -952,3 +952,50 @@ assert "__main__.Quoted names ForwardRef('ApiKey'" in refusal(ValueError, Quoted
 for wrong in (Quoted, Open):
     assert "class AppApiKeys(CRUDApiKeys[ApiKey])" in refusal(ValueError, wrong)
 """)
+
+
+class TestTheSchemasOfTheRoutes:
+    """`build_api_router` looks at the classes and at the CRUD objects when it gets schemas, and only then."""
+
+    def test_without_schemas_no_class_is_needed(self) -> None:
+        """The routes are those of kwik, and a class can still come."""
+        run_python(f"""
+from kwik.api import PermissionSchemas, RoleSchemas, UserSchemas, api_router, build_api_router
+from kwik.crud import CRUDUsers, use_crud_users
+
+UserSchemas(), RoleSchemas(), PermissionSchemas()
+assert build_api_router().routes == api_router.routes
+{ALL_FOUR}
+class AppUsers(CRUDUsers[User]): ...
+use_crud_users(AppUsers())
+""")
+
+    def test_with_schemas_the_classes_come_first(self) -> None:
+        """The error has the line to write."""
+        assert "class User(UserColumns, Base)" in run_python("""
+from kwik.api import UserSchemas, build_api_router
+print(refusal(ModelNotDeclaredError, lambda: build_api_router(user_schemas=UserSchemas())))
+""")
+
+    @pytest.mark.parametrize(
+        ("table", "name", "schemas"),
+        [
+            ("users", "CRUDUsers", "UserSchemas"),
+            ("roles", "CRUDRoles", "RoleSchemas"),
+            ("permissions", "CRUDPermissions", "PermissionSchemas"),
+        ],
+    )
+    def test_with_schemas_the_crud_object_comes_first(self, table: str, name: str, schemas: str) -> None:
+        """One that comes later is refused with the line that has built the router."""
+        printed = run_python(f"""
+from kwik import api, crud
+{ALL_FOUR}
+import inspect
+line = inspect.currentframe().f_lineno + 1
+api.build_api_router({table[:-1]}_schemas=api.{schemas}())
+print(line, refusal(RuntimeError, lambda: crud.use_crud_{table}(crud.{name}())))
+""")
+        line, _, told = printed.partition(" ")
+
+        assert told.startswith(f"use_crud_{table} comes too late: ")
+        assert f"first at <string>:{line}. " in told

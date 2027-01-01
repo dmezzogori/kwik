@@ -897,3 +897,59 @@ async def reset_password_of_another_user(
         user_id=user_id, obj_in=obj_in, context=context, settings=settings, token=token, store=store
     )
 ```
+
+### Your schemas in the routes of Kwik {#own-schemas}
+
+Kwik's routes take and show the columns of Kwik. For the columns that your application has added to [its classes](own-models.md), give `build_api_router` schemas of yours:
+
+```python
+from kwik.api import RoleSchemas, UserSchemas, build_api_router
+
+build_api_router(
+    user_schemas=UserSchemas(
+        registration=AppRegistration, update=AppUpdate, self_update=AppSelfUpdate, profile=AppProfile
+    ),
+    role_schemas=RoleSchemas(definition=AppRole, update=AppRoleUpdate, profile=AppRoleProfile),
+)
+```
+
+Each is a class derived from the one of Kwik for its place, and what you leave out stays Kwik's. [Models of your own](own-models.md#schemas) has a whole example.
+
+| Argument | Place | Derived from | Where |
+|---|---|---|---|
+| `user_schemas=UserSchemas(...)` | `registration` | `UserRegistration` | `POST /users/` |
+| | `update` | `UserProfileUpdate` | `PUT /users/{user_id}` |
+| | `self_update` | `UserSelfUpdate` | `PUT /users/me` |
+| | `profile` | `UserProfile` | each answer with users, also those of `/login/test-token` and `/roles/{role_id}/users` |
+| `role_schemas=RoleSchemas(...)` | `definition` | `RoleDefinition` | `POST /roles/` |
+| | `update` | `RoleUpdate` | `PUT /roles/{role_id}` |
+| | `profile` | `RoleProfile` | each answer with roles |
+| `permission_schemas=PermissionSchemas(...)` | `definition` | `PermissionDefinition` | `POST /permissions/` |
+| | `update` | `PermissionUpdate` | `PUT /permissions/{permission_id}` |
+| | `profile` | `PermissionProfile` | each answer with permissions |
+
+- **Call it after your models and after `use_crud_users`**, `use_crud_roles` and `use_crud_permissions`, since it looks at your classes and at the object for which you give schemas. A `use_crud_users` that comes after `user_schemas` is an error that names the line with `build_api_router`, and the other two are the same. Without schemas the order does not matter.
+- **`self_update` is what an account may change about itself.** Leave out what an administrator should decide, such as a column that says what somebody may do or which rows they see. Each of its fields has to be in `update` too, because `crud_users.update` gets an object of that class from both routes, with only the sent fields set.
+- **A new email still needs the current password** in `PUT /users/me`. The email that would be written counts, whatever its field is called in the request.
+- **A column of yours on a role or a permission** needs `role_update` and `permission_update` together, when it is created and when it is changed: without both, a request that sends one is a `403`. A default that the schema fills in does not count as sent.
+- **A relationship in a profile** has to be loaded by the `select_options` of `crud_users`, `crud_roles` or `crud_permissions`, see [Relationships in Responses](#relationships). Every route with that profile loads them.
+- **`exclude` and `only`** work as above.
+
+A schema that could write anything but the columns that it declares is an error when the router is built. The text names the schema, each field and what to write. For every schema besides the profiles these are:
+
+| Refused | Write |
+|---|---|
+| a field that is no column of your class, other than the `password` of a registration and the `current_password` of a self update | add the column, or leave the field out |
+| `id`, `hashed_password`, `creation_time`, `last_modification_time`, `creator_user_id`, `last_modifier_user_id`, and any other primary key | nothing: the server decides these |
+| a relationship, a synonym, a hybrid property, or a second attribute for a column of Kwik | the column, by the name of its attribute |
+| `is_active` in `self_update` | nothing: no account switches itself on or off |
+| a field of `self_update` that `update` does not have | the field in both |
+| a computed field | the computed field in the profile |
+| a `model_serializer` | a `field_serializer` |
+| a serialization alias, also one from `alias=` or an `alias_generator` | `validation_alias=`, or `AliasGenerator(validation_alias=...)` |
+| `extra="allow"` | `extra="ignore"` or `extra="forbid"` |
+| a column of yours in a schema of users, while your `crud_users` replaces `has_permissions` and not `permission_names` | an override of [`permission_names`](autocrud.md#permission-source) |
+
+A schema that is not derived from the one of Kwik is a `TypeError`, and everything in the table is a `ValueError`.
+
+A route of your own that calls `update_myself` with a schema of yours gives it the schema for an update as well: `update_schema=AppUpdate`. Without it that is `UserProfileUpdate`, and a field that this does not have is a `TypeError`.

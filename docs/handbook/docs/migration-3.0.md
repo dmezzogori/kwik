@@ -120,7 +120,8 @@ these points:
   computed field or a name that a serializer adds. Declare the field.
 - **A field for a synonym of a column, or for a hybrid property with a setter, is a `TypeError`.** `update` wrote the
   column through it before. Declare the column by the name of its attribute, or write the value in an override, with
-  `update_from_values`.
+  `update_from_values`. A second attribute for a column of kwik, as `login` for the column of `email`, is one too.
+- **A plain property with a setter and an association proxy are passed over**, where `update` of 2.9 called `setattr`.
 - **`create` of `crud_roles` and `crud_permissions` passes over a field that the class does not have**, where it raised
   a `TypeError`.
 
@@ -130,6 +131,18 @@ answer was a 422. A default of the schema does not count as sent. The fields of 
 your own that is derived from one of these, a field such as `name: str | None = None` takes a null also if its column needs
 a value, and the database refuses that, which is a 500. Together with another field it was so before. Write
 `name: Given[str] = None` there, with `Given` of `kwik.schemas`: the client may leave it out, and a null is a 422.
+
+The routes of kwik are the same until you give `build_api_router` [schemas of yours][own-schemas]. Some things are new for
+a route of your own that calls one of their functions with a schema of yours:
+
+- **`update_myself` takes the schema for an update**, as `update_schema=AppUpdate`. Without it that is
+  `UserProfileUpdate`, and a field of your schema that this does not have is a `TypeError`, where it was left out without
+  a word. So is a field `is_active`, which 2.9 wrote. The values are not validated a second time. The password is asked
+  for when the email that would be written is another one, also if a serializer or an alias puts it there.
+- **`create_role`, `update_role`, `create_permission` and `update_permission`** answer with a 403 when the client sends a
+  column of yours and the caller does not have both `role_update` and `permission_update`.
+- **`update_user`, `update_role` and `update_permission` go by what would be written.** A default of your schema that the
+  client has not sent, as `is_active: bool = False`, no longer counts as a deactivation.
 
 The `select_options` of `crud_users`, `crud_roles` and `crud_permissions` count in more places: for the user of an API key,
 and for the lists of users, roles and permissions [that belong to each other][select-options], as `GET /roles/{id}/users`.
@@ -237,6 +250,7 @@ a class of its own, import that one and not the plain one, see [Models](#models)
 
 [declared-columns]: autocrud.md#declared-columns
 [own-models]: own-models.md
+[own-schemas]: writing-endpoints.md#own-schemas
 [own-types]: own-models.md#types
 [select-options]: autocrud.md#select-options
 [use-settings]: writing-endpoints.md#use-settings

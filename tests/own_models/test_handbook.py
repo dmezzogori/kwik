@@ -65,17 +65,15 @@ asyncio.run(main())
 """
 
 TRY_OWN_MODELS = f"""{SERVE}
-from fastapi import APIRouter
-
-import myapp.models
 from kwik import Kwik
 from kwik.crud import Context, crud_users as kwiks
 from kwik.models import Base, check_models
 from kwik.runner import AsyncRunner
 from kwik.schemas import UserRegistration
+from kwik.seed import seed_admin_user
 from kwik.settings import BaseKwikSettings
+from myapp.api import api_router
 from myapp.models import Department, User
-from myapp.projects import router
 from myapp.users import AppUsers, crud_users
 
 PASSWORD = "correct horse battery"
@@ -97,6 +95,7 @@ async def fill():
             user.company = company
             if name == "ada":
                 user.departments.append(Department(name="ovens"))
+        await seed_admin_user(session, BaseKwikSettings())
 
 runner.run(fill)
 
@@ -111,10 +110,22 @@ async def main():
         made = await client.post("/api/v1/projects/", json={{"name": "bread"}}, headers=headers)
         assert made.json() == {{"name": "bread", "creator_user_id": 1}}, made.text
 
-from kwik.api import build_api_router
-api_router = APIRouter()
-api_router.include_router(build_api_router())
-api_router.include_router(router)
+        shown = await client.get("/api/v1/users/me", headers=headers)
+        assert (shown.json()["company"], shown.json()["departments"]) == ("Bakery", [{{"name": "ovens"}}]), shown.text
+        await client.put("/api/v1/users/me", json={{"name": "Ada", "company": "Mill"}}, headers=headers)
+        shown = await client.get("/api/v1/users/me", headers=headers)
+        assert (shown.json()["name"], shown.json()["company"]) == ("Ada", "Bakery"), shown.text
+
+        settings = BaseKwikSettings()
+        headers = await headers_of(client, settings.FIRST_SUPERUSER, settings.FIRST_SUPERUSER_PASSWORD)
+        somebody = {{"name": "leo", "surname": "Rossi", "email": "leo@example.com", "password": PASSWORD}}
+        refused = await client.post("/api/v1/users/", json=somebody, headers=headers)
+        assert refused.status_code == 422, refused.text
+        leo = await client.post("/api/v1/users/", json=somebody | {{"company": "Mill"}}, headers=headers)
+        assert (leo.json()["company"], leo.json()["departments"]) == ("Mill", []), leo.text
+        moved = await client.put(f"/api/v1/users/{{leo.json()['id']}}", json={{"company": "Bakery"}}, headers=headers)
+        assert moved.json()["company"] == "Bakery", moved.text
+
 asyncio.run(main())
 """
 
@@ -179,9 +190,10 @@ def test_the_application_of_the_home_page(tmp_path: Path, run_python: Callable[[
 
 
 def test_the_application_with_models_of_its_own(tmp_path: Path, run_python: Callable[[str], str]) -> None:
-    """The routes of the page answer with what the application has added to a user."""
+    """The routes of the page and those of kwik answer with what the application has added to a user, and take it."""
     files = write_files_of("own-models.md", tmp_path)
-    modules = {"myapp/models.py", "myapp/users.py", "myapp/dependencies.py", "myapp/projects.py"}
+    names = ("models", "users", "dependencies", "projects", "schemas", "api")
+    modules = {f"myapp/{name}.py" for name in names}
     assert files == {*modules, "migrations/env.py"}
 
     run_python("migrations/env.py")

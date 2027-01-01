@@ -49,10 +49,10 @@ ROUTE_COUNT = 44
 # user; now they are read through the CRUD context, and so is what allowed an impersonation when it is refreshed. The
 # settings say whether the privilege escalation guard is on, which also keeps the last administrator. The update of a
 # user can end the user's sessions, and asks the token who is behind an impersonation. The change of one's own account
-# says in a sign-in event in which session it was.
+# says in a sign-in event in which session it was, and gets the schema for an update that the application has given.
 ADDED_DEPENDENCIES = {
     ("POST", "/login/refresh"): ["_get_no_user_context"],
-    ("PUT", "/users/me"): ["get_token"],
+    ("PUT", "/users/me"): ["get_token", "_get_update_schema"],
     ("GET", "/users/me/permissions"): ["_get_user_context"],
     ("GET", "/users/me/roles"): ["_get_user_context"],
     ("PUT", "/users/{user_id}"): ["_get_auth_session_store", "get_token"],

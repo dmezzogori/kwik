@@ -6,13 +6,14 @@ from kwik._access import administers_access, administrator_kept, refuse_beyond
 from kwik.core.enum import Permissions
 from kwik.crud import crud_permissions
 from kwik.crud._names import schema_spelling
+from kwik.crud._values import values_from
 from kwik.dependencies import ListQuery, Settings, UserContext, has_permission
 from kwik.dependencies.settings import _SettingsIfGiven  # noqa: TC001 - FastAPI resolves annotations at runtime
 from kwik.exceptions import AccessDeniedError, DuplicatedEntityError
 from kwik.routers import AuthenticatedRouter
 from kwik.schemas import Page, Paginated, PermissionDefinition, PermissionProfile, PermissionUpdate, RoleProfile
 
-from ._names import without_name
+from ._changes import refuse_own_columns, without_name
 
 if TYPE_CHECKING:
     from kwik.models import PermissionColumns, RoleColumns
@@ -65,6 +66,12 @@ async def read_permissions(q: ListQuery, context: UserContext) -> Page[Permissio
 )
 async def create_permission(permission_in: PermissionDefinition, context: UserContext) -> PermissionColumns:
     """Create new permission."""
+    # A column of the application needs more than the permission of the route.
+    await refuse_own_columns(
+        values_from(permission_in, crud_permissions.model, exclude_unset=True),
+        model=crud_permissions.model,
+        context=context,
+    )
     permission = await crud_permissions.get_by_name(name=permission_in.name, context=context)
     if permission is not None:
         raise DuplicatedEntityError
@@ -114,10 +121,13 @@ async def update_permission(
 
     """
     permission = await crud_permissions.get_if_exist(entity_id=permission_id, context=context)
-    gets_new_name = permission_in.name != schema_spelling(permission.name)
-    if not gets_new_name:
+    named = values_from(permission_in, crud_permissions.model, exclude_unset=True).get("name")
+    if named == schema_spelling(permission.name):
         permission_in = without_name(permission_in)
-    elif not await administers_access(context.user, context):
+    written = values_from(permission_in, crud_permissions.model, exclude_unset=True)
+    await refuse_own_columns(written, model=crud_permissions.model, context=context)
+    gets_new_name = "name" in written
+    if gets_new_name and not await administers_access(context.user, context):
         raise AccessDeniedError(detail="A new name for a permission needs role_update as well as permission_update")
     async with administrator_kept(permission=permission if gets_new_name else None, settings=settings, context=context):
         return await crud_permissions.update(entity_id=permission_id, obj_in=permission_in, context=context)

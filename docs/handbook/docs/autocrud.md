@@ -422,7 +422,7 @@ Derive the class from `CRUDUsers` so that it keeps every method Kwik calls: besi
 
 ### What a schema writes {#declared-columns}
 
-The rows of users, roles and permissions say what somebody may do. So `create()` and `update()` of `crud_users`, `crud_roles` and `crud_permissions` write a field only if the schema declares it and the class has a column of that name. An endpoint of yours can take a column of yours with a schema of yours:
+The rows of users, roles and permissions say what somebody may do. So `create()` and `update()` of `crud_users`, `crud_roles` and `crud_permissions` write a field only if the schema declares it and the class has a column of that name. [Kwik's routes](writing-endpoints.md#own-schemas) and an endpoint of yours can take a column of yours with a schema of yours:
 
 ```python
 from kwik.dependencies import NoUserContext
@@ -444,7 +444,7 @@ async def sign_up(user_in: CompanyRegistration, context: NoUserContext) -> User:
 - **The values are those of `model_dump()`**, and `create()` also writes the defaults of the schema. `crud_users.create()` writes the hash in place of the `password`.
 - **Anything else in the dump is passed over**: what a client has added to a schema with `extra="allow"`, a computed field, an alias, and a name that a serializer adds.
 - **A field with which no column is written is passed over too**, such as a relationship or a name that the class does not have. An override of `create()` or `update()` can read it.
-- **A synonym of a column, or a hybrid property with a setter, is a `TypeError`.** Declare the column by the name of its attribute, or write the value in an override with one of the two methods below.
+- **A synonym of a column, a hybrid property with a setter, or a second attribute for a column of Kwik is a `TypeError`.** Declare the column by the name of its attribute, or write the value in an override with one of the two methods below.
 - **`id`, `hashed_password`, `creation_time`, `last_modification_time`, `creator_user_id` and `last_modifier_user_id` are for the server**, and so is any other primary key. A schema that declares one which the class has is a `TypeError` at each use, also under another name that the class gives to the column. For such a value use [`create_from_values()` or `update_from_values()`](#server-values).
 
 An override that dumps the schema itself gets the whole dump, and `create_from_values()` and `update_from_values()` write all that they are given, a `hashed_password` of a client too. So name the fields that you mean, and put the values of the server beside them:

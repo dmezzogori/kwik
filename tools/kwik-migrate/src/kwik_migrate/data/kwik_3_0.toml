@@ -13,6 +13,58 @@
 # tests/test_api_table.py and tests/test_removed_names.py check both.
 
 [[symbol]]
+name = "kwik.api.PermissionSchemas"
+kind = "class"
+fate = "new"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "The application's schemas of permissions, for build_api_router(permission_schemas=...)"
+
+[[symbol]]
+name = "kwik.api.RoleSchemas"
+kind = "class"
+fate = "new"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "The application's schemas of roles, for build_api_router(role_schemas=...)"
+
+[[symbol]]
+name = "kwik.api.UserSchemas"
+kind = "class"
+fate = "new"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "The application's schemas of users, for build_api_router(user_schemas=...)"
+
+[[symbol]]
+name = "kwik.api.endpoints.users._get_update_schema"
+kind = "function"
+fate = "new"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Gives update_myself the schema for an update that the application has given to build_api_router"
+
+[[symbol]]
 name = "kwik.crud.CRUDApiKeys"
 kind = "class"
 fate = "new"

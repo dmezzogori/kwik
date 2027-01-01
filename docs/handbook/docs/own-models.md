@@ -62,7 +62,7 @@ class Project(Base, RecordInfoMixin):
     name: Mapped[str]
 ```
 
-- **Give a column of yours a default, or let it be NULL.** Kwik creates users too, as in `POST /users/`, and knows nothing of your column. Its own routes neither take your columns nor show them, so write a route for that: `crud_users.create` and `crud_users.update` write [each column that your schema declares](autocrud.md#declared-columns).
+- **Give a column of yours a default, or let it be NULL.** Kwik creates users too, as [the first administrator](authentication.md#first-administrator) and those of the fixtures in `kwik.testing`, and knows nothing of your column there. Its routes know it when you give them [your schemas](#schemas).
 - **`lazy="raise"`** makes a relationship that nobody has loaded raise an error that names it, as those of Kwik do. See [Relationships in responses](writing-endpoints.md#relationships).
 
 Name your class in the brackets of `CRUDUsers`, and what its methods take and return is your `User`:
@@ -183,6 +183,58 @@ Your objects and settings take the place of those of Kwik in the same way, each 
 | Settings | `settings = use_settings(Settings)` | `using(settings=Settings(...))` | None: `Kwik` and `AsyncRunner` need an argument |
 
 The functions for the first four are in `kwik.crud`, `use_settings` is in `kwik.settings`, and `using` in `kwik.testing`. Each call returns an object that hands on to what is in use, so what a test replaces is replaced for every module that has imported it. `use_settings` takes the class and not an instance, since settings are made at the first read. [Settings](writing-endpoints.md#use-settings) says which ones a request has.
+
+## Your columns in the routes of Kwik {#schemas}
+
+Kwik's own routes take and show your columns with schemas of yours, each derived from the one of Kwik:
+
+```python
+# myapp/schemas.py
+from kwik.schemas import Given, UserProfile, UserProfileUpdate, UserRegistration
+from pydantic import BaseModel, ConfigDict
+
+
+class DepartmentProfile(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    name: str
+
+
+class AppRegistration(UserRegistration):
+    company: str
+
+
+class AppUpdate(UserProfileUpdate):
+    company: Given[str] = None
+
+
+class AppProfile(UserProfile):
+    company: str
+    departments: list[DepartmentProfile]
+```
+
+```python
+# myapp/api.py
+import myapp.users  # with `use_crud_users`, which comes before the routes are built
+from fastapi import APIRouter
+from kwik.api import UserSchemas, build_api_router
+
+from myapp.projects import router as projects_router
+from myapp.schemas import AppProfile, AppRegistration, AppUpdate
+
+api_router = APIRouter()
+api_router.include_router(
+    build_api_router(user_schemas=UserSchemas(registration=AppRegistration, update=AppUpdate, profile=AppProfile))
+)
+api_router.include_router(projects_router)
+```
+
+Now `POST /users/` needs a company, `PUT /users/{user_id}` can change it, and every answer with a user has it, with the departments that the `select_options` of `AppUsers` load. Nobody changes their own company: it decides which colleagues somebody sees, so it is not in a `self_update`, and `PUT /users/me` takes what it took before.
+
+[Your schemas in the routes of Kwik](writing-endpoints.md#own-schemas) has the places for roles and permissions too, and what is refused. For an endpoint of your own, `crud_users.create` and `crud_users.update` write [each column that your schema declares](autocrud.md#declared-columns).
+
+- **Whoever may send a schema may set its columns.** If a column decides what somebody may do, as a level that your `permission_names` reads, leave it out of `self_update`, and think of everybody who has `user_create` or `user_update`.
+- **A column that a schema writes is a plain attribute**, those that Kwik has for a user included. A synonym with a descriptor over a private attribute cannot be used for it. What such a pair is for, SQLAlchemy's `@validates` does.
 
 ## The rules {#rules}
 

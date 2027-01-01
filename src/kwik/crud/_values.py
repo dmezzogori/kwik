@@ -7,7 +7,7 @@ through only when it is a field of the one and a column of the other.
 """
 
 from copy import copy
-from typing import TYPE_CHECKING, Final, NamedTuple
+from typing import TYPE_CHECKING, Any, Final, NamedTuple
 
 from pydantic import RootModel
 from sqlalchemy import Column, inspect
@@ -17,10 +17,11 @@ if TYPE_CHECKING:
     from collections.abc import Collection
 
     from pydantic import BaseModel
+    from sqlalchemy.orm import Mapper
 
     from kwik.models import Base
 
-__all__ = ["values_from"]
+__all__ = ["Names", "names_of", "values_from"]
 
 # What the server alone decides: the key, the password, and who has written a row and when.
 _SERVER_COLUMNS: Final = frozenset(
@@ -35,21 +36,45 @@ _SERVER_COLUMNS: Final = frozenset(
 )
 
 
-class _Names(NamedTuple):
+class Names(NamedTuple):
     """The names that a class has for its columns, by what a schema may do with them."""
 
     writable: set[str]
+    # Of the writable ones, those of the application, which kwik's class for the table does not have.
+    added: set[str]
     # Of the columns that the server alone writes, each under its own name and under that of its attribute.
     refused: set[str]
     # Ways to write a column that is no attribute of its own, with what each is.
     indirect: dict[str, str]
 
 
-def _names_of(model: type[Base]) -> _Names:
+def _names_of_kwik(model: type[Base]) -> set[str]:
+    """Return the names that `model` has from `UserColumns`, or from what kwik has for another of its tables."""
+    of_table = (each for each in model.__mro__ if "__kwik_table__" in vars(each))
+    return {name for each in of_table for base in each.__mro__ for name in vars(base)}
+
+
+def _second_names(mapper: Mapper[Any], kwiks: set[str]) -> dict[str, str]:
+    """
+    Return what each attribute is that is for a column of kwik, where that has an attribute of kwik too.
+
+    Kwik asks for more before it writes some of its columns, as the email, and goes by its own names then.
+    """
+    named = {column: each.key for each in mapper.column_attrs if each.key in kwiks for column in each.columns}
+    return {
+        each.key: f"a second name for the column of {named[column]!r}"
+        for each in mapper.column_attrs
+        for column in each.columns
+        if named.get(column, each.key) != each.key
+    }
+
+
+def names_of(model: type[Base]) -> Names:
     """Return the names for the columns of `model`. One with which nothing is written is not among them."""
     mapper = inspect(model)
-    names = _Names(set(), set(), {})
+    names = Names(set(), set(), set(), {})
     keys = set(mapper.primary_key)
+    kwiks = _names_of_kwik(model)
     for attribute in mapper.column_attrs:
         columns = attribute.columns
         # An expression, as `Role.user_count`, is an attribute of this kind too.
@@ -61,6 +86,9 @@ def _names_of(model: type[Base]) -> _Names:
             names.refused.update(both)
         else:
             names.writable.add(attribute.key)
+    names.indirect.update(_second_names(mapper, kwiks))
+    names.writable.difference_update(names.indirect)
+    names.added.update(names.writable - kwiks)
     for name, descriptor in mapper.all_orm_descriptors.items():
         if isinstance(descriptor, hybrid_property) and descriptor.fset is not None:
             names.indirect[name] = "a hybrid property"
@@ -85,7 +113,7 @@ def _fields_to_write(schema: type[BaseModel], model: type[Base], apart_from: Col
     """
     # The one field of a `RootModel` is no name in its dump, which has the names that a client has sent.
     declared = set() if issubclass(schema, RootModel) else set(schema.model_fields) - set(apart_from)
-    names = _names_of(model)
+    names = names_of(model)
     if forged := sorted(declared & names.refused):
         msg = (
             f"{schema.__name__} declares {', '.join(map(repr, forged))}, which no schema writes to {model.__name__}: "
@@ -114,8 +142,9 @@ def values_from(
     fields in `apart_from` are not looked at, for a caller that does something else with them.
 
     Raises:
-        TypeError: If the schema declares a field for a key, the password or an audit column, or for a synonym or a
-            hybrid property that would write a column, whether it is set or not. Or if its dump has no fields
+        TypeError: If the schema declares a field for a key, the password or an audit column, or for a synonym, a
+            hybrid property or a second name that would write a column, whether it is set or not. Or if its dump has no
+            fields
 
     """
     names = _fields_to_write(type(schema), model, apart_from)

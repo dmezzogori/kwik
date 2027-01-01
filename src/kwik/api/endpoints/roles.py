@@ -6,6 +6,7 @@ from kwik._access import administers_access, administrator_kept, refuse_beyond
 from kwik.core.enum import Permissions
 from kwik.crud import crud_permissions, crud_roles, crud_users
 from kwik.crud._names import schema_spelling
+from kwik.crud._values import values_from
 from kwik.dependencies import ListQuery, Settings, UserContext, has_permission
 from kwik.dependencies.settings import _SettingsIfGiven  # noqa: TC001 - FastAPI resolves annotations at runtime
 from kwik.exceptions import DuplicatedEntityError
@@ -22,7 +23,7 @@ from kwik.schemas import (
     UserProfile,
 )
 
-from ._names import without_name
+from ._changes import refuse_own_columns, without_name
 
 if TYPE_CHECKING:
     from kwik.models import PermissionColumns, RoleColumns, UserColumns
@@ -81,6 +82,10 @@ async def read_roles(q: ListQuery, context: UserContext) -> Page[RoleColumns]:
 )
 async def create_role(role_in: RoleDefinition, context: UserContext) -> RoleColumns:
     """Create new role."""
+    # A column of the application needs more than the permission of the route.
+    await refuse_own_columns(
+        values_from(role_in, crud_roles.model, exclude_unset=True), model=crud_roles.model, context=context
+    )
     role = await crud_roles.get_by_name(name=role_in.name, context=context)
     if role is not None:
         raise DuplicatedEntityError
@@ -118,13 +123,16 @@ async def update_role(role_id: int, role_in: RoleUpdate, context: UserContext, s
 
     """
     role = await crud_roles.get_if_exist(entity_id=role_id, context=context)
-    if role_in.name == schema_spelling(role.name):
+    if values_from(role_in, crud_roles.model, exclude_unset=True).get("name") == schema_spelling(role.name):
         role_in = without_name(role_in)
-    if role_in.is_active and not role.is_active:
+    written = values_from(role_in, crud_roles.model, exclude_unset=True)
+    await refuse_own_columns(written, model=crud_roles.model, context=context)
+    is_active = written.get("is_active")
+    if is_active and not role.is_active:
         await _forbid_granting(role, context, settings)
-    if role_in.name is not None or (role_in.is_active is False and role.is_active):
+    if "name" in written or (is_active is False and role.is_active):
         await _forbid_changing(role, context, settings)
-    switched_off = role if role_in.is_active is False else None
+    switched_off = role if is_active is False else None
     async with administrator_kept(role=switched_off, settings=settings, context=context):
         return await crud_roles.update(entity_id=role_id, obj_in=role_in, context=context)
 

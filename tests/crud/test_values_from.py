@@ -124,6 +124,25 @@ class Listed(_Base):
     __mapper_args__ = {"primary_key": [__table__.c.code]}  # noqa: RUF012 - as SQLAlchemy reads it
 
 
+class _ColumnsOfKwik:
+    """Stands for `UserColumns`, which has its names for the columns of its table."""
+
+    __kwik_table__ = "users"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    email: Mapped[str] = mapped_column()
+
+
+class Account(_ColumnsOfKwik, _Base):
+    """A user of an application, where the class has a second name for two columns."""
+
+    __tablename__ = "accounts"
+
+    level: Mapped[int | None]
+
+
+Account.login = column_property(Account.__table__.c.email)
+Account.rank = column_property(Account.__table__.c.level)
 Member.shout = column_property(Member.__table__.c.name + "!")
 
 
@@ -393,6 +412,20 @@ class TestWhatIsNoColumn:
             text = str(caught.value)
             assert "update_from_values" in text
             assert HASH not in text
+
+    def test_a_second_name_for_a_column_of_kwik_is_refused(self) -> None:
+        """A route asks for the password before the `email` changes, and would not know `login`."""
+
+        class Named(Change):
+            login: str
+
+        class Ranked(Change):
+            rank: int
+
+        with pytest.raises(TypeError, match="Named declares 'login', a second name for the column of 'email' of Acc"):
+            sent(Named, {"login": OTHER_EMAIL}, Account)
+        # Of a column of its own the application may have as many as it likes.
+        assert sent(Ranked, {"email": EMAIL, "rank": LEVEL}, Account) == {"email": EMAIL, "rank": LEVEL}
 
     def test_the_count_of_the_users_of_a_role(self) -> None:
         """Kwik maps it as an expression, which no row has."""

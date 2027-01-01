@@ -13,6 +13,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Mapped, mapped_column, selectinload
 
 from kwik import Kwik
+from kwik.api import PermissionSchemas, RoleSchemas, UserSchemas, build_api_router
+from kwik.api.endpoints.users import update_myself
 from kwik.crud import (
     AutoCRUD,
     Context,
@@ -36,7 +38,16 @@ from kwik.models import ApiKeyColumns, Base, PermissionColumns, RecordInfoMixin,
 from kwik.mail import MailSettings, SmtpSender
 from kwik.models.plain import Permission
 from kwik.runner import AsyncRunner
-from kwik.schemas import Given, UserProfileUpdate, UserRegistration
+from kwik.schemas import (
+    Given,
+    PermissionProfile,
+    RoleDefinition,
+    RoleProfile,
+    UserProfile,
+    UserProfileUpdate,
+    UserRegistration,
+    UserSelfUpdate,
+)
 from kwik.schemas.mixins import AtLeastOneFieldMixin
 from kwik.settings import BaseKwikSettings, use_settings
 from kwik.testing import using
@@ -150,6 +161,51 @@ class ProjectUpdate(AtLeastOneFieldMixin):
     name: Given[str] = None
 
 
+class AppRegistration(UserRegistration):
+    """The registration of the application."""
+
+    company: str
+
+
+class AppUpdate(UserProfileUpdate):
+    """What an administrator changes."""
+
+    company: Given[str] = None
+
+
+class AppSelfUpdate(UserSelfUpdate):
+    """What somebody changes about themselves."""
+
+    company: Given[str] = None
+
+
+class AppProfile(UserProfile):
+    """The profile of a user of the application."""
+
+    company: str
+
+
+class AppRole(RoleDefinition):
+    """A role of the application."""
+
+    level: int
+
+
+user_schemas = UserSchemas(
+    registration=AppRegistration, update=AppUpdate, self_update=AppSelfUpdate, profile=AppProfile
+)
+assert_type(user_schemas.profile, type[UserProfile])
+assert_type(
+    build_api_router(
+        exclude={("POST", "/users/")},
+        user_schemas=user_schemas,
+        role_schemas=RoleSchemas(definition=AppRole),
+        permission_schemas=PermissionSchemas(profile=PermissionProfile),
+    ),
+    APIRouter,
+)
+
+
 class ProjectCRUD(AutoCRUD[AppUserCtx, Project, UserRegistration, UserProfileUpdate, int]): ...
 
 
@@ -174,6 +230,12 @@ async def read_users(context: AppUserContext, user: CurrentUser, somebody: AppMa
     assert_type(user.roles, list[RoleColumns])
     assert_type(await crud_users.get_roles(user=user, context=context), list[RoleColumns])
     assert_type(await crud_users.get_permissions(user=user, context=context), list[PermissionColumns])
+
+
+@router.put("/users/me")
+async def change_myself(user: CurrentUser, user_in: AppSelfUpdate, context: AppUserContext) -> UserColumns:
+    """Call kwik's function with the schemas of the application."""
+    return await update_myself(user, user_in, context, update_schema=AppUpdate)
 
 
 @router.get("/roles")
@@ -249,6 +311,11 @@ async def what_is_wrong(
     use_settings(AppUsers)  # refused
     print(settings.COMPANI)  # refused
     ProjectUpdate(name=1)  # refused
+    UserSchemas(registration=AppUpdate)  # refused
+    RoleSchemas(profile=RoleProfile(id=1, name="", is_active=True, user_count=0))  # refused
+    PermissionSchemas(PermissionProfile)  # refused
+    build_api_router(user_schemas=RoleSchemas())  # refused
+    user_schemas.profile = UserProfile  # refused
 
 
 type ProjectCtx = Context[Project]  # refused

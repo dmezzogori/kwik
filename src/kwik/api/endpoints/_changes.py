@@ -1,0 +1,115 @@
+"""
+What the endpoints do with an update that a client has sent, before they hand it to a CRUD class.
+
+They decide by what would be written, which is what `values_from` gives, and not by the attributes of the schema: one of
+an application may take a field under another name, or write it in another way than it was sent.
+"""
+
+from copy import copy
+from typing import TYPE_CHECKING, Final
+
+from kwik._access import administers_access
+from kwik.crud._values import names_of, values_from
+from kwik.exceptions import AccessDeniedError
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
+
+    from pydantic import BaseModel
+
+    from kwik.crud import UserCtx
+    from kwik.models import Base
+    from kwik.schemas import UserProfileUpdate, UserSelfUpdate
+
+__all__ = ["changes_of_oneself", "refuse_own_columns", "without_name"]
+
+# The field of a self update that `update_myself` reads, and nobody writes.
+_PASSWORD: Final = "current_password"  # noqa: S105 - the name of a field
+
+
+def without_name[Update: BaseModel](update: Update) -> Update:
+    """
+    Return `update` without its ``name``, so that the stored one stays as it is.
+
+    The schemas strip the name of a role or a permission and put it in lower case, on the way in and on the way out,
+    while a row may have been written with another spelling. An update that sends back the name that it was shown does
+    not change it.
+    """
+    kept = copy(update)
+    kept.model_fields_set.discard("name")
+    field = type(update).model_fields["name"]
+    if field.is_required():
+        del vars(kept)["name"]
+    else:
+        vars(kept)["name"] = field.get_default(call_default_factory=True, validated_data=vars(kept))
+    return kept
+
+
+def _refuse_lost_fields(user_in: UserSelfUpdate, update_schema: type[UserProfileUpdate]) -> None:
+    """
+    Refuse a self update that `build_api_router` refuses too, for a route of an application that hands one on.
+
+    Raises:
+        TypeError: If it declares ``is_active``, or a field that `update_schema` does not have
+
+    """
+    declared = type(user_in).model_fields.keys() - {_PASSWORD}
+    name = type(user_in).__name__
+    if "is_active" in declared:
+        msg = f"{name} declares 'is_active', and no account switches itself on or off: leave it out of the schema"
+        raise TypeError(msg)
+    if lost := sorted(declared - update_schema.model_fields.keys()):
+        msg = (
+            f"{name} declares {', '.join(map(repr, lost))}, which {update_schema.__name__} does not: give "
+            "update_myself your schema for an update that has each of these, as update_schema=AppUpdate"
+        )
+        raise TypeError(msg)
+
+
+def changes_of_oneself[Update: UserProfileUpdate](
+    user_in: UserSelfUpdate, update_schema: type[Update], model: type[Base]
+) -> tuple[Update, dict[str, object]]:
+    """
+    Return the update for `crud_users` that a self update asks for, and the values that this will write.
+
+    The update has the values that were sent and nothing else, and no validation of its own runs.
+
+    Raises:
+        TypeError: If `user_in` declares a field that is not for it, or one that `update_schema` does not have
+
+    """
+    _refuse_lost_fields(user_in, update_schema)
+    sent = values_from(user_in, model, exclude_unset=True, apart_from={_PASSWORD})
+    # As the client has sent them, so that a serializer which both schemas have runs once, in the update.
+    changes = _made(update_schema, {name: getattr(user_in, name) for name in sent})
+    written = values_from(changes, model, exclude_unset=True)
+    if written != sent:
+        # A serializer that only the self update has, or another one.
+        changes = _made(update_schema, sent)
+        written = values_from(changes, model, exclude_unset=True)
+    return changes, written
+
+
+def _made[Update: BaseModel](schema: type[Update], values: dict[str, object]) -> Update:
+    """Return an object of `schema` in which the fields of `values` are set, without a validation."""
+    made = schema.model_construct(_fields_set=set(values), **values)
+    # `model_construct` goes by the aliases, and one may be the name of another field.
+    vars(made).update(values)
+    return made
+
+
+async def refuse_own_columns(sent: Mapping[str, object], *, model: type[Base], context: UserCtx) -> None:
+    """
+    Refuse to set a column of the application on a role or a permission, unless the caller administers access.
+
+    Such a column may decide about what somebody may do, as a level does when `permission_names` reads it. So it takes
+    what a change of the permissions of a role takes.
+
+    Raises:
+        AccessDeniedError: If one is among the values that the client has sent, and the caller lacks `role_update` or
+            `permission_update`
+
+    """
+    given = sent.keys() & names_of(model).added
+    if given and not await administers_access(context.user, context):
+        raise AccessDeniedError(detail=f"{', '.join(sorted(given))}: this needs role_update and permission_update")
