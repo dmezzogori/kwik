@@ -499,6 +499,16 @@ def parse(log: Path) -> list[tuple[Any, ...]]:
     return [found.groups() for line in log.read_text().splitlines() if (found := LINE.fullmatch(line))]
 
 
+def accesses(lines: list[tuple[Any, ...]]) -> list[tuple[str, str]]:
+    """
+    Return the id and the request of each access line for the API, which only the test asks for.
+
+    Another program on the computer may send `GET /` to each port that is opened.
+    """
+    requests = ((line[2], line[3].partition(" - ")[2]) for line in lines if line[1] == "uvicorn.access")
+    return [(request_id, request) for request_id, request in requests if " /api/v1/" in request]
+
+
 @pytest.mark.parametrize("command", COMMANDS.values(), ids=COMMANDS)
 def test_the_servers_write_into_the_log_of_kwik(tmp_path: Path, command: tuple[str, ...]) -> None:
     """A server may set its handlers after it has imported the application, and has them taken all the same."""
@@ -513,8 +523,7 @@ def test_the_servers_write_into_the_log_of_kwik(tmp_path: Path, command: tuple[s
     lines = parse(log)
     text = log.read_text()
     assert ("INFO", "library", "one", "a line of a library") in lines, text
-    access = [(line[2], line[3].partition(" - ")[2]) for line in lines if line[1] == "uvicorn.access"]
-    assert access == [
+    assert accesses(lines) == [
         ("one", '"GET /api/v1/ok HTTP/1.1" 200'),
         ("two", '"GET /api/v1/boom HTTP/1.1" 500'),
     ], text
@@ -532,6 +541,4 @@ def test_the_access_log_can_be_switched_off(tmp_path: Path) -> None:
         client.get(f"{address}/ok")
         client.get(f"{address}/nowhere")
         lines = parse(log)
-    assert [line[3].partition(" - ")[2] for line in lines if line[1] == "uvicorn.access"] == [
-        '"GET /api/v1/nowhere HTTP/1.1" 404'
-    ]
+    assert [request for _, request in accesses(lines)] == ['"GET /api/v1/nowhere HTTP/1.1" 404']
