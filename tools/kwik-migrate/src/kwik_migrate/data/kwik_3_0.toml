@@ -65,6 +65,45 @@ blocking = false
 note = "Gives update_myself the schema for an update that the application has given to build_api_router"
 
 [[symbol]]
+name = "kwik.auth.LinkedLoginColumns"
+kind = "class"
+fate = "new"
+aliases = ["kwik.auth.linked_logins.LinkedLoginColumns"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "The columns of a table for LinkedLogins, for a model of the application"
+
+[[symbol]]
+name = "kwik.auth.LinkedLogins"
+kind = "class"
+fate = "new"
+aliases = ["kwik.auth.linked_logins.LinkedLogins"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "The links from accounts to logins at somebody else, on a table of the application: find, link, of and unlink"
+
+[[symbol]]
+name = "kwik.auth.open_linked_session"
+kind = "function"
+fate = "new"
+aliases = ["kwik.auth.linked_logins.open_linked_session"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Awaited; opens a session for the account that is linked to a person at a provider"
+
+[[symbol]]
 name = "kwik.crud.CRUDApiKeys"
 kind = "class"
 fate = "new"
@@ -365,6 +404,19 @@ blocking = false
 note = "The same function as before, which has a public name now"
 
 [[symbol]]
+name = "kwik.exceptions.LastLoginError"
+kind = "class"
+fate = "new"
+aliases = ["kwik.exceptions.auth.LastLoginError"]
+instance_of = ""
+bases = ["kwik.exceptions.base.KwikError"]
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "409, from LinkedLogins.unlink for an account that would have no way left to sign in"
+
+[[symbol]]
 name = "kwik.exceptions.PasswordAlreadySetError"
 kind = "class"
 fate = "new"
@@ -388,7 +440,7 @@ added_params = []
 replacement = ""
 context_manager = false
 blocking = false
-note = "reason can be no_password, for an account without a password"
+note = "reason can be no_password, for an account without a password, and not_linked, from open_linked_session"
 
 [[symbol]]
 name = "kwik.models.ApiKeyColumns"

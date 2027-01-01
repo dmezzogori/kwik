@@ -62,6 +62,7 @@ The errors of Kwik have the name of their class as the code:
 | `file_too_large` | `FileTooLargeError` | 413 |
 | `inactive_user` | `InactiveUserError` | 400 |
 | `invalid_bearer_token` | `InvalidBearerTokenError` and `SessionRevokedError` | 401 |
+| `last_login` | `LastLoginError` | 409 |
 | `missing_bearer_token` | `MissingBearerTokenError` | 401 |
 | `no_administrator_left` | `NoAdministratorLeftError` | 409 |
 | `not_signed_in` | `NotSignedInError` | 401 |

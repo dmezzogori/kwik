@@ -9,6 +9,7 @@ from .answers import ErrorAnswer, answer_for, error_responses
 from .auth import (
     AuthSessionsNotConfiguredError,
     InvalidBearerTokenError,
+    LastLoginError,
     MissingBearerTokenError,
     NotSignedInError,
     OtherOriginError,
@@ -55,6 +56,7 @@ __all__ = [
     "InactiveUserError",
     "InvalidBearerTokenError",
     "KwikError",
+    "LastLoginError",
     "MissingBearerTokenError",
     "NoAdministratorLeftError",
     "NotSignedInError",

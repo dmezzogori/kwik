@@ -400,7 +400,7 @@ Do not call `open_session` there: it compares nothing, so a login that overlaps 
 
 #### Why a login failed {#failed-login}
 
-The client gets the same answer for every login that fails. For a log, the `AuthenticationFailedError` of `crud_users.authenticate` and of `open_checked_session` tells the application more: `reason` is `"unknown"`, `"password"`, `"no_password"`, `"inactive"` or `"changed"`, and `user_id` is the account, or `None` for an email that nobody has. Neither is in the response or in the text of the error; leave them out of what you send. A class of yours that replaces `authenticate` and raises the error without them gives `None` for both.
+The client gets the same answer for every login that fails. For a log, the `AuthenticationFailedError` of `crud_users.authenticate` and of `open_checked_session` tells the application more: `reason` is `"unknown"`, `"password"`, `"no_password"`, `"inactive"` or `"changed"`, and `user_id` is the account, or `None` for an email that nobody has. `open_linked_session` has [`"not_linked"`](#linked-logins) besides. Neither is in the response or in the text of the error; leave them out of what you send. A class of yours that replaces `authenticate` and raises the error without them gives `None` for both.
 
 ```python
 try:
@@ -739,7 +739,8 @@ For such an account every password is a wrong one:
 
 - **A client cannot tell it from any other account.** The answer is that to a wrong password and takes as long, and the [login limit](#login-limit) counts it. Only the [event](#sign-in-events) and the `reason` of the error say `no_password`.
 - **`verify_password` and `check_password` take None for the hash**, return False and spend the time of a check. So a check of your own hands them `user.hashed_password` as it is, and calls `burn_password_check_async` only when there is no account.
-- **A route of yours that signs such a user in** opens the session with `CheckedAccount.of` and `open_checked_session`, as in [A login route of your own](#own-login), or without a store gives `create_token` the `password_hash=user.hashed_password`. Kwik's own login does it when your class [replaces `authenticate`](#replaced-authenticate).
+- **Somebody without a password signs in through somebody else**, such as Google or the directory of a company, with [a link](#linked-logins) from the account to the login there.
+- **A route of yours that signs such a user in by another way** opens the session with `CheckedAccount.of` and `open_checked_session`, as in [A login route of your own](#own-login), or without a store gives `create_token` the `password_hash=user.hashed_password`. Kwik's own login does it when your class [replaces `authenticate`](#replaced-authenticate).
 - **The first password is a change like any other.** It ends the sessions of the account, its tokens without a session, and a login that began before it.
 - **`PUT /users/me/password` sets no first password**, also where your `authenticate` lets the user in: it replaces one. The same goes for `crud_users.change_password`.
 - **`generate_password_reset_token` raises a `ValueError` for None**, and no token resets the password of such an account.
@@ -789,6 +790,173 @@ Whoever has the link gets the account. So the route asks for what `PUT /users/{i
 !!! warning "If you take a password away"
     A link that has not expired works again when you set `hashed_password` to None, and so does a token without a session from before the first password. So revoke the sessions of the account then, and deactivate it until the older links have expired if that matters.
 
+## Signing in through somebody else {#linked-logins}
+
+With Google, Microsoft or the directory of a company, your application talks to the provider and checks its answer. Kwik keeps which account belongs to which person there, and opens the session. It needs [sessions](#sessions-on), and a table that you declare:
+
+```python
+from typing import Annotated, NamedTuple
+
+import httpx2
+from fastapi import APIRouter, Depends, Request, Response
+from kwik.auth import LinkedLoginColumns, LinkedLogins, emit_sign_in_event, open_linked_session, send_refresh_cookie
+from kwik.database import after_commit
+from kwik.dependencies import AuthSessions, Session, Settings, current_token, current_user, signed_in_only
+from kwik.exceptions import AccessDeniedError, AuthenticationFailedError, BadRequestError, EntityNotFoundError
+from kwik.models import Base
+from kwik.schemas import Token
+from pydantic import BaseModel
+
+PROVIDER = "https://login.example.com/tenants/17"
+CLIENT = {"client_id": "...", "client_secret": "..."}  # and what else your provider asks for
+
+
+class LinkedLogin(LinkedLoginColumns, Base):
+    __tablename__ = "linked_logins"
+
+
+linked_logins = LinkedLogins(LinkedLogin)
+
+
+class ProviderAnswer(BaseModel):
+    code: str
+    state: str
+
+
+class Person(NamedTuple):
+    subject: str
+    email: str
+    name: str
+    surname: str
+    is_staff: bool
+
+
+async def ask_provider(answer: ProviderAnswer) -> Person:
+    # Compare `answer.state` with the one that you gave to this browser before it went to the provider, and refuse
+    # another one: else somebody can sign a victim in to their own account.
+    async with httpx2.AsyncClient() as client:
+        form = {"grant_type": "authorization_code", "code": answer.code} | CLIENT
+        tokens = await client.post(f"{PROVIDER}/token", data=form)
+        if tokens.is_error:
+            raise BadRequestError("The provider does not know this code")
+        # Let a library for OpenID Connect check the ID token that is in `tokens` too: its signature, issuer, audience
+        # and expiry, and that its `nonce` is the one that you sent.
+        bearer = {"Authorization": f"Bearer {tokens.json()['access_token']}"}
+        claims = (await client.get(f"{PROVIDER}/userinfo", headers=bearer)).raise_for_status().json()
+    if not claims.get("sub"):
+        raise BadRequestError("The provider does not say who this is")
+    name, _, surname = claims["name"].partition(" ")
+    return Person(claims["sub"], claims["email"], name, surname, is_staff="staff" in claims.get("groups", []))
+
+
+ExternalPerson = Annotated[Person, Depends(ask_provider)]
+router = APIRouter()
+
+
+@router.post("/login/external", response_model=Token)
+async def log_in_externally(
+    person: ExternalPerson,
+    request: Request,
+    response: Response,
+    session: Session,
+    settings: Settings,
+    store: AuthSessions,
+) -> Token:
+    try:
+        issued = await open_linked_session(
+            provider=PROVIDER,
+            subject=person.subject,
+            links=linked_logins,
+            session=session,
+            settings=settings,
+            store=store,
+        )
+    except AuthenticationFailedError as error:
+        await emit_sign_in_event(request, "sign_in_refused", user_id=error.user_id, reason=error.reason)
+        raise
+    opened = issued.record
+    after_commit(session, emit_sign_in_event, request, "signed_in", user_id=opened.user_id, session_id=opened.id)
+    return send_refresh_cookie(request, response, issued.token, settings=settings)
+
+
+def refuse_impersonation(token: current_token) -> None:
+    if token.kwik_impersonate:
+        raise AccessDeniedError("Not during an impersonation")
+
+
+oneself = (signed_in_only(), Depends(refuse_impersonation))
+
+
+@router.post("/users/me/logins", status_code=204, dependencies=oneself)
+async def link_own_account(person: ExternalPerson, user: current_user, session: Session) -> None:
+    await linked_logins.link(user=user, provider=PROVIDER, subject=person.subject, session=session)
+
+
+@router.delete("/users/me/logins/{login_id}", status_code=204, dependencies=oneself)
+async def unlink_own_account(login_id: int, user: current_user, session: Session, store: AuthSessions) -> None:
+    for link in await linked_logins.of(user=user, session=session):
+        if link.id == login_id:
+            return await linked_logins.unlink(link, session=session, store=store)
+    raise EntityNotFoundError
+```
+
+The browser comes back from the provider to a page of yours, which sends the `code` and the `state` to one of these routes. Somebody who has an account signs in to it as before, links it once with the second route, and from then on uses the first.
+
+Whoever a link leads to is signed in. So:
+
+- **No function looks for an account by its email.** At some providers people can change their address, or type any they like, and accounts were taken over that way: whoever had written the address of somebody else there got their account here. Do not do it yourself either. Somebody who has an account shows that it is theirs by signing in to it, and links it then.
+- **`provider` is the issuer with its tenant**, the claim `iss`, and not a name like `microsoft`: a `subject` is unique only within its issuer, and whoever runs a tenant of their own decides what it says. Accept no issuer that you do not know.
+- **`subject` is the id that the person has there**, the claim `sub`, and never the email or a name, which can go to somebody else. Kwik compares both exactly, with their case and their spaces. None, an empty text, and one of more than 255 characters are a `ValueError`, since a provider that sends no `sub` would otherwise be one person for everybody, and a number is a `TypeError`: hand on `str(...)` of it.
+- **A session goes on after the provider has switched the person off.** A refresh does not ask there. A `lifetime` of [the table of the sessions](#session-table) sets a limit to that. When you hear that somebody has left, deactivate the account, which ends its sessions.
+- **A new link is a new key to the account.** So the route for it refuses an [impersonation](#impersonation), after which the link would stay. A route with which an administrator links others asks for what `PUT /users/{id}/reset-password` asks for, and calls [`forbid_privilege_escalation`](#escalation-guard). If a stolen token must not be enough for a link, ask for the password once more, as `PUT /users/me/password` does.
+- **A new password ends no link.** It ends the sessions, and whoever is linked signs in again. If somebody else has had the account, look at its links with `of`, and `unlink` those that are not the user's.
+
+`open_linked_session` raises `AuthenticationFailedError`, for which the client gets the answer to a wrong password. Its `reason` is `"not_linked"` when nobody is linked to that person, `"inactive"` when the account is not active, and `"changed"` when the link was removed, or the account deactivated or deleted, while the session was opened. No session is left then, and the database session is rolled back, with all that the request has written. Otherwise the rows of the user and of the link stay locked until the commit, as at [a login of your own](#own-login). It sends no [event](#own-sign-in-events), so the route does, and the [login limit](#login-limit) does not count it: nobody guesses there.
+
+`LinkedLogins` has four methods, which commit nothing:
+
+| Method | |
+|---|---|
+| `find(provider=, subject=, session=)` | The link, or None. |
+| `link(user=, provider=, subject=, session=, columns=None)` | Makes a link, or returns the one that the user has already. If the person is linked to another account it is a `DuplicatedEntityError`, a `409`. `columns` are values for columns of yours. |
+| `of(user=, session=)` | All links of a user, the oldest first. |
+| `unlink(link, session=, store=, even_if_last=False)` | Deletes a link and ends every session of the user, since a session does not know by which link it was opened. With None as the `store` none ends. |
+
+- **The last way to sign in stays.** `unlink` raises `LastLoginError`, a `409`, for an account that has neither a [password](#without-a-password) nor another link. API keys and open sessions do not count. `even_if_last=True` is for an administrator who wants just that.
+- **Somebody can have several links**, also at one provider. Whoever deletes a user deletes the links with it.
+- **Columns of yours** go into the class, as in the table of the sessions. If you write a `__table_args__`, which replaces the one of Kwik, put `UniqueConstraint("provider", "subject")` into it: without that `LinkedLogins` is a `TypeError`, since one person could have two accounts.
+- **All of it is for `READ COMMITTED`**, the default of PostgreSQL, as the store of the sessions is.
+
+### An account at the first sign-in {#first-external-login}
+
+Who may have an account is for you to say. Here everybody may whom the company calls its staff, and the account has no password:
+
+```python
+from kwik.crud import crud_users
+from kwik.dependencies import NoUserContext
+
+
+@router.post("/login/staff", response_model=Token)
+async def log_in_staff(
+    person: ExternalPerson,
+    request: Request,
+    response: Response,
+    context: NoUserContext,
+    settings: Settings,
+    store: AuthSessions,
+) -> Token:
+    login = {"provider": PROVIDER, "subject": person.subject, "session": context.session}
+    if person.is_staff and await linked_logins.find(**login) is None:
+        values = {"name": person.name, "surname": person.surname, "email": person.email}
+        user = await crud_users.create_from_values(values=values, context=context)
+        await linked_logins.link(user=user, **login)
+    return await log_in_externally(person, request, response, context.session, settings, store)
+```
+
+Account, link and session are one transaction: if the session is refused, there is no account either. Only a [store](#store) with a database connection of its own does not see the account yet, so commit before the last line there.
+
+If somebody has the email already, `create_from_values` raises a `DuplicatedEntityError`, and that is right: it may be another person. Whoever it is signs in as before, and links the account.
+
 ## The store contract {#store}
 
 For sessions in a table take the [store of Kwik](#session-table). To keep them somewhere else you persist the record and implement the protocol, both in `kwik.auth`. Every method is a coroutine function.
@@ -819,15 +987,15 @@ Every datetime is timezone-aware UTC, on the way in and on the way out; normalis
 | `revoke(session_id, *, at)` | Set `revoked_at` on the session and on every session whose `parent_session_id` is it. Return a list of the ids that this call has ended, or `None` when the store does not say. One that had expired had ended before. |
 | `revoke_user(user_id, *, at, except_session_id=None)` | Revoke every session the user signed in to (`user_id` matches and `impersonator_user_id` is null) and the impersonation sessions opened from them, except `except_session_id`. Return what `revoke` does. |
 
-kwik calls `revoke_user` when a password is changed or reset (`PUT /users/me/password`, `PUT /users/{id}/password`, `PUT /users/{id}/reset-password`, `POST /login/reset-password`), keeping the session the change was made from. The request has locked the row of the user by then, so a store with a connection of its own must not lock that row in `revoke_user`: the two would wait for each other without end. `POST /login/stop_impersonating` calls `revoke` with the row of the impersonator locked, so there the same goes for the user of `impersonator_user_id`. Your own code can do the same with `await kwik.auth.revoke_user_sessions(user_id=..., store=...)`, after it has written the new password and flushed it.
+kwik calls `revoke_user` when a password is changed or reset (`PUT /users/me/password`, `PUT /users/{id}/password`, `PUT /users/{id}/reset-password`, `POST /login/reset-password`), keeping the session the change was made from. The request has locked the row of the user by then, so a store with a connection of its own must not lock that row in `revoke_user`: the two would wait for each other without end. `POST /login/stop_impersonating` calls `revoke` with the row of the impersonator locked, so there the same goes for the user of `impersonator_user_id`. `LinkedLogins.unlink` calls `revoke_user` in the same way, with the row of the user locked. Your own code can do the same with `await kwik.auth.revoke_user_sessions(user_id=..., store=...)`, after it has written the new password and flushed it.
 
-`create` runs at each login. Kwik compares the account before it and once more after it, then with the row of the user locked until the commit, so that no session is left that was opened with a password that is changed meanwhile. `POST /login/stop_impersonating` locks the impersonator in the same way, and so does `POST /login/impersonate`, which asks `get` then whether the impersonator's own session goes on. If the second comparison fails, kwik rolls back the session of the request, and calls `revoke` if `get` still finds the new session. For a store this means:
+`create` runs at each login. Kwik compares the account before it and once more after it, then with the row of the user locked until the commit, so that no session is left that was opened with a password that is changed meanwhile. `open_linked_session` does the same, and locks [the link](#linked-logins) after the user. `POST /login/stop_impersonating` locks the impersonator in the same way, and so does `POST /login/impersonate`, which asks `get` then whether the impersonator's own session goes on. If the second comparison fails, kwik rolls back the session of the request, and calls `revoke` if `get` still finds the new session. For a store this means:
 
 - `create` returns only after it has saved the session, in the transaction of the request or in one of its own. The tokens are made from the record after it, so it may give the record a nearer `expires_at`, or another `id`.
 - While `create` runs, the login has locked nothing, and holds no database connection, unless a dependency of yours has begun a transaction or a replaced `authenticate` has sent a statement. So a store with a connection of its own may also write to the row of the user there.
 - A store on the session of the request that changes *other* sessions of the user in `create`, for example to limit their number, first locks the row of the user, with `select(User.id).where(User.id == session.user_id).with_for_update(key_share=True)`. A change of the password goes in this order too. Otherwise the two can wait for each other when they come at the same time, and PostgreSQL ends one of them with an error.
 - A login waits for a transaction that has written to the user, and holds a database connection meanwhile. A job that writes to many users in one long transaction can so take all connections of the pool: let it commit in small parts.
-- Where the database lets a login read the row of the user but not lock it, the login goes on without the lock, and each one logs a warning. A change of the password at the same moment can then miss the new session. This is so in a read-only transaction, for a role that may not update the table, and with row-level security when no policy shows the row for an update.
+- Where the database lets a login read the row of the user but not lock it, the login goes on without the lock, and each one logs a warning. A change of the password at the same moment can then miss the new session, as can the removal of a [link](#linked-logins), and two requests can remove the last two links of an account. This is so in a read-only transaction, for a role that may not update the table, and with row-level security when no policy shows the row for an update.
 - All this is for `READ COMMITTED`, the default of PostgreSQL. At `REPEATABLE READ` a change of the password does not see what others have committed since its transaction began, so a store on the session of the request can miss a session that was opened meanwhile: revoke on a connection of its own there. A login at this level or at `SERIALIZABLE` ends with an error, and without a session, when the row of the user changes while the session is opened.
 
 `rotate` must be atomic. Two concurrent refreshes with the same token must not both win, so do it as one statement:

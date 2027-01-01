@@ -110,3 +110,15 @@ class OtherOriginError(KwikError):
     status_code = status.HTTP_403_FORBIDDEN
     detail = "Request from another origin refused"
     code = "other_origin"
+
+
+class LastLoginError(KwikError):
+    """
+    Exception raised when an account would lose its last way to sign in, see `kwik.auth.LinkedLogins.unlink`.
+
+    That is the link to an external login of an account that has no password and no other link.
+    """
+
+    status_code = status.HTTP_409_CONFLICT
+    detail = "The account would have no way left to sign in"
+    code = "last_login"

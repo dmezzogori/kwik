@@ -248,7 +248,7 @@ Now `POST /users/` needs a company, `PUT /users/{user_id}` can change it, and ev
 - **`use_crud_users` takes an object for your class only.** With `class AppUsers(CRUDUsers[Reader])` it is a `TypeError` that names both classes. The other three functions do the same.
 - **A role has no `user_count` of yours**, since Kwik sets that: the number of users who have the role.
 
-`UserRole` and `RolePermission`, the tables between the three, stay in `kwik.models`. They are mapped when the third class is there, so import your models before you use one of the two at the top of a module. A class with [`AuthSessionColumns`](authentication.md#session-table) comes after the `User` as well.
+`UserRole` and `RolePermission`, the tables between the three, stay in `kwik.models`. They are mapped when the third class is there, so import your models before you use one of the two at the top of a module. A class with [`AuthSessionColumns`](authentication.md#session-table) or [`LinkedLoginColumns`](authentication.md#linked-logins) comes after the `User` as well.
 
 ## Migrations {#migrations}
 

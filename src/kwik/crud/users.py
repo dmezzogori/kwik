@@ -31,7 +31,7 @@ from inspect import Parameter, getattr_static, isfunction, signature
 from typing import TYPE_CHECKING, Any, ClassVar, Final, NamedTuple, cast
 from weakref import WeakSet
 
-from sqlalchemy import and_, column, event, func, inspect, select, table, update
+from sqlalchemy import event, inspect, select
 from sqlalchemy.exc import InvalidRequestError
 from sqlalchemy.orm.attributes import flag_dirty, set_committed_value
 from sqlalchemy.orm.collections import collection_adapter
@@ -40,7 +40,6 @@ from sqlalchemy.orm.util import identity_key
 from kwik._parts import PARTS, Part, handle_of
 from kwik._removed_names import removed_names
 from kwik._security_core import _make_invitation_token, burn_password_check_async, check_password, hash_password
-from kwik._sqlalchemy_private import connection_of_a_flush
 from kwik.core.enum import Permissions
 from kwik.database import _connection_given_back, _session_itself
 from kwik.exceptions import (
@@ -63,6 +62,7 @@ from ._loading import one_or_none, options_of, roles_with_user_count
 from ._names import ExactName, by_each_spelling, email_spelling, exact_names, schema_spelling
 from ._query import is_out_of_range
 from ._values import values_from
+from ._written_rows import ReadParts, WrittenRow, read_parts
 from .autocrud import AutoCRUD
 from .context import MaybeUserCtx
 
@@ -71,7 +71,7 @@ if TYPE_CHECKING:
     from datetime import datetime
 
     from pydantic import BaseModel
-    from sqlalchemy import ColumnElement, FromClause, Label, Row, Select
+    from sqlalchemy import Row, Select
     from sqlalchemy.ext.asyncio import AsyncSession
     from sqlalchemy.orm import Session, UOWTransaction
 
@@ -87,29 +87,12 @@ _WRITES: Final = ("create", "update", "create_from_values", "update_from_values"
 _RULES: Final = ("permission_names", "dormant_permission_names", "get_permissions")
 # Together the right to administer access control: with both, a caller can give a role any permission.
 ACCESS_ADMINISTRATION: Final = (Permissions.role_update, Permissions.permission_update)
-_TYPES = table("pg_type", column("oid"), column("typrelid"), schema="pg_catalog")
-
-
-class _UserRead(NamedTuple):
-    """What `_UserRow` reads."""
-
-    row: FromClause
-    # Whether PostgreSQL allows `SELECT ... FOR UPDATE` on the row, policies aside.
-    may_update: Label[bool]
 
 
 @cache
-def _user_read() -> _UserRead:
-    """Return the parts of the statement of `_UserRow`, made at the first use, when the class for users is there."""
-    row = declared.User.__table__.alias("kwik_user")
-    # PostgreSQL gives a whole row the type of the table or view that it comes from. So nothing has to name that, with
-    # its schema and quotes, or needs the system columns, which a view has not.
-    relation = select(_TYPES.c.typrelid).where(_TYPES.c.oid == func.pg_typeof(row.table_valued())).correlate(row)
-    may_update = and_(
-        func.current_setting("transaction_read_only") == "off",
-        func.has_any_column_privilege(relation.scalar_subquery(), "UPDATE"),
-    ).label("may_update")
-    return _UserRead(row, may_update)
+def _user_read() -> ReadParts:
+    """Return the parts of the statements of `_UserRow`, made at the first use, when the class for users is there."""
+    return read_parts(declared.User.__table__, "kwik_user")
 
 
 class _Account(NamedTuple):
@@ -183,62 +166,45 @@ async def _hold_account(user: UserColumns, session: AsyncSession, *, changes_ema
     )
 
 
-class _UserRow:
+class _UserRow(WrittenRow):
     """
     The row of a user, which is read and locked where a flush would write it, but without a flush.
 
-    For whatever opens an auth session, as each login does. `_hold_account` needs the flush for what it does besides the
-    lock; here no listener of the application may take the user for one that is written.
+    For whatever opens an auth session, as each login does, and for the links to external logins. `_hold_account` needs
+    the flush for what it does besides the lock; here no listener of the application may take the user for one that is
+    written.
     """
 
-    def __init__(self, user_id: int, session: AsyncSession) -> None:
-        """Keep whose row it is, and the session whose transaction has the lock."""
-        self._user_id = user_id
-        self._session = _session_itself(session)
-        self._can_be_locked: bool | None = None
-
-    async def _fetch(self, *further: ColumnElement[bool], lock: bool = False) -> Row | None:
-        """Return whether the user is active, the hash of the password, and what else is asked for."""
-        columns = _user_read().row.c
-        statement = select(columns.is_active, columns.hashed_password, *further).where(columns.id == self._user_id)
-        if lock:
-            statement = statement.with_for_update(key_share=True)
-
-        def fetch(session: Session) -> Row | None:
-            # The statement is for a `get_bind` that goes by its kind.
-            connection = connection_of_a_flush(session, mapper=inspect(declared.User), clause=update(declared.User))
-            return connection.execute(statement).one_or_none()
-
-        return await self._session.run_sync(fetch)
-
-    async def read(self) -> Row | None:
-        """Return what the row has now, or None when it is gone."""
-        row = await self._fetch(_user_read().may_update)
-        self._can_be_locked = row is not None and row.may_update
-        return row
-
-    async def lock(self) -> Row | None:
+    def __init__(
+        self,
+        user_id: int,
+        session: AsyncSession,
+        *,
+        doing: str = "opens an auth session",
+        risk: str = "a session that is opened while the password is changed can stay open after the change",
+    ) -> None:
         """
-        Lock the row until the transaction ends, and return what it has.
+        Keep whose row it is, and the session whose transaction has the lock.
 
-        A database that lets a request read the row need not let it lock the row. Then the row is only read, and a
-        warning says what stays open. `read` knows beforehand whether the transaction is read-only or the role may not
-        update the table, since to try it would be an error that ends the transaction. When row-level security is the
-        reason, the lock finds no row, as if it was gone.
+        ``doing`` and ``risk`` are for the log, where the row cannot be locked: what the request does, and what can
+        happen without the lock.
         """
-        if self._can_be_locked is None:
-            await self.read()
-        row = await self._fetch(lock=True) if self._can_be_locked else None
-        if row is None and (row := await self.read()) is not None:
-            logger.warning(
-                "The database lets a request that opens an auth session read the row of the user, but not lock it: {}. "
-                "The request goes on, but a session that is opened while the password is changed can stay open after "
-                "the change, see https://davide.mezzogori.com/kwik/authentication/#store",
-                "its transaction is read-only there, or its role may not update the table"
-                if not self._can_be_locked
-                else "no policy of the table shows it the row for an update",
-            )
-        return row
+        parts = _user_read()
+        row = parts.row.c
+        columns = (row.is_active, row.hashed_password)
+        super().__init__(session, declared.User, parts, columns=columns, where=(row.id == user_id,))
+        self._doing = doing
+        self._risk = risk
+
+    def _say_unlocked(self, why: str) -> None:
+        """Write a warning that says what stays open."""
+        logger.warning(
+            "The database lets a request that {} read the row of the user, but not lock it: {}. "
+            "The request goes on, but {}, see https://davide.mezzogori.com/kwik/authentication/#store",
+            self._doing,
+            why,
+            self._risk,
+        )
 
 
 async def _read_again(session: AsyncSession, *user_ids: int) -> None:

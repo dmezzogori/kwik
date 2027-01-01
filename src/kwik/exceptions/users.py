@@ -23,9 +23,12 @@ class AuthenticationFailedError(KwikError):
     - ``"unknown"``: nobody has the email, so ``user_id`` is None.
     - ``"password"``: the password is wrong, whether the account is active or not.
     - ``"no_password"``: the account has no password, whether it is active or not, so that none is right.
-    - ``"inactive"``: the password is right, and the account is not active.
+    - ``"inactive"``: the password is right, or the external login is linked, and the account is not active.
     - ``"changed"``: the password was right, but it was replaced, or the user deactivated or deleted, while it was
-      checked.
+      checked. Or the link to an external login was removed, or the user deactivated or deleted, while the session was
+      opened.
+    - ``"not_linked"``: no account is linked to the external login, so ``user_id`` is None, see
+      `kwik.auth.open_linked_session`.
     - None: whoever raised the error did not say, as a class of the application that replaces ``authenticate``.
     """
 
@@ -37,7 +40,7 @@ class AuthenticationFailedError(KwikError):
         self,
         detail: _Detail | None = None,
         *,
-        reason: Literal["unknown", "password", "no_password", "inactive", "changed"] | None = None,
+        reason: Literal["unknown", "password", "no_password", "inactive", "changed", "not_linked"] | None = None,
         user_id: int | None = None,
     ) -> None:
         """Initialize incorrect credentials exception with custom detail message, and what the client is not told."""

@@ -4,7 +4,8 @@ Open an auth session for an account whose password was checked a while ago.
 A check of a password takes long, and a second factor between it and the session takes longer. Whoever changes the
 password, or deactivates the user, revokes the sessions that there are by then, and does not see one that is opened
 later with what was checked before. So the account is compared again when the session is opened, with its row locked
-until the commit. The login of kwik and `open_checked_session` share the functions of this module.
+until the commit. The login of kwik, `open_checked_session` and `open_linked_session` share the functions of this
+module.
 """
 
 from dataclasses import dataclass
@@ -114,10 +115,11 @@ async def _save_session(  # noqa: PLR0913
     """
     Let the store save the session, and undo it and raise `refusal` when `may_open` says no to what `row` has then.
 
-    `row` is the user whose password, or own session, lets the request open this one. Whoever changes that password
-    revokes the sessions that there are, and does not see one that is opened meanwhile. So `may_open` is asked after the
-    store has the session, with the row locked until the commit of the request: a change that was first is seen here,
-    and one that comes later waits, and then finds the session and revokes it.
+    `row` is the user whose password, link to an external login, or own session, lets the request open this one. Whoever
+    changes that password, or removes the link, revokes the sessions that there are, and does not see one that is opened
+    meanwhile. So `may_open` is asked after the store has the session, with the row locked until the commit of the
+    request: a change that was first is seen here, and one that comes later waits, and then finds the session and
+    revokes it.
 
     Nothing is locked while the store saves the session, since it may lock the row on a connection of its own.
     """
@@ -141,9 +143,9 @@ async def _save_session(  # noqa: PLR0913
         raise refusal
 
 
-async def _is_unchanged(account: CheckedAccount, *, row: _UserRow, goes_on: bool, session: AsyncSession) -> bool:
+async def _read_before(row: _UserRow, *, goes_on: bool, session: AsyncSession) -> Row | None:
     """
-    Return whether the account is as it was, before a session is opened for it: none is, for what has changed already.
+    Return what `row` has before a session is opened for the user.
 
     The transaction is committed before the store saves the session, unless it `goes_on`, so the store has no lock and
     no held connection in front of it. What is pending in the session is flushed first: what a class that replaces
@@ -153,7 +155,30 @@ async def _is_unchanged(account: CheckedAccount, *, row: _UserRow, goes_on: bool
     now = await row.read()
     if not goes_on:
         await _commit_own_transaction(session)
-    return await _is_still(account, now)
+    return now
+
+
+async def _is_unchanged(account: CheckedAccount, *, row: _UserRow, goes_on: bool, session: AsyncSession) -> bool:
+    """Return whether the account is as it was, before a session is opened: none is, for what has changed already."""
+    return await _is_still(account, await _read_before(row, goes_on=goes_on, session=session))
+
+
+async def _open(  # noqa: PLR0913
+    user_id: int,
+    *,
+    row: _UserRow,
+    may_open: Callable[[Row | None], Awaitable[bool]],
+    refusal: KwikError,
+    session: AsyncSession,
+    settings: BaseKwikSettings,
+    store: AuthSessionStore,
+    continues: AuthSession | None = None,
+    now: datetime | None = None,
+) -> IssuedSession:
+    """Open a session for a user after `_read_before`, as `_save_session` describes, and return it with its tokens."""
+    record = _new_record(user_id=user_id, settings=settings, continues=continues, now=now)
+    await _save_session(record, row=row, may_open=may_open, refusal=refusal, session=session, store=store)
+    return IssuedSession(record, _pair(record, settings))
 
 
 async def open_checked_session(  # noqa: PLR0913
@@ -196,7 +221,14 @@ async def open_checked_session(  # noqa: PLR0913
     if not await _is_unchanged(account, row=row, goes_on=goes_on, session=session):
         await session.rollback()
         raise refusal
-    record = _new_record(user_id=account.user_id, settings=settings, continues=continues, now=now)
-    may_open = partial(_is_still, account)
-    await _save_session(record, row=row, may_open=may_open, refusal=refusal, session=session, store=store)
-    return IssuedSession(record, _pair(record, settings))
+    return await _open(
+        account.user_id,
+        row=row,
+        may_open=partial(_is_still, account),
+        refusal=refusal,
+        session=session,
+        settings=settings,
+        store=store,
+        continues=continues,
+        now=now,
+    )

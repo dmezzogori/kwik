@@ -6,6 +6,8 @@ it, an in-memory store, a store with SQLAlchemy, and the service that opens, ref
 revokes sessions. The application owns the session table; kwik adds none. Every store method and every service
 function is a coroutine.
 
+Links lead from external logins, as with Google or Microsoft, to accounts, on a table of the application.
+
 Cookie sessions are for people outside ``users``, on a table of the application.
 
 A login limiter slows down the guessing of passwords, and two of them the requests for a link to a new one.
@@ -16,6 +18,7 @@ Sign-in events tell a function of the application who signs in, who is refused, 
 from .checked import CheckedAccount, open_checked_session
 from .cookie_sessions import CookieSessionColumns, CookieSessions
 from .limiter import InMemoryLoginLimiter, LoginAttempt, LoginLimiter, limited_attempt
+from .linked_logins import LinkedLoginColumns, LinkedLogins, open_linked_session
 from .memory import InMemoryAuthSessionStore
 from .password_reset import PasswordReset, PasswordResetLimiters
 from .service import (
@@ -44,6 +47,8 @@ __all__ = [
     "InMemoryAuthSessionStore",
     "InMemoryLoginLimiter",
     "IssuedSession",
+    "LinkedLoginColumns",
+    "LinkedLogins",
     "LoginAttempt",
     "LoginLimitColumns",
     "LoginLimiter",
@@ -57,6 +62,7 @@ __all__ = [
     "issue_session",
     "limited_attempt",
     "open_checked_session",
+    "open_linked_session",
     "open_session",
     "refresh_session",
     "require_active_session",
