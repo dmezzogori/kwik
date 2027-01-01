@@ -26,7 +26,7 @@ from kwik.logging import (
     forward_to_stdlib,
     logger,
 )
-from tests.support import PLAIN_TERMINAL
+from tests.support import environment_without_colours
 
 if TYPE_CHECKING:
     from collections.abc import Generator
@@ -456,7 +456,7 @@ def served(directory: Path, command: tuple[str, ...], **variables: str) -> Gener
     (directory / "serve.py").write_text(WITH_AN_OBJECT)
     log = directory / "output"
     program, *arguments = command
-    environment = os.environ | {
+    environment = environment_without_colours() | {
         "KWIK_SECRET_KEY": "a-secret-key-of-at-least-thirty-two-bytes",
         "KWIK_REQUEST_ID_HEADER": "X-Request-ID",
         "KWIK_HOTRELOAD": "false",
@@ -464,7 +464,6 @@ def served(directory: Path, command: tuple[str, ...], **variables: str) -> Gener
         "KWIK_BACKEND_PORT": "0",
         "KWIK_POSTGRES_SERVER": HOST,
         "KWIK_POSTGRES_PORT": "1",
-        **PLAIN_TERMINAL,
         **variables,
     }
     with log.open("wb") as output:

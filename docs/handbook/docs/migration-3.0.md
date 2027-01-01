@@ -18,7 +18,9 @@ test suite passes there, and to kwik 3.0 afterwards. If your lock file is from t
 that: some of its packages may have no wheel for 3.14.
 
 The lowest versions of some packages rose with Python 3.14: `pydantic` 2.12, `greenlet` 3.2.3, `psycopg` 3.2.10, and,
-for the extra `testing`, `pytest` 8.4.2.
+for the extra `testing`, `pytest` 8.4.2. `fastapi` 0.165.2 is the lowest one now, where it was 0.164.0: with an older one
+`import kwik` is an error where warnings are errors, as in tests with `-W error`, since it takes a module of
+`opentelemetry` that is deprecated since 1.46.
 
 Your own code can keep `from __future__ import annotations`.
 

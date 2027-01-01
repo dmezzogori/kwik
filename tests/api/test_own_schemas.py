@@ -16,6 +16,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    SerializerFunctionWrapHandler,
     computed_field,
     field_serializer,
     model_serializer,
@@ -43,8 +44,6 @@ from kwik.testing import using
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator
-
-    from pydantic import SerializerFunctionWrapHandler
 
 
 class _Base(DeclarativeBase):

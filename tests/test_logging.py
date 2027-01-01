@@ -1,13 +1,12 @@
 """kwik takes away its own log handler and the default one of loguru, and leaves those of the application."""
 
-import os
 import subprocess
 import sys
 from typing import TYPE_CHECKING
 
 import pytest
 
-from tests.support import PLAIN_TERMINAL
+from tests.support import environment_without_colours
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -36,7 +35,7 @@ def run(script: str, log: Path, **environment: str) -> str:
         capture_output=True,
         text=True,
         check=True,
-        env=os.environ | environment,
+        env=environment_without_colours() | environment,
     )
     return result.stderr
 
@@ -91,7 +90,7 @@ ESCAPE = "\x1b"
 @pytest.mark.parametrize("before", ["", "configure_logging()"])
 def test_no_colours_where_nobody_sees_them(tmp_path: Path, before: str) -> None:
     """What is written to a file or a pipe, as in a container, has no escape sequences, also not in a traceback."""
-    printed = run(LOG_AN_ERROR.format(before=before), tmp_path, **PLAIN_TERMINAL)
+    printed = run(LOG_AN_ERROR.format(before=before), tmp_path)
 
     assert "ValueError: the reason" in printed
     assert ESCAPE not in printed
@@ -99,7 +98,7 @@ def test_no_colours_where_nobody_sees_them(tmp_path: Path, before: str) -> None:
 
 def test_colours_on_request(tmp_path: Path) -> None:
     """An application that wants them everywhere says so."""
-    printed = run(LOG_AN_ERROR.format(before="configure_logging(colorize=True)"), tmp_path, **PLAIN_TERMINAL)
+    printed = run(LOG_AN_ERROR.format(before="configure_logging(colorize=True)"), tmp_path)
 
     assert ESCAPE in printed
 

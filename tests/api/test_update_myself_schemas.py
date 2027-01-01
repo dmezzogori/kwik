@@ -11,7 +11,15 @@ from typing import TYPE_CHECKING, Annotated, Any
 
 import pytest
 from fastapi import APIRouter
-from pydantic import ConfigDict, EmailStr, Field, PlainSerializer, field_serializer, model_serializer
+from pydantic import (
+    ConfigDict,
+    EmailStr,
+    Field,
+    PlainSerializer,
+    SerializerFunctionWrapHandler,
+    field_serializer,
+    model_serializer,
+)
 
 from kwik.api import UserSchemas, build_api_router
 from kwik.api.endpoints._changes import changes_of_oneself
@@ -24,8 +32,6 @@ from tests.support import serving
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
-
-    from pydantic import SerializerFunctionWrapHandler
 
     from kwik.database import KwikAsyncSession
     from kwik.settings import BaseKwikSettings

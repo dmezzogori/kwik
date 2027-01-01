@@ -6,6 +6,12 @@ PORT_VARIABLE = "KWIK_TEST_OUTER_POSTGRES_PORT"
 DATABASE_VARIABLE = "KWIK_TEST_OUTER_POSTGRES_DATABASE"
 # An inner run takes a few seconds; past this many it is a hang.
 LIMIT_SECONDS = 120
+# For a Python in which each warning is an error, but for the one of pytest-asyncio before 1.4, which `kwik.testing`
+# imports: Python 3.14 warns of a class that it uses. Pytest itself lets that one pass.
+WARNINGS_ARE_ERRORS = (
+    *("-W", "error"),
+    *("-W", "ignore:'asyncio.AbstractEventLoopPolicy' is deprecated:DeprecationWarning"),
+)
 
 INI = """
 [pytest]

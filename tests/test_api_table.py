@@ -86,6 +86,11 @@ SECURITY_NAMES = (
 EXPLICIT_NAMES = {"kwik.security": SECURITY_NAMES, "kwik.core": ("BCRYPT_MAX_PASSWORD_BYTES",)}
 CRUD_CLASSES = (AutoCRUD, CRUDUsers, CRUDRoles, CRUDPermissions)
 SESSION_OWNERS = (AsyncSession, AsyncEngine, AsyncConnection)
+# The methods of these that came with a release of SQLAlchemy after the oldest one that kwik allows: 2.1.10.
+NEWER_METHODS = {
+    ("AsyncConnection", method)
+    for method in ("begin_twophase", "recover_twophase", "rollback_prepared", "commit_prepared")
+}
 KIND_CHECKS: dict[str, Callable[[object], bool]] = {
     "function": inspect.isfunction,
     "method": lambda obj: inspect.isfunction(underlying(obj)),
@@ -256,7 +261,8 @@ def public_names(module: ModuleType) -> list[str]:
             for name, member in vars(module).items()
             if (inspect.isfunction(member) or inspect.isclass(member)) and member.__module__ == module.__name__
         ]
-    return [name for name in listed if not name.startswith("_")]
+    # Pydantic before 2.14 puts each `Paginated[UserProfile]` into the module of `Paginated`.
+    return [name for name in listed if not name.startswith("_") and "[" not in name]
 
 
 def test_public_modules_are_found() -> None:
@@ -427,14 +433,21 @@ def test_resolve_defined_reports_only_its_own_missing_modules(monkeypatch: pytes
         resolve_defined("kwik.crud.users.crud_users")
 
 
+def has_its_method(row: dict[str, Any], owner: type) -> bool:
+    """Return whether the installed SQLAlchemy should have the method of a row: one may be newer than it."""
+    return hasattr(owner, row["method"]) or (row["owner"], row["method"]) not in NEWER_METHODS
+
+
 def test_asyncsession_rows_are_unique_and_exist() -> None:
     """The async-class rows are unique and name public callables SQLAlchemy defines."""
     rows = load_table()["asyncsession"]
     keys = [(row["owner"], row["method"]) for row in rows]
     assert len(keys) == len(set(keys))
     owners = {owner.__name__: owner for owner in SESSION_OWNERS}
-    for owner, method in keys:
-        assert callable(getattr(owners[owner], method)), (owner, method)
+    for row in rows:
+        owner, method = row["owner"], row["method"]
+        if has_its_method(row, owners[owner]):
+            assert callable(getattr(owners[owner], method)), (owner, method)
 
 
 def test_protocol_methods_match_the_protocol() -> None:
@@ -477,7 +490,8 @@ def test_asyncsession_rows_say_what_async_with_enters() -> None:
     wrong = [
         (row["owner"], row["method"])
         for row in load_table()["asyncsession"]
-        if row["context_manager"] != enters_a_context(underlying(getattr(owners[row["owner"]], row["method"])))
+        if has_its_method(row, owners[row["owner"]])
+        and row["context_manager"] != enters_a_context(underlying(getattr(owners[row["owner"]], row["method"])))
     ]
     assert wrong == []
 

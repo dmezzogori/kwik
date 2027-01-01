@@ -4,7 +4,6 @@ import asyncio
 import ctypes
 import gc
 import importlib
-import os
 import re
 import signal
 import subprocess
@@ -26,7 +25,7 @@ from kwik.applications import Kwik
 from kwik.concurrency import run_blocking, watch_loop
 from kwik.logging import bind_request_id, logger
 from kwik.settings import BaseKwikSettings
-from tests.support import PLAIN_TERMINAL, running
+from tests.support import environment_without_colours, running
 
 if TYPE_CHECKING:
     from collections.abc import Generator
@@ -572,12 +571,11 @@ SERVER_TIMEOUT = 60
 def test_under_a_server(tmp_path: Path) -> None:
     """Uvicorn takes uvloop, whose callbacks have no frame of Python."""
     (tmp_path / "main.py").write_text(SERVED)
-    environment = os.environ | {
+    environment = environment_without_colours() | {
         "KWIK_EVENT_LOOP_STALL_SECONDS": str(STALL),
         "KWIK_REQUEST_ID_HEADER": HEADER,
         "KWIK_POSTGRES_SERVER": "127.0.0.1",
         "KWIK_POSTGRES_PORT": "1",
-        **PLAIN_TERMINAL,
     }
     log = tmp_path / "output"
     with log.open("wb") as output:

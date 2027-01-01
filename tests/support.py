@@ -9,6 +9,8 @@ leaving out the refresh statements (see `kwik.testing.is_refresh`) and SAVEPOINT
 `running` runs an application's lifespan around a block, and `serving` gives a client of an application with a router.
 `converse` sends texts to a WebSocket. `admin_headers_for` returns the headers of requests as a user.
 
+`environment_without_colours` is for a process whose output a test reads.
+
 `Forwarder` is a port in front of the database that can hang, as a network does that loses everything.
 
 `until_one_waits` returns when a transaction waits for another one in the database. `end_statement` ends a statement
@@ -16,6 +18,7 @@ that the server may still run after the test has interrupted it.
 """
 
 import asyncio
+import os
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any
 
@@ -42,9 +45,6 @@ if TYPE_CHECKING:
     from kwik.testing.fixtures.factories import UserFactory
 
 __all__ = ["count_statements", "inactive_user"]
-
-# loguru colours the output of some CI services, although it is no terminal.
-PLAIN_TERMINAL = {"NO_COLOR": "1", "GITHUB_ACTIONS": "", "CI": ""}
 
 INACTIVE_EMAIL = "inactive-user@example.com"
 INACTIVE_PASSWORD = "inactivepassword123"
@@ -124,6 +124,16 @@ async def converse(
     }
     await app(dict(scope), receive, send)
     return outgoing
+
+
+def environment_without_colours() -> dict[str, str]:
+    """
+    Return the environment of this process for another one whose output nobody sees in colours.
+
+    loguru colours the output of some CI services, although it is no terminal. It goes by whether a variable is there,
+    whatever its value, and before 0.8.0 it does not know `NO_COLOR`.
+    """
+    return {name: value for name, value in os.environ.items() if name != "CI"} | {"NO_COLOR": "1"}
 
 
 class Forwarder:

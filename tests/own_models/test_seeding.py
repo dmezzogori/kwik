@@ -23,6 +23,7 @@ from tests.testing.inner_run import (
     LIMIT_SECONDS,
     OUTER_POSTGRES,
     PORT_VARIABLE,
+    WARNINGS_ARE_ERRORS,
 )
 
 if TYPE_CHECKING:
@@ -437,7 +438,7 @@ class Application:
     def run(self, script: str) -> None:
         """Run a script of the application, where every warning is an error."""
         done = subprocess.run(  # noqa: S603 - the scripts of this module
-            [sys.executable, "-W", "error", "-c", f"import myapp.models\n{script}"],
+            [sys.executable, *WARNINGS_ARE_ERRORS, "-c", f"import myapp.models\n{script}"],
             cwd=self.pytester.path,
             env={**os.environ, "PYTHONPATH": str(self.pytester.path)},
             capture_output=True,

@@ -9,7 +9,7 @@ import warnings
 from copy import copy
 from dataclasses import dataclass
 from datetime import datetime  # noqa: TC003 - pydantic and SQLAlchemy resolve annotations at runtime
-from typing import TYPE_CHECKING, Any, NamedTuple
+from typing import Any, NamedTuple
 
 import pytest
 from pydantic import (
@@ -18,6 +18,7 @@ from pydantic import (
     Field,
     PrivateAttr,
     RootModel,
+    SerializerFunctionWrapHandler,
     computed_field,
     field_serializer,
     model_serializer,
@@ -30,9 +31,6 @@ from kwik.crud._values import _SERVER_COLUMNS, refuse_columns_for, values_from, 
 from kwik.models import RecordInfoMixin
 from kwik.schemas import UserProfileUpdate, UserRegistration
 from tests.app_models import Role, User
-
-if TYPE_CHECKING:
-    from pydantic import SerializerFunctionWrapHandler
 
 NAME = "Anna"
 EMAIL = "anna@example.com"

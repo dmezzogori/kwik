@@ -46,6 +46,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The column `hashed_password` of `users` takes NULL**: `ALTER TABLE users ALTER COLUMN hashed_password DROP NOT NULL`. An application that makes no account without a password works before that too. For a type checker the attribute is `str | None`. ([Accounts without a password](https://davide.mezzogori.com/kwik/migration-3.0/#without-a-password))
 - **`create_token(password_hash=None)` is a token for an account without a password**, which no account with one can use. It was the same as leaving the argument out. `generate_password_reset_token(password_hash=None)` is a `ValueError`. ([Accounts without a password](https://davide.mezzogori.com/kwik/migration-3.0/#without-a-password))
 - **Python 3.14 is the minimum.** With it `greenlet` 3.2.3 and `psycopg` 3.2.10 are the lowest versions, the first with wheels for it, and the extra `testing` asks for `pytest` 8.4.2 or later, since an older one cannot collect kwik's fixtures.
+- **FastAPI 0.165.2 or later is needed**, where it was 0.164.0. An older one imports a module of `opentelemetry` that is deprecated since 1.46, so `import kwik` was an error where warnings are errors, as in the tests of an application with `-W error`.
 
 ## [2.9.0] - 2026-12-30
 

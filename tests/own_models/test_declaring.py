@@ -11,7 +11,7 @@ from typing import NamedTuple
 
 import pytest
 
-from tests.testing.inner_run import LIMIT_SECONDS
+from tests.testing.inner_run import LIMIT_SECONDS, WARNINGS_ARE_ERRORS
 
 IMPORTS = """
 import asyncio
@@ -97,7 +97,7 @@ def columns_of_a_user():
 def run_python(script: str) -> str:
     """Run the script in a new interpreter where warnings are errors, and return what it prints."""
     done = subprocess.run(  # noqa: S603 - the script is this module's own
-        [sys.executable, "-W", "error", "-c", IMPORTS + script],
+        [sys.executable, *WARNINGS_ARE_ERRORS, "-c", IMPORTS + script],
         capture_output=True,
         text=True,
         check=False,

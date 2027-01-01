@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 from fastapi import APIRouter, FastAPI
-from pydantic import ConfigDict, Field, RootModel, computed_field, model_serializer
+from pydantic import ConfigDict, Field, RootModel, SerializerFunctionWrapHandler, computed_field, model_serializer
 
 from kwik.crud import crud_permissions, crud_roles, crud_users
 from kwik.dependencies import NoUserContext  # noqa: TC001 - FastAPI resolves annotations at runtime
@@ -23,7 +23,7 @@ from kwik.testing.fixtures import bind_app_sessions
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
 
-    from pydantic import BaseModel, SerializerFunctionWrapHandler
+    from pydantic import BaseModel
 
     from kwik.crud import NoUserCtx, UserCtx
     from kwik.database import KwikAsyncSession
