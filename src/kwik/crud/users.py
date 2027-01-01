@@ -108,7 +108,7 @@ class _Account(NamedTuple):
 
     # An account that was inactive before is none: a class that replaces `is_active` may give it a password.
     was_deactivated: bool
-    hashed_password: str
+    hashed_password: str | None
 
 
 class _RowLocked(BaseException):
@@ -518,6 +518,8 @@ class CRUDUsers[U: UserColumns = UserColumns](AutoCRUD[MaybeUserCtx, U, UserRegi
         server decides, an override takes the fields that it means out of the schema, each by its name, and hands them
         on with that value to `create_from_values`, which hashes nothing.
 
+        A schema of the application may let ``password`` be None. Nothing is hashed then, and the user has no password.
+
         Raises:
             DuplicatedEntityError: If a user with the email exists
             TypeError: If the schema declares a field for the key, the hash of the password or an audit column, or for
@@ -526,7 +528,9 @@ class CRUDUsers[U: UserColumns = UserColumns](AutoCRUD[MaybeUserCtx, U, UserRegi
         """
         # Also where the class of the application has a column of this name, or another name for the hash.
         values = values_from(obj_in, self.model, exclude_unset=False, apart_from={"password"})
-        db_obj = self.model(**values, hashed_password=await hash_password(obj_in.password))
+        password: str | None = obj_in.password
+        hashed_password = None if password is None else await hash_password(password)
+        db_obj = self.model(**values, hashed_password=hashed_password)
         async with refuse_duplicate(context.session, self.model):
             context.session.add(db_obj)
             await context.session.flush()
@@ -549,6 +553,8 @@ class CRUDUsers[U: UserColumns = UserColumns](AutoCRUD[MaybeUserCtx, U, UserRegi
     async def create_from_values(self, *, values: Mapping[str, object], context: MaybeUserCtx) -> U:
         """
         Create a user as `AutoCRUD.create_from_values` does. It hashes nothing.
+
+        Without a ``hashed_password`` among the values the user has no password.
 
         Raises:
             DuplicatedEntityError: If a user with the email exists
@@ -577,7 +583,8 @@ class CRUDUsers[U: UserColumns = UserColumns](AutoCRUD[MaybeUserCtx, U, UserRegi
 
         An inactive account gets the wrong-password error, so the answer does not reveal
         whether the account exists or is deactivated. An unknown email spends the time of a
-        password check too, so the response time does not reveal it either.
+        password check too, so the response time does not reveal it either, and so does an
+        account without a password.
 
         The password check takes long, and no database connection is held meanwhile when the session is in no
         transaction at the call, as in the login route. A transaction that the caller has begun may hold work that is
@@ -596,8 +603,9 @@ class CRUDUsers[U: UserColumns = UserColumns](AutoCRUD[MaybeUserCtx, U, UserRegi
             raise AuthenticationFailedError(reason="unknown")
 
         # Check the password is correct and the account is active
-        if not await check_password(password, user.hashed_password):
-            raise AuthenticationFailedError(reason="password", user_id=user.id)
+        stored = user.hashed_password
+        if not await check_password(password, stored):
+            raise AuthenticationFailedError(reason="no_password" if stored is None else "password", user_id=user.id)
         if not user.is_active:
             raise AuthenticationFailedError(reason="inactive", user_id=user.id)
 
@@ -613,7 +621,7 @@ class CRUDUsers[U: UserColumns = UserColumns](AutoCRUD[MaybeUserCtx, U, UserRegi
         Raises:
             UserNotFoundError: If the user does not exist, or not any more
             AuthenticationFailedError: If the old password is wrong, or was replaced meanwhile, or if the user is
-                inactive
+                inactive or has no password
 
         """
         async with _connection_given_back(context.session):
@@ -625,6 +633,9 @@ class CRUDUsers[U: UserColumns = UserColumns](AutoCRUD[MaybeUserCtx, U, UserRegi
         # Raises AuthenticationFailedError when the old password is wrong
         await self.authenticate(email=user_db.email, password=obj_in.old_password, context=context)
         checked = user_db.hashed_password
+        if checked is None:
+            # A class that replaces `authenticate` may let in somebody without a password. A first one is no change.
+            raise AuthenticationFailedError(reason="no_password", user_id=user_id)
 
         hashed_password = await hash_password(obj_in.new_password)
         # `add` also takes in what the relationships of the user have, so not for one that is there already.

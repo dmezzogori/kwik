@@ -42,6 +42,7 @@ from kwik.models.plain import Permission
 from kwik.runner import AsyncRunner
 from kwik.schemas import (
     Given,
+    NewPassword,
     PermissionProfile,
     RoleDefinition,
     RoleProfile,
@@ -51,6 +52,7 @@ from kwik.schemas import (
     UserSelfUpdate,
 )
 from kwik.schemas.mixins import AtLeastOneFieldMixin
+from kwik.security import check_password, create_token, generate_password_reset_token, password_fingerprint
 from kwik.seed import register_first_administrator, seed_admin_user
 from kwik.settings import BaseKwikSettings, use_settings
 from kwik.testing import Scenario, using
@@ -177,6 +179,12 @@ class AppRegistration(UserRegistration):
     company: str
 
 
+class OpenRegistration(UserRegistration):
+    """A registration for which the password may be left out."""
+
+    password: NewPassword | None = None  # type: ignore[assignment]
+
+
 class AppUpdate(UserProfileUpdate):
     """What an administrator changes."""
 
@@ -280,6 +288,23 @@ async def seed(session: AsyncSession, app_settings: BaseKwikSettings) -> None:
     await Scenario().with_user(name="anna", columns={"company": "Bakery"}).build(session=session)
 
 
+async def sign_in(user: User, password: str) -> str | None:
+    """Look at the hash of a user, who may have no password."""
+    assert_type(user.hashed_password, str | None)
+    assert_type(password_fingerprint(user.hashed_password), str)
+    if not await check_password(password, user.hashed_password):
+        return None
+    create_token(user_id=user.id, settings=settings)
+    return create_token(user_id=user.id, password_hash=user.hashed_password, settings=settings).access_token
+
+
+def reset_token_of(user: User) -> str | None:
+    """Make a token for an account that has a password."""
+    if user.hashed_password is None:
+        return None
+    return generate_password_reset_token(email=user.email, settings=settings, password_hash=user.hashed_password)
+
+
 def email_and_user(context: UserCtx, maybe: MaybeUserCtx) -> tuple[str, UserColumns | None]:
     """Take two contexts of kwik."""
     return context.user.email, maybe.user
@@ -318,6 +343,8 @@ async def what_is_wrong(
     print((await crud_users.get(entity_id=1, context=mine)).company)  # refused
     print((await crud_users.get_if_exist(entity_id=1, context=mine)).compani)  # refused
     print(role.level)  # refused
+    print(user.hashed_password.encode())  # refused
+    generate_password_reset_token(email="", settings=settings, password_hash=user.hashed_password)  # refused
     wrong: AppUserCtx = context  # refused
     await crud_users.get_permissions(user=user, context=mine)  # refused
     await crud_roles.remove_all_users(role=role, context=mine)  # refused

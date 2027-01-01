@@ -153,7 +153,7 @@ async def update_myself(  # noqa: PLR0913, PLR0917
             password=user_in.current_password,
             methods=(),
             event=_REFUSED,
-            about={**about, "reason": "password"},
+            about={**about, "reason": "no_password" if checked is None else "password"},
             wrong=(AccessDeniedError,),
         ):
             if not await check_password(user_in.current_password, checked):

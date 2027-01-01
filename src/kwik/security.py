@@ -88,7 +88,8 @@ async def verify_password_reset_token(token: str, settings: BaseKwikSettings, co
     Decodes the token, which has to be a reset token, looks up the user by the ``sub`` email
     claim, and returns the email only when the user exists, is active, and the ``pwd``
     fingerprint matches a freshly recomputed fingerprint of the current ``hashed_password``.
-    Returns ``None`` on any JWT error, another kind of token, unknown/inactive user, or mismatch.
+    Returns ``None`` on any JWT error, another kind of token, unknown/inactive user, or mismatch, and for
+    an account without a password, whatever the token says.
 
     The database connection is given back when the session is in no transaction at the call, so none is held while
     ``crud_users.reset_password`` hashes the new password. A reset in the same session then replaces only the password
@@ -114,7 +115,8 @@ async def verify_password_reset_token(token: str, settings: BaseKwikSettings, co
     if user is None or not user.is_active:
         return None
 
-    if password_fingerprint(user.hashed_password) != fingerprint:
+    # A token that says "no password" would fit an account without one, and a reset replaces a password.
+    if user.hashed_password is None or password_fingerprint(user.hashed_password) != fingerprint:
         return None
 
     _expect_reset(user, context.session)
@@ -134,7 +136,8 @@ async def _assert_acting_account_active(
     dependencies in :mod:`kwik.dependencies.users` share this rule.
 
     A token that carries a ``pwd`` claim (every token kwik's endpoints issue without an auth
-    session) is also refused once the acting account's password no longer matches it.
+    session) is also refused once the acting account's password no longer matches it. So is one for an
+    account without a password once it has one.
 
     Raises:
         InvalidBearerTokenError: If the acting account is missing or inactive, its password

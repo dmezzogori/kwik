@@ -133,6 +133,29 @@ assert {{"email", "hashed_password", "company"}} <= set(Account.__table__.c.keys
 assert Account.roles.property.mapper.class_ is Role
 """)
 
+    def test_the_password_may_stay_required(self) -> None:
+        """
+        The hash may be NULL in kwik's column. A class that declares it again keeps what the database has.
+
+        SQLAlchemy goes by the column of kwik when the class has the annotation alone, as the handbook says.
+        """
+        for declaration in ("pass", "hashed_password: Mapped[str]"):
+            run_python(f"""
+class User(UserColumns, Base):
+    __tablename__ = "users"
+    {declaration}
+assert User.__table__.c.hashed_password.nullable
+""")
+        run_python(f"""
+class User(UserColumns, Base):
+    __tablename__ = "users"
+    hashed_password: Mapped[str] = mapped_column()
+{ROLE}{PERMISSION}
+configure_mappers()
+assert declared.User is User
+assert not User.__table__.c.hashed_password.nullable
+""")
+
     @pytest.mark.parametrize("last", ["User", "Role", "Permission"])
     def test_the_associations_come_with_the_third_class(self, last: str) -> None:
         """Whichever it is; `user_count` is there then, and every relationship leads to the noted class."""

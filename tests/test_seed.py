@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 from pydantic import SecretStr
-from sqlalchemy import delete, func, select, text
+from sqlalchemy import delete, func, select, text, update
 
 from kwik import Kwik, api_router
 from kwik.core.enum import Permissions
@@ -311,6 +311,25 @@ async def test_a_user_with_the_email_and_no_right_is_reported(  # noqa: PLR0913 
     [line] = loguru_messages
     assert (NOBODY in line) is warns
     assert await counted(sessions) == [users, roles_before, len(BUILT_IN), held, granted]
+
+
+async def test_an_administrator_without_a_password_stays_without(
+    sessions: async_sessionmaker[AsyncSession], settings: BaseKwikSettings, loguru_messages: list[str]
+) -> None:
+    """The password of the settings is for a user that is created, and the line in the log is the usual one."""
+    async with sessions.begin() as session:
+        admin = await seed_admin_user(session, settings)
+    lines = []
+    for hashed_password in (admin.hashed_password, None):
+        async with sessions.begin() as session:
+            await session.execute(update(User).values(hashed_password=hashed_password))
+        loguru_messages.clear()
+        async with sessions.begin() as session:
+            found = await seed_admin_user(session, settings)
+            assert (found.id, found.hashed_password) == (admin.id, hashed_password)
+        [line] = loguru_messages
+        lines.append(line[line.index(NOT_CREATED) :])
+    assert lines[0] == lines[1]
 
 
 async def test_an_inactive_role_admin_that_nobody_has_is_activated(

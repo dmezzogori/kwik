@@ -43,7 +43,7 @@ from kwik.models import ApiKey, Permission, Role, User
 from kwik.models.plain import ApiKey, Permission, Role, User
 ```
 
-With all four imports the tables are the same, and the database needs no migration. Import `ApiKey` too when no route of
+With all four imports the tables are the same but for one column, which [may be NULL now](#without-a-password). Import `ApiKey` too when no route of
 yours takes API keys: kwik 2.9 made the table `api_keys` for every application, and without the class the next
 `alembic revision --autogenerate` drops it.
 
@@ -177,6 +177,31 @@ The `select_options` of `crud_users`, `crud_roles` and `crud_permissions` count 
 and for the lists of users, roles and permissions [that belong to each other][select-options], as `GET /roles/{id}/users`.
 Each of these sends the statements that the options need. Options that leave rows out leave them out there too.
 
+## Accounts without a password {#without-a-password}
+
+An account [may have no password][without-a-password] now, so the column `hashed_password` of `users` takes NULL:
+
+```sql
+ALTER TABLE users ALTER COLUMN hashed_password DROP NOT NULL;
+```
+
+The autogenerate of Alembic finds the change. An application that makes no such account works without it. One that does needs it
+first: until then the database refuses the row with an `IntegrityError`, for the `NOT NULL` of the column. If you want a
+password for every account, leave the database as it is and declare the column again in your class, which Alembic goes by:
+`hashed_password: Mapped[str] = mapped_column()`. The annotation alone does not change the column.
+
+With accounts that have a password everything is as before. Some things are new for your code:
+
+- **`create_token(password_hash=None)` says that the account has no password.** It was the same as leaving the argument
+  out. Code of 2.x that writes `password_hash=None` out gets tokens that no account with a password can use: they are a
+  401. Leave the argument out, or better, give it the `user.hashed_password`. Look at a function of yours that hands on
+  an argument of its own with the default None.
+- **For a type checker `user.hashed_password` is `str | None`.** `verify_password`, `check_password`,
+  `password_fingerprint` and `create_token` take both. `generate_password_reset_token` does not: None is a `ValueError`,
+  so ask first whether the account has a password.
+- **The `reason` of an `AuthenticationFailedError` and of a sign-in event can be `"no_password"`.** Code that looks at
+  each reason needs a case for it.
+
 ## Parts of kwik that you replace {#parts}
 
 An application whose users follow another rule set the class of `crud_users`. In 3.0 it gives kwik an instance of its
@@ -287,4 +312,5 @@ a class of its own, import that one and not the plain one, see [Models](#models)
 [select-options]: autocrud.md#select-options
 [use-settings]: writing-endpoints.md#use-settings
 [using]: autocrud.md#replacing-in-tests
+[without-a-password]: authentication.md#without-a-password
 [changelog]: https://github.com/dmezzogori/kwik/blob/main/CHANGELOG.md

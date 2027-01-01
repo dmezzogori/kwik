@@ -42,7 +42,8 @@ class UserColumns(KwikTable):
     name: Mapped[str] = mapped_column(String, index=True, nullable=False)
     surname: Mapped[str] = mapped_column(String, index=True, nullable=False)
     email: Mapped[str] = mapped_column(String, unique=True, index=True, nullable=False)
-    hashed_password: Mapped[str] = mapped_column(String, nullable=False)
+    # None for an account without a password: its user signs in by another way, or has not set one yet.
+    hashed_password: Mapped[str | None] = mapped_column(String)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
 
     # Both joins, since the association has three foreign keys to `users`.

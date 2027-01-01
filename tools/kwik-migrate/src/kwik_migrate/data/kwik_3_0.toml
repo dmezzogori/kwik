@@ -326,6 +326,19 @@ blocking = false
 note = "The same function as before, which has a public name now"
 
 [[symbol]]
+name = "kwik.exceptions.users.AuthenticationFailedError"
+kind = "class"
+fate = "retyped"
+aliases = ["kwik.exceptions.AuthenticationFailedError"]
+instance_of = ""
+bases = ["kwik.exceptions.base.KwikError"]
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "reason can be no_password, for an account without a password"
+
+[[symbol]]
 name = "kwik.models.ApiKeyColumns"
 kind = "class"
 fate = "new"
@@ -519,6 +532,71 @@ replacement = ""
 context_manager = false
 blocking = false
 note = "A field of an update that may be left out and is no null: name: Given[str] = None"
+
+[[symbol]]
+name = "kwik.security.check_password"
+kind = "function"
+fate = "coroutine"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Coroutine; verify_password in a worker thread; takes None, for an account without a password, and returns False"
+
+[[symbol]]
+name = "kwik.security.create_token"
+kind = "function"
+fate = "retyped"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "password_hash=None says that the account has no password; leave the argument out for a token that says nothing about it"
+
+[[symbol]]
+name = "kwik.security.generate_password_reset_token"
+kind = "function"
+fate = "retyped"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "password_hash=None is a ValueError: an account without a password has none to reset"
+
+[[symbol]]
+name = "kwik.security.password_fingerprint"
+kind = "function"
+fate = "retyped"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Takes None, for an account without a password, and returns none as a string"
+
+[[symbol]]
+name = "kwik.security.verify_password"
+kind = "function"
+fate = "retyped"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = true
+note = "Sync and blocking; check_password is the coroutine; takes None, for an account without a password, and returns False"
 
 [[symbol]]
 name = "kwik.seed.register_first_administrator"

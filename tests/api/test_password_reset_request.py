@@ -213,6 +213,29 @@ class TestRequest:
         assert [reset.user.email for reset in sent] == [EMAIL]
 
     @pytest.mark.usefixtures("user")
+    async def test_an_account_without_a_password_gets_no_link(
+        self,
+        client: KwikClient,
+        sent: list[PasswordReset],
+        session: KwikAsyncSession,
+        loguru_messages: list[str],
+    ) -> None:
+        """There is none to forget. The client gets the usual answer, and no mail is counted or missed."""
+        values = {"name": "Grace", "surname": "Hopper", "email": OTHER_EMAIL}
+        await crud_users.create_from_values(values=values, context=Context(session=session, user=None))
+        noting = NotingLimiter()
+        client.app.state.password_reset_limiters = PasswordResetLimiters(account=noting)
+        answers = []
+        for email in (EMAIL, OTHER_EMAIL):
+            with captured_statements(session.get_bind()) as statements:
+                response = await ask(client, email)
+            answers.append((response.status_code, response.content, response.headers.multi_items(), [*statements]))
+        assert answers[0] == answers[1]
+        assert [reset.user.email for reset in sent] == [EMAIL]
+        assert [attempt.username for attempt in noting.asked] == [str(reset.user.id) for reset in sent]
+        assert not [message for message in loguru_messages if "was not sent" in message]
+
+    @pytest.mark.usefixtures("user")
     async def test_the_link_is_sent_after_the_answer(self, client: KwikClient) -> None:
         """So the time of the answer does not tell whether there is something to send."""
         happened: list[str] = []

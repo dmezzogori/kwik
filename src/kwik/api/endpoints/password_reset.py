@@ -29,8 +29,12 @@ password_reset_router = APIRouter(prefix="/login", tags=["login"])
 
 
 async def _send_link(user: UserColumns | None, *, settings: BaseKwikSettings, request: Request) -> None:
-    """Give the application a link for `user` to send, unless there is no such account or it has got enough of them."""
-    if user is None or not user.is_active:
+    """
+    Give the application a link for `user` to send, unless there is no such account or it has got enough of them.
+
+    An account without a password has none to forget, and gets no link.
+    """
+    if user is None or not user.is_active or user.hashed_password is None:
         return
     state, user_id = state_of(request), user.id
     try:

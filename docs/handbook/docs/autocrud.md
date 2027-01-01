@@ -441,7 +441,7 @@ async def sign_up(user_in: CompanyRegistration, context: NoUserContext) -> User:
     return await crud_users.create(obj_in=user_in, context=context)
 ```
 
-- **The values are those of `model_dump()`**, and `create()` also writes the defaults of the schema. `crud_users.create()` writes the hash in place of the `password`.
+- **The values are those of `model_dump()`**, and `create()` also writes the defaults of the schema. `crud_users.create()` writes the hash in place of the `password`, and none when the schema lets that be None, for an account [without a password](authentication.md#without-a-password).
 - **Anything else in the dump is passed over**: what a client has added to a schema with `extra="allow"`, a computed field, an alias, and a name that a serializer adds.
 - **A field with which no column is written is passed over too**, such as a relationship or a name that the class does not have. An override of `create()` or `update()` can read it.
 - **A synonym of a column, a hybrid property with a setter, or a second attribute for a column of Kwik is a `TypeError`.** Declare the column by the name of its attribute, or write the value in an override with one of the two methods below.

@@ -57,6 +57,8 @@ A column of your roles or permissions needs a default in the database (`server_d
 
 It runs at every start of a worker, also of several at the same time. Once there is an administrator, it creates no user and changes none: the administrator can change the password and the email, the role can get another name, and the password is not needed in the settings any more. As the administrator counts a user with that email, one who holds `role_update` and `permission_update`, [the right to administer access control](#escalation-guard), through roles of any name, also inactive ones, or one who has the role `admin`. If nobody is left who counts as one, the next start of a worker creates one again, with the email and the password of the settings. In production the application does not start while it would have to create the user with the default password. A password of more than 72 bytes ends the start too, and not only in production. A settings class of yours can declare the password as a `SecretStr`.
 
+The seed gives no password to a user who is there. If the administrator that it finds [has none](#without-a-password), `PUT /users/{id}/reset-password` of another administrator sets one, or `crud_users.admin_reset_password` in a script.
+
 One line in the log says what it did: that it created the administrator, or which user it found and by what. If a role `admin` exists that nobody has and that is inactive, the first administrator gets it and it is activated; the line says so. The line is a warning when the new administrator has the default password: change it if others can reach the application. Production only refuses to create an administrator with that password; one who has it already keeps it. The line is a warning too when no active user holds the two permissions through active roles, for example because an ordinary user has the email: nobody can assign roles or permissions through the routes then. Give a user a role with both.
 
 The permissions of your application are yours to create, for example in a seed of your own:
@@ -94,7 +96,7 @@ Code of yours that writes to these tables, through `crud_users`, `crud_roles` or
 
 With no store the access token has no session, is valid until `ACCESS_TOKEN_EXPIRE_MINUTES` (default 10,080, seven days) and cannot be revoked one by one. `POST /login/refresh` and `POST /login/logout` answer `501`.
 
-The tokens kwik's endpoints issue in this mode carry a fingerprint of the account's password hash (the `pwd` claim), so they stop working when that password is changed or reset. That includes the token with which the user makes the change: after `PUT /users/me/password` the client has to log in again with the new password. A token you mint yourself with `create_token` carries it only if you pass `password_hash=`.
+The tokens kwik's endpoints issue in this mode carry a fingerprint of the account's password hash (the `pwd` claim), so they stop working when that password is changed or reset. That includes the token with which the user makes the change: after `PUT /users/me/password` the client has to log in again with the new password. A token you mint yourself with `create_token` carries it only if you pass `password_hash=`: the hash, or None for an account [without a password](#without-a-password), whose token ends when it gets one.
 
 ## Turning sessions on {#sessions-on}
 
@@ -387,7 +389,7 @@ The browser sends the cookie to the routes under `/api/v1/login` only. So a refr
 
 Do not call `open_session` there: it compares nothing, so a login that overlaps a change of the password would leave a session open.
 
-- `CheckedAccount` has plain values: the id of the user, whether they were active, and a fingerprint of the hash. It can wait for a second request, as `dataclasses.asdict(account)`, and `CheckedAccount(**values)` takes the values back. Keep it on the server, for example in Redis, and not with the client, who must not be able to change it. Let it expire there after a few minutes: Kwik does not limit how old it may be.
+- `CheckedAccount` has plain values: the id of the user, whether they were active, and a fingerprint of the hash, which is `"none"` for an account [without a password](#without-a-password). It can wait for a second request, as `dataclasses.asdict(account)`, and `CheckedAccount(**values)` takes the values back. Keep it on the server, for example in Redis, and not with the client, who must not be able to change it. Let it expire there after a few minutes: Kwik does not limit how old it may be.
 - When the password was replaced meanwhile, or the user deactivated or deleted, `open_checked_session` raises `AuthenticationFailedError` with the reason `"changed"`; for an account that was not active to begin with, the reason is `"inactive"`. It leaves no session, and rolls the database session back, with all that the request has written. Reading `user.email` afterwards raises `MissingGreenlet`, as after every rollback: the error has the id of the user.
 - The row of the user stays locked until the commit of the request. A change of the password that comes later waits for it, and then finds the session and revokes it.
 - What the request has begun before the call goes on in the same transaction. If your store locks or updates the row of the user in `create` on a connection of its own, and the request holds that row, because it has written to the user or opened another session for them, the store would wait for the request without end: commit first.
@@ -396,7 +398,7 @@ Do not call `open_session` there: it compares nothing, so a login that overlaps 
 
 #### Why a login failed {#failed-login}
 
-The client gets the same answer for every login that fails. For a log, the `AuthenticationFailedError` of `crud_users.authenticate` and of `open_checked_session` tells the application more: `reason` is `"unknown"`, `"password"`, `"inactive"` or `"changed"`, and `user_id` is the account, or `None` for an email that nobody has. Neither is in the response or in the text of the error; leave them out of what you send. A class of yours that replaces `authenticate` and raises the error without them gives `None` for both.
+The client gets the same answer for every login that fails. For a log, the `AuthenticationFailedError` of `crud_users.authenticate` and of `open_checked_session` tells the application more: `reason` is `"unknown"`, `"password"`, `"no_password"`, `"inactive"` or `"changed"`, and `user_id` is the account, or `None` for an email that nobody has. Neither is in the response or in the text of the error; leave them out of what you send. A class of yours that replaces `authenticate` and raises the error without them gives `None` for both.
 
 ```python
 try:
@@ -581,7 +583,7 @@ No field has a password, a token or the email that somebody has typed: people ty
 | `name` | When | `user_id` | `by_user_id` | `session_id` | `reason` |
 |---|---|---|---|---|---|
 | `signed_in` | A login. | who | | the new one | |
-| `sign_in_refused` | A login with a wrong email or password, or for an inactive account. | who, None for an email that nobody has | | | `unknown`, `password`, `inactive`, or `changed` when the account was changed during the check |
+| `sign_in_refused` | A login with a wrong email or password, or for an inactive account. | who, None for an email that nobody has | | | `unknown`, `password`, `no_password` for an account [without one](#without-a-password), `inactive`, or `changed` when the account was changed during the check |
 | `password_refused` | A wrong old password, when somebody who is signed in changes a password or their email. | whose password | the person, if another | the one of the request | as above |
 | `signed_out` | A logout. One for each session that a token names, if it ends now. | whose session | the impersonator | the one that the token names | |
 | `token_reused` | A refresh token came back after [a later one had replaced it](#rotation). Somebody else may have it, so the session has ended. | whose session | the impersonator | the one that has ended | |
@@ -669,7 +671,7 @@ The text, the language and the address of the page are yours, and so is the way 
 | `POST /login/reset-password` | `{"token": "...", "password": "..."}` | Sets the password. This one is there without the function too. |
 
 - The function runs after the answer has been sent, so that the time does not tell whether there is an account. An error in it is logged with the id of the user, and the client learns nothing. In a test with `client` or `concurrent_client` the function has ended when the request returns.
-- An account that is not active gets no link. The email is looked up as it was typed, with its domain in lower case.
+- An account that is not active gets no link, and neither does one [without a password](#without-a-password). The email is looked up as it was typed, with its domain in lower case.
 - The link works for 48 hours, or for as long as `KWIK_PASSWORD_RESET_TOKEN_EXPIRE_MINUTES` says, and until the password changes.
 - The new password ends the sessions of the account, and not its [API keys](#issuing-api-keys).
 - A route of yours at one of the two new paths stays in the place of Kwik's.
@@ -694,6 +696,48 @@ kwik_app = Kwik(..., send_password_reset=send_reset_link, password_reset_limiter
 ```
 
 They can share the table of the login limit, since an attempt has another `purpose`: `"password-reset"` with the address and no account, and `"password-reset-mail"` with the id of the user and no address.
+
+## Accounts without a password {#without-a-password}
+
+An account may have no password: its `hashed_password` is None. That is for users who sign in by another way, such as another service, or who get a first password later. Create one with values that have no `hashed_password`, or with a schema of yours in which the `password` may be None:
+
+```python
+from kwik.crud import crud_users
+from kwik.schemas import NewPassword, UserRegistration
+
+user = await crud_users.create_from_values(
+    values={"name": "Ada", "surname": "Lovelace", "email": "ada@example.com"}, context=context
+)
+
+
+class OpenRegistration(UserRegistration):
+    password: NewPassword | None = None  # type: ignore[assignment]
+
+
+registration = OpenRegistration(name="Grace", surname="Hopper", email="grace@example.com")
+user = await crud_users.create(obj_in=registration, context=context)
+```
+
+`UserRegistration`, and with it `POST /users/`, needs a password as before. A database that kwik 2.9 has made needs [a statement](migration-3.0.md#without-a-password) first.
+
+For such an account every password is a wrong one:
+
+| What | For an account without a password |
+|---|---|
+| `POST /login/access-token` | `401`, as for a wrong password |
+| `PUT /users/me/password`, `PUT /users/{id}/password`, and a new email in `PUT /users/me` | refused, as with a wrong password |
+| `PUT /users/{id}/reset-password` | sets the first password |
+| `POST /login/request-password-reset` | the usual answer, and your function is not called: there is no password to forget |
+| Impersonation, API keys and sessions | as for every account |
+
+- **A client cannot tell it from any other account.** The answer is that to a wrong password and takes as long, and the [login limit](#login-limit) counts it. Only the [event](#sign-in-events) and the `reason` of the error say `no_password`.
+- **`verify_password` and `check_password` take None for the hash**, return False and spend the time of a check. So a check of your own hands them `user.hashed_password` as it is, and calls `burn_password_check_async` only when there is no account.
+- **A route of yours that signs such a user in** opens the session with `CheckedAccount.of` and `open_checked_session`, as in [A login route of your own](#own-login), or without a store gives `create_token` the `password_hash=user.hashed_password`. Kwik's own login does it when your class [replaces `authenticate`](#replaced-authenticate).
+- **The first password is a change like any other.** It ends the sessions of the account, its tokens without a session, and a login that began before it.
+- **`PUT /users/me/password` sets no first password**, also where your `authenticate` lets the user in: it replaces one. The same goes for `crud_users.change_password`.
+- **`generate_password_reset_token` raises a `ValueError` for None**, and no token resets the password of such an account.
+
+An application that wants a password for every account declares the column again in its class, `hashed_password: Mapped[str] = mapped_column()`. The annotation alone does not change the column.
 
 ## The store contract {#store}
 

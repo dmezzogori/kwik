@@ -7,6 +7,7 @@ JWT and password-hash helpers that need no database.
 import contextlib
 import hashlib
 from datetime import UTC, datetime, timedelta
+from enum import Enum
 from typing import TYPE_CHECKING, Final, Literal
 
 import bcrypt
@@ -28,6 +29,14 @@ if TYPE_CHECKING:
 
 ALGORITHM: Final[str] = "HS256"
 SECONDS_PER_MINUTE: Final[int] = 60
+# The fingerprint of an account without a password. A real one has hexadecimal digits only.
+_FINGERPRINT_OF_NO_PASSWORD: Final[str] = "none"  # noqa: S105 - what stands for none
+
+
+class _Claim(Enum):
+    """What `create_token` has for an argument that was left out, since None says that there is no password."""
+
+    LEFT_OUT = "left out"
 
 
 def _signing_key(settings: BaseKwikSettings) -> str:
@@ -35,12 +44,16 @@ def _signing_key(settings: BaseKwikSettings) -> str:
     return str(_plain(settings.SECRET_KEY))
 
 
-def password_fingerprint(password_hash: str) -> str:
+def password_fingerprint(password_hash: str | None) -> str:
     """
     Return a short fingerprint of a stored password hash.
 
-    Tokens carry it in their ``pwd`` claim so they stop verifying once the password changes.
+    Tokens carry it in their ``pwd`` claim so they stop verifying once the password changes. For None, which an account
+    without a password has, it is ``"none"``, which is the fingerprint of no hash: such a token ends with the first
+    password.
     """
+    if password_hash is None:
+        return _FINGERPRINT_OF_NO_PASSWORD
     return hashlib.sha256(password_hash.encode("utf-8")).hexdigest()[:16]
 
 
@@ -50,7 +63,7 @@ def create_token(  # noqa: PLR0913
     impersonator_user_id: int | None = None,
     session_id: str | None = None,
     expires_at: datetime | None = None,
-    password_hash: str | None = None,
+    password_hash: str | _Claim | None = _Claim.LEFT_OUT,
     settings: BaseKwikSettings,
 ) -> schemas.Token:
     """
@@ -65,6 +78,8 @@ def create_token(  # noqa: PLR0913
     impersonating and stopping never extends a token's life. ``password_hash`` is the stored
     hash of the *acting* account (the impersonator under impersonation); when given, the token
     carries its fingerprint in ``pwd`` and is refused once that account's password changes.
+    None means that the account has no password: the token is refused once it gets one, and at every
+    account that has one. An argument that is left out makes a token that says nothing about the password.
     A token without a session cannot be revoked, so kwik's own endpoints always pass it.
 
     ``impersonator_user_id`` makes it the token of an impersonation. The impersonator has to hold
@@ -80,7 +95,7 @@ def create_token(  # noqa: PLR0913
         "sub": str(user_id),
         "kwik_impersonate": "" if impersonator_user_id is None else str(impersonator_user_id),
     }
-    if password_hash is not None:
+    if not isinstance(password_hash, _Claim):
         claims["pwd"] = password_fingerprint(password_hash)
     expires_in: int | None = None
     if session_id is not None:
@@ -166,15 +181,21 @@ def burn_password_check(plain_password: str) -> None:
     verify_password(plain_password, _HASH_OF_NO_ACCOUNT)
 
 
-def verify_password(plain_password: str, hashed_password: str) -> bool:
+def verify_password(plain_password: str, hashed_password: str | None) -> bool:
     """
     Verify plain password against bcrypt hashed password.
+
+    None is the hash of an account without a password, for which no password is right. It takes the time of a check
+    too, so the caller does not call :func:`burn_password_check` for it.
 
     Returns ``False`` rather than raising for malformed hashes and for passwords
     longer than :data:`~kwik.core.BCRYPT_MAX_PASSWORD_BYTES`, which bcrypt >=5.0.0
     rejects outright. A malformed hash takes the time of a check all the same, so
     that a login does not tell the account from an unknown one.
     """
+    if hashed_password is None:
+        burn_password_check(plain_password)
+        return False
     try:
         return bcrypt.checkpw(plain_password.encode("utf-8"), hashed_password.encode("utf-8"))
     except ValueError, TypeError:
@@ -217,12 +238,12 @@ async def hash_password(password: str) -> str:
     return await _run_password_function(get_password_hash, password)
 
 
-async def check_password(plain_password: str, hashed_password: str) -> bool:
+async def check_password(plain_password: str, hashed_password: str | None) -> bool:
     """
     Check ``plain_password`` against a bcrypt hash in a worker thread, keeping the event loop free.
 
     The coroutine counterpart of :func:`verify_password`: it returns ``False`` rather than raising
-    for malformed hashes and over-long passwords.
+    for malformed hashes and over-long passwords, and for None after the time of a check.
     """
     return await _run_password_function(verify_password, plain_password, hashed_password)
 
@@ -248,6 +269,9 @@ def hash_api_key(key: str) -> str:
 
 def _make_password_reset_token(*, email: str, settings: BaseKwikSettings, password_hash: str) -> tuple[str, datetime]:
     """Return the token that `generate_password_reset_token` makes, and the time until which it works."""
+    if password_hash is None:
+        msg = "password_hash is None: an account with no password has none that a reset token could replace"
+        raise ValueError(msg)
     now = datetime.now(tz=UTC)
     expires = now + timedelta(minutes=settings.PASSWORD_RESET_TOKEN_EXPIRE_MINUTES)
     claims = {
@@ -267,6 +291,10 @@ def generate_password_reset_token(*, email: str, settings: BaseKwikSettings, pas
     Embeds a fingerprint ("pwd") of the user's current hashed password so the
     token stops verifying once the password changes. Its type ("typ") is "reset", so
     that no other token passes for one, nor it for another. It works for ``PASSWORD_RESET_TOKEN_EXPIRE_MINUTES``.
+
+    Raises:
+        ValueError: If ``password_hash`` is None, as for an account without a password
+
     """
     token, _ = _make_password_reset_token(email=email, settings=settings, password_hash=password_hash)
     return token
