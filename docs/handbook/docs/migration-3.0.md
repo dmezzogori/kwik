@@ -142,7 +142,33 @@ a route of your own that calls one of their functions with a schema of yours:
 - **`create_role`, `update_role`, `create_permission` and `update_permission`** answer with a 403 when the client sends a
   column of yours and the caller does not have both `role_update` and `permission_update`.
 - **`update_user`, `update_role` and `update_permission` go by what would be written.** A default of your schema that the
-  client has not sent, as `is_active: bool = False`, no longer counts as a deactivation.
+  client has not sent, as `is_active: bool = False`, no longer counts as a deactivation. A null counts as one, where your
+  column takes it.
+
+A class of `crud_users` that replaces `permission_names`, `dormant_permission_names` or `get_permissions` gets [a guard at
+each write of a user][rights-by-column], since a column may decide about rights there. With kwik's own rule not one
+statement more is sent. With such a class these points are new, unless `PRIVILEGE_ESCALATION_GUARD` is off:
+
+- **`create`, `update`, `create_from_values` and `update_from_values` raise an `AccessDeniedError`**, a 403, when the write
+  gives the account or the user of the context a permission that this user lacks. A creation is refused too, if the new
+  account holds anything that its creator lacks. `POST /roles/{id}/users` is refused when your rule gives the user or the
+  caller such a permission for the role. A script or a task that writes as a user without rights of their own takes
+  `Context(session=session, user=None)`, with which nothing is checked.
+- **Each such write runs in a savepoint, and your methods are called more often**: for the account and for the user of the
+  context, before and after. Both are read again with the `select_options`. An override that commits or rolls back the
+  session gets an `InvalidRequestError`: use [`after_commit`][after-commit] for what has to wait, and leave the commit to
+  the caller.
+- **Activating a role needs `role_update` and `permission_update` together** in `PUT /roles/{id}`, if your class for roles
+  has columns of yours.
+
+A class that replaces `has_permissions` and none of the three has no such guard, since that method does not say what
+somebody holds. Without a `permission_names` of its own, a class with another `has_permissions` cannot have columns of
+yours in the `user_schemas` of `build_api_router`: that is a `ValueError` until its rule is in
+[`permission_names`][permission-source].
+
+`create_from_values` and `update_from_values` of `crud_users` raise a `DuplicatedEntityError` for an email that somebody has,
+as `create` and `update` do. It was an `IntegrityError`, which ended the transaction. Code that
+catches the one has to catch the other now.
 
 The `select_options` of `crud_users`, `crud_roles` and `crud_permissions` count in more places: for the user of an API key,
 and for the lists of users, roles and permissions [that belong to each other][select-options], as `GET /roles/{id}/users`.
@@ -248,10 +274,13 @@ The table has each name that kwik 3.0 removes, with what to use instead. An impo
 The methods of the classes in `kwik.crud` are the same. For the four of `kwik.models`: where your application declares
 a class of its own, import that one and not the plain one, see [Models](#models).
 
+[after-commit]: database.md#after-commit
 [declared-columns]: autocrud.md#declared-columns
 [own-models]: own-models.md
 [own-schemas]: writing-endpoints.md#own-schemas
 [own-types]: own-models.md#types
+[permission-source]: autocrud.md#permission-source
+[rights-by-column]: authentication.md#rights-by-column
 [select-options]: autocrud.md#select-options
 [use-settings]: writing-endpoints.md#use-settings
 [using]: autocrud.md#replacing-in-tests

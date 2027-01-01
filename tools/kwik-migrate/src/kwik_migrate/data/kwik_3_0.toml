@@ -234,6 +234,32 @@ blocking = false
 note = "The class of crud_users, to derive from, with the application's own class for users: class AppUsers(CRUDUsers[User])"
 
 [[symbol]]
+name = "kwik.crud.users.CRUDUsers.create_from_values"
+kind = "method"
+fate = "new"
+aliases = ["kwik.crud.CRUDUsers.create_from_values"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Of AutoCRUD before; raises DuplicatedEntityError when a user with the email exists"
+
+[[symbol]]
+name = "kwik.crud.users.CRUDUsers.update_from_values"
+kind = "method"
+fate = "new"
+aliases = ["kwik.crud.CRUDUsers.update_from_values"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Of AutoCRUD before; raises DuplicatedEntityError when another user has the new email"
+
+[[symbol]]
 name = "kwik.crud.users._CRUDUsers"
 kind = "class"
 fate = "removed"

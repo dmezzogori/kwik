@@ -233,7 +233,9 @@ Now `POST /users/` needs a company, `PUT /users/{user_id}` can change it, and ev
 
 [Your schemas in the routes of Kwik](writing-endpoints.md#own-schemas) has the places for roles and permissions too, and what is refused. For an endpoint of your own, `crud_users.create` and `crud_users.update` write [each column that your schema declares](autocrud.md#declared-columns).
 
-- **Whoever may send a schema may set its columns.** If a column decides what somebody may do, as a level that your `permission_names` reads, leave it out of `self_update`, and think of everybody who has `user_create` or `user_update`.
+- **Whoever may send a schema may set its columns.** If a column decides what somebody may do, as a level that your `permission_names` reads, the [escalation guard](authentication.md#rights-by-column) refuses a write that gives the account or the caller a permission that the caller lacks. Leave such a column out of `self_update` all the same: nobody has to lower themselves.
+- **The guard sees permissions and nothing else.** A column that decides which rows somebody sees, as the company here, is no permission. So whoever may send it can set it to anything, and it does not belong in `self_update`.
+- **A column of a role that `permission_names` reads is a right**, for everybody who is in the role. [Columns that give rights](authentication.md#rights-by-column) says who may set it, and who may assign and activate such a role.
 - **A column that a schema writes is a plain attribute**, those that Kwik has for a user included. A synonym with a descriptor over a private attribute cannot be used for it. What such a pair is for, SQLAlchemy's `@validates` does.
 
 ## The rules {#rules}

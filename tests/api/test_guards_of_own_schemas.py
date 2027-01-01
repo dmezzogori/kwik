@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 from pydantic import field_serializer
-from sqlalchemy import select
+from sqlalchemy import select, text
 
 from kwik.api import RoleSchemas, UserSchemas, build_api_router
 from kwik.api.endpoints._changes import without_name
@@ -184,6 +184,33 @@ async def test_a_text_for_it_is_an_error(
         for name, path in (("AsAText", f"/roles/{role.id}"), ("UserAsAText", f"/users/{helper.id}")):
             with pytest.raises(TypeError, match=f"^{name} writes a str for 'is_active'.* True or False"):
                 await client.put_as(helper, f"{API}{path}", json={"is_active": is_active})
+
+
+async def test_a_null_that_the_column_takes(
+    settings: BaseKwikSettings, session: KwikAsyncSession, helper: User, role_factory: RoleFactory
+) -> None:
+    """It switches off as well: nobody counts such a role or user as active."""
+
+    class NullableRole(RoleUpdate):
+        is_active: bool | None = None
+
+    class NullableUser(UserProfileUpdate):
+        is_active: bool | None = None
+
+    role = await role_factory(name="bakers", permissions=["bread:bake"])
+    # In the transaction of the test, which is rolled back.
+    for table in ("users", "roles"):
+        await session.execute(text(f"ALTER TABLE {table} ALTER COLUMN is_active DROP NOT NULL"))
+    router = build_api_router(
+        role_schemas=RoleSchemas(update=NullableRole), user_schemas=UserSchemas(update=NullableUser)
+    )
+
+    async with serving(router, settings, session) as client:
+        for row, path in ((role, f"/roles/{role.id}"), (helper, f"/users/{helper.id}")):
+            refused = await client.put_as(helper, f"{API}{path}", json={"is_active": None})
+            assert refused.status_code == HTTPStatus.FORBIDDEN, refused.text
+            await session.refresh(row)
+            assert row.is_active is True
 
 
 async def test_a_default_that_is_not_written(

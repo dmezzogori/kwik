@@ -103,16 +103,17 @@ def switched_to(update: BaseModel, written: Mapping[str, object]) -> bool | None
     Return whether `update` switches a user or a role on or off, or None when it does neither.
 
     `written` is what `values_from` gives for it. A serializer may write a 1 or a 0, which are true and false for the
-    database too. Anything else that is no `bool`, as a text, Python and a database may read differently.
+    database too. None switches off, where the column of an application takes it: nothing counts such a role or user as
+    active. Anything else that is no `bool`, as a text, Python and a database may read differently.
 
     Raises:
         TypeError: If there is such a value
 
     """
-    value = written.get("is_active")
-    if value is None:
+    if "is_active" not in written:
         return None
-    if value not in (True, False):  # a 1 and a 0 are equal to these
+    value = written["is_active"]
+    if value not in (True, False, None):  # a 1 and a 0 are equal to the first two
         msg = (
             f"{type(update).__name__} writes a {type(value).__name__} for 'is_active', and not True or False: look at "
             "its serializer"

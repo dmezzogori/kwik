@@ -2,7 +2,7 @@
 
 from typing import TYPE_CHECKING
 
-from kwik._access import administers_access, administrator_kept, refuse_beyond
+from kwik._access import administers_access, administrator_kept, refuse_activation, refuse_beyond
 from kwik.core.enum import Permissions
 from kwik.crud import crud_permissions, crud_roles, crud_users
 from kwik.crud._names import schema_spelling
@@ -130,6 +130,7 @@ async def update_role(role_id: int, role_in: RoleUpdate, context: UserContext, s
     is_active = switched_to(role_in, written)
     if is_active and not role.is_active:
         await _forbid_granting(role, context, settings)
+        await refuse_activation(settings=settings, context=context)
     if "name" in written or (is_active is False and role.is_active):
         await _forbid_changing(role, context, settings)
     switched_off = role if is_active is False else None
@@ -310,7 +311,9 @@ async def assign_user_to_role(
     role = await crud_roles.get_if_exist(entity_id=role_id, context=context)
     user = await crud_users.get_if_exist(entity_id=assignment.user_id, context=context)
     await _forbid_granting(role, context, settings)
-    return await crud_roles.assign_user(role=role, user=user, context=context)
+    # A rule of the application may read more of a role than its permissions.
+    async with crud_users._rights_kept((user.id,), context=context):  # noqa: SLF001
+        return await crud_roles.assign_user(role=role, user=user, context=context)
 
 
 @roles_router.delete(

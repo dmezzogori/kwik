@@ -450,7 +450,7 @@ async def sign_up(user_in: CompanyRegistration, context: NoUserContext) -> User:
 An override that dumps the schema itself gets the whole dump, and `create_from_values()` and `update_from_values()` write all that they are given, a `hashed_password` of a client too. So name the fields that you mean, and put the values of the server beside them:
 
 ```python
-from kwik.crud import CRUDUsers, MaybeUserCtx, refuse_duplicate
+from kwik.crud import CRUDUsers, MaybeUserCtx
 from kwik.schemas import UserProfileUpdate
 
 
@@ -458,11 +458,10 @@ class AppUsers(CRUDUsers[User]):
     async def update(self, *, entity_id: int, obj_in: UserProfileUpdate, context: MaybeUserCtx) -> User:
         sent = obj_in.model_dump(include={"name", "surname", "email", "is_active"}, exclude_unset=True)
         values = sent | {"reviewed": False}  # a column of your `User`
-        async with refuse_duplicate(context.session, User):
-            return await self.update_from_values(entity_id=entity_id, values=values, context=context)
+        return await self.update_from_values(entity_id=entity_id, values=values, context=context)
 ```
 
-Without `refuse_duplicate` a taken email is an `IntegrityError` there and not a [`DuplicatedEntityError`](#duplicates). `include` does not hold back what a serializer of the whole schema adds, nor, with `extra="allow"`, what a client sends under the name of a field that has an alias.
+A taken email is a [`DuplicatedEntityError`](#duplicates) there as well. For a taken name `crud_roles` and `crud_permissions` raise one from `create()` and `update()` alone: put `refuse_duplicate` around the other two. `include` does not hold back what a serializer of the whole schema adds, nor, with `extra="allow"`, what a client sends under the name of a field that has an alias.
 
 Whoever may send the schema may set its columns. So leave out of a schema for one's own account what an administrator should decide. A class of yours that is derived from `AutoCRUD` directly takes everything in the dump, as before.
 
@@ -505,7 +504,7 @@ To give something besides the roles, add to what `await super().permission_names
 
 The guard also protects an account by what its roles grant and your method leaves out: an inactive role may be activated again. If your rule has nothing to do with roles, and the database still has some from before, override `dormant_permission_names` too and return an empty `frozenset()`.
 
-The rule must not rest on a field that the routes let people change, as the email: the [migration guide](migration-2.0.md#override-contract) says why. A class that replaces `has_permissions` or `get_permissions` instead, as was the way before Kwik 2.3, works as before. The two have to agree there, and roles go on protecting an account whatever `get_permissions` returns.
+The rule may read a column that Kwik's routes write, on a user or on a role: the guard then looks at [what each write gives](authentication.md#rights-by-column). Where nobody is signed in it cannot, as in a registration. So the rule must not rest on what people say about themselves there, as the email. A class that replaces `has_permissions` or `get_permissions` instead, as was the way before Kwik 2.3, works as before. The two have to agree there, and roles go on protecting an account whatever `get_permissions` returns.
 
 ## Tips {#tips}
 

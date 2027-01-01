@@ -13,6 +13,8 @@ from sqlalchemy import func, select
 from kwik.core.enum import Permissions
 from kwik.crud import crud_roles, crud_users
 from kwik.crud._names import exact_names
+from kwik.crud._values import names_of
+from kwik.crud.users import ACCESS_ADMINISTRATION
 from kwik.exceptions import AccessDeniedError, NoAdministratorLeftError
 from kwik.logging import logger
 from kwik.models import RolePermission, UserRole
@@ -32,12 +34,10 @@ __all__ = [
     "administers_access",
     "administrator_kept",
     "impersonation_may_go_on",
+    "refuse_activation",
     "refuse_beyond",
     "refuse_own_deactivation",
 ]
-
-# Together the right to administer access control: with both, a caller can give a role any permission.
-ACCESS_ADMINISTRATION: Final = (Permissions.role_update, Permissions.permission_update)
 
 # The key of the advisory lock that one change at a time holds that takes the right from somebody.
 _ADMINISTRATORS_LOCK: Final = int.from_bytes(b"kwikadmn")
@@ -138,6 +138,27 @@ async def refuse_beyond(  # noqa: PLR0913
     )
     if refusal is not None:
         raise AccessDeniedError(detail=refusal)
+
+
+async def refuse_activation(*, settings: BaseKwikSettings, context: UserCtx) -> None:
+    """
+    Refuse to activate a role whose columns may give rights, unless the caller administers access control.
+
+    That is so when a class of ``crud_users`` has a rule of its own and the application has added columns to roles,
+    which the rule may read. Whom the role would give what is not looked at one by one. For what its permissions grant
+    there is `refuse_beyond`. ``PRIVILEGE_ESCALATION_GUARD=False`` switches the check off.
+
+    Raises:
+        AccessDeniedError: If the caller lacks `role_update` or `permission_update`
+
+    """
+    if (
+        settings.PRIVILEGE_ESCALATION_GUARD
+        and crud_users._has_a_rule_of_its_own()  # noqa: SLF001
+        and names_of(crud_roles.model).added
+        and not await administers_access(context.user, context)
+    ):
+        raise AccessDeniedError(detail="Activating a role needs role_update and permission_update")
 
 
 async def impersonation_may_go_on(

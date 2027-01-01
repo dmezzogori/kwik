@@ -12,40 +12,51 @@ connection. Whatever has changed meanwhile, a new password is written only for a
 An email belongs to one user. `create` and `update` raise ``DuplicatedEntityError`` for one that another user has, also
 when another transaction writes it at the same time, and the transaction of the context can go on.
 
+A class of an application may replace what says what a user may do, and a column may decide about it then. So `create`,
+`update` and the two methods that take values look at what the account and the caller hold before and after such a
+write, in a savepoint, and refuse what the caller lacks. The password of a new user is hashed inside of it then, and the
+connection is held meanwhile.
+
 The schemas write the domain of an email in lower case. `create_if_not_exist` looks for an email as it was given, and
 then as the schemas write it. `get_by_email`, and with it the login, compares exactly.
 """
 
-from contextlib import suppress
-from functools import cache, partial
+from annotationlib import Format
+from contextlib import asynccontextmanager, contextmanager, suppress
+from functools import cache, partial, wraps
+from inspect import Parameter, getattr_static, isfunction, signature
 from typing import TYPE_CHECKING, Any, ClassVar, Final, NamedTuple, cast
+from weakref import WeakSet
 
 from sqlalchemy import and_, column, event, func, inspect, select, table, update
 from sqlalchemy.exc import InvalidRequestError
-from sqlalchemy.orm.attributes import flag_dirty
+from sqlalchemy.orm.attributes import flag_dirty, set_committed_value
 from sqlalchemy.orm.util import identity_key
 
 from kwik._parts import PARTS, Part, handle_of
 from kwik._removed_names import removed_names
 from kwik._security_core import burn_password_check_async, check_password, hash_password
 from kwik._sqlalchemy_private import connection_of_a_flush
+from kwik.core.enum import Permissions
 from kwik.database import _connection_given_back, _session_itself
-from kwik.exceptions import AuthenticationFailedError, InactiveUserError, UserNotFoundError
+from kwik.exceptions import AccessDeniedError, AuthenticationFailedError, InactiveUserError, UserNotFoundError
 from kwik.exceptions.base import TokenValidationError
 from kwik.logging import logger
 from kwik.models import RolePermission, UserColumns, UserRole
 from kwik.models._registry import declared, refuse_other_model
 from kwik.schemas import UserPasswordChange, UserProfileUpdate, UserRegistration
+from kwik.settings import _current_settings
 
-from ._duplicates import refuse_duplicate
-from ._loading import options_of, roles_with_user_count
-from ._names import ExactName, by_each_spelling, email_spelling, schema_spelling
+from ._duplicates import refuse_duplicate, savepoint
+from ._loading import one_or_none, options_of, roles_with_user_count
+from ._names import ExactName, by_each_spelling, email_spelling, exact_names, schema_spelling
+from ._query import is_out_of_range
 from ._values import values_from
 from .autocrud import AutoCRUD
 from .context import MaybeUserCtx
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import AsyncGenerator, Callable, Collection, Generator, Mapping, Sequence
 
     from pydantic import BaseModel
     from sqlalchemy import ColumnElement, FromClause, Label, Row, Select
@@ -56,6 +67,16 @@ if TYPE_CHECKING:
 
 # In the `info` of a session: the id of the user whose reset token was checked last, and the hash that it was made for.
 _CHECKED_RESET_KEY = "kwik_checked_reset"
+# In the `info` of a session: the writes of users that are looked at now, by the key of the account or `_NEW`, each with
+# the accounts that were created in it so far.
+_GUARDED_KEY = "kwik_guarded_writes"
+# In the place of the key of an account that is not there yet.
+_NEW: Final = ()
+# The methods of a class of users that write one, and those that say what somebody may do.
+_WRITES: Final = ("create", "update", "create_from_values", "update_from_values")
+_RULES: Final = ("permission_names", "dormant_permission_names", "get_permissions")
+# Together the right to administer access control: with both, a caller can give a role any permission.
+ACCESS_ADMINISTRATION: Final = (Permissions.role_update, Permissions.permission_update)
 _TYPES = table("pg_type", column("oid"), column("typrelid"), schema="pg_catalog")
 
 
@@ -252,6 +273,106 @@ def _grants(user: UserColumns) -> Select[str, bool]:
     )
 
 
+class _Rights(NamedTuple):
+    """The names of the permissions that an account has, and of others that it would have again."""
+
+    held: set[str]
+    dormant: set[str]
+
+
+def _key_of(user: UserColumns) -> tuple[Any, ...]:
+    """Return the primary key of a user, also of an object whose attributes are expired."""
+    return tuple(inspect(user).identity or (user.id,))
+
+
+@contextmanager
+def _nothing_unloaded(session: AsyncSession) -> Generator[None]:
+    """
+    Give the objects of `session` back what they had loaded before the block and have no longer after it.
+
+    A select that reads rows again unloads the relationships that its options do not name, also of the objects in those
+    that they name.
+    """
+    loaded = [(held, dict(inspect(held).dict)) for held in session.identity_map.values()]
+    try:
+        yield
+    finally:
+        for held, values in loaded:
+            for name in values.keys() & inspect(held).unloaded:
+                set_committed_value(held, name, values[name])
+
+
+# The methods that `_with_guard` has made. Not an attribute of them, which a `functools.wraps` around one would copy.
+_WITH_GUARD: WeakSet[Callable[..., Any]] = WeakSet()
+
+
+def _given(write: Callable[..., Any], name: str, args: tuple[Any, ...], given: Mapping[str, Any]) -> Any:  # noqa: ANN401
+    """Return the argument `name` of a call of `write`, or None when it has none: then the call itself says so."""
+    if name in given or not args:
+        return given.get(name)
+    try:
+        return signature(write, annotation_format=Format.FORWARDREF).bind_partial(*args).arguments.get(name)
+    except TypeError, ValueError:
+        return None
+
+
+def _with_guard(cls: type[CRUDUsers[Any]], name: str) -> Callable[..., Any] | None:
+    """
+    Return the method `name` of `cls` with the guard around it, or None when it has one, or is no method.
+
+    One that comes from a class which is none of users, as a mixin, is called as Python finds it after `cls`.
+    """
+    found = getattr_static(cls, name)
+    method = getattr(found, "__func__", found)
+    if method in _WITH_GUARD or not callable(method):
+        return None
+    is_own, bind = name in vars(cls), getattr(type(found), "__get__", None)
+
+    @wraps(method)
+    async def guarded(self: CRUDUsers[Any], *args: Any, **given: Any) -> Any:  # noqa: ANN401
+        if not is_own:
+            write = getattr(super(cls, self), name)
+        else:
+            write = found if bind is None else bind(found, self, type(self))
+        context = _given(write, "context", args, given)
+        creates = name.startswith("create")
+        entity_id = None if creates else _given(write, "entity_id", args, given)
+        if context is None or (entity_id is None and not creates) or not self._looks_at_rights(context):
+            return await write(*args, **given)
+        key = _NEW if creates else tuple(self._key_values(entity_id))
+        writes: dict[tuple[Any, ...], list[Any]] = _session_itself(context.session).info.setdefault(_GUARDED_KEY, {})
+        if key in writes:
+            # Inside of a call that looks at the result itself.
+            result = await write(*args, **given)
+            writes[key].append(result)
+            return result
+        created = writes[key] = []
+        try:
+            async with self._rights_kept(key, context=context, created=created if creates else ()):
+                result = await write(*args, **given)
+                created.append(result)
+                return result
+        finally:
+            del writes[key]
+
+    if not isfunction(found):
+        described = signature(method, annotation_format=Format.FORWARDREF)
+        if isinstance(found, staticmethod) or bind is None:
+            itself = Parameter("self", Parameter.POSITIONAL_ONLY)
+            described = described.replace(parameters=[itself, *described.parameters.values()])
+        guarded.__signature__ = described  # type: ignore[attr-defined]
+    _WITH_GUARD.add(guarded)
+    return guarded
+
+
+def _guard_writes(cls: type[CRUDUsers[Any]]) -> None:
+    """Put the guard around each method of `cls` that writes a user and has none yet."""
+    for name in _WRITES:
+        guarded = _with_guard(cls, name)
+        if guarded is not None:
+            setattr(cls, name, guarded)
+
+
 class CRUDUsers[U: UserColumns = UserColumns](AutoCRUD[MaybeUserCtx, U, UserRegistration, UserProfileUpdate, int]):
     """
     CRUD operations for users with authentication and authorization support.
@@ -264,6 +385,11 @@ class CRUDUsers[U: UserColumns = UserColumns](AutoCRUD[MaybeUserCtx, U, UserRegi
 
     # Expose only safe/public fields for list filtering/sorting
     list_allowed_fields: ClassVar[set[str]] = {"id", "name", "surname", "email", "is_active"}
+
+    def __init_subclass__(cls, **further: Any) -> None:  # noqa: ANN401 - what a class statement may give
+        """Look at what the methods of an application's class write too, and not only at what kwik's own do."""
+        super().__init_subclass__(**further)
+        _guard_writes(cls)
 
     def _filters_to_try(self, filters: dict[str, str]) -> list[dict[str, str]]:
         """Look for an email as it was given, and then as the schemas write it."""
@@ -318,6 +444,31 @@ class CRUDUsers[U: UserColumns = UserColumns](AutoCRUD[MaybeUserCtx, U, UserRegi
         """
         async with refuse_duplicate(context.session, self.model):
             return await super().update(entity_id=entity_id, obj_in=obj_in, context=context)
+
+    async def create_from_values(self, *, values: Mapping[str, object], context: MaybeUserCtx) -> U:
+        """
+        Create a user as `AutoCRUD.create_from_values` does. It hashes nothing.
+
+        Raises:
+            DuplicatedEntityError: If a user with the email exists
+            TypeError: If the model does not have one of the names
+
+        """
+        async with refuse_duplicate(context.session, self.model):
+            return await super().create_from_values(values=values, context=context)
+
+    async def update_from_values(self, *, entity_id: int, values: Mapping[str, object], context: MaybeUserCtx) -> U:
+        """
+        Update a user as `AutoCRUD.update_from_values` does.
+
+        Raises:
+            EntityNotFoundError: If the user does not exist
+            DuplicatedEntityError: If another user has the new email
+            TypeError: If the model does not have one of the names; nothing is changed then
+
+        """
+        async with refuse_duplicate(context.session, self.model):
+            return await super().update_from_values(entity_id=entity_id, values=values, context=context)
 
     async def authenticate(self, *, email: str, password: str, context: MaybeUserCtx) -> U:
         """
@@ -512,6 +663,116 @@ class CRUDUsers[U: UserColumns = UserColumns](AutoCRUD[MaybeUserCtx, U, UserRegi
             held |= {permission.name for permission in await self.get_permissions(user=user, context=context)}
         return held, granted - held
 
+    def _has_a_rule_of_its_own(self) -> bool:
+        """Return whether a class has replaced what says what a user may do, so that a column may decide about it."""
+        return not all(self._is_kwiks_own(name) for name in _RULES)
+
+    def _looks_at_rights(self, context: MaybeUserCtx) -> bool:
+        """
+        Return whether a write in `context` has to be looked at for the rights that it gives.
+
+        That is so when somebody makes it, and a class has a rule of its own: that of kwik goes by roles and
+        permissions, which no write of a user changes. ``PRIVILEGE_ESCALATION_GUARD=False`` in the settings of what runs
+        now switches it off. Where nobody knows these, as in a script, it is on.
+        """
+        if context.user is None or not self._has_a_rule_of_its_own():
+            return False
+        settings = _current_settings()
+        return settings is None or settings.PRIVILEGE_ESCALATION_GUARD
+
+    async def _rights_as_stored(self, key: tuple[Any, ...], user: U | None, context: MaybeUserCtx) -> _Rights:
+        """
+        Return the rights of the account with this key, or of `user` when no row has it. Without either there are none.
+
+        The account is read as the next request will load it, since the objects of the session may not know of a write
+        that went past them, and lack what the ``select_options`` load. They keep what else they have loaded. A row that
+        the options leave out is read without them.
+        """
+        session = _session_itself(context.session)
+        with _nothing_unloaded(session):
+            if not any(is_out_of_range(value, self.model.id.type) for value in key):
+                user = (
+                    one_or_none(await self._all(self._reload_statement(key), context))
+                    or await session.get(self.model, key, populate_existing=True)
+                    or user
+                )
+            if user is None:
+                return _Rights(set(), set())
+            return _Rights(*await self._names_that_protect(user=user, context=context))
+
+    @asynccontextmanager
+    async def _rights_kept(
+        self, key: tuple[Any, ...], *, context: MaybeUserCtx, created: Collection[object] = ()
+    ) -> AsyncGenerator[None]:
+        """
+        Refuse what the block writes when it gives rights that the caller, the user of the context, lacks.
+
+        `key` is that of the account that it writes, and `created` has those that it creates, at its end. The caller may
+        hold nothing that they did not hold before, whoever's row was written: a column of one account may give rights
+        to another. What the account holds after the block and did not hold before, the caller needs, also if it was
+        dormant. What is only dormant now and was neither before, they need too, unless they administer access control.
+
+        The block runs in a savepoint, so that what it has written is undone also for a caller that goes on.
+
+        Raises:
+            AccessDeniedError: If the block gives more. A line in the log has the ids and the names
+
+        """
+        if not self._looks_at_rights(context):
+            yield
+            return
+        caller = cast("U", context.user)
+        async with savepoint(context.session):
+            own_key = _key_of(caller)
+            accounts: dict[tuple[Any, ...], U | None] = {own_key: caller}
+            if key != _NEW:
+                accounts.setdefault(key, None)
+            before = {each: await self._rights_as_stored(each, user, context) for each, user in accounts.items()}
+            yield
+            await context.session.flush()
+            # An override may return something else, or an account that it has not written.
+            new = {_key_of(user): user for user in created if isinstance(user, self.model) and inspect(user).identity}
+            after = {each: await self._rights_as_stored(each, user, context) for each, user in (accounts | new).items()}
+            await self._refuse_what_is_lacking(caller, before, after, context=context)
+
+    async def _refuse_what_is_lacking(
+        self,
+        caller: U,
+        before: dict[tuple[Any, ...], _Rights],
+        after: dict[tuple[Any, ...], _Rights],
+        *,
+        context: MaybeUserCtx,
+    ) -> None:
+        """Raise the error of `_rights_kept` for the rights that its accounts had before the block and have after it."""
+        own_key = _key_of(caller)
+        own = before[own_key].held
+        for key, (held, dormant) in after.items():
+            was_held, was_dormant = before.get(key, _Rights(set(), set()))
+            needed, asleep = held - was_held, dormant - was_dormant - was_held
+            lacks = not await self._held(caller, needed | asleep, own, context)
+            if lacks and asleep and await self._held(caller, needed, own, context):
+                # They could give themselves what is asleep.
+                lacks = not await self._held(caller, set(ACCESS_ADMINISTRATION), own, context)
+            if lacks or (key == own_key and needed):
+                logger.warning(
+                    "The privilege escalation guard refused user {} an action on {}: missing permissions {}",
+                    own_key[0],
+                    f"user {key[0]}" if key in before else "a new user",
+                    sorted(str(name) for name in (needed | asleep) - own),
+                )
+                raise AccessDeniedError(detail="The change gives permissions that you lack")
+
+    async def _held(self, caller: U, names: set[str], own: set[str], context: MaybeUserCtx) -> bool:
+        """
+        Return whether the caller held the permissions with exactly these names before a write; `own` is what was read.
+
+        A class with a `has_permissions` of its own, or with a `get_permissions`, which that does not go by, is asked as
+        the other guards ask it. That is after the write, since only then the names are known.
+        """
+        if self._is_kwiks_own("has_permissions") and self._is_kwiks_own("get_permissions"):
+            return names <= own
+        return not names or await self.has_permissions(user=caller, permissions=exact_names(names), context=context)
+
     async def has_permissions(self, *, user: U, permissions: Sequence[str], context: MaybeUserCtx) -> bool:
         """
         Check if the user has all the permissions provided: they are among those that `permission_names` gives.
@@ -600,6 +861,8 @@ class CRUDUsers[U: UserColumns = UserColumns](AutoCRUD[MaybeUserCtx, U, UserRegi
             .order_by(UserRole.id)
         )
 
+
+_guard_writes(CRUDUsers)
 
 # As they are here: a function that somebody assigns to the class later is not kwik's own.
 _KWIKS_OWN: Final = {
