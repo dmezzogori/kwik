@@ -146,20 +146,21 @@ a route of your own that calls one of their functions with a schema of yours:
   column takes it.
 
 A class of `crud_users` that replaces `permission_names`, `dormant_permission_names` or `get_permissions` gets [a guard at
-each write of a user][rights-by-column], since a column may decide about rights there. With kwik's own rule not one
-statement more is sent. With such a class these points are new, unless `PRIVILEGE_ESCALATION_GUARD` is off:
+each write of a user][rights-by-column], since a column may decide about rights there. With kwik's own rule it sends
+nothing. With such a class these points are new, unless `PRIVILEGE_ESCALATION_GUARD` is off:
 
 - **`create`, `update`, `create_from_values` and `update_from_values` raise an `AccessDeniedError`**, a 403, when the write
   gives the account or the user of the context a permission that this user lacks. A creation is refused too, if the new
-  account holds anything that its creator lacks. `POST /roles/{id}/users` is refused when your rule gives the user or the
-  caller such a permission for the role. A script or a task that writes as a user without rights of their own takes
+  account holds anything that its creator lacks. Putting a user into a role and taking one out are refused when your rule
+  gives the user or the caller such a permission for it, and a change of a role when it gives the caller one. A script or a task that writes as a user without rights of their own takes
   `Context(session=session, user=None)`, with which nothing is checked.
 - **Each such write runs in a savepoint, and your methods are called more often**: for the account and for the user of the
   context, before and after. Both are read again with the `select_options`. An override that commits or rolls back the
-  session gets an `InvalidRequestError`: use [`after_commit`][after-commit] for what has to wait, and leave the commit to
-  the caller.
-- **Activating a role needs `role_update` and `permission_update` together** in `PUT /roles/{id}`, if your class for roles
-  has columns of yours.
+  session gets an `InvalidRequestError`, and what it has committed stays, without having been looked at. Use
+  [`after_commit`][after-commit] for what has to wait, and leave the commit to the caller. The time of such a write grows
+  with the number of objects that the session holds: let an import in the name of a user work in portions.
+- **Activating a role and assigning an inactive one need `role_update` and `permission_update` together**, if your class
+  for roles has columns of yours.
 
 A class that replaces `has_permissions` and none of the three has no such guard, since that method does not say what
 somebody holds. Without a `permission_names` of its own, a class with another `has_permissions` cannot have columns of
@@ -168,7 +169,8 @@ yours in the `user_schemas` of `build_api_router`: that is a `ValueError` until 
 
 `create_from_values` and `update_from_values` of `crud_users` raise a `DuplicatedEntityError` for an email that somebody has,
 as `create` and `update` do. It was an `IntegrityError`, which ended the transaction. Code that
-catches the one has to catch the other now.
+catches the one has to catch the other now. For that they run in a savepoint, which is two statements more for each call,
+also with kwik's own rule.
 
 The `select_options` of `crud_users`, `crud_roles` and `crud_permissions` count in more places: for the user of an API key,
 and for the lists of users, roles and permissions [that belong to each other][select-options], as `GET /roles/{id}/users`.

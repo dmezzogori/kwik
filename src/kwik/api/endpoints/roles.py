@@ -2,7 +2,7 @@
 
 from typing import TYPE_CHECKING
 
-from kwik._access import administers_access, administrator_kept, refuse_activation, refuse_beyond
+from kwik._access import administers_access, administrator_kept, refuse_beyond, refuse_rights_to_come
 from kwik.core.enum import Permissions
 from kwik.crud import crud_permissions, crud_roles, crud_users
 from kwik.crud._names import schema_spelling
@@ -130,11 +130,15 @@ async def update_role(role_id: int, role_in: RoleUpdate, context: UserContext, s
     is_active = switched_to(role_in, written)
     if is_active and not role.is_active:
         await _forbid_granting(role, context, settings)
-        await refuse_activation(settings=settings, context=context)
+        await refuse_rights_to_come(role, settings=settings, context=context, action="activate")
     if "name" in written or (is_active is False and role.is_active):
         await _forbid_changing(role, context, settings)
     switched_off = role if is_active is False else None
-    async with administrator_kept(role=switched_off, settings=settings, context=context):
+    async with (
+        administrator_kept(role=switched_off, settings=settings, context=context),
+        # A rule of the application may read more of a role than its permissions, also its name. The same below.
+        crud_users._rights_kept((), context=context),  # noqa: SLF001
+    ):
         return await crud_roles.update(entity_id=role_id, obj_in=role_in, context=context)
 
 
@@ -311,7 +315,7 @@ async def assign_user_to_role(
     role = await crud_roles.get_if_exist(entity_id=role_id, context=context)
     user = await crud_users.get_if_exist(entity_id=assignment.user_id, context=context)
     await _forbid_granting(role, context, settings)
-    # A rule of the application may read more of a role than its permissions.
+    await refuse_rights_to_come(role, settings=settings, context=context, action="assign")
     async with crud_users._rights_kept((user.id,), context=context):  # noqa: SLF001
         return await crud_roles.assign_user(role=role, user=user, context=context)
 
@@ -344,7 +348,10 @@ async def remove_user_from_role(role_id: int, user_id: int, context: UserContext
     user = await crud_users.get_if_exist(entity_id=user_id, context=context)
     if user.id != context.user.id:
         await _forbid_changing(role, context, settings)
-    async with administrator_kept(role=role, settings=settings, context=context):
+    async with (
+        administrator_kept(role=role, settings=settings, context=context),
+        crud_users._rights_kept((user.id,), context=context),  # noqa: SLF001
+    ):
         return await crud_roles.remove_user(role=role, user=user, context=context)
 
 
@@ -408,7 +415,10 @@ async def remove_all_users_from_role(role_id: int, context: UserContext, setting
     """
     role = await crud_roles.get_if_exist(entity_id=role_id, context=context)
     await _forbid_changing(role, context, settings)
-    async with administrator_kept(role=role, settings=settings, context=context):
+    async with (
+        administrator_kept(role=role, settings=settings, context=context),
+        crud_users._rights_kept((), context=context),  # noqa: SLF001
+    ):
         return await crud_roles.remove_all_users(role=role, context=context)
 
 

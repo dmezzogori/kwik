@@ -13,16 +13,20 @@ from typing import TYPE_CHECKING, Any, Final
 
 import pytest
 from sqlalchemy import event, insert, select, update
+from sqlalchemy import inspect as sqlalchemy_inspect
+from sqlalchemy.exc import InvalidRequestError, SQLAlchemyError
 from sqlalchemy.orm import selectinload, with_loader_criteria
 
 from kwik.core.enum import Permissions
 from kwik.crud import Context, CRUDUsers, crud_roles, crud_users
+from kwik.crud.users import _nothing_unloaded
 from kwik.exceptions import AccessDeniedError, DuplicatedEntityError, EntityNotFoundError
 from kwik.models import UserRole
 from kwik.runner import AsyncRunner
 from kwik.schemas import UserProfileUpdate, UserRegistration
 from kwik.testing import using
 from tests.app_models import Permission, Role, User
+from tests.crud.models_for_tests import Child, Parent
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -49,7 +53,6 @@ PASSWORD = "testpassword123"
 # What an override takes as the sign to write something more.
 SIGN = "Promoted"
 DETAIL = "The change gives permissions that you lack"
-MARK = "kwik_guarded_writes"
 LOCAL_ONLY = 999_999
 
 
@@ -188,7 +191,6 @@ class TestAnUpdate:
                     obj_in=UserProfileUpdate(surname=CLERK),
                     context=Context(session=session, user=staff[CLERK]),
                 )
-        assert not session.info[MARK]
 
 
 class TestWhatIsDormant:
@@ -404,8 +406,24 @@ class TestAnOverride:
         for name in ("With a second", "With an update", "With another"):
             with pytest.raises(AccessDeniedError):
                 await crud_users.create(obj_in=registration(JUNIOR, name=name), context=context)
-            assert not session.info[MARK]
         assert (await crud_users.create(obj_in=registration(JUNIOR), context=context)).surname == JUNIOR
+
+    async def test_that_updates_another_account(
+        self, session: KwikAsyncSession, staff: dict[str, User], replace_crud_users: ReplaceCRUDUsers
+    ) -> None:
+        """The guard of the one is none of the other."""
+
+        class WithADeputy(ByLevel):
+            async def update(self, *, entity_id: int, obj_in: UserProfileUpdate, context: MaybeUserCtx) -> User:
+                if entity_id != staff[OFFICER].id:
+                    other = UserProfileUpdate(surname=MANAGER)
+                    await self.update(entity_id=staff[OFFICER].id, obj_in=other, context=context)
+                return await super().update(entity_id=entity_id, obj_in=obj_in, context=context)
+
+        replace_crud_users(WithADeputy)
+        with pytest.raises(AccessDeniedError):
+            await set_level(staff[CLERK], staff[JUNIOR], CLERK, session)
+        assert (await set_level(staff[MANAGER], staff[JUNIOR], CLERK, session)).surname == CLERK
 
     async def test_that_gives_the_rest_to_a_method_for_values(
         self, session: KwikAsyncSession, staff: dict[str, User], replace_crud_users: ReplaceCRUDUsers
@@ -446,9 +464,51 @@ class TestAnOverride:
         for error in (asyncio.CancelledError, LookupError, AccessDeniedError):
             with pytest.raises(error):
                 await set_level(staff[CLERK], staff[JUNIOR], MANAGER, session)
-            assert not session.info[MARK]
             # Nothing is read after a cancellation.
             await session.refresh(staff[JUNIOR])
+
+    async def test_that_leaves_a_task_behind(
+        self, session: KwikAsyncSession, staff: dict[str, User], replace_crud_users: ReplaceCRUDUsers
+    ) -> None:
+        """What it has started goes on after the call, and has a guard of its own then."""
+        over = asyncio.Event()
+        left: list[asyncio.Task[User]] = []
+
+        class LeavesATask(ByLevel):
+            async def update(self, *, entity_id: int, obj_in: UserProfileUpdate, context: MaybeUserCtx) -> User:
+                user = await super().update(entity_id=entity_id, obj_in=obj_in, context=context)
+                if not left:
+                    left.append(asyncio.create_task(later()))
+                return user
+
+        async def later() -> User:
+            await over.wait()
+            return await set_level(staff[CLERK], staff[JUNIOR], MANAGER, session)
+
+        replace_crud_users(LeavesATask)
+        await set_level(staff[CLERK], staff[JUNIOR], CLERK, session)
+        over.set()
+        with pytest.raises(AccessDeniedError):
+            await left[0]
+
+    async def test_that_commits(
+        self, session: KwikAsyncSession, staff: dict[str, User], replace_crud_users: ReplaceCRUDUsers
+    ) -> None:
+        """It gets the error of SQLAlchemy, what it has committed stays, and its objects say what the rows say."""
+
+        class Commits(ByLevel):
+            async def update(self, *, entity_id: int, obj_in: UserProfileUpdate, context: MaybeUserCtx) -> User:
+                user = await super().update(entity_id=entity_id, obj_in=obj_in, context=context)
+                await context.session.commit()
+                return user
+
+        replace_crud_users(Commits)
+        with pytest.raises(InvalidRequestError, match="closed transaction"):
+            await set_level(staff[CLERK], staff[JUNIOR], CLERK, session)
+
+        assert not session.in_transaction()
+        assert staff[JUNIOR].surname == CLERK
+        assert await level_in_the_database(session, staff[JUNIOR].id) == CLERK
 
     async def test_that_hands_over(
         self, session: KwikAsyncSession, staff: dict[str, User], replace_crud_users: ReplaceCRUDUsers
@@ -465,6 +525,62 @@ class TestAnOverride:
         await set_level(staff[MANAGER], staff[JUNIOR], MANAGER, session)
 
         assert (staff[MANAGER].surname, staff[JUNIOR].surname) == (JUNIOR, MANAGER)
+
+
+class TestTwoCallsAtOnce:
+    """SQLAlchemy does not allow that on one session. A mistake like this gives nobody anything all the same."""
+
+    @pytest.mark.parametrize("second_ends_first", [False, True])
+    async def test_for_one_account(
+        self,
+        session: KwikAsyncSession,
+        staff: dict[str, User],
+        replace_crud_users: ReplaceCRUDUsers,
+        second_ends_first: bool,  # noqa: FBT001
+    ) -> None:
+        """The second call is not a part of the first one."""
+        first_is_in, second_is_in, first_is_over = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        class Waits(ByLevel):
+            async def update(self, *, entity_id: int, obj_in: UserProfileUpdate, context: MaybeUserCtx) -> User:
+                user = await super().update(entity_id=entity_id, obj_in=obj_in, context=context)
+                if obj_in.name == "First":
+                    first_is_in.set()
+                    async with asyncio.timeout(1):
+                        await second_is_in.wait()
+                else:
+                    second_is_in.set()
+                    if not second_ends_first:
+                        await first_is_over.wait()
+                    user.surname = MANAGER
+                return user
+
+        replace_crud_users(Waits)
+        context, target_id = Context(session=session, user=staff[CLERK]), staff[JUNIOR].id
+
+        async def write(name: str) -> object:
+            try:
+                return await crud_users.update(
+                    entity_id=target_id, obj_in=UserProfileUpdate(name=name), context=context
+                )
+            finally:
+                if name == "First":
+                    first_is_over.set()
+
+        async def second() -> object:
+            await first_is_in.wait()
+            return await write("Second")
+
+        results = await asyncio.gather(write("First"), second(), return_exceptions=True)
+
+        assert any(isinstance(result, Exception) for result in results), results
+        try:
+            await session.commit()
+        except SQLAlchemyError:
+            await session.rollback()
+        # Past the session, which SQLAlchemy may not let go on: a rollback has taken the account too.
+        row = select(User.surname).where(User.id == target_id)
+        assert await session.bind.scalar(row) in {JUNIOR, None}
 
 
 class TestTheWrapper:
@@ -665,6 +781,164 @@ class TestWhatIsLoaded:
         assert (held, rest) == (("bakers", 2, [READ]), [])
 
 
+class TestAfterARefusal:
+    """A caller that goes on has the objects that it had before, with nothing of what was undone."""
+
+    async def test_what_a_statement_had_written(
+        self, session: KwikAsyncSession, staff: dict[str, User], replace_crud_users: ReplaceCRUDUsers
+    ) -> None:
+        """The session did not know of it, and the guard has read it."""
+
+        class Sideways(ByLevel):
+            async def update(self, *, entity_id: int, obj_in: UserProfileUpdate, context: MaybeUserCtx) -> User:
+                user = await super().update(entity_id=entity_id, obj_in=obj_in, context=context)
+                await with_a_statement(context.session, staff[CLERK])
+                return user
+
+        replace_crud_users(Sideways)
+        caller = staff[CLERK]
+        context = Context(session=session, user=caller)
+        # As at the beginning of a task: the call begins the transaction.
+        await session.commit()
+
+        with pytest.raises(AccessDeniedError):
+            await crud_users.update(entity_id=staff[JUNIOR].id, obj_in=UserProfileUpdate(name="New"), context=context)
+
+        assert caller.surname == CLERK
+        assert not await crud_users.has_permissions(user=caller, permissions=[WRITE], context=context)
+
+    @pytest.mark.parametrize("error", [AccessDeniedError, LookupError, asyncio.CancelledError])
+    async def test_what_the_rule_reads_in_the_objects(
+        self,
+        session: KwikAsyncSession,
+        staff: dict[str, User],
+        role_factory: RoleFactory,
+        replace_crud_users: ReplaceCRUDUsers,
+        error: type[BaseException],
+    ) -> None:
+        """A role that was refused is in no relationship, also when the block has failed for another reason."""
+        bakers = await role_factory(name="bakers", permissions=[WRITE])
+        readers = await role_factory(name="readers", permissions=[READ])
+
+        class ByRelationship(CRUDUsers[User]):
+            select_options = (selectinload(User.roles).selectinload(Role.permissions),)
+
+            async def permission_names(self, *, user: User, context: MaybeUserCtx) -> frozenset[str]:  # noqa: ARG002
+                return frozenset(permission.name for role in user.roles for permission in role.permissions)
+
+        no_user = Context(session=session, user=None)
+        await crud_roles.assign_user(
+            role=readers, user=staff[CLERK], context=Context(session=session, user=staff[CLERK])
+        )
+        replace_crud_users(ByRelationship)
+        caller = await crud_users.get_if_exist(entity_id=staff[CLERK].id, context=no_user)
+        counted = bakers.user_count
+        context = Context(session=session, user=caller)
+
+        with pytest.raises(error):  # noqa: PT012 - the block is what is tested
+            async with crud_users._rights_kept((caller.id,), context=context):
+                await crud_roles.assign_user(role=bakers, user=caller, context=context)
+                if error is not AccessDeniedError:
+                    raise error
+
+        if error is asyncio.CancelledError:
+            # Nothing is sent after a cancellation, so what was read in the block is gone and not read again.
+            assert "user_count" in sqlalchemy_inspect(bakers).unloaded
+        else:
+            assert bakers.user_count == counted
+        assert caller.roles == [readers]
+        if error is asyncio.CancelledError:
+            return
+        assert await crud_users.has_permissions(user=caller, permissions=[READ], context=context)
+        assert not await crud_users.has_permissions(user=caller, permissions=[WRITE], context=context)
+
+    async def test_what_was_not_loaded_before(
+        self, session: KwikAsyncSession, staff: dict[str, User], role_factory: RoleFactory
+    ) -> None:
+        """It is not loaded afterwards; an object that came into the session meanwhile can be read."""
+        role = await role_factory(name="bakers")
+        caller, target, other = staff[CLERK], staff[JUNIOR], staff[MANAGER]
+        other_id = other.id
+        session.expunge(other)
+        session.expire(target)
+        session.expire(caller, ["roles"])
+        found: list[User] = []
+
+        with pytest.raises(AccessDeniedError):  # noqa: PT012 - the block is what is tested
+            async with crud_users._rights_kept((caller.id,), context=Context(session=session, user=caller)):
+                session.add(UserRole(user_id=caller.id, role_id=role.id, creator_user_id=caller.id))
+                await session.refresh(target)
+                await session.refresh(caller, ["roles"])
+                found.append(await session.get_one(User, other_id))
+                for each in (found[0], caller):
+                    await session.execute(
+                        update(User).where(User.id == each.id).values(surname=MANAGER, name="Changed"),
+                        execution_options={"synchronize_session": False},
+                    )
+                await session.refresh(found[0])
+
+        assert sqlalchemy_inspect(target).expired_attributes >= {"name", "surname"}
+        assert "roles" in sqlalchemy_inspect(caller).unloaded
+        assert (caller.name, found[0].name) == (f"A {CLERK}", f"A {MANAGER}")
+
+    async def test_what_waited_before(self, session: KwikAsyncSession, staff: dict[str, User]) -> None:
+        """An object that was added before the call is in the database, and has what it had."""
+        parent = Parent(name="Anna")
+        child = Child(name="Eva", parent=parent)
+        session.add(child)
+
+        with pytest.raises(AccessDeniedError):
+            await set_level(staff[CLERK], staff[JUNIOR], MANAGER, session)
+
+        assert child.parent is parent
+        assert await session.scalar(select(Child.name).where(Child.parent_id == parent.id)) == "Eva"
+
+    async def test_a_collection_with_keys(self, session: KwikAsyncSession, staff: dict[str, User]) -> None:
+        """A relationship of the application may be a dict, and the reads of the guard unload it as well."""
+        parent = Parent(name="Anna")
+        child = Child(name="Eva", parent=parent)
+        session.add_all([parent, child])
+        await session.flush()
+        await session.refresh(parent, ["children_by_name"])
+        by_name = {"Eva": child}
+        loads = selectinload(Parent.children)
+
+        with pytest.raises(AccessDeniedError):  # noqa: PT012 - the block is what is tested
+            async with crud_users._rights_kept(
+                (staff[JUNIOR].id,), context=Context(session=session, user=staff[CLERK])
+            ):
+                await session.delete(child)
+                await session.flush()
+                await session.refresh(parent, ["children_by_name"])
+                staff[JUNIOR].surname = MANAGER
+        assert parent.children_by_name == by_name
+
+        with _nothing_unloaded(session):
+            await session.scalars(select(Parent).options(loads).execution_options(populate_existing=True))
+            assert "children_by_name" in sqlalchemy_inspect(parent).unloaded
+        assert parent.children_by_name == by_name
+
+    async def test_what_a_changed_object_had_loaded(
+        self, session: KwikAsyncSession, staff: dict[str, User], role_factory: RoleFactory, admin_context: UserCtx
+    ) -> None:
+        """Its relationships are there as well, and a list that was changed is as it was."""
+        bakers, millers = [await role_factory(name=name) for name in ("bakers", "millers")]
+        target = staff[JUNIOR]
+        await crud_roles.assign_user(role=bakers, user=target, context=admin_context)
+        await session.refresh(target, ["roles"])
+
+        with pytest.raises(AccessDeniedError):  # noqa: PT012 - the block is what is tested
+            async with crud_users._rights_kept((target.id,), context=Context(session=session, user=staff[CLERK])):
+                target.roles.remove(bakers)
+                target.roles.append(millers)
+                target.surname = MANAGER
+
+        assert (target.surname, target.roles) == (JUNIOR, [bakers])
+        assert not session.dirty
+        await session.commit()
+        assert await crud_users.get_roles(user=target, context=admin_context) == [bakers]
+
+
 class TestOtherSources:
     """`permission_names` is not the only method that an application may have replaced."""
 
@@ -802,6 +1076,8 @@ async def test_an_email_that_somebody_has(session: KwikAsyncSession, staff: dict
 
 # Every statement that kwik 2.9.0 sends for each of these, those of the savepoints included.
 STATEMENTS_OF_2_9: Final = {"create": 4, "update": 4, "POST /users/": 11, "PUT /users/{id}": 12, "assignment": 14}
+# It sent no savepoint for these two, which now raise an error for an email that somebody has: two statements less each.
+STATEMENTS_WITH_A_SAVEPOINT: Final = {"create_from_values": 4, "update_from_values": 4}
 
 
 async def test_kwiks_own_rule_costs_nothing(
@@ -836,6 +1112,13 @@ async def test_kwiks_own_rule_costs_nothing(
         sent.clear()
         await crud_users.update(entity_id=user.id, obj_in=UserProfileUpdate(name="Renamed"), context=context)
         counts["update"] = len(sent)
+        sent.clear()
+        row = {"name": "New", "surname": JUNIOR, "email": "third@example.com", "hashed_password": "x"}
+        await crud_users.create_from_values(values=row, context=context)
+        counts["create_from_values"] = len(sent)
+        sent.clear()
+        await crud_users.update_from_values(entity_id=user.id, values={"name": "Value"}, context=context)
+        counts["update_from_values"] = len(sent)
         for what, method, path, sending in (
             ("PUT /users/{id}", "put_as", f"users/{user.id}", {"name": "Again"}),
             ("POST /users/", "post_as", "users/", body),
@@ -848,4 +1131,4 @@ async def test_kwiks_own_rule_costs_nothing(
     finally:
         event.remove(bind, "before_cursor_execute", note)
 
-    assert counts == STATEMENTS_OF_2_9
+    assert counts == STATEMENTS_OF_2_9 | STATEMENTS_WITH_A_SAVEPOINT

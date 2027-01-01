@@ -1,7 +1,8 @@
 """
 Models the CRUD tests run against, on kwik's declarative base so that `kwik_schema` creates their tables.
 
-`Parent` has a deferred column with a server default, its timestamps and its children; `Child` belongs to a parent.
+`Parent` has a deferred column with a server default, its timestamps and its children, also by their names; `Child`
+belongs to a parent.
 `Shelf` maps its `books` with `lazy="joined"`, so every select of shelves joins their books. `Seat` has a composite key.
 `Loan` keeps who has written it, and has two unique columns and a foreign key.
 `Reader` is a user of an application, with a relationship that kwik's own `User` has not: a session that a reader is
@@ -9,7 +10,7 @@ added to takes the bookmarks too.
 """
 
 from sqlalchemy import ForeignKey, SmallInteger, String, Text
-from sqlalchemy.orm import Mapped, mapped_column, relationship
+from sqlalchemy.orm import Mapped, attribute_keyed_dict, mapped_column, relationship
 
 from kwik.models import Base, RecordInfoMixin, TimeStampsMixin
 from tests.app_models import User
@@ -27,6 +28,9 @@ class Parent(TimeStampsMixin, Base):
     name: Mapped[str] = mapped_column(String(100))
     notes: Mapped[str] = mapped_column(Text, server_default=DEFAULT_NOTES, deferred=True)
     children: Mapped[list[Child]] = relationship(back_populates="parent")
+    children_by_name: Mapped[dict[str, Child]] = relationship(
+        viewonly=True, collection_class=attribute_keyed_dict("name")
+    )
 
 
 class Child(TimeStampsMixin, Base):

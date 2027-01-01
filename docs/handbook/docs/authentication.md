@@ -787,13 +787,28 @@ When your class of `crud_users` replaces `permission_names`, `dormant_permission
 - **The caller gains nothing**, whoever's row is written: a column of one account may give rights to another, as the name of a deputy.
 - **What the account would only have again one day**, because it is among its [dormant permissions](autocrud.md#permission-source) after the write and was not before, the caller needs too, unless they hold `role_update` and `permission_update` together.
 
-The check is around the whole call, so it sees what an override of yours writes before and after `super()`, and it also counts in the endpoints that are yours. What was written is undone, so code that catches the error can go on with the transaction. The `detail` is `The change gives permissions that you lack`, and the warning in the log is the one described above. Without a user in the context, as in a registration or a seed, nothing is checked.
+The check is around the whole call, so it sees what an override of yours writes before and after `super()`, and it also counts in the endpoints that are yours. What was written is undone, in the database and in the objects of the session, so code that catches the error can go on with the transaction. The `detail` is `The change gives permissions that you lack`, and the warning in the log is the one described above. Without a user in the context, as in a registration or a seed, nothing is checked.
 
-`POST /roles/{id}/users` looks at the user and at the caller in the same way. **A column of a role that your `permission_names` reads is a right**, like a permission of the role. To set one in Kwik's routes takes `role_update` and `permission_update` together. So does activating a role, when your class of `crud_users` replaces one of the three methods and your class for roles has columns of yours: Kwik does not look up whom it would give what.
+`POST /roles/{id}/users` and `DELETE /roles/{id}/users/{user_id}` look at the user and at the caller in the same way. `PUT /roles/{id}`, with a new name or a switch, and `DELETE /roles/{id}/users` look at the caller alone.
 
-`PRIVILEGE_ESCALATION_GUARD=False` switches this off as well. For the four methods and the assignment that is the setting of the application that serves the request, or of the run of an `AsyncRunner`, and not one that a test puts into `app.dependency_overrides`. A script that has given Kwik no settings has the guard.
+**A column of a role that your `permission_names` reads is a right**, like a permission of the role. To set one in Kwik's routes takes `role_update` and `permission_update` together. So do activating a role and assigning an inactive one, when your class of `crud_users` replaces one of the three methods and your class for roles has columns of yours: Kwik does not look up what the role would give to whom.
 
-What your code writes in another way is its own affair: a statement, an object of the session that a flush writes, `crud_roles`, or a table of yours that `permission_names` reads. Nor does Kwik compare before and after in its other routes: if your rule gives more to somebody who is *not* in a role, or goes by the name of one, guard those routes yourself.
+`PRIVILEGE_ESCALATION_GUARD=False` switches this off as well. For the four methods, and where a route compares before and after, that is the setting of the application that serves the request, or of the run of an `AsyncRunner`, and not one that a test puts into `app.dependency_overrides`. A script that has given Kwik no settings has the guard.
+
+The guard counts on a few things:
+
+- **The rule answers from the rows as they are now.** With a cache, the time or another service in it, its two answers can differ for another reason than the write. Then the guard refuses too much, or sees too little.
+- **An override keeps the names of the arguments** that Kwik has, `entity_id` and `context`, and returns the account that it has written. Of one that takes them by position under other names, only what `super()` writes is looked at, and so for an account that `create` has written without `super()` and does not return.
+- **The methods are those of the class statement**, also from a base class. One that is set on the class or the object later, as by a test, is not looked at.
+- **The session holds few objects.** With a rule of your own, each of these writes looks at every object that the session holds, so a task that imports many rows in the name of a user works in portions, with a session for each.
+
+And it does not see everything:
+
+- **What others gain by a change of a role.** A new name, if your rule goes by it, or a switch may give something to everybody who is in the role, and a role that takes something away gives it back when it is switched off or loses its users. Kwik looks at the caller there, and at the one user who is taken out.
+- **A table of yours that hangs on a role or a user**, when your own code writes it. The same goes for a statement, an object that a flush writes, and `crud_roles`, outside of the four methods.
+- **What is taken away.** Whoever may change a role or assign one can take a right from others by it that they lack themselves, if only a column says that the role gives or takes that right.
+
+If your rule works like this, guard these routes yourself.
 
 ## API keys {#api-keys}
 

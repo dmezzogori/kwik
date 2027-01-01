@@ -6,7 +6,7 @@ of the ``crud_users`` instance, so a class that replaces its methods is honoured
 """
 
 from contextlib import asynccontextmanager
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Final, Literal
 
 from sqlalchemy import func, select
 
@@ -34,9 +34,9 @@ __all__ = [
     "administers_access",
     "administrator_kept",
     "impersonation_may_go_on",
-    "refuse_activation",
     "refuse_beyond",
     "refuse_own_deactivation",
+    "refuse_rights_to_come",
 ]
 
 # The key of the advisory lock that one change at a time holds that takes the right from somebody.
@@ -61,6 +61,17 @@ async def _holds_exactly(user: UserColumns, names: set[str], context: MaybeUserC
     it: a class that replaces ``crud_users.get_permissions`` may have added it.
     """
     return await crud_users.has_permissions(user=user, permissions=exact_names(names), context=context)
+
+
+async def _log_refusal(actor: UserColumns, subject: str, needed: set[str], context: MaybeUserCtx) -> None:
+    """Write the line of a refusal, with the id of the actor, what the action is on, and the names that they lack."""
+    own, _ = await crud_users._names_that_protect(user=actor, context=context)  # noqa: SLF001
+    logger.warning(
+        "The privilege escalation guard refused user {} an action on {}: missing permissions {}",
+        actor.id,
+        subject,
+        sorted(str(name) for name in needed - own),
+    )
 
 
 async def _refusal(  # noqa: PLR0913
@@ -93,13 +104,7 @@ async def _refusal(  # noqa: PLR0913
         if await administers_access(actor, context):
             return None
         detail = INACTIVE_ROLE
-    own, _ = await crud_users._names_that_protect(user=actor, context=context)  # noqa: SLF001
-    logger.warning(
-        "The privilege escalation guard refused user {} an action on {}: missing permissions {}",
-        actor.id,
-        subject,
-        sorted(str(name) for name in (needed | dormant) - own),
-    )
+    await _log_refusal(actor, subject, needed | dormant, context)
     return detail
 
 
@@ -140,25 +145,32 @@ async def refuse_beyond(  # noqa: PLR0913
         raise AccessDeniedError(detail=refusal)
 
 
-async def refuse_activation(*, settings: BaseKwikSettings, context: UserCtx) -> None:
+async def refuse_rights_to_come(
+    role: RoleColumns, *, settings: BaseKwikSettings, context: UserCtx, action: Literal["activate", "assign"]
+) -> None:
     """
-    Refuse to activate a role whose columns may give rights, unless the caller administers access control.
+    Refuse to activate an inactive role or to assign one, unless the caller administers access control.
 
     That is so when a class of ``crud_users`` has a rule of its own and the application has added columns to roles,
-    which the rule may read. Whom the role would give what is not looked at one by one. For what its permissions grant
-    there is `refuse_beyond`. ``PRIVILEGE_ESCALATION_GUARD=False`` switches the check off.
+    which the rule may read: such a role may give rights as soon as it is active. Whom it would give what is not looked
+    at one by one. For what its permissions grant there is `refuse_beyond`. ``PRIVILEGE_ESCALATION_GUARD=False``
+    switches the check off.
 
     Raises:
-        AccessDeniedError: If the caller lacks `role_update` or `permission_update`
+        AccessDeniedError: If the caller lacks `role_update` or `permission_update`. A line in the log says which
 
     """
     if (
-        settings.PRIVILEGE_ESCALATION_GUARD
-        and crud_users._has_a_rule_of_its_own()  # noqa: SLF001
-        and names_of(crud_roles.model).added
-        and not await administers_access(context.user, context)
+        role.is_active
+        or not settings.PRIVILEGE_ESCALATION_GUARD
+        or not crud_users._has_a_rule_of_its_own()  # noqa: SLF001
+        or not names_of(crud_roles.model).added
+        or await administers_access(context.user, context)
     ):
-        raise AccessDeniedError(detail="Activating a role needs role_update and permission_update")
+        return
+    await _log_refusal(context.user, f"role {role.id}", set(ACCESS_ADMINISTRATION), context)
+    what = {"activate": "activate a role", "assign": "assign an inactive role"}[action]
+    raise AccessDeniedError(detail=f"To {what} takes role_update and permission_update")
 
 
 async def impersonation_may_go_on(

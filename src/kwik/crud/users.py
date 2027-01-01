@@ -23,6 +23,8 @@ then as the schemas write it. `get_by_email`, and with it the login, compares ex
 
 from annotationlib import Format
 from contextlib import asynccontextmanager, contextmanager, suppress
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 from functools import cache, partial, wraps
 from inspect import Parameter, getattr_static, isfunction, signature
 from typing import TYPE_CHECKING, Any, ClassVar, Final, NamedTuple, cast
@@ -31,6 +33,7 @@ from weakref import WeakSet
 from sqlalchemy import and_, column, event, func, inspect, select, table, update
 from sqlalchemy.exc import InvalidRequestError
 from sqlalchemy.orm.attributes import flag_dirty, set_committed_value
+from sqlalchemy.orm.collections import collection_adapter
 from sqlalchemy.orm.util import identity_key
 
 from kwik._parts import PARTS, Part, handle_of
@@ -67,11 +70,8 @@ if TYPE_CHECKING:
 
 # In the `info` of a session: the id of the user whose reset token was checked last, and the hash that it was made for.
 _CHECKED_RESET_KEY = "kwik_checked_reset"
-# In the `info` of a session: the writes of users that are looked at now, by the key of the account or `_NEW`, each with
-# the accounts that were created in it so far.
-_GUARDED_KEY = "kwik_guarded_writes"
-# In the place of the key of an account that is not there yet.
-_NEW: Final = ()
+# In the place of the key of an account: one that is not there yet, or none at all.
+_NO_ACCOUNT: Final = ()
 # The methods of a class of users that write one, and those that say what somebody may do.
 _WRITES: Final = ("create", "update", "create_from_values", "update_from_values")
 _RULES: Final = ("permission_names", "dormant_permission_names", "get_permissions")
@@ -285,6 +285,21 @@ def _key_of(user: UserColumns) -> tuple[Any, ...]:
     return tuple(inspect(user).identity or (user.id,))
 
 
+def _loaded_of(held: object) -> dict[str, Any]:
+    """
+    Return what an object has loaded, by the names of its columns and relationships, for `set_committed_value`.
+
+    Of a collection these are its items at this moment, since the collection itself may be changed later.
+    """
+    state = inspect(held)
+    relationships = state.mapper.relationships
+    return {
+        name: list(collection_adapter(value)) if name in relationships and relationships[name].uselist else value
+        for name, value in state.dict.items()
+        if name in state.mapper.column_attrs or name in relationships
+    }
+
+
 @contextmanager
 def _nothing_unloaded(session: AsyncSession) -> Generator[None]:
     """
@@ -293,13 +308,78 @@ def _nothing_unloaded(session: AsyncSession) -> Generator[None]:
     A select that reads rows again unloads the relationships that its options do not name, also of the objects in those
     that they name.
     """
-    loaded = [(held, dict(inspect(held).dict)) for held in session.identity_map.values()]
+    loaded = [(held, _loaded_of(held)) for held in session.identity_map.values()]
     try:
         yield
     finally:
         for held, values in loaded:
             for name in values.keys() & inspect(held).unloaded:
                 set_committed_value(held, name, values[name])
+
+
+async def _put_back(session: AsyncSession, held: object, before: dict[str, Any] | None, *, sends: bool) -> None:
+    """
+    Take out of an object what it has read since `before`, or all when that is None: it was not in the session then.
+
+    Columns are read again, and only expired when nothing may be sent. What was not loaded before is unloaded.
+    """
+    if before is None:
+        session.expire(held)
+        if sends:
+            await session.refresh(held)
+        return
+    now, relationships = _loaded_of(held), inspect(held).mapper.relationships
+    # An equal value that is another object was read since, and a comparison of values may be anything.
+    columns = [name for name in before if name not in relationships]
+    if any(name not in now or now[name] is not before[name] for name in columns):
+        session.expire(held, columns)
+        if sends:
+            await session.refresh(held, columns)
+    if added := now.keys() - before.keys():
+        session.expire(held, added)
+    for name in before.keys() & relationships.keys():
+        if name not in now or now[name] != before[name]:
+            set_committed_value(held, name, before[name])
+
+
+@asynccontextmanager
+async def _undone_in_objects(session: AsyncSession) -> AsyncGenerator[None]:
+    """
+    Run the block, which undoes in the database what it has written when it fails, and undo it in the objects then.
+
+    A rollback expires only the objects whose changes the session has written. One that has read what the block had
+    written in another way, or what a listener or a statement did, would go on saying so.
+    """
+    # What waits is no part of the block, and a flush may expire something.
+    await session.flush()
+    if not session.in_transaction():
+        await session.begin()
+    transaction = session.sync_session.get_transaction()
+    loaded = {inspect(held): (held, _loaded_of(held)) for held in session.identity_map.values()}
+    try:
+        yield
+    except BaseException as error:
+        # Where the block has ended the transaction itself, what it has committed stays.
+        is_over = session.sync_session.get_transaction() is not transaction
+        for held in () if is_over else list(session.identity_map.values()):
+            _, before = loaded.get(inspect(held), (None, None))
+            with suppress(InvalidRequestError):  # "Could not refresh instance": its row is gone
+                # After a cancellation nothing is sent.
+                await _put_back(session, held, before, sends=isinstance(error, Exception))
+        raise
+
+
+@dataclass(slots=True, eq=False)
+class _GuardedWrite:
+    """A call that writes a user and looks itself at what it gives. What runs inside of it needs no guard of its own."""
+
+    # None as soon as the call is over: a task that it has started keeps the context variable, and goes on.
+    session: Session | None
+    key: tuple[Any, ...]
+    created: list[object] = field(default_factory=list)
+
+
+_guarded_writes: ContextVar[tuple[_GuardedWrite, ...]] = ContextVar("kwik_guarded_writes", default=())
 
 
 # The methods that `_with_guard` has made. Not an attribute of them, which a `functools.wraps` around one would copy.
@@ -339,21 +419,24 @@ def _with_guard(cls: type[CRUDUsers[Any]], name: str) -> Callable[..., Any] | No
         entity_id = None if creates else _given(write, "entity_id", args, given)
         if context is None or (entity_id is None and not creates) or not self._looks_at_rights(context):
             return await write(*args, **given)
-        key = _NEW if creates else tuple(self._key_values(entity_id))
-        writes: dict[tuple[Any, ...], list[Any]] = _session_itself(context.session).info.setdefault(_GUARDED_KEY, {})
-        if key in writes:
-            # Inside of a call that looks at the result itself.
-            result = await write(*args, **given)
-            writes[key].append(result)
-            return result
-        created = writes[key] = []
-        try:
-            async with self._rights_kept(key, context=context, created=created if creates else ()):
+        key = _NO_ACCOUNT if creates else tuple(self._key_values(entity_id))
+        session = _session_itself(context.session).sync_session
+        for around in _guarded_writes.get():
+            if around.session is session and around.key == key:
+                # Inside of a call that looks at the result itself.
                 result = await write(*args, **given)
-                created.append(result)
+                around.created.append(result)
+                return result
+        call = _GuardedWrite(session, key)
+        token = _guarded_writes.set((*_guarded_writes.get(), call))
+        try:
+            async with self._rights_kept(key, context=context, created=call.created if creates else ()):
+                result = await write(*args, **given)
+                call.created.append(result)
                 return result
         finally:
-            del writes[key]
+            call.session = None
+            _guarded_writes.reset(token)
 
     if not isfunction(found):
         described = signature(method, annotation_format=Format.FORWARDREF)
@@ -707,12 +790,14 @@ class CRUDUsers[U: UserColumns = UserColumns](AutoCRUD[MaybeUserCtx, U, UserRegi
         """
         Refuse what the block writes when it gives rights that the caller, the user of the context, lacks.
 
-        `key` is that of the account that it writes, and `created` has those that it creates, at its end. The caller may
+        `key` is that of the account that it writes, or ``()`` when only the caller is looked at, and `created` has
+        those that it creates, at its end. The caller may
         hold nothing that they did not hold before, whoever's row was written: a column of one account may give rights
         to another. What the account holds after the block and did not hold before, the caller needs, also if it was
         dormant. What is only dormant now and was neither before, they need too, unless they administer access control.
 
-        The block runs in a savepoint, so that what it has written is undone also for a caller that goes on.
+        The block runs in a savepoint, so that what it has written is undone also for a caller that goes on, and nothing
+        of it stays in the objects of the session, whatever the error is.
 
         Raises:
             AccessDeniedError: If the block gives more. A line in the log has the ids and the names
@@ -722,10 +807,10 @@ class CRUDUsers[U: UserColumns = UserColumns](AutoCRUD[MaybeUserCtx, U, UserRegi
             yield
             return
         caller = cast("U", context.user)
-        async with savepoint(context.session):
+        async with _undone_in_objects(_session_itself(context.session)), savepoint(context.session):
             own_key = _key_of(caller)
             accounts: dict[tuple[Any, ...], U | None] = {own_key: caller}
-            if key != _NEW:
+            if key != _NO_ACCOUNT:
                 accounts.setdefault(key, None)
             before = {each: await self._rights_as_stored(each, user, context) for each, user in accounts.items()}
             yield
