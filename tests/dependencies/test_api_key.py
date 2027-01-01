@@ -149,7 +149,11 @@ class TestVerifyApiKeyValid:
     async def test_statements_of_a_request(
         self, client: KwikClient, session: KwikAsyncSession, count_statements: Callable[[], int]
     ) -> None:
-        """One reads the key with its user; the first request within a minute sends another, for the time of the use."""
+        """
+        One reads the key with its user; the first request within a minute sends another, for the time of the use.
+
+        To ask `crud_users.get` for the user sends none.
+        """
         user = await _create_user(session)
         plaintext, key_hash = _make_key()
         await _create_api_key(session, user, plaintext, key_hash)
@@ -180,7 +184,7 @@ class TestVerifyApiKeyValid:
 
 
 class TestTheUserOfAKey:
-    """With `select_options` on `crud_users` the user of a key comes as the one of a bearer token does."""
+    """It is the one that `crud_users.get` finds, as the user of a bearer token is."""
 
     class Users(CRUDUsers):
         """It notes whom it was asked for."""
@@ -205,6 +209,14 @@ class TestTheUserOfAKey:
 
         select_options: ClassVar[tuple[ExecutableOption, ...]] = (with_loader_criteria(User, User.name != "Test"),)
 
+    class KnownUsers(Users):
+        """Its `get` hides the same user, and it has no options."""
+
+        async def get(self, *, entity_id: int, context: MaybeUserCtx) -> UserColumns | None:
+            """Find nobody of this name."""
+            user = await super().get(entity_id=entity_id, context=context)
+            return None if user is None or user.name == "Test" else user
+
     async def _verified(self, session: KwikAsyncSession, users: Users) -> UserCtx:
         """Return the context of a request with a key, in a new session of the same connection."""
         plaintext, key_hash = _make_key()
@@ -228,20 +240,22 @@ class TestTheUserOfAKey:
         assert not session.in_transaction()
 
     async def test_without_options_it_comes_with_the_key(self, session: KwikAsyncSession) -> None:
-        """Nothing else is read, as before."""
+        """`get` is asked, and gives the user that the session has."""
         users = self.Users()
 
         context = await self._verified(session, users)
 
-        assert users.asked_for == []
+        assert users.asked_for == [context.user.id]
         assert "roles" in inspect(context.user).unloaded
 
-    async def test_a_user_that_the_options_leave_out(self, session: KwikAsyncSession) -> None:
-        """Nobody comes in with the key of somebody whom the application does not find."""
+    @pytest.mark.parametrize("users", [ActiveUsers, KnownUsers])
+    async def test_a_user_whom_the_application_hides(self, session: KwikAsyncSession, users: type[Users]) -> None:
+        """Nobody comes in with the key of somebody whom `get` does not find, by the options or by a rule in it."""
         with pytest.raises(HTTPException) as caught:
-            await self._verified(session, self.ActiveUsers())
+            await self._verified(session, users())
 
         assert caught.value.status_code == status.HTTP_401_UNAUTHORIZED
+        assert caught.value.detail == "API key owner is inactive"
 
 
 class TestTheCheckOfTheApplication:

@@ -387,6 +387,8 @@ class OwnProductCRUD(ProductCRUD):
 
 `get_multi()` does not go through `get()`: a rule for lists needs an override of its own, which gives [a statement with the rule](#own-statement) to `paginate()`.
 
+The same holds for somebody whom a rule in `crud_users.get()` [hides](#parts), as an account that is suspended: a bearer token, an API key, a refresh, an impersonation, the link of an invitation and a [login through somebody else](authentication.md#linked-logins) ask it, and refuse whom it does not find. The login with a password and the link for a forgotten password go by `get_by_email()` and do not ask it. Put the rule into both methods, or such a user still gets a token, with which every request that needs the user is refused.
+
 For an error of your own when no row has the id, override `not_found_error()`, which is no coroutine. `get_if_exist()` raises what it returns, and so do `update()` and `delete()`:
 
 ```python

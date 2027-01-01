@@ -84,15 +84,16 @@ async def _verify_api_key(
     2. Key hash matches a row in ``api_keys``.
     3. Key is not revoked (``revoked_at`` is null).
     4. Key is not expired (``expires_at`` is null or in the future).
-    5. Linked user is active.
+    5. Linked user is found by ``crud_users.get`` and active.
     6. ``crud_api_keys.check`` does not raise. What it raises is the answer.
 
     With ``RECORD_AUDIT_USER`` the user of the key is the audit user of the session from before ``check`` on. If this
     raises, the session says who writes as it did before.
 
-    The user comes with the key, in one query. When `crud_users` has
-    ``select_options``, they are read through ``crud_users.get`` as well, as
-    for a bearer token.
+    The user comes with the key, in one query. ``crud_users.get`` is asked for
+    them as for a bearer token, so somebody whom a rule of the application
+    hides there does not come in with a key either. It sends a query only when
+    `crud_users` has ``select_options``.
 
     On success, stores the resolved user on ``request.state.api_key_user``,
     and returns a ``Context(session, user)`` for the CRUD services the endpoint
@@ -157,8 +158,9 @@ async def _verify_api_key(
 
     # The query for the key has loaded its user, or none if the application leaves that user out of all queries.
     user: UserColumns | None = api_key.user
-    if user is not None and crud_users.select_options:
-        # It does not apply these, and the application needs what they load wherever it has a user.
+    if user is not None:
+        # As for a bearer token, so that a rule of the application in `get` holds here too, and what its options load is
+        # there. Without options this sends nothing, since the session has the user.
         user = await crud_users.get(entity_id=user.id, context=Context(session=session, user=None))
     if user is None or not user.is_active:
         raise HTTPException(

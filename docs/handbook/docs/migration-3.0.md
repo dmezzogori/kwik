@@ -182,6 +182,10 @@ The `select_options` of `crud_users`, `crud_roles` and `crud_permissions` count 
 and for the lists of users, roles and permissions [that belong to each other][select-options], as `GET /roles/{id}/users`.
 Each of these sends the statements that the options need. Options that leave rows out leave them out there too.
 
+The user of an API key is the one that `crud_users.get` finds, with options or without. If your class hides somebody in an
+override of it, their key is a 401 now, where it worked before. [Overriding Methods][overriding] says which
+ways to sign in ask `get`.
+
 ## Accounts without a password {#without-a-password}
 
 An account [may have no password][without-a-password] now, so the column `hashed_password` of `users` takes NULL:
@@ -337,6 +341,7 @@ a class of its own, import that one and not the plain one, see [Models](#models)
 [after-commit]: database.md#after-commit
 [declared-columns]: autocrud.md#declared-columns
 [inviting]: authentication.md#inviting
+[overriding]: autocrud.md#overriding
 [own-models]: own-models.md
 [own-schemas]: writing-endpoints.md#own-schemas
 [own-types]: own-models.md#types

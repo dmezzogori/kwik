@@ -223,7 +223,7 @@ async def test_api_key_wins_over_a_stale_bearer_without_a_store_read(
     admin_user: User,
     user_loads: list[object],
 ) -> None:
-    """With a valid API key, the token of a revoked session sent with it is not checked or used to load a user."""
+    """With a valid API key, the token of a revoked session with it is not checked; only the key's user is loaded."""
     settings = app.state.settings
     store = CountingStore()
     app.state.auth_session_store = store
@@ -238,7 +238,7 @@ async def test_api_key_wins_over_a_stale_bearer_without_a_store_read(
     assert response.status_code == HTTPStatus.OK
     assert response.json() == {"id": admin_user.id}
     assert store.reads == 0
-    assert user_loads == []
+    assert user_loads == [admin_user.id]
 
 
 @pytest.mark.parametrize("path", [KEYED_USER_PATH, KEYED_TOKEN_PATH, KEYED_CONTEXT_PATH])
@@ -269,7 +269,7 @@ async def test_bearer_dependencies_refuse_a_request_an_api_key_authenticated(  #
     assert resolved.status_code == HTTPStatus.OK
     assert resolved.json() == {"id": admin_user.id}
     assert store.reads == 0
-    assert user_loads == []
+    assert user_loads == [admin_user.id, admin_user.id]
 
 
 async def test_impersonation_loads_the_user_and_the_impersonator_once_each(
