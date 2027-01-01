@@ -22,13 +22,12 @@ from sqlalchemy import event
 from sqlalchemy.pool import NullPool
 
 from kwik._callables import describe_callable
-from kwik._parts import hands_on
 from kwik._state import note_running
 from kwik.core.password_policy import configure_password_policy
 from kwik.database import async_session_scope, create_async_engine, create_async_session
 from kwik.logging import logger
 from kwik.models import check_models
-from kwik.settings import _require_settings, _settings_to_keep, _SettingsSource
+from kwik.settings import _is_what_use_settings_returns, _require_settings, _settings_to_keep, _SettingsSource
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Awaitable, Callable, Generator
@@ -450,7 +449,7 @@ class AsyncRunner:
 
     def __init__(self, settings_factory: Callable[[], BaseKwikSettings] | None = None) -> None:
         """Keep the factory; nothing is called or connected yet."""
-        if settings_factory is None or hands_on(settings_factory):
+        if settings_factory is None or _is_what_use_settings_returns(settings_factory):
             _require_settings(*_WITHOUT_SETTINGS)
             self._source = None
         elif callable(settings_factory):
@@ -458,7 +457,7 @@ class AsyncRunner:
         else:
             msg = (
                 "AsyncRunner needs a callable that returns the settings, such as the settings class, "
-                f"not an instance of {describe_callable(type(settings_factory))}"
+                f"not an instance of {describe_callable(settings_factory.__class__)}"
             )
             raise TypeError(msg)
         # Those whose rule for passwords this runner has let count, so that it does so once.

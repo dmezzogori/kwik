@@ -290,11 +290,11 @@ class _HandsOn:
         """Delete an attribute of what is in use."""
         delattr(self._kwik_part.current(), name)
 
-    def __copy__(self) -> _HandsOn:
+    def __copy__(self) -> object:
         """Return the object itself: a copy would hand on to the same part."""
         return self
 
-    def __deepcopy__(self, _memo: dict[int, Any]) -> _HandsOn:
+    def __deepcopy__(self, _memo: dict[int, Any]) -> object:
         """Return the object itself, as `__copy__` does."""
         return self
 

@@ -435,7 +435,7 @@ async def test_a_login_that_fails(client, monkeypatch):
 
 Inside of the block, patch the object that you give, as here, and not `crud_users`. pytest takes a patch back when the test is over. By then the block has ended and `crud_users` hands on to another object, which the undo reaches in place of yours: either it raises an `AttributeError`, and what else the test has patched stays, or that object is left with a method of yours. Which of the two depends on the version of pytest. A test without `using` can patch `crud_users` itself.
 
-`using` can also stand above a function, as `@using(crud_users=AppUsers())`, and is then a block around each call. Above an `async def`, or a fixture with a `yield`, it is a `TypeError`: their code runs after the call, when the block would be over. Write the block inside of these.
+`using` can also stand above a function, as `@using(crud_users=AppUsers())`, and is then a block around each call. Above an `async def`, or a fixture with a `yield`, it is a `TypeError`: their code runs after the call, when the block would be over. Write the block inside of these. A class is a `TypeError` too: write the block in each test, or in a fixture that the tests of the class use.
 
 With pytest 9.2 one kind of patch through `crud_users` is not undone: that of an attribute for which your class has a property with a setter, or a slot. Patch the object that you gave to `use_crud_users` for these.
 

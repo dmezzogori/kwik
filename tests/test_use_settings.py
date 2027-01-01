@@ -17,6 +17,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
+from http import HTTPStatus
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple, NoReturn
 
@@ -33,6 +34,8 @@ from kwik._parts import PARTS
 from kwik._state import ServedFastAPI, running_now, state_of
 from kwik.concurrency import run_blocking
 from kwik.core.password_policy import configure_password_policy, password_min_length
+from kwik.crud import crud_users
+from kwik.dependencies import Pagination  # noqa: TC001 - FastAPI resolves annotations at runtime
 from kwik.dependencies import Settings as SettingsOfTheRequest  # noqa: TC001 - FastAPI resolves annotations at runtime
 from kwik.logging import logger
 from kwik.mail import Email, MailSettings, SmtpSender
@@ -263,6 +266,21 @@ class TestUseSettings:
         with pytest.raises(TypeError, match="and returned what use_settings has returned"):
             own.COMPANY  # noqa: B018 - the read
 
+    @pytest.mark.usefixtures("part")
+    def test_a_function_that_reads_the_object_is_refused_at_the_first_read(self) -> None:
+        """It would ask for what it is to make. The next read says the same, and no value is shown."""
+
+        def make() -> Settings:
+            return Settings(SECRET_KEY=SECRET, COMPANY=own.COMPANY)
+
+        own = use_settings(make)
+
+        for _ in range(2):
+            with pytest.raises(RuntimeError, match=r"make reads the settings that it is to make") as raised:
+                own.COMPANY  # noqa: B018 - the read
+            assert type(raised.value) is RuntimeError
+            assert SECRET not in str(raised.value)
+
     def test_a_second_call_is_refused(self, own: Settings) -> None:
         """The error names what was given, and nothing changes."""
         with pytest.raises(RuntimeError, match=r"^use_settings was called already, with tests.*\.Settings$"):
@@ -353,13 +371,17 @@ class TestTheObject:
         with using(settings=Settings()), pytest.raises(TypeError, match="unhashable"):
             hash(own)
 
-    @pytest.mark.usefixtures("part")
     @pytest.mark.parametrize("copied", [copy.copy, copy.deepcopy])
-    def test_a_copy_is_the_object_itself(self, copied: Callable[[object], object]) -> None:
-        """A copy would hand on to the same settings. It makes nothing."""
-        own = use_settings(unmade)
+    def test_a_copy_is_one_of_the_settings_in_use(self, own: Settings, copied: Callable[[Settings], Settings]) -> None:
+        """A change of it changes nothing else, and it is an argument as every other instance."""
+        with using(settings=SettingsWithAHash(COMPANY=GIVEN)):
+            of_the_block = copied(own)
+        copy_of_it = copied(own)
+        copy_of_it.COMPANY = SET
 
-        assert copied(own) is own
+        assert (type(of_the_block), of_the_block.COMPANY) == (SettingsWithAHash, GIVEN)
+        assert (type(copy_of_it), own.COMPANY) == (Settings, PROCESS)
+        assert Kwik(settings=copy_of_it, api_router=APIRouter()).settings is copy_of_it
 
     def test_its_class_is_known_before_anything_is_made(self, part: _SettingsPart) -> None:
         """Neither that nor a question of pytest makes the settings, which may lack a variable then."""
@@ -616,6 +638,27 @@ class TestWhoseSettings:
             application.app.state.settings = with_values(settings, COMPANY=SECOND)
             assert (await client.get("/api/v1/endpoint")).json() == SECOND
 
+    async def test_the_object_on_the_state_is_the_settings_of_the_process(
+        self, part: _SettingsPart, settings: BaseKwikSettings
+    ) -> None:
+        """As it is for the argument of `Kwik`, and for what kwik itself reads from the state."""
+        own = use_settings(lambda: with_values(settings, PAGINATION_MAX_LIMIT=1))
+        router = APIRouter()
+
+        @router.get("/")
+        async def read(of_the_request: SettingsOfTheRequest, _page: Pagination) -> list[str]:
+            return [own.COMPANY, own.__class__.__name__, of_the_request.COMPANY]  # type: ignore[attr-defined]
+
+        kwik_app = Kwik(settings=with_values(settings, COMPANY=FIRST), api_router=router)
+        async with running(kwik_app.app), KwikClient(kwik_app.app) as client:
+            kwik_app.app.state.settings = own
+            # The first read of all, which makes the settings.
+            assert part.in_use() is None
+            answers = [await client.get(f"/api/v1/?limit={limit}") for limit in (1, 2)]
+
+        assert answers[0].json() == [PROCESS, "Settings", PROCESS]
+        assert answers[1].status_code == HTTPStatus.UNPROCESSABLE_CONTENT
+
     async def test_setting_an_attribute_in_a_request_reaches_its_application(
         self, own: Settings, settings: BaseKwikSettings
     ) -> None:
@@ -869,6 +912,45 @@ class TestAsyncRunner:
         app.add_route("/", run)
 
         assert TestClient(app).get("/").json() == [SECOND, PROCESS, FIRST]
+
+
+class TestAnotherObjectOfKwik:
+    """`crud_users` hands on too, and is no settings: it is a wrong argument as any other."""
+
+    @pytest.mark.usefixtures("own")
+    async def test_it_does_not_count_as_no_argument(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """The settings in use are not taken in its place."""
+        monkeypatch.chdir(tmp_path)
+        wrong: Any = crud_users
+
+        with pytest.raises(AttributeError, match="PASSWORD_MIN_LENGTH"):
+            Kwik(settings=wrong, api_router=APIRouter())
+        with pytest.raises(AttributeError, match="UPLOADS_MAX_BYTES"):
+            await store_file(in_file=upload(), settings=wrong)
+        with pytest.raises(AttributeError, match="UPLOADS_DIR"):
+            await find_file("nothing", settings=wrong)
+
+    @pytest.mark.usefixtures("part")
+    async def test_a_sender_does_not_take_the_settings_in_its_place(self) -> None:
+        """These have a mail server here."""
+        use_settings(MailingSettings)
+        wrong: Any = crud_users
+
+        with pytest.raises(AttributeError, match="MAIL_FROM"):
+            await SmtpSender(wrong).send(TestSmtpSender.EMAIL)
+
+    @pytest.mark.usefixtures("part")
+    def test_the_errors_name_its_class(self) -> None:
+        """A runner needs a callable, and `use_settings` something that makes settings."""
+        wrong: Any = crud_users
+
+        with pytest.raises(TypeError, match=r"and got an instance of kwik\.crud\.users\.CRUDUsers$"):
+            use_settings(wrong)
+        own = use_settings(lambda: wrong)
+        with pytest.raises(TypeError, match=r"and returned an instance of kwik\.crud\.users\.CRUDUsers$"):
+            own.COMPANY  # noqa: B018 - the read
+        with pytest.raises(TypeError, match=r"^AsyncRunner needs a callable .* of kwik\.crud\.users\.CRUDUsers$"):
+            AsyncRunner(wrong)
 
 
 class TestCurrentSettings:

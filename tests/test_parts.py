@@ -616,6 +616,15 @@ class TestReplaced:
             with pytest.raises(TypeError, match=rf"{function.__name__}, .* write `with using\(\.\.\.\):` inside of it"):
                 using(crud_users=crud.CRUDUsers())(function)
 
+    def test_using_refuses_a_class(self) -> None:
+        """A function in its place would have no tests for pytest, which says nothing of that."""
+
+        class TestLogins:
+            """Tests that somebody wants to have a block around each."""
+
+        with pytest.raises(TypeError, match=r"class .*TestLogins: .* Write `with using\(\.\.\.\):` in each test"):
+            using(crud_users=crud.CRUDUsers())(TestLogins)
+
     def test_a_replacement_does_not_show_what_it_holds(self) -> None:
         """It may be settings, which hold secrets."""
         assert repr(_Replacement("a secret")) == "_Replacement()"

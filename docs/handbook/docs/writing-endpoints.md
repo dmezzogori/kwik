@@ -302,7 +302,7 @@ settings = use_settings(Settings)
 - **Each read has the settings of the application that serves the request.** That matters when a process has several, as in tests: with `Kwik(settings=other)` the object has the values of `other` in every request of that application, also in a sync endpoint, a background task, a WebSocket, the `seed_db` and the lifespan. In a run of an `AsyncRunner` with a factory of its own it has the settings of that factory. Everywhere else it has those of the process, also in a thread that you start yourself. `run_blocking` and `asyncio.to_thread` keep those of the request.
 - **Read a value where you need it.** `LIMIT = settings.LIMIT` at the top of a module makes the settings at the import, and keeps the value of the process for every application.
 - **Call it once, in a module that the others import.** A second call is a `RuntimeError`. So is one after a function for files has read the environment, and the error has the file and the line of that.
-- **An argument wins**: `Kwik(settings=...)`, `AsyncRunner(Settings)` and the others work as they do without `use_settings`. `Kwik` and `AsyncRunner` need the one or the other, and raise a `TypeError` without both. `Kwik` keeps its settings for its life.
+- **An argument wins**: `Kwik(settings=...)`, `AsyncRunner(Settings)` and the others work as they do without `use_settings`. `Kwik` and `AsyncRunner` need the one or the other, and raise a `TypeError` without both. `Kwik` keeps its settings for its life. The object that `use_settings` has returned counts as no argument, so `Kwik(settings=settings, ...)` is the same as `Kwik(...)`. A copy of it, as `copy.deepcopy(settings)` makes one, is an instance of `Settings` of its own, and is an argument.
 
 The dependency `Settings` gives an endpoint the same settings, those of the application that serves it:
 
@@ -327,6 +327,8 @@ def test_the_letterhead():
 ```
 
 An application that was made before the block keeps its settings for what Kwik itself does, such as the tokens, and the dependency `Settings` gives those too. Make the `Kwik` inside of the block, or give it the same settings, if these have to change as well.
+
+Inside of the block, patch the instance that you gave to `using`, and not `settings`. `monkeypatch` takes a patch back when the test is over. By then the block has ended, and `monkeypatch.setattr(settings, "COMPANY", ...)` would write the value from the block into the settings of the process, where the next test finds it. A test without `using` can patch `settings` itself.
 
 For a settings class of your own, give the type checker that class in the dependency, with the function behind `Settings`:
 

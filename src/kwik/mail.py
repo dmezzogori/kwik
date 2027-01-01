@@ -29,10 +29,16 @@ from pydantic import NonNegativeInt, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings
 
 from kwik._callables import describe_callable
-from kwik._parts import hands_on
 from kwik.concurrency import run_blocking
 from kwik.logging import logger
-from kwik.settings import _KWIK_SETTINGS_CONFIG, _current_settings, _derive, _known_kind_of_settings, _require_settings
+from kwik.settings import (
+    _KWIK_SETTINGS_CONFIG,
+    _current_settings,
+    _derive,
+    _is_what_use_settings_returns,
+    _known_kind_of_settings,
+    _require_settings,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Sequence
@@ -302,7 +308,7 @@ class SmtpSender:
 
     def __init__(self, settings: MailSettings | None = None, *, timeout: float = 10.0) -> None:
         """Keep the settings; the connection is opened by `send`."""
-        self._settings = None if hands_on(settings) else settings
+        self._settings = None if _is_what_use_settings_returns(settings) else settings
         self._timeout = timeout
         if self._settings is None:
             _require_settings(*_WITHOUT_SETTINGS)

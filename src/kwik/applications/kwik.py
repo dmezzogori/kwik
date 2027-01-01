@@ -429,6 +429,7 @@ class Kwik:
 
         Without `settings` the application has those that `kwik.settings.use_settings` was given. It keeps them for its
         life, so what it is given later changes nothing. An argument wins, and is for this application alone.
+        What `use_settings` has returned counts as no argument.
 
         `seed_db` is a coroutine function called with a database session and the settings at every
         start-up; the session is committed when it returns and rolled back when it raises.

@@ -48,9 +48,16 @@ class _Using(AbstractContextManager[None]):
         Return the function with a block around each call.
 
         Raises:
-            TypeError: If the body of the function runs after the call, as that of an ``async def``
+            TypeError: If it is a class, or if the body of the function runs after the call, as that of an ``async def``
 
         """
+        if isinstance(function, type):
+            # What is returned here is a function, in which pytest finds no tests.
+            msg = (
+                f"using(...) cannot stand above the class {describe_callable(function)}: it replaces nothing in the "
+                "methods. Write `with using(...):` in each test, or in a fixture that they use"
+            )
+            raise TypeError(msg)
         if is_coroutine_callable(function) or is_generator_callable(function) or is_async_generator_callable(function):
             msg = (
                 f"using(...) replaces nothing in {describe_callable(function)}, whose body runs after the call, when "
@@ -87,7 +94,7 @@ def using(
     the `Kwik` inside of the block, or give it the same settings.
 
     As a decorator it is a block around each call of a function. One whose body runs later, as an ``async def`` or a
-    fixture with a ``yield``, is a `TypeError`: write the block inside of it.
+    fixture with a ``yield``, is a `TypeError`, and so is a class: write the block inside of it.
 
     Example:
         with using(crud_users=AppUsers()):

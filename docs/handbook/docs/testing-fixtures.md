@@ -60,7 +60,7 @@ Provided values:
 
 Override: Provide your own `settings` fixture returning `BaseKwikSettings` (or your subclass) to point to an external DB or adjust credentials. With pytest-xdist it has to name another database for each worker.
 
-The object that [`use_settings`](writing-endpoints.md#use-settings) returns has these settings in the requests of `kwik_app`, since that is made with them. Code that a test calls by itself reads those of the process, and so does an `AsyncRunner()` without an argument: put `with using(settings=settings):` around it.
+The object that [`use_settings`](writing-endpoints.md#use-settings) returns has these settings in the requests of `kwik_app`, since that is made with them. Code that a test calls by itself reads those of the process, and so does an `AsyncRunner()` without an argument: put `with using(settings=settings):` around it. For the same reason `monkeypatch.setattr` on that object, in a test and so outside of a request, changes the settings of the process, and no request of an application that was made with settings of its own sees it. Patch `kwik_app.settings` for these.
 
 ### engine (session)
 
