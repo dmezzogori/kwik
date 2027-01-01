@@ -6,7 +6,7 @@ session is opened, or a link to an external login removed, is read here instead.
 of it, as one would of a flush.
 """
 
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 from sqlalchemy import and_, column, func, inspect, select, table, update
 
@@ -20,7 +20,7 @@ if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
     from sqlalchemy.orm import Session
 
-__all__ = ["ReadParts", "WrittenRow", "read_parts", "written_object", "written_rows"]
+__all__ = ["ReadParts", "WrittenRow", "named", "read_parts", "written_object", "written_rows"]
 
 _TYPES = table("pg_type", column("oid"), column("typrelid"), schema="pg_catalog")
 
@@ -44,6 +44,16 @@ def read_parts(of: FromClause, name: str) -> ReadParts:
         func.has_any_column_privilege(relation.scalar_subquery(), "UPDATE"),
     ).label("may_update")
     return ReadParts(row, may_update)
+
+
+def named(attribute: Any, name: str) -> Any:  # noqa: ANN401 - an attribute of a class, and what a statement selects
+    """
+    Return what `select` takes for an attribute of a class, so that the rows have it as `name`.
+
+    Outside of the ORM they have the name of the column in the database, which may be another one. So has a synonym or a
+    hybrid property.
+    """
+    return attribute if getattr(attribute, "name", None) == name else attribute.label(name)
 
 
 async def written_rows(session: AsyncSession, model: type, statement: Select) -> Sequence[Row]:

@@ -33,6 +33,7 @@ from weakref import WeakSet
 
 from sqlalchemy import event, inspect, select
 from sqlalchemy.exc import InvalidRequestError
+from sqlalchemy.orm import aliased
 from sqlalchemy.orm.attributes import flag_dirty, set_committed_value
 from sqlalchemy.orm.collections import collection_adapter
 from sqlalchemy.orm.util import identity_key
@@ -62,7 +63,7 @@ from ._loading import one_or_none, options_of, roles_with_user_count
 from ._names import ExactName, by_each_spelling, email_spelling, exact_names, schema_spelling
 from ._query import is_out_of_range
 from ._values import values_from
-from ._written_rows import ReadParts, WrittenRow, read_parts
+from ._written_rows import ReadParts, WrittenRow, named, read_parts
 from .autocrud import AutoCRUD
 from .context import MaybeUserCtx
 
@@ -71,7 +72,7 @@ if TYPE_CHECKING:
     from datetime import datetime
 
     from pydantic import BaseModel
-    from sqlalchemy import Row, Select
+    from sqlalchemy import ColumnElement, FromClause, Row, Select
     from sqlalchemy.ext.asyncio import AsyncSession
     from sqlalchemy.orm import Session, UOWTransaction
 
@@ -89,10 +90,31 @@ _RULES: Final = ("permission_names", "dormant_permission_names", "get_permission
 ACCESS_ADMINISTRATION: Final = (Permissions.role_update, Permissions.permission_update)
 
 
+class _UserRead(NamedTuple):
+    """What the statements of `_UserRow` are made of."""
+
+    parts: ReadParts
+    id: ColumnElement[int]
+    columns: list[ColumnElement]
+
+
 @cache
-def _user_read() -> ReadParts:
+def _account_in(table: FromClause, *names: str) -> tuple[ColumnElement[int], list[ColumnElement]]:
+    """
+    Return the id and the attributes `names` of the class for users, as a statement reads them from `table`.
+
+    By the attributes, since the columns may have other names in the database. And from `table` alone: a class may say
+    that the tables of those derived from it are joined to each statement, and PostgreSQL locks no row of such a join.
+    """
+    user: Any = aliased(declared.User, table)
+    return user.id, [named(getattr(user, name), name) for name in names]
+
+
+@cache
+def _user_read() -> _UserRead:
     """Return the parts of the statements of `_UserRow`, made at the first use, when the class for users is there."""
-    return read_parts(declared.User.__table__, "kwik_user")
+    parts = read_parts(declared.User.__table__, "kwik_user")
+    return _UserRead(parts, *_account_in(parts.row, "is_active", "hashed_password"))
 
 
 class _Account(NamedTuple):
@@ -135,10 +157,8 @@ async def _hold_account(user: UserColumns, session: AsyncSession, *, changes_ema
     held = user if user in session else await session.get(declared.User, user.id)
     if held is None:
         raise UserNotFoundError
-    users = declared.User.__table__
-    # The class of the application may have another name for the column of the email.
-    email = inspect(declared.User).column_attrs["email"].columns[0].label("email")
-    statement = select(users.c.is_active, users.c.hashed_password, email).where(users.c.id == user.id)
+    user_id, columns = _account_in(declared.User.__table__, "is_active", "hashed_password", "email")
+    statement = select(*columns).where(user_id == user.id)
     # As the update that follows locks it. For a password, rows that refer to the user can still be added. The email has
     # a unique index, so its update waits for those who have added such rows: better here, before this holds anything.
     statement = statement.with_for_update(key_share=not changes_email)
@@ -189,10 +209,8 @@ class _UserRow(WrittenRow):
         ``doing`` and ``risk`` are for the log, where the row cannot be locked: what the request does, and what can
         happen without the lock.
         """
-        parts = _user_read()
-        row = parts.row.c
-        columns = (row.is_active, row.hashed_password)
-        super().__init__(session, declared.User, parts, columns=columns, where=(row.id == user_id,))
+        read = _user_read()
+        super().__init__(session, declared.User, read.parts, columns=read.columns, where=(read.id == user_id,))
         self._doing = doing
         self._risk = risk
 
