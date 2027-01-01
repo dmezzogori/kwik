@@ -3,7 +3,8 @@
 from typing import TYPE_CHECKING
 
 import pytest
-from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+from sqlalchemy import Integer, String
+from sqlalchemy.orm import DeclarativeBase, mapped_column, synonym
 
 from kwik.core.enum import Permissions
 from kwik.crud import CRUDUsers, NoUserCtx, crud_users
@@ -22,6 +23,8 @@ from kwik.testing import assert_max_queries
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+
+    from sqlalchemy.orm import MappedColumn, MapperProperty
 
     from kwik.crud import UserCtx
     from kwik.database import KwikAsyncSession
@@ -95,24 +98,27 @@ class TestUserCRUD:
         with pytest.raises(DuplicatedEntityError):
             await crud_users.create(obj_in=user_data, context=no_user_context)
 
-    async def test_the_password_itself_is_never_written(self, no_user_context: NoUserCtx) -> None:
-        """Also where the class of the application has a column with the name of the field."""
+    @pytest.mark.parametrize("password", [mapped_column(String), synonym("hashed_password")])
+    async def test_the_password_itself_is_never_written(
+        self, no_user_context: NoUserCtx, password: MapperProperty[str] | MappedColumn[str]
+    ) -> None:
+        """Also where the class of the application has a column with the name of the field, or a synonym."""
 
         class Base(DeclarativeBase): ...
 
-        class OldUser(Base):
-            __tablename__ = "users"
+        def note(_self: object, **values: str) -> None:
+            raise _WrittenError(values)
 
-            id: Mapped[int] = mapped_column(primary_key=True)
-            email: Mapped[str]
-            password: Mapped[str | None]
-            hashed_password: Mapped[str]
-
-            def __init__(self, **values: str) -> None:
-                raise _WrittenError(values)
-
+        columns = {
+            "__tablename__": "users",
+            "__init__": note,
+            "id": mapped_column(Integer, primary_key=True),
+            "email": mapped_column(String),
+            "hashed_password": mapped_column(String),
+            "password": password,
+        }
         crud = CRUDUsers()
-        crud.model = OldUser
+        crud.model = type("OldUser", (Base,), columns)
         somebody = UserRegistration(name="Anna", surname="Rossi", email=STORED_EMAIL, password=ONE_PASSWORD)
 
         with pytest.raises(_WrittenError) as caught:

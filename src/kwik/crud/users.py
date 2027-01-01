@@ -288,16 +288,17 @@ class CRUDUsers[U: UserColumns = UserColumns](AutoCRUD[MaybeUserCtx, U, UserRegi
         Create new user with hashed password, flush it, and return it reloaded with ``select_options``.
 
         It writes each column that the schema declares, and the hash in place of the password. For a value that the
-        server decides, an override hands it with the others to `create_from_values`, which hashes nothing.
+        server decides, an override takes the fields that it means out of the schema, each by its name, and hands them
+        on with that value to `create_from_values`, which hashes nothing.
 
         Raises:
             DuplicatedEntityError: If a user with the email exists
-            TypeError: If the schema declares a field for the key, the hash of the password or an audit column
+            TypeError: If the schema declares a field for the key, the hash of the password or an audit column, or for
+                a synonym or a hybrid property that would write a column
 
         """
-        values = self._values_of_schema(obj_in, exclude_unset=False)
-        # Also where the application has a column of this name.
-        values.pop("password", None)
+        # Also where the class of the application has a column of this name, or another name for the hash.
+        values = values_from(obj_in, self.model, exclude_unset=False, apart_from={"password"})
         db_obj = self.model(**values, hashed_password=await hash_password(obj_in.password))
         async with refuse_duplicate(context.session, self.model):
             context.session.add(db_obj)

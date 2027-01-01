@@ -16,9 +16,12 @@ def _check_given[T](value: T | None) -> T:
     return value
 
 
-# A field of an update that may be left out, for a column that needs a value.
 # An alias of the old kind: pydantic gives one that is made with `type` a schema of its own in the OpenAPI document.
-_Given = Annotated[_T | None, AfterValidator(_check_given)]
+Given = Annotated[_T | None, AfterValidator(_check_given)]
+"""A field of an update that a client may leave out, and for which it may not send a null: ``name: Given[str] = None``.
+
+For a column that needs a value. The None says that the field was left out, and `AutoCRUD.update` does not write it.
+For a column that may be null, write ``str | None``: there a null takes the value away."""
 
 
 class ORMMixin(BaseModel):

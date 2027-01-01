@@ -403,6 +403,19 @@ blocking = false
 note = "An application that declares a class of its own from kwik.models.UserColumns imports that one"
 
 [[symbol]]
+name = "kwik.schemas.Given"
+kind = "attribute"
+fate = "new"
+aliases = ["kwik.schemas.mixins.Given"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "A field of an update that may be left out and is no null: name: Given[str] = None"
+
+[[symbol]]
 name = "kwik.settings.use_settings"
 kind = "function"
 fate = "new"

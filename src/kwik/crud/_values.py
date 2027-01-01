@@ -7,12 +7,15 @@ through only when it is a field of the one and a column of the other.
 """
 
 from copy import copy
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Final, NamedTuple
 
 from pydantic import RootModel
 from sqlalchemy import Column, inspect
+from sqlalchemy.ext.hybrid import hybrid_property
 
 if TYPE_CHECKING:
+    from collections.abc import Collection
+
     from pydantic import BaseModel
 
     from kwik.models import Base
@@ -32,58 +35,90 @@ _SERVER_COLUMNS: Final = frozenset(
 )
 
 
-def _sorted_columns(model: type[Base]) -> tuple[set[str], set[str]]:
-    """
-    Return the names under which a schema may write a column of `model`, and those that it must not declare.
+class _Names(NamedTuple):
+    """The names that a class has for its columns, by what a schema may do with them."""
 
-    A class may map a column under another name than the column has. It is the server's then under both of them.
-    """
-    writable, refused = set[str](), set[str]()
-    for attribute in inspect(model).column_attrs:
+    writable: set[str]
+    # Of the columns that the server alone writes, each under its own name and under that of its attribute.
+    refused: set[str]
+    # Ways to write a column that is no attribute of its own, with what each is.
+    indirect: dict[str, str]
+
+
+def _names_of(model: type[Base]) -> _Names:
+    """Return the names for the columns of `model`. One with which nothing is written is not among them."""
+    mapper = inspect(model)
+    names = _Names(set(), set(), {})
+    keys = set(mapper.primary_key)
+    for attribute in mapper.column_attrs:
+        columns = attribute.columns
         # An expression, as `Role.user_count`, is an attribute of this kind too.
-        if all(isinstance(column, Column) for column in attribute.columns):
-            names = {attribute.key, *(column.name for column in attribute.columns)}
-            if names & _SERVER_COLUMNS:
-                refused |= names
-            else:
-                writable.add(attribute.key)
-    return writable, refused
+        if not all(isinstance(column, Column) for column in columns):
+            continue
+        both = {attribute.key, *(column.name for column in columns)}
+        # Of a class that is joined to another one, the mapper names the key of the first table only.
+        if both & _SERVER_COLUMNS or any(column.primary_key or column in keys for column in columns):
+            names.refused.update(both)
+        else:
+            names.writable.add(attribute.key)
+    for name, descriptor in mapper.all_orm_descriptors.items():
+        if isinstance(descriptor, hybrid_property) and descriptor.fset is not None:
+            names.indirect[name] = "a hybrid property"
+    for name in mapper.synonyms.keys():  # noqa: SIM118 - no dict: it gives the synonyms and not their names
+        target = name
+        while target in mapper.synonyms:
+            target = mapper.synonyms[target].name
+        if target in names.refused:
+            names.refused.add(name)
+        elif target in names.writable or target in names.indirect:
+            names.indirect[name] = f"a synonym of {target!r}"
+    return names
 
 
-def _fields_to_write(schema: type[BaseModel], model: type[Base]) -> set[str]:
+def _fields_to_write(schema: type[BaseModel], model: type[Base], apart_from: Collection[str]) -> set[str]:
     """
     Return the fields of `schema` that are columns of `model`.
 
     Raises:
-        TypeError: If the schema declares a field for a column that the server alone writes
+        TypeError: As `values_from`
 
     """
     # The one field of a `RootModel` is no name in its dump, which has the names that a client has sent.
-    declared = set() if issubclass(schema, RootModel) else set(schema.model_fields)
-    writable, refused = _sorted_columns(model)
-    if forged := sorted(declared & refused):
+    declared = set() if issubclass(schema, RootModel) else set(schema.model_fields) - set(apart_from)
+    names = _names_of(model)
+    if forged := sorted(declared & names.refused):
         msg = (
             f"{schema.__name__} declares {', '.join(map(repr, forged))}, which no schema writes to {model.__name__}: "
             "leave it out of the schema, and hand what the server decides to create_from_values or update_from_values"
         )
         raise TypeError(msg)
-    return declared & writable
+    if indirect := sorted(declared & names.indirect.keys()):
+        what = ", ".join(f"{name!r}, {names.indirect[name]} of {model.__name__}" for name in indirect)
+        msg = (
+            f"{schema.__name__} declares {what}, and a schema writes columns only: declare the column by the name of "
+            "its attribute, or let an override hand the value to create_from_values or update_from_values"
+        )
+        raise TypeError(msg)
+    return declared & names.writable
 
 
-def values_from(schema: BaseModel, model: type[Base], *, exclude_unset: bool) -> dict[str, object]:
+def values_from(
+    schema: BaseModel, model: type[Base], *, exclude_unset: bool, apart_from: Collection[str] = ()
+) -> dict[str, object]:
     """
     Return what `schema` gives to write into a row of `model`, by the names of the model's attributes.
 
     The values are those of ``model_dump``. Whatever is in the dump and is no field that the schema declares is passed
-    over, also when it is a column, and so is a field that is no column: an override of `create` or `update` may read
-    it. With `exclude_unset` only the fields count that somebody has set.
+    over, also when it is a column, and so is a field with which nothing of the row is written, as a relationship: an
+    override of `create` or `update` may read it. With `exclude_unset` only the fields count that somebody has set. The
+    fields in `apart_from` are not looked at, for a caller that does something else with them.
 
     Raises:
-        TypeError: If the schema declares a field for the key, the password or an audit column, whether it is set or
-            not, or if its dump has no fields
+        TypeError: If the schema declares a field for a key, the password or an audit column, or for a synonym or a
+            hybrid property that would write a column, whether it is set or not. Or if its dump has no fields
 
     """
-    names = _fields_to_write(type(schema), model)
+    names = _fields_to_write(type(schema), model, apart_from)
     extra = schema.model_extra
     if exclude_unset:
         # Pydantic counts the extras as set, and one can have the name of a field that reads another key.

@@ -8,7 +8,7 @@ and API schema definitions across the kwik web framework.
 from .api_key import ApiKeyDefinition, ApiKeyIssued, ApiKeyProfile
 from .auth import PasswordResetRequest, RefreshRequest, ResetTokenCheck
 from .error import ErrorResponse
-from .mixins import ORMMixin, RecordInfoMixin
+from .mixins import Given, ORMMixin, RecordInfoMixin
 from .pagination import Page, Paginated
 from .permission import PermissionDefinition, PermissionProfile, PermissionUpdate
 from .role import RoleDefinition, RolePermissionAssignment, RoleProfile, RoleUpdate, RoleUserAssignment
@@ -29,6 +29,7 @@ __all__ = [
     "ApiKeyIssued",
     "ApiKeyProfile",
     "ErrorResponse",
+    "Given",
     "NewPassword",
     "ORMMixin",
     "Page",

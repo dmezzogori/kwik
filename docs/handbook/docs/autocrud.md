@@ -243,7 +243,7 @@ All of them but `filtered()` are coroutines. They take keyword arguments only, e
 - `filtered(statement, search=None, **filters)` → `Select`: The statement with the filters and the search of a list, [for every match without a page](#own-statement). No coroutine.
 - `create(obj_in, context)` → Model: Insert a new row; applies `creator_user_id` if available.
 - `create_if_not_exist(obj_in, context, filters: dict[str, str], raise_on_error=False)` → Model: Insert or return existing; raises `DuplicatedEntityError` if `raise_on_error=True` and a match exists. When another transaction creates the user, role or permission at the same time, `crud_users`, `crud_roles` and `crud_permissions` return that one. The names of roles and permissions are stored in lower case and without spaces around them, and the domain of an email in lower case. The three find a row here also by the name or the email as you wrote it, and so does `get_by_name`. `crud_users.get_by_email` compares exactly with the email that is stored.
-- `update(entity_id, obj_in, context)` → Model: Update a row; applies `last_modifier_user_id` if available.
+- `update(entity_id, obj_in, context)` → Model: Update a row with the fields that the client has sent; applies `last_modifier_user_id` if available. In its schema write `name: Given[str] = None`, with `Given` of `kwik.schemas`, for a column that needs a value: the client may leave the field out, and a null is a 422. With `str | None` a null reaches the column, and takes its value away if the column may be empty.
 - `create_from_values(values, context)` and `update_from_values(entity_id, values, context)` → Model: The same from a mapping of attributes to values, [for what the server decides](#server-values).
 - `delete(entity_id, context)` → Model: Delete and return the deleted object.
 
@@ -256,11 +256,11 @@ A row often has columns that no client may set, such as a position or a status, 
 ```python
 class ProductCRUD(AutoCRUD[UserCtx, Product, ProductCreate, ProductUpdate, int]):
     async def create(self, *, obj_in: ProductCreate, context: UserCtx) -> Product:
-        values = obj_in.model_dump(exclude={"note"}) | {"status": "draft"}
+        values = obj_in.model_dump(include={"name", "price"}) | {"status": "draft"}
         return await self.create_from_values(values=values, context=context)
 ```
 
-`update_from_values()` is the same for `update()`. No schema checks the values, so do not pass on what a client has sent unchecked. A name that the model does not have raises `TypeError`. The two do not call `create()` and `update()`: `crud_users.create_from_values()` would not hash a password.
+`update_from_values()` is the same for `update()`. Nothing checks the values. So name the fields that you take from the schema, as with `include` here: the whole `model_dump()` has whatever a client has added to a schema with `extra="allow"`. A name that the model does not have raises `TypeError`. The two do not call `create()` and `update()`: `crud_users.create_from_values()` would not hash a password.
 
 ### Duplicates {#duplicates}
 
@@ -443,8 +443,26 @@ async def sign_up(user_in: CompanyRegistration, context: NoUserContext) -> User:
 
 - **The values are those of `model_dump()`**, and `create()` also writes the defaults of the schema. `crud_users.create()` writes the hash in place of the `password`.
 - **Anything else in the dump is passed over**: what a client has added to a schema with `extra="allow"`, a computed field, an alias, and a name that a serializer adds.
-- **A field that is no column is passed over too**, such as a relationship, a synonym or a hybrid property. An override of `create()` or `update()` can read it.
-- **`id`, `hashed_password`, `creation_time`, `last_modification_time`, `creator_user_id` and `last_modifier_user_id` are for the server.** A schema that declares one which the class has is a `TypeError` at each use, also under another name that the class gives to the column. For such a value use [`create_from_values()` or `update_from_values()`](#server-values).
+- **A field with which no column is written is passed over too**, such as a relationship or a name that the class does not have. An override of `create()` or `update()` can read it.
+- **A synonym of a column, or a hybrid property with a setter, is a `TypeError`.** Declare the column by the name of its attribute, or write the value in an override with one of the two methods below.
+- **`id`, `hashed_password`, `creation_time`, `last_modification_time`, `creator_user_id` and `last_modifier_user_id` are for the server**, and so is any other primary key. A schema that declares one which the class has is a `TypeError` at each use, also under another name that the class gives to the column. For such a value use [`create_from_values()` or `update_from_values()`](#server-values).
+
+An override that dumps the schema itself gets the whole dump, and `create_from_values()` and `update_from_values()` write all that they are given, a `hashed_password` of a client too. So name the fields that you mean, and put the values of the server beside them:
+
+```python
+from kwik.crud import CRUDUsers, MaybeUserCtx, refuse_duplicate
+from kwik.schemas import UserProfileUpdate
+
+
+class AppUsers(CRUDUsers[User]):
+    async def update(self, *, entity_id: int, obj_in: UserProfileUpdate, context: MaybeUserCtx) -> User:
+        sent = obj_in.model_dump(include={"name", "surname", "email", "is_active"}, exclude_unset=True)
+        values = sent | {"reviewed": False}  # a column of your `User`
+        async with refuse_duplicate(context.session, User):
+            return await self.update_from_values(entity_id=entity_id, values=values, context=context)
+```
+
+Without `refuse_duplicate` a taken email is an `IntegrityError` there and not a [`DuplicatedEntityError`](#duplicates). `include` does not hold back what a serializer of the whole schema adds, nor, with `extra="allow"`, what a client sends under the name of a field that has an alias.
 
 Whoever may send the schema may set its columns. So leave out of a schema for one's own account what an administrator should decide. A class of yours that is derived from `AutoCRUD` directly takes everything in the dump, as before.
 

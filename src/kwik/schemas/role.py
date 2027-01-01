@@ -5,7 +5,7 @@ from typing import Annotated
 from pydantic import BaseModel
 from pydantic.types import StringConstraints
 
-from .mixins import AtLeastOneFieldMixin, ORMMixin, _Given
+from .mixins import AtLeastOneFieldMixin, Given, ORMMixin
 
 _RoleName = Annotated[
     str,
@@ -27,8 +27,8 @@ class RoleDefinition(BaseModel):
 class RoleUpdate(AtLeastOneFieldMixin):
     """Schema for updating existing roles."""
 
-    name: _Given[_RoleName] = None
-    is_active: _Given[bool] = None
+    name: Given[_RoleName] = None
+    is_active: Given[bool] = None
 
 
 class RoleProfile(ORMMixin):

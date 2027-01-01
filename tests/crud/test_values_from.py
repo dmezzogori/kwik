@@ -8,7 +8,7 @@ no database: what comes back is what `create` and `update` of users, roles and p
 import warnings
 from copy import copy
 from datetime import datetime  # noqa: TC003 - pydantic and SQLAlchemy resolve annotations at runtime
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import pytest
 from pydantic import (
@@ -21,9 +21,9 @@ from pydantic import (
     field_serializer,
     model_serializer,
 )
-from sqlalchemy import JSON, ForeignKey, String, inspect
+from sqlalchemy import JSON, Column, ForeignKey, String, Table, inspect
 from sqlalchemy.ext.hybrid import hybrid_property
-from sqlalchemy.orm import DeclarativeBase, Mapped, column_property, mapped_column, relationship, synonym
+from sqlalchemy.orm import DeclarativeBase, Mapped, column_property, composite, mapped_column, relationship, synonym
 
 from kwik.crud._values import _SERVER_COLUMNS, values_from
 from kwik.models import RecordInfoMixin
@@ -53,6 +53,13 @@ class Team(_Base):
     id: Mapped[int] = mapped_column(primary_key=True)
 
 
+class Place(NamedTuple):
+    """Two columns of a member as one value."""
+
+    name: str
+    email: str | None
+
+
 class Member(_Base):
     """A model with every kind of attribute that SQLAlchemy has for a class."""
 
@@ -71,7 +78,10 @@ class Member(_Base):
     root: Mapped[dict[str, Any] | None] = mapped_column(JSON)
 
     team: Mapped[Team | None] = relationship()
+    place: Mapped[Place] = composite("name", "email")
     rank: Mapped[int | None] = synonym("level")
+    grade: Mapped[int | None] = synonym("rank")
+    squad: Mapped[Team | None] = synonym("team")
     password_hash: Mapped[str] = synonym("secret")
 
     @hybrid_property
@@ -82,6 +92,36 @@ class Member(_Base):
     @label.inplace.setter
     def _set_label(self, value: str) -> None:
         self.name = value
+
+    @hybrid_property
+    def title(self) -> str:
+        """Return the name, for the hybrid property that cannot be set."""
+        return self.name
+
+    @property
+    def nickname(self) -> str:
+        """Return the name, for the property that is Python's."""
+        return self.name
+
+    @nickname.setter
+    def nickname(self, value: str) -> None:
+        self.name = value
+
+
+class Manager(Member):
+    """A model that is joined to the table of another one, with a key of its own beside that one's."""
+
+    __tablename__ = "managers"
+
+    manager_id: Mapped[int] = mapped_column(ForeignKey(Member.id), primary_key=True)
+    budget: Mapped[int | None]
+
+
+class Listed(_Base):
+    """A model whose table has no key, as a view: the mapper says what it is."""
+
+    __table__ = Table("listed", _Base.metadata, Column("code", String), Column("name", String))
+    __mapper_args__ = {"primary_key": [__table__.c.code]}  # noqa: RUF012 - as SQLAlchemy reads it
 
 
 Member.shout = column_property(Member.__table__.c.name + "!")
@@ -329,15 +369,30 @@ class TestWhatIsNoColumn:
     """A field whose name the class has for something else than a column of its table."""
 
     @pytest.mark.parametrize(
-        "name", ["team", "rank", "password_hash", "label", "shout", "metadata", "registry", "nothing"]
+        "name", ["team", "squad", "place", "title", "nickname", "shout", "metadata", "registry", "nothing"]
     )
     def test_it_is_passed_over(self, name: str) -> None:
-        """A relationship, a synonym, a hybrid property, an expression, an attribute of the class, and nothing."""
+        """What an override may read: a relationship, a composite, a property, an expression, and nothing at all."""
         fields: dict[str, Any] = {"__annotations__": {name: Any}}
         # Pydantic warns about some of these names, which an application may have all the same.
         schema = type("Odd", (Change,), fields)
 
         assert sent(schema, {"name": NAME, name: HASH}) == {"name": NAME}
+
+    @pytest.mark.parametrize(
+        ("name", "what"),
+        [("rank", "a synonym of 'level'"), ("grade", "a synonym of 'level'"), ("label", "a hybrid property")],
+    )
+    def test_another_way_to_write_a_column_is_refused(self, name: str, what: str) -> None:
+        """`setattr` would write it, so whoever declares it expects that, and hears what to write in its place."""
+        schema = type("Odd", (Change,), {"__annotations__": {name: Any}, name: None})
+
+        for body in ({"name": NAME}, {"name": NAME, name: HASH}):
+            with pytest.raises(TypeError, match=rf"Odd declares '{name}', {what} of Member") as caught:
+                sent(schema, body)
+            text = str(caught.value)
+            assert "update_from_values" in text
+            assert HASH not in text
 
     def test_the_count_of_the_users_of_a_role(self) -> None:
         """Kwik maps it as an expression, which no row has."""
@@ -371,6 +426,10 @@ class TestWhatOnlyTheServerWrites:
             ("secret", Member),
             ("hashed_password", Member),
             ("made_at", Member),
+            ("password_hash", Member),
+            ("id", Manager),
+            ("manager_id", Manager),
+            ("code", Listed),
         ],
     )
     def test_it_is_refused(self, name: str, model: type[Any]) -> None:
@@ -385,6 +444,14 @@ class TestWhatOnlyTheServerWrites:
             assert "create_from_values" in text
             assert "update_from_values" in text
             assert HASH not in text
+
+    def test_a_joined_class_has_the_columns_of_both_tables(self) -> None:
+        """Only the keys are the server's."""
+
+        class Raised(Change):
+            budget: int
+
+        assert sent(Raised, {"name": NAME, "budget": LEVEL}, Manager) == {"name": NAME, "budget": LEVEL}
 
     def test_one_error_names_them_all(self) -> None:
         """Nobody has to find them one after the other."""

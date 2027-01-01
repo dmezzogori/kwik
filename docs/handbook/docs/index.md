@@ -34,7 +34,7 @@ Kwik is a batteries-included web framework designed for developers who need to b
 # main.py: this is all you need for a complete business API
 from decimal import Decimal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 from sqlalchemy.orm import Mapped, mapped_column
 
 from kwik import Kwik, api_router
@@ -45,7 +45,7 @@ from kwik.crud import AutoCRUD
 from kwik.crud.context import UserCtx
 from kwik.dependencies import UserContext, ListQuery, has_permission
 from kwik.routers import AuthenticatedRouter
-from kwik.schemas import ORMMixin, Paginated
+from kwik.schemas import Given, ORMMixin, Paginated
 from kwik.schemas.mixins import AtLeastOneFieldMixin
 from kwik.settings import BaseKwikSettings
 
@@ -75,9 +75,9 @@ class CustomerCreate(BaseModel):
 
 # A client may leave a field out, and may not send a null for it
 class CustomerUpdate(AtLeastOneFieldMixin):
-    name: str = Field(default=None)
-    email: str = Field(default=None)
-    credit_limit: Decimal = Field(default=None)
+    name: Given[str] = None
+    email: Given[str] = None
+    credit_limit: Given[Decimal] = None
 
 
 # 3. Create CRUD operations with automatic audit trails

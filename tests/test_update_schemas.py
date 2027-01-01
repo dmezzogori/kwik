@@ -1,9 +1,11 @@
 """Tests of what counts as a field of an update: what the client has sent, a null too, and nothing else."""
 
-import pytest
-from pydantic import BaseModel, ValidationError
+from typing import Annotated
 
-from kwik.schemas import RoleUpdate, UserProfileUpdate, UserSelfUpdate
+import pytest
+from pydantic import BaseModel, StringConstraints, ValidationError
+
+from kwik.schemas import Given, RoleUpdate, UserProfileUpdate, UserSelfUpdate
 from kwik.schemas.mixins import AtLeastOneFieldMixin
 
 NAME = "Anna"
@@ -56,12 +58,33 @@ def test_the_current_password_alone_is_no_update(password: str | None) -> None:
     assert AppSelfUpdate.model_validate({"current_password": password, "team_id": None}).team_id is None
 
 
+class CustomerUpdate(AtLeastOneFieldMixin):
+    """An update of an application for columns that need a value."""
+
+    name: Given[Annotated[str, StringConstraints(min_length=1)]] = None
+    discount: Given[int] = None
+
+
+def test_a_given_field_may_be_left_out() -> None:
+    """Then it is not in the dump of what was set, and a value is checked as the type says."""
+    assert CustomerUpdate.model_validate({"discount": 1}).model_dump(exclude_unset=True) == {"discount": 1}
+    with pytest.raises(ValidationError, match="at least 1 character"):
+        CustomerUpdate.model_validate({"name": ""})
+
+
 @pytest.mark.parametrize(
     ("schema", "field"),
-    [(AppUpdate, "name"), (AppUpdate, "is_active"), (AppSelfUpdate, "email"), (RoleUpdate, "is_active")],
+    [
+        (AppUpdate, "name"),
+        (AppUpdate, "is_active"),
+        (AppSelfUpdate, "email"),
+        (RoleUpdate, "is_active"),
+        (CustomerUpdate, "name"),
+        (CustomerUpdate, "discount"),
+    ],
 )
-def test_the_fields_of_kwik_refuse_a_null(schema: type[BaseModel], field: str) -> None:
-    """Each of their columns needs a value."""
+def test_a_given_field_refuses_a_null(schema: type[BaseModel], field: str) -> None:
+    """Its column needs a value. The fields of kwik are all of this kind."""
     with pytest.raises(ValidationError) as caught:
         schema.model_validate({field: None})
 

@@ -114,18 +114,22 @@ these points:
   declare.
 - **A field for `id`, `hashed_password` or an audit column is a `TypeError`**, if the class has that column. `create` of
   `crud_users` passed over it before, and `update` wrote it. Hand such a value to `create_from_values` or
-  `update_from_values`.
+  `update_from_values`. These two write all that they are given, so an override that calls them takes the fields that it
+  means out of the schema [by their names][declared-columns], and not the whole `model_dump()`.
 - **What is in the dump of a schema and is no field of it is not written any more**, as an extra of `extra="allow"`, a
   computed field or a name that a serializer adds. Declare the field.
-- **`create` of `crud_roles` and `crud_permissions` passes over a field that is no column**, where it raised a
-  `TypeError`.
+- **A field for a synonym of a column, or for a hybrid property with a setter, is a `TypeError`.** `update` wrote the
+  column through it before. Declare the column by the name of its attribute, or write the value in an override, with
+  `update_from_values`.
+- **`create` of `crud_roles` and `crud_permissions` passes over a field that the class does not have**, where it raised
+  a `TypeError`.
 
 An update that has only a null is one now: `AtLeastOneFieldMixin`, `UserProfileUpdate`, `RoleUpdate` and `UserSelfUpdate`
 count what the client has sent, and no longer what has a value. So `{"team_id": null}` takes the value away, where the
 answer was a 422. A default of the schema does not count as sent. The fields of kwik refuse a null as before. In a schema of
 your own that is derived from one of these, a field such as `name: str | None = None` takes a null also if its column needs
 a value, and the database refuses that, which is a 500. Together with another field it was so before. Write
-`name: str = Field(default=None)` there: the client may leave it out, and a null is a 422.
+`name: Given[str] = None` there, with `Given` of `kwik.schemas`: the client may leave it out, and a null is a 422.
 
 The `select_options` of `crud_users`, `crud_roles` and `crud_permissions` count in more places: for the user of an API key,
 and for the lists of users, roles and permissions [that belong to each other][select-options], as `GET /roles/{id}/users`.

@@ -36,7 +36,8 @@ from kwik.models import ApiKeyColumns, Base, PermissionColumns, RecordInfoMixin,
 from kwik.mail import MailSettings, SmtpSender
 from kwik.models.plain import Permission
 from kwik.runner import AsyncRunner
-from kwik.schemas import UserProfileUpdate, UserRegistration
+from kwik.schemas import Given, UserProfileUpdate, UserRegistration
+from kwik.schemas.mixins import AtLeastOneFieldMixin
 from kwik.settings import BaseKwikSettings, use_settings
 from kwik.testing import using
 
@@ -143,6 +144,12 @@ runner = AsyncRunner()
 kwik_app = Kwik(api_router=APIRouter())
 
 
+class ProjectUpdate(AtLeastOneFieldMixin):
+    """An update whose field may be left out, and is no null."""
+
+    name: Given[str] = None
+
+
 class ProjectCRUD(AutoCRUD[AppUserCtx, Project, UserRegistration, UserProfileUpdate, int]): ...
 
 
@@ -197,6 +204,11 @@ def email_and_user(context: UserCtx, maybe: MaybeUserCtx) -> tuple[str, UserColu
     return context.user.email, maybe.user
 
 
+def name_of(changes: ProjectUpdate) -> str | None:
+    """Return a field that may have been left out."""
+    return assert_type(changes.name, str | None)
+
+
 async def with_kwiks_own_names(context: UserContext, mine: AppUserCtx, session: AsyncSession) -> None:
     """Use kwik's objects and contexts, which know the columns of kwik and not those of the application."""
     assert_type(kwiks_users, CRUDUsers[UserColumns])
@@ -236,6 +248,7 @@ async def what_is_wrong(
     use_settings(make_settings())  # refused
     use_settings(AppUsers)  # refused
     print(settings.COMPANI)  # refused
+    ProjectUpdate(name=1)  # refused
 
 
 type ProjectCtx = Context[Project]  # refused

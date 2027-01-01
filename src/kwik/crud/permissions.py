@@ -65,7 +65,8 @@ class CRUDPermissions[P: PermissionColumns = PermissionColumns](
 
         Raises:
             DuplicatedEntityError: If a permission of the name exists
-            TypeError: If the schema declares a field for the key or an audit column
+            TypeError: If the schema declares a field for the key or an audit column, or for a synonym or a hybrid
+                property that would write a column
 
         """
         async with refuse_duplicate(context.session, self.model):
