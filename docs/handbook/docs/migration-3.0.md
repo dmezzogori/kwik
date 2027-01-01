@@ -206,9 +206,10 @@ UPDATE users SET hashed_password = NULL WHERE hashed_password = '';
 With accounts that have a password everything is as before. Some things are new for your code:
 
 - **`create_token(password_hash=None)` says that the account has no password.** It was the same as leaving the argument
-  out. Code of 2.x that writes `password_hash=None` out gets tokens that no account with a password can use: they are a
-  401. Leave the argument out, or better, give it the `user.hashed_password`. Look at a function of yours that hands on
-  an argument of its own with the default None: for None it has to call `create_token` without `password_hash`.
+  out. Code of 2.x that writes `password_hash=None` out gets tokens that no account with a password can use: they
+  are a 401.
+  Leave the argument out, or better, give it the `user.hashed_password`. Look at a function of yours that hands on an
+  argument of its own with the default None: for None it has to call `create_token` without `password_hash`.
 
     ```python
     if password_hash is None:
@@ -216,9 +217,9 @@ With accounts that have a password everything is as before. Some things are new 
     return create_token(user_id=user_id, password_hash=password_hash, settings=settings)
     ```
 
-  This drops every None, so for an account without a password it makes a token that the first password does not end.
-  A caller for such an account writes `create_token(user_id=user.id, password_hash=user.hashed_password,
-  settings=settings)`.
+    This drops every None, so for an account without a password it makes a token that the first password does not end.
+    A caller for such an account writes `create_token(user_id=user.id, password_hash=user.hashed_password,
+    settings=settings)`.
 
 - **For a type checker `user.hashed_password` is `str | None`.** `verify_password`, `check_password`,
   `password_fingerprint` and `create_token` take both. `generate_password_reset_token` does not: None is a `ValueError`,

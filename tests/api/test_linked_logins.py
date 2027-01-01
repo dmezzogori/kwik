@@ -1836,6 +1836,18 @@ class TestHandbook:
         for route in ("external", "staff"):
             assert (await self.come_back(users, route, "ada")).status_code == HTTPStatus.OK
 
+    async def test_a_provider_that_sends_no_groups(
+        self, users: IdentityAwareTestClient, people: dict[str, dict[str, Any]], regular_user: User
+    ) -> None:
+        """A `groups` that is null is no staff, and whoever is linked signs in all the same."""
+        people["ada"]["groups"] = None
+
+        linked = await users.post_as(regular_user, LINKS, json={"code": "ada", "state": "x"})
+
+        assert linked.status_code == HTTPStatus.NO_CONTENT
+        for route in ("external", "staff"):
+            assert (await self.come_back(users, route, "ada")).status_code == HTTPStatus.OK
+
     async def test_an_email_that_somebody_has(
         self, users: IdentityAwareTestClient, user: User, session: KwikAsyncSession
     ) -> None:

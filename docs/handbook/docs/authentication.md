@@ -861,7 +861,7 @@ async def ask_provider(answer: ProviderAnswer) -> Person:
         email_is_verified=claims.get("email_verified") is True,
         name=name,
         surname=surname,
-        is_staff="staff" in claims.get("groups", []),
+        is_staff="staff" in (claims.get("groups") or []),
     )
 
 
