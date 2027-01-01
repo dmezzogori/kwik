@@ -1780,19 +1780,45 @@ class TestHandbook:
         (link_id,) = [each.id for each in await PAGE["linked_logins"].of(user=made, session=session)]
         assert (await users.delete_as(made, f"{LINKS}/{link_id}")).status_code == HTTPStatus.CONFLICT
 
-    @pytest.mark.parametrize("verified", [False, None])
+    @pytest.mark.parametrize(
+        "claims",
+        [{"email_verified": False}, {"email_verified": None}, {"email_verified": "false"}, {}],
+        ids=["false", "null", "a text", "no claim"],
+    )
     async def test_an_email_that_nobody_has_verified(
         self,
         users: IdentityAwareTestClient,
         people: dict[str, dict[str, Any]],
         session: KwikAsyncSession,
-        *,
-        verified: bool | None,
+        claims: dict[str, Any],
     ) -> None:
         """A link for a password would go there later, so there is no account."""
-        people["ada"]["email_verified"] = verified
+        del people["ada"]["email_verified"]
+        people["ada"] |= claims
         assert (await self.come_back(users, "staff", "ada")).status_code == HTTPStatus.UNAUTHORIZED
         assert await session.scalar(select(func.count()).where(User.email == EMAIL)) == 0
+
+    @pytest.mark.parametrize("claim", ["email", "name"])
+    async def test_a_provider_that_leaves_out_what_a_new_account_needs(
+        self,
+        users: IdentityAwareTestClient,
+        people: dict[str, dict[str, Any]],
+        regular_user: User,
+        session: KwikAsyncSession,
+        claim: str,
+    ) -> None:
+        """Nobody gets an account without it, and whoever is linked signs in all the same."""
+        del people["ada"][claim]
+        accounts = select(func.count()).select_from(User)
+        before = await session.scalar(accounts)
+        assert (await self.come_back(users, "staff", "ada")).status_code == HTTPStatus.UNAUTHORIZED
+        assert await session.scalar(accounts) == before
+
+        linked = await users.post_as(regular_user, LINKS, json={"code": "ada", "state": "x"})
+
+        assert linked.status_code == HTTPStatus.NO_CONTENT
+        for route in ("external", "staff"):
+            assert (await self.come_back(users, route, "ada")).status_code == HTTPStatus.OK
 
     async def test_an_email_that_somebody_has(
         self, users: IdentityAwareTestClient, user: User, session: KwikAsyncSession

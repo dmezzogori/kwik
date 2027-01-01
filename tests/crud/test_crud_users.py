@@ -3,6 +3,7 @@
 from typing import TYPE_CHECKING
 
 import pytest
+from pydantic import field_serializer
 from sqlalchemy import Integer, String
 from sqlalchemy.orm import DeclarativeBase, mapped_column, synonym
 
@@ -82,6 +83,25 @@ class TestUserCRUD:
         assert created_user.email == "test@example.com"
         assert created_user.is_active is True
         assert created_user.hashed_password != "testpassword123"  # Should be hashed
+
+    async def test_a_serializer_of_a_registration_counts(self, no_user_context: NoUserCtx) -> None:
+        """The row has what the serializer gives, and the hash of the password as it was sent."""
+
+        class Shouting(UserRegistration):
+            @field_serializer("name")
+            def _shout(self, value: str) -> str:
+                return value.upper()
+
+            @field_serializer("password")
+            def _hide(self, _value: str) -> str:
+                return UNKNOWN_PASSWORD
+
+        registration = Shouting(name="Anna", surname="Rossi", email=STORED_EMAIL, password=ONE_PASSWORD)
+
+        created = await crud_users.create(obj_in=registration, context=no_user_context)
+
+        assert (created.name, created.surname) == ("ANNA", "Rossi")
+        assert verify_password(ONE_PASSWORD, created.hashed_password)
 
     async def test_create_user_duplicate_email_raises_error(self, no_user_context: NoUserCtx) -> None:
         """Test that creating a user with duplicate email raises an error."""

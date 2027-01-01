@@ -3,6 +3,7 @@
 from typing import TYPE_CHECKING
 
 import pytest
+from pydantic import field_serializer
 
 from kwik.core.enum import Permissions
 from kwik.crud import crud_roles, crud_users
@@ -26,6 +27,18 @@ class TestRoleCRUD:
         assert created_role.name == "test_role"
         assert created_role.is_active is True
         assert created_role.id is not None
+
+    async def test_a_serializer_of_a_definition_counts(self, admin_context: UserCtx) -> None:
+        """The row has what the serializer gives."""
+
+        class Prefixed(RoleDefinition):
+            @field_serializer("name")
+            def _prefix(self, value: str) -> str:
+                return f"team-{value}"
+
+        created = await crud_roles.create(obj_in=Prefixed(name="bakers", is_active=True), context=admin_context)
+
+        assert created.name == "team-bakers"
 
     async def test_get_role_by_id(self, role_factory: RoleFactory, admin_context: UserCtx) -> None:
         """Test getting a role by ID."""

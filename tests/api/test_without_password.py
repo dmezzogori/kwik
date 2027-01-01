@@ -6,9 +6,11 @@ an answer nor the time that it takes says why.
 """
 
 import re
+import textwrap
 from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 from http import HTTPStatus
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import jwt
@@ -20,7 +22,10 @@ from sqlalchemy.exc import IntegrityError
 
 import kwik._security_core as security_core
 import kwik.api.endpoints.users as users_endpoints
+import kwik.auth.limiter as limiter_module
 import kwik.crud.users as users_module
+from kwik import Kwik
+from kwik.api import build_api_router
 from kwik.auth import CheckedAccount, InMemoryAuthSessionStore, InMemoryLoginLimiter, open_checked_session
 from kwik.crud import Context, CRUDUsers, crud_api_keys, crud_users
 from kwik.dependencies import verify_api_key
@@ -47,7 +52,7 @@ if TYPE_CHECKING:
     import httpx2
     from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-    from kwik.auth import SignInEvent
+    from kwik.auth import PasswordReset, SignInEvent
     from kwik.crud import MaybeUserCtx, NoUserCtx
     from kwik.database import KwikAsyncSession
     from kwik.settings import BaseKwikSettings
@@ -79,6 +84,9 @@ LATER = timedelta(minutes=5)
 # The header that is another one for each answer.
 HEADER_OF_EACH_ANSWER = "x-request-id"
 
+PAGE = Path(__file__).parents[2] / "docs" / "handbook" / "docs" / "authentication.md"
+REHASH = re.compile(r"\{#replaced-authenticate\}.*?```python\n(.*?)```", re.DOTALL)
+
 
 class SignUp(UserRegistration):
     """A registration for which somebody may leave the password out."""
@@ -95,6 +103,20 @@ class ByDirectory(CRUDUsers):
         if user is None or password != OF_THE_DIRECTORY:
             raise AuthenticationFailedError
         return user
+
+
+def rehash_of_the_page() -> Callable[[User, str, MaybeUserCtx], Awaitable[None]]:
+    """Return the snippet of the handbook that writes a new hash at a login, as it is printed, in a function."""
+    found = REHASH.search(PAGE.read_text("utf-8"))
+    assert found is not None
+    names: dict[str, Any] = {"User": User, "hash_password": hash_password, "update": update}
+    code = "async def rehash(user, password, context):\n" + textwrap.indent(found[1], "    ")
+    exec(compile(code, str(PAGE), "exec"), names)  # noqa: S102 - an example of kwik's own handbook
+    return names["rehash"]
+
+
+async def send_nothing(_reset: PasswordReset) -> None:
+    """Stand for the function with which an application has the route for the page behind a link."""
 
 
 def values_of(email: str = EMAIL) -> dict[str, object]:
@@ -363,18 +385,43 @@ class TestRefusals:
         assert (refused.value.reason, refused.value.user_id) == ("no_password", user.id)
         assert "password" not in str(refused.value)
 
-    @every_route
-    async def test_the_limiter_counts_it(
-        self, route: str, client: KwikClient, user: User, other: User, admin_user: User
+    async def test_an_inactive_account_for_a_client(
+        self, client: KwikClient, no_user_context: NoUserCtx, user: User, other: User, events: list[SignInEvent]
     ) -> None:
-        """Otherwise the one account that never answers 429 would be known."""
+        """The answer of the login is that to a wrong password, and only the event says why."""
+        await crud_users.update_from_values(entity_id=user.id, values={"is_active": False}, context=no_user_context)
+        answers = []
+        for email in (user.email, other.email):
+            response = await client.post(f"{LOGIN}/access-token", data={"username": email, "password": WRONG})
+            answers.append((response.status_code, response.json()))
+
+        assert answers[0] == answers[1]
+        assert answers[0][0] == HTTPStatus.UNAUTHORIZED
+        assert [event.reason for event in events] == ["no_password", "password"]
+
+    @every_route
+    async def test_the_limiter_counts_it(  # noqa: PLR0913, PLR0917
+        self,
+        route: str,
+        client: KwikClient,
+        user: User,
+        other: User,
+        admin_user: User,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Otherwise the one account that never answers 429 would be known. Its 429 is that of any other."""
+        # A clock that stands still, so that the seconds to wait are the same for both.
+        monkeypatch.setattr(limiter_module, "_now", lambda: 0.0)
         client.app.state.login_limiter = InMemoryLoginLimiter(failures=FAILURES)
-        statuses = []
+        statuses, refusals = [], []
         for account in (user, other):
             guess = await guess_at(route, client, account, admin_user)
-            statuses.append([(await guess(WRONG)).status_code for _ in range(FAILURES + 1)])
+            responses = [await guess(WRONG) for _ in range(FAILURES + 1)]
+            statuses.append([response.status_code for response in responses])
+            refusals.append((responses[-1].json(), responses[-1].headers["Retry-After"]))
         assert statuses[0] == statuses[1]
         assert statuses[0][-1] == HTTPStatus.TOO_MANY_REQUESTS
+        assert refusals[0] == refusals[1]
 
     async def test_a_change_needs_a_password_to_replace(
         self, client: KwikClient, user: User, replace_crud_users: ReplaceCRUDUsers, events: list[SignInEvent]
@@ -397,6 +444,12 @@ class TestRefusals:
 class TestResetLinks:
     """A link for a forgotten password is for an account that has one."""
 
+    @pytest.fixture(scope="class")
+    @classmethod
+    def kwik_app(cls, settings: BaseKwikSettings) -> Kwik:
+        """Return an application that has the route for the page behind a link too."""
+        return Kwik(settings=settings, api_router=build_api_router(), send_password_reset=send_nothing)
+
     @pytest.mark.parametrize("fingerprint", [NO_PASSWORD, None, "", password_fingerprint(RIGHT)])
     @pytest.mark.parametrize("typ", [{"typ": "reset"}, {}])
     async def test_no_token_works(  # noqa: PLR0913, PLR0917
@@ -413,6 +466,8 @@ class TestResetLinks:
         token = jwt.encode(claims, settings.SECRET_KEY, algorithm=ALGORITHM)
 
         assert await verify_password_reset_token(token, settings, no_user_context) is None
+        checked = await client.post(f"{LOGIN}/check-reset-token", json={"token": token})
+        assert (checked.status_code, checked.json()) == (HTTPStatus.OK, {"valid": False})
         response = await client.post(f"{LOGIN}/reset-password", json={"token": token, "password": NEW})
 
         assert response.status_code == TokenValidationError.status_code
@@ -480,6 +535,26 @@ class TestAccessOfTheAccount:
 
         assert (await legacy_client.get(ME, headers=bearer(token))).status_code == HTTPStatus.UNAUTHORIZED
 
+    async def test_a_new_hash_at_the_login_of_the_handbook(
+        self, client: KwikClient, user: User, session: KwikAsyncSession, replace_crud_users: ReplaceCRUDUsers
+    ) -> None:
+        """The statement of the page gives no password to an account that has none."""
+        rehash = rehash_of_the_page()
+
+        class Rehashing(ByDirectory):
+            async def authenticate(self, *, email: str, password: str, context: MaybeUserCtx) -> User:
+                user = await super().authenticate(email=email, password=password, context=context)
+                await rehash(user, password, context)
+                return user
+
+        replace_crud_users(Rehashing)
+        login = {"username": user.email, "password": OF_THE_DIRECTORY}
+
+        assert (await client.post(f"{LOGIN}/access-token", data=login)).status_code == HTTPStatus.OK
+
+        await session.refresh(user)
+        assert user.hashed_password is None
+
     async def test_sessions(
         self, client: KwikClient, user: User, admin_user: User, replace_crud_users: ReplaceCRUDUsers
     ) -> None:
@@ -520,6 +595,8 @@ class TestImpersonation:
         assert began.status_code == HTTPStatus.OK
         token = began.json()["access_token"]
 
+        assert (await used.get(ME, headers=bearer(token))).json()["email"] == user.email
+        await give_password(used, user, admin_user)
         assert (await used.get(ME, headers=bearer(token))).json()["email"] == user.email
         stopped = await used.post(f"{LOGIN}/stop_impersonating", headers=bearer(token))
 

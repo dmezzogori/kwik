@@ -437,6 +437,18 @@ class TestFirstPassword:
 
         assert await self.valid(client, token)
 
+    async def test_a_token_without_a_session_works_again_without_a_password(
+        self, legacy_client: KwikClient, user: User, settings: BaseKwikSettings, session: KwikAsyncSession
+    ) -> None:
+        """As the link does, and the handbook warns of it too."""
+        access = create_token(user_id=user.id, password_hash=None, settings=settings).access_token
+        assert said(await use(legacy_client, await token_of(user, settings))) == DONE
+        assert (await legacy_client.get(ME, headers=bearer(access))).status_code == HTTPStatus.UNAUTHORIZED
+        await write(session, user, hashed_password=None)
+        await session.refresh(user)
+
+        assert (await legacy_client.get(ME, headers=bearer(access))).status_code == HTTPStatus.OK
+
     async def test_the_limiters_forget_the_account(
         self, client: KwikClient, user: User, settings: BaseKwikSettings
     ) -> None:
