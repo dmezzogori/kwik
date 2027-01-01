@@ -138,7 +138,7 @@ from kwik.models import Base
 from kwik.runner import AsyncRunner
 from kwik.schemas import UserRegistration
 from kwik.settings import BaseKwikSettings
-from myapp.api_keys import crud_api_keys, exports_router, issue_key_for_reports, reports_router
+from myapp.api_keys import crud_api_keys, issue_key_to_read, reports_router
 
 assert crud_api_keys is kwiks
 runner = AsyncRunner(BaseKwikSettings)
@@ -150,26 +150,28 @@ async def fill():
         context = Context(session=session, user=None)
         registration = UserRegistration(name="ada", surname="Rossi", email="ada@example.com", password="a" * 12)
         ada = await crud_users.create(obj_in=registration, context=context)
-        keys["reports"] = (await issue_key_for_reports(ada.id, context)).key
-        columns = {{"scopes": ["export"]}}
-        keys["export"] = (await kwiks.issue(name="export", user_id=ada.id, context=context, columns=columns)).key
+        keys["reads"] = (await issue_key_to_read(ada.id, context)).key
+        columns = {{"scopes": ["read", "write"]}}
+        keys["both"] = (await kwiks.issue(name="both", user_id=ada.id, context=context, columns=columns)).key
         keys["nothing"] = (await kwiks.issue(name="nothing", user_id=ada.id, context=context)).key
 
 async def main():
     api_router = APIRouter()
     api_router.include_router(reports_router)
-    api_router.include_router(exports_router)
     async with serving(Kwik(settings=BaseKwikSettings(), api_router=api_router)) as client:
-        async def get(area, key):
-            answer = await client.get(f"/api/v1/{{area}}/2026", headers={{"X-API-Key": keys[key]}})
+        async def send(method, key):
+            answer = await client.request(method, "/api/v1/report/2026", headers={{"X-API-Key": keys[key]}})
             return answer.status_code, answer.json()
 
+        read = (200, "The report of 2026 for ada")
+        renewed = (200, "ada has renewed the report of 2026")
         refused = (403, {{"detail": "This key has no scope for this route"}})
-        assert await get("export", "reports") == refused
-        assert await get("report", "export") == refused
-        assert await get("report", "nothing") == refused
-        assert await get("export", "nothing") == refused
-        assert await get("report", "reports") == (200, "The report of 2026 for ada")
+        assert await send("GET", "reads") == read
+        assert await send("POST", "reads") == refused
+        assert await send("GET", "both") == read
+        assert await send("POST", "both") == renewed
+        assert await send("GET", "nothing") == refused
+        assert await send("POST", "nothing") == refused
 
 async def read():
     async with runner.transaction() as session:
@@ -180,8 +182,8 @@ async def read():
 runner.run(fill)
 asyncio.run(main())
 assert runner.run(read) == {{
-    "reports": (["report"], True),
-    "export": (["export"], False),
+    "reports": (["read"], True),
+    "both": (["read", "write"], True),
     "nothing": ([], False),
 }}
 """
@@ -258,7 +260,7 @@ def test_the_application_with_models_of_its_own(tmp_path: Path, run_python: Call
 
 
 def test_the_api_keys_with_scopes(tmp_path: Path, run_python: Callable[[str], str]) -> None:
-    """The module of the page runs as it is: a key opens the routes of its scopes, and counts as used there alone."""
+    """The module of the page runs as it is: a key reads or writes as its scopes say, and counts as used then."""
     assert write_files_of("authentication.md", tmp_path) == {"myapp/api_keys.py"}
 
     run_python(TRY_SCOPES)

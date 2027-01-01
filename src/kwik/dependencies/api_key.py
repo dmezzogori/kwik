@@ -13,6 +13,7 @@ so that shared dependencies like ``has_permission`` can resolve the
 user without triggering the JWT dependency chain.
 """
 
+from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Annotated, Final
 
@@ -22,7 +23,7 @@ from sqlalchemy import or_, select, update
 from kwik._security_core import hash_api_key
 from kwik._state import settings_if_any
 from kwik.crud import Context, UserCtx, crud_api_keys, crud_users
-from kwik.database import _commit_own_transaction, _session_itself, set_audit_user
+from kwik.database import _audit_user_unless_it_raises, _commit_own_transaction, _session_itself
 from kwik.models._registry import declared
 
 from .session import Session  # noqa: TC001
@@ -56,7 +57,7 @@ def _write_of_use(key_id: int, now: datetime) -> Update:
     return write.execution_options(synchronize_session=False)
 
 
-async def _verify_api_key(  # noqa: C901
+async def _verify_api_key(
     *,
     request: _HttpRequest,
     x_api_key: Annotated[str | None, Header()] = None,
@@ -73,6 +74,9 @@ async def _verify_api_key(  # noqa: C901
     4. Key is not expired (``expires_at`` is null or in the future).
     5. Linked user is active.
     6. ``crud_api_keys.check`` does not raise. What it raises is the answer.
+
+    With ``RECORD_AUDIT_USER`` the user of the key is the audit user of the session from before ``check`` on. If this
+    raises, the session says who writes as it did before.
 
     The user comes with the key, in one query. When `crud_users` has
     ``select_options``, they are read through ``crud_users.get`` as well, as
@@ -150,22 +154,21 @@ async def _verify_api_key(  # noqa: C901
             detail="API key owner is inactive",
         )
 
-    # What the application asks of a key. Before anything is written: a key that it refuses does not count as used.
-    await crud_api_keys.check(api_key, request)
+    # An application may call this itself, without the settings of kwik.
+    records = getattr(settings_if_any(request), "RECORD_AUDIT_USER", False)
+    # Before `check`, so that what it writes is written by the owner of the key. An error takes that back.
+    with _audit_user_unless_it_raises(session, user.id) if records else nullcontext():
+        # What the application asks of a key. Before anything of kwik is written: a refused key does not count as used.
+        await crud_api_keys.check(api_key, request)
 
-    # Whether the time is due or not, so that an endpoint always begins in the same state. And before the write, since a
-    # session may send that to another engine: no request holds one connection while it waits for another.
-    if not has_begun:
-        await _commit_own_transaction(session)
-    if api_key.last_used_at is None or api_key.last_used_at <= now - LAST_USED_INTERVAL:
-        await session.execute(_write_of_use(api_key.id, now))
+        # Whether the time is due or not, so that an endpoint always begins in the same state. And before the write,
+        # since a session may send that to another engine: no request holds one connection while it waits for another.
         if not has_begun:
             await _commit_own_transaction(session)
-
-    # An application may call this itself, without the settings of kwik.
-    settings = settings_if_any(request)
-    if getattr(settings, "RECORD_AUDIT_USER", False):
-        set_audit_user(session, user.id)
+        if api_key.last_used_at is None or api_key.last_used_at <= now - LAST_USED_INTERVAL:
+            await session.execute(_write_of_use(api_key.id, now))
+            if not has_begun:
+                await _commit_own_transaction(session)
 
     # Store user on request state so has_permission can resolve it
     # without triggering the JWT dependency chain.

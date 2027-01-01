@@ -893,21 +893,21 @@ from kwik.routers import ApiKeyRouter
 class ApiKey(ApiKeyColumns, Base):
     __tablename__ = "api_keys"
 
-    # What the key may be used for, as "report" or "export". A key without a scope opens nothing.
+    # What the key may do: "read", "write" or both. A key without a scope opens nothing.
     scopes: Mapped[list[str]] = mapped_column(ARRAY(String), server_default="{}")
 
 
 class AppApiKeys(CRUDApiKeys[ApiKey]):
     async def check(self, api_key: ApiKey, request: HTTPConnection) -> None:
-        # The tags of a route say what it is about. An `ApiKeyRouter` takes its prefix, unless you give it others.
-        if set(request.scope["route"].tags).isdisjoint(api_key.scopes):
+        # This holds as long as no GET route of yours changes anything.
+        needed = "read" if request.scope["method"] in {"GET", "HEAD"} else "write"
+        if needed not in api_key.scopes:
             raise AccessDeniedError("This key has no scope for this route")
 
 
 crud_api_keys = use_crud_api_keys(AppApiKeys())
 
 reports_router = ApiKeyRouter(prefix="/report")
-exports_router = ApiKeyRouter(prefix="/export")
 
 
 @reports_router.get("/{year}")
@@ -915,19 +915,21 @@ async def report_of_year(year: int, context: ApiKeyContext) -> str:
     return f"The report of {year} for {context.user.name}"
 
 
-@exports_router.get("/{year}")
-async def export_of_year(year: int, context: ApiKeyContext) -> str:
-    return f"The export of {year} for {context.user.name}"
+@reports_router.post("/{year}")
+async def renew_report_of_year(year: int, context: ApiKeyContext) -> str:
+    return f"{context.user.name} has renewed the report of {year}"
 
 
-async def issue_key_for_reports(user_id: int, context: Context) -> NewApiKey[ApiKey]:
-    return await crud_api_keys.issue(name="reports", user_id=user_id, context=context, columns={"scopes": ["report"]})
+async def issue_key_to_read(user_id: int, context: Context) -> NewApiKey[ApiKey]:
+    return await crud_api_keys.issue(name="reports", user_id=user_id, context=context, columns={"scopes": ["read"]})
 ```
 
-With both routers in your application, a key from `issue_key_for_reports` opens `/report/{year}` and gets a `403` from `/export/{year}`.
+With the router in your application, a key from `issue_key_to_read` can `GET /report/{year}` and gets a `403` for a `POST` there. A key that has both scopes can do both.
 
-- `columns` has values for the columns that you have added, by the names of their attributes. A column of Kwik, or a name that is no column, as that of a relationship, is a `TypeError`. A column that needs a value and gets none is an error of the database, as for any model.
+- `columns` has values for the columns that you have added, by the names of their attributes. A column that Kwik has or sets, also an audit column of your class such as `creator_user_id`, or a name that is no column, as that of a relationship, is a `TypeError`. A column that needs a value and gets none is an error of the database, as for any model.
 - Kwik awaits `check` last, for a key that exists, is not revoked and has not expired, and whose user is active. What `check` raises is the answer, and the key does not count as used then: `last_used_at` stays as it was. Write `check` with `async def`.
+- `check` gets no session: `async_object_session(api_key)`, of `sqlalchemy.ext.asyncio`, is that of the request. What it writes for a key that it lets in is committed before the endpoint begins, with the user of the key as its audit user where [`RECORD_AUDIT_USER`](database.md#audit-user) records that. If a dependency has queried with the session before, it is committed or rolled back with the request instead.
+- What `check` writes there for a key that it refuses is rolled back with the request, so count refused attempts elsewhere, as in the log or in a session of their own.
 - `check` can only refuse more: `has_permission` of a route counts as before, with the permissions of the user.
 - The route `issue_key` above gives no scopes, so its keys would open nothing here. Let it hand `columns={"scopes": ...}` to `issue`, with a schema of yours that says which scopes a client may ask for.
 

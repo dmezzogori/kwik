@@ -1073,6 +1073,24 @@ def set_audit_user(session: AsyncSession | Session, user_id: int | None) -> None
         sync_session.info[_AUDIT_USER_KEY] = user_id
 
 
+@contextmanager
+def _audit_user_unless_it_raises(session: AsyncSession, user_id: int) -> Generator[None]:
+    """
+    Say who writes, as `set_audit_user` does, and take that back if the block raises.
+
+    For what lets somebody in only at the end of the block: a caller that catches the error goes on with whoever the
+    session had before.
+    """
+    info = _kwik_session(session, needed_by="set_audit_user").info
+    before = info.get(_AUDIT_USER_KEY)
+    set_audit_user(session, user_id)
+    try:
+        yield
+    except BaseException:
+        set_audit_user(session, before)
+        raise
+
+
 def _kwik_session(session: AsyncSession | Session, *, needed_by: str) -> Session:
     """
     Return the sync session of a ``KwikAsyncSession``, given either of the two.

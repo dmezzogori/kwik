@@ -1002,17 +1002,20 @@ print(line, refusal(RuntimeError, lambda: crud.use_crud_{table}(crud.{name}())))
 
 
 def test_the_columns_that_issue_takes() -> None:
-    """A synonym, an expression and a hybrid property are none, and a second name for a column of kwik is kwik's."""
+    """A synonym, an expression and a hybrid property are none; audit columns and second names are kwik's."""
     run_python("""
 from sqlalchemy import func
 from sqlalchemy.ext.hybrid import hybrid_property
 from sqlalchemy.orm import column_property, synonym
 from kwik.crud import crud_api_keys
+from kwik.models import TimeStampsMixin
 from kwik.models.plain import Permission, Role, User
 
-class ApiKey(ApiKeyColumns, Base):
+class ApiKey(ApiKeyColumns, TimeStampsMixin, Base):
     __tablename__ = "api_keys"
     note: Mapped[str] = mapped_column(server_default="")
+    # Without a foreign key, which would leave `user` of kwik two ways to the users.
+    creator_user_id: Mapped[int | None]
     remark = synonym("note")
     shout = column_property(func.upper("shout"))
 
@@ -1032,5 +1035,6 @@ def issue(name):
 
 for name in ("remark", "shout", "memo"):
     assert refusal(TypeError, lambda: issue(name)) == f"ApiKey has no column for: {name}"
-assert refusal(TypeError, lambda: issue("digest")) == "kwik sets these columns itself: digest"
+for name in ("digest", "creator_user_id", "creation_time"):
+    assert refusal(TypeError, lambda: issue(name)) == f"kwik sets these columns itself: {name}"
 """)

@@ -6,8 +6,7 @@ from datetime import UTC, datetime
 from functools import partial
 from typing import TYPE_CHECKING, Any, Final, cast
 
-from sqlalchemy import Column, inspect, select
-from sqlalchemy.orm import MappedColumn
+from sqlalchemy import select
 
 from kwik._parts import PARTS, Part, handle_of
 from kwik._removed_names import removed_names
@@ -18,6 +17,7 @@ from kwik.models._registry import declared_model, refuse_other_model
 
 from ._generics import ModelAttribute, types_for
 from ._query import is_out_of_range
+from ._values import names_of
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -32,8 +32,8 @@ _RANDOM_BYTES = 32
 _SUFFIX_LENGTH = 4
 # As the column has it.
 _LONGEST_PREFIX = 8
-# The columns that kwik's class for the table has. `issue` sets each, or leaves it to the database.
-_KWIK_COLUMNS: Final = frozenset(name for name, value in vars(ApiKeyColumns).items() if isinstance(value, MappedColumn))
+# The arguments of `issue` that are columns too.
+_ARGUMENTS: Final = frozenset({"expires_at", "name", "prefix", "user_id"})
 _NO_CLASS = (
     "A class for API keys names the class that has the table: class AppApiKeys(CRUDApiKeys[ApiKey]), or none, as "
     "class AppApiKeys(CRUDApiKeys)"
@@ -106,7 +106,8 @@ class CRUDApiKeys[K: ApiKeyColumns = ApiKeyColumns]:
 
         Raises:
             BadRequestError: If the expiry has passed
-            TypeError: If `columns` names a column that kwik sets, or what is no column of the class
+            TypeError: If `columns` names a column that kwik has or sets, audit columns among them, or what is no
+                column of the class
             ValueError: If the prefix is too long or has another character, or if the expiry has no time zone
 
         """
@@ -138,24 +139,18 @@ class CRUDApiKeys[K: ApiKeyColumns = ApiKeyColumns]:
 
     def _refuse_columns(self, columns: Mapping[str, object]) -> None:
         """Raise a `TypeError` for a name that is no column of the application."""
-        of_columns = {
-            each.key: each.columns
-            for each in inspect(self.model).column_attrs
-            # An expression of a `column_property` is an attribute of this kind too.
-            if all(isinstance(column, Column) for column in each.columns)
-        }
-        # By the column too: an application can map one of kwik's under a name of its own.
-        kwiks = {
-            column
-            for name, mapped in of_columns.items()
-            for column in mapped
-            if not _KWIK_COLUMNS.isdisjoint((name, column.name))
-        }
-        reserved = {name for name, mapped in of_columns.items() if not kwiks.isdisjoint(mapped)}
-        if taken := sorted(columns.keys() & reserved):
+        names = names_of(self.model)
+        refused = columns.keys() - names.added
+        if taken := sorted(refused & names.kwiks):
             msg = f"kwik sets these columns itself: {', '.join(taken)}"
+            if arguments := [f"`{name}`" for name in taken if name in _ARGUMENTS]:
+                *others, last = arguments
+                said = f"{', '.join(others)} and {last} are arguments" if others else f"{last} is an argument"
+                msg = f"{msg}; {said} of `issue`"
             raise TypeError(msg)
-        if unknown := sorted(columns.keys() - of_columns.keys()):
+        if refused:
+            # A key can be anything that a mapping takes, also what cannot be sorted or joined.
+            unknown = sorted(name if isinstance(name, str) else repr(name) for name in refused)
             msg = f"{self.model.__name__} has no column for: {', '.join(unknown)}"
             raise TypeError(msg)
 
@@ -166,6 +161,10 @@ class CRUDApiKeys[K: ApiKeyColumns = ApiKeyColumns]:
         `verify_api_key` awaits it at each request with an API key, once the key was found, is not revoked, has not
         expired and its user is active. What it raises is the answer, as an ``AccessDeniedError``. The key does not
         count as used then, and kwik has committed nothing before. Override it with ``async def``.
+
+        ``async_object_session(api_key)`` is the session of the request. With ``RECORD_AUDIT_USER`` the user of the key
+        is its audit user. What is written for a key that passes is committed before the endpoint, or with the request
+        if the session was in a transaction before. For a key that is refused it is rolled back with the request.
 
         Args:
             api_key: The row of the key, with its user

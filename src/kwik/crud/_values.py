@@ -48,6 +48,8 @@ class Names(NamedTuple):
     refused: set[str]
     # Ways to write a column that is no attribute of its own, with what each is.
     indirect: dict[str, str]
+    # Names of the columns that kwik's class has or that the server alone writes, second names for them among them.
+    kwiks: set[str]
 
 
 def _names_of_kwik(model: type[Base]) -> set[str]:
@@ -94,7 +96,7 @@ def names_of_the_hash(model: type[Base]) -> set[str]:
 def names_of(model: type[Base]) -> Names:
     """Return the names for the columns of `model`. One with which nothing is written is not among them."""
     mapper = inspect(model)
-    names = Names(set(), set(), set(), {})
+    names = Names(set(), set(), set(), {}, set())
     keys = set(mapper.primary_key)
     kwiks = _names_of_kwik(model)
     for attribute in mapper.column_attrs:
@@ -108,9 +110,12 @@ def names_of(model: type[Base]) -> Names:
             names.refused.update(both)
         else:
             names.writable.add(attribute.key)
-    names.indirect.update(_second_names(mapper, kwiks))
+    second = _second_names(mapper, kwiks)
+    names.indirect.update(second)
     names.writable.difference_update(names.indirect)
     names.added.update(names.writable - kwiks)
+    # Before the synonyms and hybrid properties, which are no columns.
+    names.kwiks.update(names.refused, second, names.writable - names.added)
     for name, descriptor in mapper.all_orm_descriptors.items():
         if isinstance(descriptor, hybrid_property) and descriptor.fset is not None:
             names.indirect[name] = "a hybrid property"

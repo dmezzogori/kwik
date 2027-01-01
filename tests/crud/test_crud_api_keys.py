@@ -51,6 +51,8 @@ KWIK_COLUMNS = (
     "user_id",
 )
 VALUE = "a value of the caller"
+# Those of them that `issue` has an argument for, and what the error says of them.
+ARGUMENTS = "`expires_at`, `name`, `prefix` and `user_id` are arguments of `issue`"
 
 
 async def issue(context: Context, user: User, **given: object) -> NewApiKey:
@@ -119,14 +121,28 @@ async def test_an_expiry_that_cannot_be(admin_context: Context, regular_user: Us
 
 
 async def test_the_columns_that_kwik_sets(admin_context: Context, regular_user: User) -> None:
-    """None of them can be given, the error has their names alone, and no key is made."""
+    """None of them can be given, the error has their names and no value, and no key is made."""
     columns = dict.fromkeys(reversed(KWIK_COLUMNS), VALUE)
 
     with pytest.raises(TypeError) as caught:
         await issue(admin_context, regular_user, columns=columns)
 
-    assert str(caught.value) == f"kwik sets these columns itself: {', '.join(KWIK_COLUMNS)}"
+    assert str(caught.value) == f"kwik sets these columns itself: {', '.join(KWIK_COLUMNS)}; {ARGUMENTS}"
     assert await crud_api_keys.keys_of(user_id=regular_user.id, context=admin_context) == []
+
+
+@pytest.mark.parametrize(
+    ("name", "said"),
+    [("name", "; `name` is an argument of `issue`"), ("key_hash", "")],
+)
+async def test_a_column_that_issue_has_an_argument_for(
+    admin_context: Context, regular_user: User, name: str, said: str
+) -> None:
+    """The error says to give it as the argument, and says nothing of the kind for the others."""
+    with pytest.raises(TypeError) as caught:
+        await issue(admin_context, regular_user, columns={name: VALUE})
+
+    assert str(caught.value) == f"kwik sets these columns itself: {name}{said}"
 
 
 @pytest.mark.parametrize("name", ["user", "scopse"])
@@ -137,6 +153,20 @@ async def test_a_name_that_is_no_column(admin_context: Context, regular_user: Us
 
     assert str(caught.value) == f"{ApiKey.__name__} has no column for: {name}"
     assert await crud_api_keys.keys_of(user_id=regular_user.id, context=admin_context) == []
+
+
+@pytest.mark.parametrize(
+    ("names", "said"),
+    [((1,), "1"), ((b"note",), "b'note'"), (("scopse", 1), "1, scopse")],
+)
+async def test_a_name_that_is_no_string(
+    admin_context: Context, regular_user: User, names: tuple[object, ...], said: str
+) -> None:
+    """It is refused as a name that is no column, and shown by its `repr`."""
+    with pytest.raises(TypeError) as caught:
+        await issue(admin_context, regular_user, columns=dict.fromkeys(names, VALUE))
+
+    assert str(caught.value) == f"{ApiKey.__name__} has no column for: {said}"
 
 
 async def test_a_key_for_nobody(admin_context: Context, session: KwikAsyncSession) -> None:

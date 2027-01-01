@@ -7,12 +7,12 @@ from typing import TYPE_CHECKING, Any, ClassVar
 
 import pytest
 from fastapi import FastAPI, HTTPException, Request, status
-from sqlalchemy import event, inspect
+from sqlalchemy import event, inspect, select
 from sqlalchemy.ext.asyncio import async_object_session
 from sqlalchemy.orm import selectinload, with_loader_criteria
 
 from kwik.crud import CRUDApiKeys, CRUDUsers
-from kwik.database import KwikAsyncSession
+from kwik.database import KwikAsyncSession, set_audit_user
 from kwik.dependencies.api_key import ApiKeyContext, verify_api_key
 from kwik.dependencies.permissions import has_permission
 from kwik.exceptions import AccessDeniedError, KwikError, kwik_exception_handler
@@ -24,6 +24,7 @@ from kwik.testing import using
 from kwik.testing.client import KwikClient
 from kwik.testing.fixtures import bind_app_sessions
 from tests.app_models import ApiKey, Permission, Role, User
+from tests.models.models_for_audit import Line, Memo
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Callable
@@ -271,6 +272,36 @@ class TestTheCheckOfTheApplication:
         def check(self, api_key: ApiKeyColumns, request: HTTPConnection) -> None:  # type: ignore[override]
             """Let the key pass, if anybody came so far."""
 
+    class Writes(CRUDApiKeys):
+        """Its `check` writes a line, which has to keep who has written it, and can refuse the key then."""
+
+        def __init__(self, *, refuses: bool = False) -> None:
+            """Say whether it refuses."""
+            super().__init__()
+            self.refuses = refuses
+
+        async def check(self, api_key: ApiKeyColumns, request: HTTPConnection) -> None:  # noqa: ARG002 - not needed
+            """Add the line to the session of the request, and send it before a refusal."""
+            session = async_object_session(api_key)
+            assert session is not None
+            session.add(Line())
+            if self.refuses:
+                await session.flush()
+                raise AccessDeniedError(REFUSAL)
+
+    class RaisesOnce(CRUDApiKeys):
+        """Its `check` raises what it was given at the first request, and lets the key pass after that."""
+
+        def __init__(self, error: Exception) -> None:
+            """Keep the error."""
+            super().__init__()
+            self.errors = [error]
+
+        async def check(self, api_key: ApiKeyColumns, request: HTTPConnection) -> None:  # noqa: ARG002 - not needed
+            """Raise the error, if it was not raised yet."""
+            if self.errors:
+                raise self.errors.pop()
+
     async def _key(self, session: KwikAsyncSession, **given: Any) -> tuple[ApiKey, str]:  # noqa: ANN401
         """Make a user with a key, and commit both."""
         plaintext, key_hash = _make_key()
@@ -354,6 +385,88 @@ class TestTheCheckOfTheApplication:
 
         assert response.status_code == status.HTTP_401_UNAUTHORIZED
         assert keys.asked == []
+
+    async def test_what_it_writes_has_the_owner_of_the_key(self, client: KwikClient, session: KwikAsyncSession) -> None:
+        """Where the application records who writes: the line needs a creator."""
+        client.app.state.settings = BaseKwikSettings(RECORD_AUDIT_USER=True)
+        api_key, plaintext = await self._key(session)
+
+        with using(crud_api_keys=self.Writes()):
+            response = await client.get("/test/protected", headers={"X-API-Key": plaintext})
+
+        assert response.status_code == status.HTTP_200_OK
+        assert (await session.scalars(select(Line.creator_user_id))).all() == [api_key.user_id]
+
+    async def test_what_it_writes_for_a_refused_key_is_not_there(
+        self, client: KwikClient, session: KwikAsyncSession
+    ) -> None:
+        """Also when the application records who writes."""
+        client.app.state.settings = BaseKwikSettings(RECORD_AUDIT_USER=True)
+        _, plaintext = await self._key(session)
+
+        with using(crud_api_keys=self.Writes(refuses=True)):
+            response = await client.get("/test/protected", headers={"X-API-Key": plaintext})
+
+        assert response.status_code == status.HTTP_403_FORBIDDEN
+        assert (await session.scalars(select(Line.creator_user_id))).all() == []
+
+    @pytest.mark.parametrize("named", [False, True], ids=["nobody", "somebody"])
+    async def test_after_a_refusal_that_the_application_catches(
+        self, session: KwikAsyncSession, *, named: bool
+    ) -> None:
+        """The session says who writes as before, and not the owner of the refused key."""
+        _, plaintext = await self._key(session)
+        before = (await _create_user(session, email="before@example.com")).id if named else None
+        set_audit_user(session, before)
+        app = FastAPI()
+        app.state.settings = BaseKwikSettings(RECORD_AUDIT_USER=True)
+        request = Request({"type": "http", "app": app})
+
+        with using(crud_api_keys=self.Writes(refuses=True)), pytest.raises(AccessDeniedError):
+            await verify_api_key(request=request, x_api_key=plaintext, session=session)
+        memo = Memo()
+        session.add(memo)
+        await session.flush()
+
+        assert memo.creator_user_id == before
+
+    async def test_in_a_transaction_of_the_caller(self, session: KwikAsyncSession) -> None:
+        """Nothing is committed then: what `check` writes is committed or rolled back by the caller."""
+        _, plaintext = await self._key(session)
+        commits: list[object] = []
+        event.listen(session.sync_session, "after_commit", commits.append)
+        await session.execute(select(User.id))
+        app = FastAPI()
+        app.state.settings = BaseKwikSettings(RECORD_AUDIT_USER=True)
+
+        with using(crud_api_keys=self.Writes()):
+            await verify_api_key(request=Request({"type": "http", "app": app}), x_api_key=plaintext, session=session)
+
+        assert commits == []
+        await session.rollback()
+        assert (await session.scalars(select(Line.creator_user_id))).all() == []
+
+    @pytest.mark.parametrize(
+        ("error", "answer"),
+        [
+            (HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, REFUSAL), status.HTTP_429_TOO_MANY_REQUESTS),
+            (RuntimeError(REFUSAL), status.HTTP_500_INTERNAL_SERVER_ERROR),
+        ],
+        ids=["of HTTP", "any other"],
+    )
+    async def test_another_error_of_it(
+        self, client: KwikClient, session: KwikAsyncSession, error: Exception, answer: int
+    ) -> None:
+        """An `HTTPException` is the answer, any other one that is no `KwikError` a 500; the key works afterwards."""
+        _, plaintext = await self._key(session)
+        headers = {"X-API-Key": plaintext}
+
+        with using(crud_api_keys=self.RaisesOnce(error)):
+            async with client.sibling(raise_server_exceptions=False) as lenient:
+                refused = await lenient.get("/test/protected", headers=headers)
+            accepted = await client.get("/test/protected", headers=headers)
+
+        assert (refused.status_code, accepted.status_code) == (answer, status.HTTP_200_OK)
 
     async def test_a_plain_function_lets_nobody_in(self, session: KwikAsyncSession) -> None:
         """The first request fails, and the key does not count as used."""

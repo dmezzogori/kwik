@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 from sqlalchemy import insert, select, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import selectinload
 
 from kwik.crud import Context, crud_api_keys, crud_permissions, crud_roles, crud_users
@@ -139,6 +140,21 @@ async def test_an_api_key_with_the_column(baker: Any, admin_context: UserCtx) ->
     await admin_context.session.refresh(key)
 
     assert (key.note, key.name, key.user_id) == (COMPANY, "till", baker.id)
+
+
+async def test_an_api_key_without_a_value_that_its_column_needs(
+    baker: Any,  # noqa: ANN401 - as above
+    session: KwikAsyncSession,
+    admin_context: UserCtx,
+) -> None:
+    """The error of the database comes through as it is, as for any model, and says of no key that it is there."""
+    # The column of the application has no default then. The rollback of the test brings it back.
+    await session.execute(text("ALTER TABLE api_keys ALTER COLUMN note DROP DEFAULT"))
+
+    async with session.begin_nested():
+        with pytest.raises(IntegrityError):
+            await crud_api_keys.issue(name="till", user_id=baker.id, context=admin_context)
+        await session.rollback()
 
 
 async def test_a_relationship_of_the_application(baker: Any, session: KwikAsyncSession) -> None:  # noqa: ANN401 - as above
