@@ -49,6 +49,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Python 3.14 is the minimum.** With it `greenlet` 3.2.3 and `psycopg` 3.2.10 are the lowest versions, the first with wheels for it, and the extra `testing` asks for `pytest` 8.4.2 or later, since an older one cannot collect kwik's fixtures.
 - **FastAPI 0.165.2 or later is needed**, where it was 0.164.0. An older one imports a module of `opentelemetry` that is deprecated since 1.46, so `import kwik` was an error where warnings are errors, as in the tests of an application with `-W error`.
 
+### Fixed
+
+- **A strict type checker asks for no type arguments where they say nothing.** `def make_store(...) -> SqlAuthSessionStore:` needs none any more, and neither do `CookieSessions` and `LinkedLogins`: without them such a class is about whatever class of yours it is given. `has_permission` and `has_any_permission` are declared to return `params.Depends`, and the methods of `CRUDApiKeys` that take a context say that any context will do. Pyright in strict mode reported each of them as partially unknown.
+
 ## [2.9.0] - 2026-12-30
 
 Errors have a code by which a client tells them apart, stored files and API keys have the functions that each application wrote itself, a row knows who wrote it also when no `AutoCRUD` did, and a test run needs one PostgreSQL server. All of it is there to be asked for. An application that works with 2.8.0 needs no change, unless one of the points under "Changed" is about it: look above all at the callbacks of `after_commit` and at error classes of your own.

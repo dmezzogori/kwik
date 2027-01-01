@@ -33,7 +33,7 @@ def _refuse_no_permission(gate: str, permissions: tuple[str, ...]) -> None:
         raise ValueError(msg)
 
 
-def has_permission(*permissions: str) -> Depends:
+def has_permission(*permissions: str) -> params.Depends:
     """
     Endpoint dependency to check if the current user has the required permissions.
 
@@ -59,7 +59,7 @@ def has_permission(*permissions: str) -> Depends:
     return Depends(with_rule(check_permissions, AccessRule("all", permissions)))
 
 
-def has_any_permission(*permissions: str) -> Depends:
+def has_any_permission(*permissions: str) -> params.Depends:
     """
     Endpoint dependency to check if the current user has at least one of the permissions.
 

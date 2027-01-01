@@ -95,7 +95,7 @@ def _check_limits(idle: timedelta | None, lifetime: timedelta | None) -> None:
             raise ValueError(msg)
 
 
-class CookieSessions[Row: CookieSessionColumns]:
+class CookieSessions[Row: CookieSessionColumns = Any]:
     """
     Sessions in a cookie, for people who are no users of kwik, on a table of the application.
 

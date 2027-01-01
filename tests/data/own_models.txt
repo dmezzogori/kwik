@@ -4,12 +4,15 @@ A module of an application with classes of its own, for a type checker: it refus
 It is no Python file, so that the checks of kwik's own sources do not find what is wrong in it.
 """
 
+# So that a generic class of kwik without type arguments is an error, as with `mypy --strict`, unless it has defaults.
+# mypy: disallow-any-generics
+
 from collections.abc import Sequence
-from datetime import datetime
+from datetime import datetime, timedelta
 from functools import partial
 from typing import Annotated, Any, assert_type
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, params
 from fastapi.requests import HTTPConnection
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -18,7 +21,17 @@ from sqlalchemy.orm import Mapped, mapped_column, selectinload
 from kwik import Kwik
 from kwik.api import PermissionSchemas, RoleSchemas, UserSchemas, build_api_router
 from kwik.api.endpoints.users import update_myself
-from kwik.auth import AuthSessionStore, IssuedSession, LinkedLoginColumns, LinkedLogins, open_linked_session
+from kwik.auth import (
+    AuthSessionColumns,
+    AuthSessionStore,
+    CookieSessionColumns,
+    CookieSessions,
+    IssuedSession,
+    LinkedLoginColumns,
+    LinkedLogins,
+    SqlAuthSessionStore,
+    open_linked_session,
+)
 from kwik.crud import (
     AutoCRUD,
     Context,
@@ -38,7 +51,14 @@ from kwik.crud import (
 )
 from kwik.crud import crud_api_keys as kwiks_api_keys
 from kwik.crud import crud_users as kwiks_users
-from kwik.dependencies import UserContext, current_user, get_current_user, get_user_context
+from kwik.dependencies import (
+    UserContext,
+    current_user,
+    get_current_user,
+    get_user_context,
+    has_any_permission,
+    has_permission,
+)
 from kwik.models import ApiKeyColumns, Base, PermissionColumns, RecordInfoMixin, RoleColumns, UserColumns
 from kwik.mail import MailSettings, SmtpSender
 from kwik.models.plain import Permission
@@ -288,6 +308,51 @@ async def make_a_key(user: CurrentUser, context: AppUserContext) -> str:
     assert_type(noted, NewApiKey[ApiKey])
     assert_type(await crud_api_keys.revoke_any(key_id=1, context=context), ApiKey)
     return issued.key
+
+
+async def keys_without_a_user(context: NoUserCtx) -> None:
+    """A task, which has no user, may use each method for keys."""
+    await crud_api_keys.issue(name="till", user_id=1, context=context)
+    await crud_api_keys.keys_of(user_id=1, context=context)
+    await crud_api_keys.revoke(key_id=1, user_id=1, context=context)
+    await crud_api_keys.revoke_any(key_id=1, context=context)
+    await crud_api_keys.revoke_all_of(user_id=1, context=context)
+
+
+class UserSession(AuthSessionColumns, Base):
+    """The sessions of the application."""
+
+    __tablename__ = "user_sessions"
+
+
+class MemberSession(CookieSessionColumns, Base):
+    """The sessions of people who are no users."""
+
+    __tablename__ = "member_sessions"
+
+
+# A generic class of kwik takes any class of the application where no type argument says which, also an object that
+# was made before: these classes are invariant, so the columns of kwik alone would refuse it.
+def make_store(session: AsyncSession) -> SqlAuthSessionStore:
+    """Make the store of a request."""
+    store = SqlAuthSessionStore(session, UserSession)
+    return store
+
+
+def member_sessions() -> CookieSessions:
+    """Make the sessions of the members."""
+    sessions = CookieSessions(MemberSession, cookie="__Host-member", idle=timedelta(days=1))
+    return sessions
+
+
+def the_links() -> LinkedLogins:
+    """Return the links."""
+    return linked_logins
+
+
+def gates() -> list[params.Depends]:
+    """Put the gates of kwik in a list."""
+    return [assert_type(has_permission("project_read"), params.Depends), has_any_permission("project_read")]
 
 
 async def seed(session: AsyncSession, app_settings: BaseKwikSettings) -> None:

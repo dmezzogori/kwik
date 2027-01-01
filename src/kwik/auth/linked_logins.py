@@ -152,7 +152,7 @@ def _check_names(provider: str, subject: str, limits: Mapping[str, int]) -> None
             raise ValueError(msg)
 
 
-class LinkedLogins[L: LinkedLoginColumns]:
+class LinkedLogins[L: LinkedLoginColumns = Any]:
     """
     The links of an application from its accounts to logins at somebody else.
 

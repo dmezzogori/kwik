@@ -68,7 +68,7 @@ class AuthSessionColumns:
         return _record_of(self)
 
 
-class SqlAuthSessionStore[Row: AuthSessionColumns]:
+class SqlAuthSessionStore[Row: AuthSessionColumns = Any]:
     """
     An `AuthSessionStore` that keeps the sessions in a table of the application.
 
