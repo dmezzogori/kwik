@@ -326,8 +326,26 @@ assert "permissions" not in attributes
 """,
             ),
             ('    __mapper_args__ = {"exclude_properties": {"roles", "permissions"}}', ""),
+            (
+                "",
+                """
+    __mapper_args__ = {"properties": {"role_names": __table__.c.roles}}
+
+    @declared_attr
+    def permission_names(cls) -> Mapped[str]:
+        return column_property(cls.__table__.c.permissions)
+""",
+            ),
         ],
-        ids=["other names", "excluded", "not included", "a prefix", "by a function", "by the base"],
+        ids=[
+            "other names",
+            "excluded",
+            "not included",
+            "a prefix",
+            "by a function",
+            "by the base",
+            "other names, told to the mapper and by a function",
+        ],
     )
     def test_a_column_of_a_table_under_another_name(self, base: str, declaration: str) -> None:
         """The database may have a column `roles` or `permissions`, if the attribute of that name stays kwik's."""
@@ -349,6 +367,80 @@ class User(UserColumns, Shared):
 configure_mappers()
 assert User.roles.property.mapper.class_ is Role
 assert isinstance(vars(UserColumns)["permissions"], property) and User.permissions is UserColumns.permissions
+""")
+
+    @pytest.mark.parametrize("name", ["roles", "permissions"])
+    @pytest.mark.parametrize("value", ["property(lambda self: [])", "hybrid_property(lambda self: self.name)"])
+    def test_a_property_beside_a_column_of_a_table(self, name: str, value: str) -> None:
+        """SQLAlchemy leaves the column out then, and a property of the application may replace what kwik has."""
+        run_python(f"""
+from sqlalchemy import Column, String, Table, inspect
+from sqlalchemy.ext.hybrid import hybrid_property
+from kwik.models.plain import Permission, Role
+{COLUMNS_OF_A_USER}
+class User(UserColumns, Base):
+    __table__ = Table("users", Base.metadata, *columns_of_a_user(), Column("{name}", String))
+    {name} = {value}
+
+configure_mappers()
+assert "{name}" not in inspect(User).attrs
+""")
+
+    def test_a_property_of_a_base_beside_a_column_of_a_table(self) -> None:
+        """SQLAlchemy puts it into the class where kwik has a relationship, and there the column is left out too."""
+        run_python(f"""
+from sqlalchemy import Column, String, Table, inspect
+from kwik.models.plain import Permission, Role
+{COLUMNS_OF_A_USER}
+class Shared:
+    roles = property(lambda self: [])
+
+class User(Shared, UserColumns, Base):
+    __table__ = Table("users", Base.metadata, *columns_of_a_user(), Column("roles", String))
+
+configure_mappers()
+assert "roles" not in inspect(User).attrs
+""")
+
+    @pytest.mark.parametrize(
+        "argument",
+        [
+            '"exclude_properties": (name for name in ["secret"])',
+            '"include_properties": iter([each.key for each in columns_of_a_user()])',
+        ],
+    )
+    def test_looking_at_a_class_uses_nothing_of_it_up(self, argument: str) -> None:
+        """An iterator is there for SQLAlchemy, which would else map the columns that the application leaves out."""
+        run_python(f"""
+from sqlalchemy import Column, String, Table, inspect
+from kwik.models.plain import Permission, Role
+{COLUMNS_OF_A_USER}
+class User(UserColumns, Base):
+    __table__ = Table("users", Base.metadata, *columns_of_a_user(), Column("secret", String))
+    __mapper_args__ = {{{argument}}}
+
+configure_mappers()
+assert "secret" not in inspect(User).attrs and "email" in inspect(User).attrs
+""")
+
+    def test_the_arguments_of_the_mapper_are_asked_for_once(self) -> None:
+        """By kwik, and then by SQLAlchemy."""
+        run_python(f"""
+from sqlalchemy import Table
+from sqlalchemy.orm import declared_attr
+from kwik.models.plain import Permission, Role
+{COLUMNS_OF_A_USER}
+calls = []
+
+class User(UserColumns, Base):
+    __table__ = Table("users", Base.metadata, *columns_of_a_user())
+
+    @declared_attr.directive
+    def __mapper_args__(cls) -> dict[str, str]:
+        calls.append(cls)
+        return {{}}
+
+assert calls == [User, User]
 """)
 
     def test_the_schema_of_the_metadata(self) -> None:
@@ -688,6 +780,28 @@ class User(UserColumns, Base):
         )
     ),
     Refused(
+        "a table with a column of such a name, which an iterator leaves out",
+        "",
+        """
+class User(UserColumns, Base):
+    __table__ = Table("users", MetaData(), *columns_of_a_user(), Column("roles", String))
+    __mapper_args__ = {"exclude_properties": iter(["roles"])}
+""",
+        ("User", "'roles'", "UserColumns", "__table__.c.roles"),
+    ),
+    Refused(
+        "a table with a column permissions, beside a property of a mixin",
+        """
+class Shared:
+    permissions = property(lambda self: [])
+""",
+        """
+class User(Shared, UserColumns, Base):
+    __table__ = Table("users", MetaData(), *columns_of_a_user(), Column("permissions", String))
+""",
+        ("User", "'permissions'", "UserColumns", "__table__.c.permissions"),
+    ),
+    Refused(
         "an expression of the name of the property, which a mixin makes",
         """
 class Counted:
@@ -745,6 +859,43 @@ configure_mappers()
 
         for part in refused.texts:
             assert part in text
+
+    @pytest.mark.parametrize(
+        ("value", "end"),
+        [
+            ("column_property(literal(1))", "give the attribute another name"),
+            (
+                "composite(Pair, mapped_column('a', String), mapped_column('b', String))",
+                "give the attribute another name",
+            ),
+            (
+                "synonym('name')",
+                "Declare 'roles' as a relationship again, and make the other one its synonym(\"roles\")",
+            ),
+        ],
+        ids=["an expression", "a composite", "a synonym"],
+    )
+    def test_what_is_no_column_gets_no_advice_for_one(self, value: str, end: str) -> None:
+        """The error speaks of a column in the database only where there is one."""
+        text = run_python(f"""
+from dataclasses import dataclass
+from sqlalchemy import String, literal
+from sqlalchemy.orm import column_property, composite, synonym
+
+@dataclass
+class Pair:
+    a: str
+    b: str
+
+def declare():
+    class User(UserColumns, Base):
+        __tablename__ = "users"
+        roles = {value}
+
+print(refusal(TypeError, declare))
+""")
+
+        assert text.endswith(end)
 
     def test_a_class_that_a_registry_maps_without_a_base(self) -> None:
         """It is refused too, and is gone with the class: only then SQLAlchemy forgets what it has begun."""

@@ -80,12 +80,11 @@ class User(UserColumns, Base):
   only `ApiKey` is missing, and when all four are, as in an `env.py` that does not import the module with the models. So
   read the first migration that Alembic writes after the change: it should drop none of these tables.
 - **There is one class for each table**, with the name of the table that kwik has, on `kwik.models.Base`. A role has
-  no `user_count` of its own, since kwik sets that, and nothing but a relationship takes the place of one of kwik's, as
-  `roles` of a user. The same holds for `permissions` of a user, which is a property: a property of your own may replace
-  it, and a column may not. A column in the database can have such a name, if the attribute has another one:
-  `role_names = mapped_column("roles")`. Anything else is a `TypeError` when Python reads the class, and so is
-  `kwik.models.plain.User` beside a `User` of your own. A class that is derived from yours, as `Reader(User)`, is none
-  for the table.
+  no `user_count` of its own, since kwik sets that. No column, expression or synonym takes the place of a relationship of
+  kwik, as `roles` of a user, or of the property `permissions` of a user. A class that breaks one of these rules is a
+  `TypeError` when Python reads it, and so is `kwik.models.plain.User` beside a `User` of your own. A column in the
+  database can have such a name, if the attribute has another one: `role_names = mapped_column("roles")`. A class that is
+  derived from yours, as `Reader(User)`, is none for the table.
 - **`UserRole` and `RolePermission`** are still in `kwik.models`. They are mapped when the third of `User`, `Role` and
   `Permission` is there, so import these before you use one of the two in a statement at the top of a module.
 - **A model with `AuthSessionColumns`** comes after the `User`.
