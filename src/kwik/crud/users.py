@@ -15,7 +15,8 @@ when another transaction writes it at the same time, and the transaction of the 
 A class of an application may replace what says what a user may do, and a column may decide about it then. So `create`,
 `update` and the two methods that take values look at what the account and the caller hold before and after such a
 write, in a savepoint, and refuse what the caller lacks. The password of a new user is hashed inside of it then, and the
-connection is held meanwhile.
+connection is held meanwhile. The rule in use counts, that of `crud_users`, also when another object of a class derived
+from `CRUDUsers` writes.
 
 The schemas write the domain of an email in lower case. `create_if_not_exist` looks for an email as it was given, and
 then as the schemas write it. `get_by_email`, and with it the login, compares exactly.
@@ -442,7 +443,8 @@ def _with_guard(cls: type[CRUDUsers[Any]], name: str) -> Callable[..., Any] | No
         context = _given(write, "context", args, given)
         creates = name.startswith("create")
         entity_id = None if creates else _given(write, "entity_id", args, given)
-        if context is None or (entity_id is None and not creates) or not self._looks_at_rights(context):
+        users = self._with_the_rule()
+        if context is None or (entity_id is None and not creates) or not users._looks_at_rights(context):  # noqa: SLF001
             return await write(*args, **given)
         key = _NO_ACCOUNT if creates else tuple(self._key_values(entity_id))
         session = _session_itself(context.session).sync_session
@@ -456,7 +458,7 @@ def _with_guard(cls: type[CRUDUsers[Any]], name: str) -> Callable[..., Any] | No
         call = _GuardedWrite(session, task, key)
         token = _guarded_writes.set((*_guarded_writes.get(), call))
         try:
-            async with self._rights_kept(key, context=context, created=call.created if creates else ()):
+            async with users._rights_kept(key, context=context, created=call.created if creates else ()):  # noqa: SLF001
                 result = await write(*args, **given)
                 call.created.append(result)
                 return result
@@ -868,6 +870,17 @@ class CRUDUsers[U: UserColumns = UserColumns](AutoCRUD[MaybeUserCtx, U, UserRegi
     def _has_a_rule_of_its_own(self) -> bool:
         """Return whether a class has replaced what says what a user may do, so that a column may decide about it."""
         return not all(self._is_kwiks_own(name) for name in _RULES)
+
+    def _with_the_rule(self) -> CRUDUsers[Any]:
+        """
+        Return the object whose rule says what a write of this one gives.
+
+        That is the one in use, `crud_users`, if its class has a rule of its own: it answers every request, so it counts
+        for whichever object writes, also for one whose class has another rule. Without such a rule in use this object
+        goes by its own, as one does that a test or a script makes and gives to nobody.
+        """
+        in_use = _part.in_use()
+        return self if in_use is None or not in_use._has_a_rule_of_its_own() else in_use  # noqa: SLF001
 
     def _looks_at_rights(self, context: MaybeUserCtx) -> bool:
         """

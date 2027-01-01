@@ -158,6 +158,7 @@ nothing. With such a class these points are new, unless `PRIVILEGE_ESCALATION_GU
   write gives the account or the user of the context a permission that this user lacks. A creation is refused too, if
   the new account holds anything that its creator lacks. Putting a user into a role and taking one out are refused when
   your rule gives the user or the caller such a permission for it, and a change of a role when it gives the caller one.
+  The rule of `crud_users` counts also for a write through an object of another class derived from `CRUDUsers`.
   A script or a task that writes as a user without rights of their own takes `Context(session=session, user=None)`,
   with which nothing is checked.
 - **Each such write runs in a savepoint, and your methods are called more often**: for the account and for the user of

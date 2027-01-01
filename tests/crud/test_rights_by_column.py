@@ -30,7 +30,7 @@ from tests.app_models import Permission, Role, User
 from tests.crud.models_for_tests import Child, Folder, Note, Parent
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 
     from kwik.crud import MaybeUserCtx, UserCtx
     from kwik.database import KwikAsyncSession
@@ -1127,6 +1127,68 @@ class TestOtherSources:
         assert (await set_level(staff[OFFICER], staff[JUNIOR], MANAGER, session)).surname == MANAGER
         with pytest.raises(AccessDeniedError):
             await set_level(staff[CLERK], staff[JUNIOR], OFFICER, session)
+
+
+class TestAnotherObject:
+    """An application has one rule, that of the object in use, whichever object writes."""
+
+    class ForImports(CRUDUsers[User]):
+        """Beside the class that kwik has got, and without a rule."""
+
+    class ForEverybody(CRUDUsers[User]):
+        """It says of everybody that they may do everything."""
+
+        async def permission_names(self, *, user: User, context: MaybeUserCtx) -> frozenset[str]:  # noqa: ARG002
+            """Return all that there is."""
+            return frozenset(LEVELS[MANAGER] | ADMINISTRATION)
+
+    @pytest.mark.parametrize("kind", [CRUDUsers[User], ForImports, ForEverybody])
+    async def test_it_asks_the_rule_in_use(
+        self, session: KwikAsyncSession, staff: dict[str, User], kind: type[CRUDUsers[User]]
+    ) -> None:
+        """Each of the four methods refuses what the caller lacks by that rule, and lets the rest pass."""
+        users, context, target = kind(), Context(session=session, user=staff[CLERK]), staff[JUNIOR].id
+
+        async def write_each(level: str) -> AsyncGenerator[Awaitable[User]]:
+            values = registration(level, email="values@example.com").model_dump(exclude={"password"})
+            yield users.update(entity_id=target, obj_in=UserProfileUpdate(surname=level), context=context)
+            yield users.update_from_values(entity_id=target, values={"surname": level}, context=context)
+            yield users.create(obj_in=registration(level), context=context)
+            yield users.create_from_values(values=values, context=context)
+
+        async for write in write_each(MANAGER):
+            with pytest.raises(AccessDeniedError):
+                await write
+        async for write in write_each(CLERK):
+            assert (await write).surname == CLERK
+
+    async def test_its_own_rule_counts_where_the_one_in_use_has_none(
+        self, session: KwikAsyncSession, staff: dict[str, User]
+    ) -> None:
+        """As for an object that a test or a script makes itself, and gives to nobody."""
+        context, sent = Context(session=session, user=staff[CLERK]), UserProfileUpdate(surname=MANAGER)
+
+        with using(crud_users=CRUDUsers[User]()):
+            with pytest.raises(AccessDeniedError):
+                await ByLevel().update(entity_id=staff[JUNIOR].id, obj_in=sent, context=context)
+            updated = await self.ForImports().update(entity_id=staff[JUNIOR].id, obj_in=sent, context=context)
+
+        assert updated.surname == MANAGER
+
+    async def test_a_method_in_use_that_writes_through_it(
+        self, session: KwikAsyncSession, staff: dict[str, User], replace_crud_users: ReplaceCRUDUsers
+    ) -> None:
+        """Both are one call for the same account, which is looked at when all is written."""
+        imports = self.ForImports()
+
+        class HandsOver(ByLevel):
+            async def update(self, *, entity_id: int, obj_in: UserProfileUpdate, context: MaybeUserCtx) -> User:
+                await imports.update(entity_id=entity_id, obj_in=UserProfileUpdate(surname=MANAGER), context=context)
+                return await super().update(entity_id=entity_id, obj_in=obj_in, context=context)
+
+        replace_crud_users(HandsOver)
+
+        assert (await set_level(staff[CLERK], staff[JUNIOR], CLERK, session)).surname == CLERK
 
 
 class TestTheSwitch:

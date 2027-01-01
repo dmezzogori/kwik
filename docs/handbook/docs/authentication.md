@@ -1102,11 +1102,13 @@ Your own endpoints can apply the rule with `await kwik.dependencies.forbid_privi
 
 ### Columns that give rights {#rights-by-column}
 
-When your class of `crud_users` replaces `permission_names`, `dormant_permission_names` or `get_permissions`, a column of yours may decide what somebody may do, as a level does. So the guard then looks at what a write gives. `create`, `update`, `create_from_values` and `update_from_values` of `crud_users` read what the account and the caller hold before and after the write, and raise an `AccessDeniedError`, a `403`, when it gives more than the caller has:
+When your class of `crud_users` replaces `permission_names`, `dormant_permission_names` or `get_permissions`, a column of yours may decide what somebody may do, as a level does. So the guard then looks at what a write gives. `create`, `update`, `create_from_values` and `update_from_values` read what the account and the caller hold before and after the write, and raise an `AccessDeniedError`, a `403`, when it gives more than the caller has:
 
 - **What the account holds after the write and did not hold before, the caller needs**, and so for everything that a new account holds. Whoever holds the permissions of a level can give it, and a level can always be lowered, also one's own.
 - **The caller gains nothing**, whoever's row is written: a column of one account may give rights to another, as the name of a deputy.
 - **What the account would only have again one day**, because it is among its [dormant permissions](autocrud.md#permission-source) after the write and was not before, the caller needs too, unless they hold `role_update` and `permission_update` together.
+
+That holds for `crud_users` and for every other object of a class derived from `CRUDUsers`, as one that you make beside it for an import. An application has one rule, so that of `crud_users` counts there too, also where the class of the other object has another one.
 
 The check is around the whole call, so it sees what an override of yours writes before and after `super()`, and it also counts in the endpoints that are yours. What was written is undone, in the database and in the objects of the session, so code that catches the error can go on with the transaction. The `detail` is `The change gives permissions that you lack`, and the warning in the log is the one described above. Without a user in the context, as in a registration or a seed, nothing is checked.
 
@@ -1127,7 +1129,7 @@ The guard counts on a few things:
 And it does not see everything:
 
 - **What others gain by a change of a role.** A new name, if your rule goes by it, or a switch may give something to everybody who is in the role, and a role that takes something away gives it back when it is switched off or loses its users. Kwik looks at the caller there, and at the one user who is taken out.
-- **A table of yours that hangs on a role or a user**, when your own code writes it. The same goes for a statement, an object that a flush writes, and `crud_roles`, outside of the four methods.
+- **A table of yours that hangs on a role or a user**, when your own code writes it. The same goes for what is written outside of the four methods: by a statement, by the flush of an object that was changed, by `crud_roles`, and by a class of yours for users that is derived from `AutoCRUD` directly.
 - **What is taken away.** Whoever may change a role or assign one can take a right from others by it that they lack themselves, if only a column says that the role gives or takes that right.
 
 If your rule works like this, guard these routes yourself.
