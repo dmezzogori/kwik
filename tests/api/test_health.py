@@ -297,6 +297,8 @@ async def test_a_database_that_hangs_with_an_open_connection(
                 response, seconds = await timed(client)
                 assert (response.status_code, response.json()) == (HTTPStatus.SERVICE_UNAVAILABLE, DATABASE_FAILED)
                 assert seconds < TIMEOUT + MARGIN
+            # No check has begun meanwhile, which would need a connection for itself. The one more is the driver's, on
+            # which it asks the server to end the statement.
             assert forwarder.connections <= opened + 1
             assert (await timed(client, HEALTH))[1] < MARGIN
 

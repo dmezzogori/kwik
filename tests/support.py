@@ -52,6 +52,12 @@ INACTIVE_PASSWORD = "inactivepassword123"
 WAIT_LIMIT = 30.0
 POLL_SECONDS = 0.02
 NORMAL_CLOSURE = 1000
+# A client of PostgreSQL begins with the length of its message in four bytes and the version of the protocol in two: 3,
+# or 1234 when it asks for an encryption or for the end of a statement.
+_HEAD_BYTES = 6
+_PROTOCOL = slice(4, _HEAD_BYTES)
+_PROTOCOLS = {(3).to_bytes(2), (1234).to_bytes(2)}
+_CHUNK_BYTES = 65536
 WAITING = text("SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'")
 # Waits up to 10 seconds for each connection to end.
 END_STATEMENT = text(
@@ -121,7 +127,12 @@ async def converse(
 
 
 class Forwarder:
-    """A port on this host that passes everything on to a database, as long as `flows` is set."""
+    """
+    A port on this host that passes everything on to a database, as long as `flows` is set.
+
+    `connections` counts those that speak to a database, and no others are passed on: some programs look at each port
+    that is opened on their computer, and send it an HTTP request.
+    """
 
     def __init__(self, settings: BaseKwikSettings) -> None:
         """Take the settings of the database."""
@@ -151,23 +162,33 @@ class Forwarder:
         await asyncio.gather(*self._pipes, return_exceptions=True)
         if self._server is not None:
             self._server.close()
+            self._server.close_clients()
 
     async def _forward(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        """Connect a client with the database."""
+        """Connect a client with the database, when it has begun as one of PostgreSQL does."""
+        try:
+            head = await reader.readexactly(_HEAD_BYTES)
+        except asyncio.IncompleteReadError, ConnectionError:
+            head = b""
+        if head[_PROTOCOL] not in _PROTOCOLS:
+            writer.close()
+            return
         self.connections += 1
         far_reader, far_writer = await asyncio.open_connection(self.host, self.target)
-        for source, target in ((reader, far_writer), (far_reader, writer)):
-            pipe = asyncio.create_task(self._pipe(source, target))
+        for source, target, first in ((reader, far_writer, head), (far_reader, writer, b"")):
+            pipe = asyncio.create_task(self._pipe(source, target, first))
             self._pipes.add(pipe)
             pipe.add_done_callback(self._pipes.discard)
 
-    async def _pipe(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        """Pass on what comes, or keep it while nothing flows."""
+    async def _pipe(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, first: bytes) -> None:
+        """Pass on what was read already and what comes, or keep it while nothing flows."""
         try:
-            while data := await reader.read(65536):
+            data = first or await reader.read(_CHUNK_BYTES)
+            while data:
                 await self.flows.wait()
                 writer.write(data)
                 await writer.drain()
+                data = await reader.read(_CHUNK_BYTES)
         except ConnectionError:
             pass
         finally:
