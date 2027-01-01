@@ -1798,17 +1798,24 @@ class TestHandbook:
         assert (await self.come_back(users, "staff", "ada")).status_code == HTTPStatus.UNAUTHORIZED
         assert await session.scalar(select(func.count()).where(User.email == EMAIL)) == 0
 
-    @pytest.mark.parametrize("claim", ["email", "name"])
-    async def test_a_provider_that_leaves_out_what_a_new_account_needs(
+    @pytest.mark.parametrize(
+        ("claim", "said"),
+        [("email", None), ("name", None), ("name", "Ada")],
+        ids=["no email", "no name", "a name of one word"],
+    )
+    async def test_a_provider_that_leaves_out_what_a_new_account_needs(  # noqa: PLR0913, PLR0917
         self,
         users: IdentityAwareTestClient,
         people: dict[str, dict[str, Any]],
         regular_user: User,
         session: KwikAsyncSession,
         claim: str,
+        said: str | None,
     ) -> None:
         """Nobody gets an account without it, and whoever is linked signs in all the same."""
         del people["ada"][claim]
+        if said is not None:
+            people["ada"][claim] = said
         accounts = select(func.count()).select_from(User)
         before = await session.scalar(accounts)
         assert (await self.come_back(users, "staff", "ada")).status_code == HTTPStatus.UNAUTHORIZED

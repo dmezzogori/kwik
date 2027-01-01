@@ -951,7 +951,7 @@ A schema that could write anything but the columns that it declares is an error 
 | a column of yours in a schema of users, while your `crud_users` replaces `has_permissions` and not `permission_names` | an override of [`permission_names`](autocrud.md#permission-source) |
 | `hashed_password` in a profile, also under another name that your class has for the column, or as an alias | nothing: leave it out, and also what reads it, such as a hybrid property, an expression or a nested schema, which Kwik does not see. `id` and the audit columns may be in a profile |
 
-A schema that is not derived from the one of Kwik is a `TypeError`, and everything in the table is a `ValueError`. A `field_serializer` for `is_active` has to give `True`, `False`, a number that is equal to 1 or 0, or, where your column takes it, `None`, which switches off: anything else is a `TypeError` at the request.
+A schema that is not derived from the one of Kwik is a `TypeError`, and everything in the table is a `ValueError`. A `field_serializer` for `is_active` has to give `True`, `False`, a number that is equal to 1 or 0, or `None`, which switches off and which your column and your profile both have to take. A `None` that the column refuses is an error of the database, and any other value a `TypeError` at the request.
 
 A route of your own that calls `update_myself` with a schema of yours gives it the schema for an update as well: `update_schema=AppUpdate`. Without it that is `UserProfileUpdate`, and a field that this does not have is a `TypeError`.
 

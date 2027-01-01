@@ -62,6 +62,8 @@ def settings(postgres) -> Settings:
         POSTGRES_DB=postgres.dbname,
         POSTGRES_USER=postgres.username,
         POSTGRES_PASSWORD=postgres.password,
+        POSTGRES_HIDE_PARAMETERS=False,
+        FIRST_SUPERUSER="admin@example.com",
     )
 ```
 

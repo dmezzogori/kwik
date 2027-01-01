@@ -120,7 +120,7 @@ async def kwik_user_columns(engine: AsyncEngine, kwik_schema: None) -> dict[str,
     return {"company": "Example", "works_in_id": works_in_id}
 ```
 
-A column with unique values cannot come from one fixture for several users. Let `kwik_user_columns` have the value of one user, which `admin_user` takes, override `regular_user` with another value, and give each further user its own, with `user_factory` or `with_user(columns=...)`. An admin of a `Scenario` is then `with_user(admin=True, columns=...)`, since `with_admin_user` takes no columns. The override gives all columns that need a value:
+A column with unique values cannot come from one fixture for several users. Let `kwik_user_columns` have the value of one user, which `admin_user` takes, override `regular_user` with another value, and give each further user its own, with `user_factory` or `with_user(columns=...)`. An admin of a `Scenario` is then `with_user(name=..., admin=True, columns=...)`, since `with_admin_user` takes no columns. The override gives all columns that need a value:
 
 ```python
 # conftest.py

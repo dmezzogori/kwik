@@ -850,7 +850,8 @@ async def ask_provider(answer: ProviderAnswer) -> Person:
         claims = (await client.get(f"{PROVIDER}/userinfo", headers=bearer)).raise_for_status().json()
     if not claims.get("sub"):
         raise BadRequestError("The provider does not say who this is")
-    # A provider may leave the email or the name out, which only somebody who gets an account needs.
+    # A provider may leave the email or the name out, or give a name of one word. Only somebody who gets an account
+    # needs all three.
     name, _, surname = (claims.get("name") or "").partition(" ")
     return Person(
         subject=claims["sub"],
@@ -967,7 +968,7 @@ async def log_in_staff(
     store: AuthSessions,
 ) -> Token:
     session = context.session
-    may_join = person.is_staff and person.email_is_verified and "" not in (person.email, person.name)
+    may_join = person.is_staff and person.email_is_verified and "" not in (person.email, person.name, person.surname)
     if may_join and await linked_logins.find(provider=PROVIDER, subject=person.subject, session=session) is None:
         values = {"name": person.name, "surname": person.surname, "email": person.email}
         user = await crud_users.create_from_values(values=values, context=context)
@@ -1237,7 +1238,7 @@ With the router in your application, a key from `issue_key_to_read` can `GET /re
 - Your class for the keys may have the audit columns of `RecordInfoMixin` or `UserMixin`. `issue` writes the user of its context as `creator_user_id`, and `revoke`, `revoke_any` and `revoke_all_of` write it as `last_modifier_user_id`. That is who has done it, whoever the key belongs to. For a context without a user it is the one that [`set_audit_user`](database.md#audit-user) has named. With neither of them, `issue` leaves the column empty, which the `creator_user_id` of the mixins does not take, and a revoke leaves `last_modifier_user_id` as it was, so that it can name whoever has changed the key before. A use of a key writes `last_used_at` and leaves `last_modification_time` as it was, unless a `check` of yours changes the row of the key, which is a change like any other.
 - Kwik awaits `check` last, for a key that exists, is not revoked and has not expired, and whose user is active. What `check` raises is the answer, and the key does not count as used then: `last_used_at` stays as it was. Write `check` with `async def`.
 - `check` gets no session: `async_object_session(api_key)`, of `sqlalchemy.ext.asyncio`, is that of the request. What it writes for a key that it lets in is committed before the endpoint begins, with the user of the key as its audit user where [`RECORD_AUDIT_USER`](database.md#audit-user) records that. If a dependency has queried with the session before, it is committed or rolled back with the request instead.
-- What `check` writes there for a key that it refuses is rolled back with the request, so count refused attempts elsewhere, as in the log. A dependency of yours that catches the error of `verify_api_key` and goes on calls `session.rollback()`, or what `check` has written is committed with the request.
+- What `check` writes there for a key that it refuses is rolled back with the request, so count refused attempts elsewhere, as in the log. A dependency of yours that catches the error of `verify_api_key` and goes on calls `await session.rollback()`, or what `check` has written is committed with the request.
 - `check` can only refuse more: `has_permission` of a route counts as before, with the permissions of the user.
 - The route `issue_key` above gives no scopes, so its keys would open nothing here. Let it hand `columns={"scopes": ...}` to `issue`, with a schema of yours that says which scopes a client may ask for.
 

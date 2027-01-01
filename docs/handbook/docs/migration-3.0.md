@@ -47,8 +47,8 @@ from kwik.models.plain import ApiKey, Permission, Role, User
 ```
 
 With all four imports the tables are the same but for one column, which [may be NULL now](#without-a-password). Import
-`ApiKey` too when no route of yours takes API keys: kwik 2.9 made the table `api_keys` for every application, and without the class the next
-`alembic revision --autogenerate` drops it.
+`ApiKey` too when no route of yours takes API keys: kwik 2.9 made the table `api_keys` for every application, and
+without the class the next `alembic revision --autogenerate` drops it.
 
 An application that has columns of its own for a user [declares the class][own-models] in place of that import, and
 imports its own class wherever it imported the one of kwik:
@@ -216,14 +216,19 @@ With accounts that have a password everything is as before. Some things are new 
     return create_token(user_id=user_id, password_hash=password_hash, settings=settings)
     ```
 
+  This drops every None, so for an account without a password it makes a token that the first password does not end.
+  A caller for such an account writes `create_token(user_id=user.id, password_hash=user.hashed_password,
+  settings=settings)`.
+
 - **For a type checker `user.hashed_password` is `str | None`.** `verify_password`, `check_password`,
   `password_fingerprint` and `create_token` take both. `generate_password_reset_token` does not: None is a `ValueError`,
   so ask first whether the account has a password.
 - **The `reason` of an `AuthenticationFailedError` and of a sign-in event can be `"no_password"`**, and that of the
   event `password_changed` can be `"invitation"`. Code that looks at each reason needs a case for these.
 - **`crud_users` has the methods `invite` and `set_first_password`** for [an invitation][inviting]. A method of your
-  class that has one of these names replaces that of kwik, and `POST /login/reset-password` calls `set_first_password`
-  with `user_id`, `email`, `password` and `context`.
+  class that has one of these names replaces that of kwik. For the link of an invitation, and not for that of a
+  forgotten password, `POST /login/reset-password` calls `set_first_password` with `user_id`, `email`, `password` and
+  `context`.
 - **The routes for a new password do not use `verify_password_reset_token` any more**, since they take the link of an
   invitation too. A test that patches it in `kwik.api.endpoints.login` or `kwik.api.endpoints.password_reset` does not
   find the name there. Give the route a token of `generate_password_reset_token` instead.
