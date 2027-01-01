@@ -164,8 +164,8 @@ async def _may_take_the_right(
     if user is not None:
         return user.is_active and await administers_access(user, context)
     if role is not None:
-        granted = await crud_roles.get_permissions_assigned_to(role=role, context=context) if role.is_active else ()
-        return any(each.name in ACCESS_ADMINISTRATION for each in granted)
+        granted = await crud_roles._names_granted_by(role=role, context=context) if role.is_active else ()  # noqa: SLF001
+        return any(name in granted for name in ACCESS_ADMINISTRATION)
     return permission is not None and permission.name in ACCESS_ADMINISTRATION
 
 

@@ -35,7 +35,7 @@ async def _forbid_taking(permission_id: int, context: UserContext, settings: Set
     permission = await crud_permissions.get_if_exist(entity_id=permission_id, context=context)
     if await administers_access(context.user, context):
         return permission
-    if await crud_permissions.get_roles_assigned_to(permission=permission, context=context):
+    if await crud_permissions._is_in_a_role(permission=permission, context=context):  # noqa: SLF001
         await refuse_beyond(
             actor=context.user,
             permissions=(permission.name,),

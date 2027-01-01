@@ -21,7 +21,7 @@ from sqlalchemy import or_, select, update
 
 from kwik._security_core import hash_api_key
 from kwik._state import settings_if_any
-from kwik.crud import Context, UserCtx
+from kwik.crud import Context, UserCtx, crud_users
 from kwik.database import _commit_own_transaction, _session_itself, set_audit_user
 from kwik.models._registry import declared
 
@@ -30,6 +30,8 @@ from .token import _HttpRequest  # noqa: TC001
 
 if TYPE_CHECKING:
     from sqlalchemy import Update
+
+    from kwik.models import UserColumns
 
 LAST_USED_INTERVAL: Final[timedelta] = timedelta(minutes=1)
 """How old ``ApiKey.last_used_at`` becomes before a request writes it again."""
@@ -54,7 +56,7 @@ def _write_of_use(key_id: int, now: datetime) -> Update:
     return write.execution_options(synchronize_session=False)
 
 
-async def _verify_api_key(
+async def _verify_api_key(  # noqa: C901
     *,
     request: _HttpRequest,
     x_api_key: Annotated[str | None, Header()] = None,
@@ -70,6 +72,10 @@ async def _verify_api_key(
     3. Key is not revoked (``revoked_at`` is null).
     4. Key is not expired (``expires_at`` is null or in the future).
     5. Linked user is active.
+
+    The user comes with the key, in one query. When `crud_users` has
+    ``select_options``, they are read through ``crud_users.get`` as well, as
+    for a bearer token.
 
     On success, stores the resolved user on ``request.state.api_key_user``,
     and returns a ``Context(session, user)`` for the CRUD services the endpoint
@@ -133,7 +139,10 @@ async def _verify_api_key(
         )
 
     # The query for the key has loaded its user, or none if the application leaves that user out of all queries.
-    user = api_key.user
+    user: UserColumns | None = api_key.user
+    if user is not None and crud_users.select_options:
+        # It does not apply these, and the application needs what they load wherever it has a user.
+        user = await crud_users.get(entity_id=user.id, context=Context(session=session, user=None))
     if user is None or not user.is_active:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,

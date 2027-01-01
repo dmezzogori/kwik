@@ -3,9 +3,10 @@
 from typing import TYPE_CHECKING
 
 import pytest
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 from kwik.core.enum import Permissions
-from kwik.crud import NoUserCtx, crud_users
+from kwik.crud import CRUDUsers, NoUserCtx, crud_users
 from kwik.crud import users as users_module
 from kwik.exceptions import (
     AuthenticationFailedError,
@@ -16,6 +17,7 @@ from kwik.exceptions import (
 )
 from kwik.models import RolePermission, UserRole
 from kwik.schemas import RoleProfile, UserPasswordChange, UserProfileUpdate, UserRegistration
+from kwik.security import verify_password
 from kwik.testing import assert_max_queries
 
 if TYPE_CHECKING:
@@ -54,6 +56,10 @@ async def _link(*, session: KwikAsyncSession, role: Role, permission_id: int, cr
     await session.flush()
 
 
+class _WrittenError(Exception):
+    """Ends a creation with the values that it was going to write."""
+
+
 class TestUserCRUD:
     """Test cases for user CRUD operations."""
 
@@ -88,6 +94,33 @@ class TestUserCRUD:
         # Try to create second user with same email
         with pytest.raises(DuplicatedEntityError):
             await crud_users.create(obj_in=user_data, context=no_user_context)
+
+    async def test_the_password_itself_is_never_written(self, no_user_context: NoUserCtx) -> None:
+        """Also where the class of the application has a column with the name of the field."""
+
+        class Base(DeclarativeBase): ...
+
+        class OldUser(Base):
+            __tablename__ = "users"
+
+            id: Mapped[int] = mapped_column(primary_key=True)
+            email: Mapped[str]
+            password: Mapped[str | None]
+            hashed_password: Mapped[str]
+
+            def __init__(self, **values: str) -> None:
+                raise _WrittenError(values)
+
+        crud = CRUDUsers()
+        crud.model = OldUser
+        somebody = UserRegistration(name="Anna", surname="Rossi", email=STORED_EMAIL, password=ONE_PASSWORD)
+
+        with pytest.raises(_WrittenError) as caught:
+            await crud.create(obj_in=somebody, context=no_user_context)
+
+        (values,) = caught.value.args
+        assert values.keys() == {"email", "hashed_password"}
+        assert verify_password(ONE_PASSWORD, values["hashed_password"])
 
     async def test_get_user_by_id(self, no_user_context: NoUserCtx, user_factory: UserFactory) -> None:
         """Test getting a user by ID."""

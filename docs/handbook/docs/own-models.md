@@ -62,7 +62,7 @@ class Project(Base, RecordInfoMixin):
     name: Mapped[str]
 ```
 
-- **Give a column of yours a default, or let it be NULL.** Kwik creates users too, as in `POST /users/`, and knows nothing of your column. Its own routes neither take your columns nor show them, so write a route for that.
+- **Give a column of yours a default, or let it be NULL.** Kwik creates users too, as in `POST /users/`, and knows nothing of your column. Its own routes neither take your columns nor show them, so write a route for that: `crud_users.create` and `crud_users.update` write [each column that your schema declares](autocrud.md#declared-columns).
 - **`lazy="raise"`** makes a relationship that nobody has loaded raise an error that names it, as those of Kwik do. See [Relationships in responses](writing-endpoints.md#relationships).
 
 Name your class in the brackets of `CRUDUsers`, and what its methods take and return is your `User`:
@@ -87,7 +87,7 @@ class AppUsers(CRUDUsers[User]):
 crud_users = use_crud_users(AppUsers())
 ```
 
-Kwik reads the user of a request through this object, so with these `select_options` each user has the departments loaded. That is one more statement for each request with a user. [The users, roles and permissions of Kwik](autocrud.md#parts) says more about `use_crud_users`, and `CRUDRoles[Role]`, `CRUDPermissions[Permission]` and `CRUDApiKeys[ApiKey]` work in the same way. Without a class in the brackets they work with yours too, and only a type checker does not know it.
+Kwik reads the user of a request through this object, so with these `select_options` each user has the departments loaded. That is one more statement for each request with a user, and two more for one with an API key, whose user is read again with the options. [The users, roles and permissions of Kwik](autocrud.md#parts) says more about `use_crud_users`, and `CRUDRoles[Role]`, `CRUDPermissions[Permission]` and `CRUDApiKeys[ApiKey]` work in the same way. Without a class in the brackets they work with yours too, and only a type checker does not know it.
 
 ## Types for your endpoints {#types}
 

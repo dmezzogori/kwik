@@ -43,9 +43,8 @@ class AtLeastOneFieldMixin(BaseModel):
 
     @model_validator(mode="after")
     def require_at_least_one_field(self) -> Self:
-        """Ensure at least one field is provided for update."""
-        provided_fields = [k for k, val in self.model_dump().items() if val is not None]
-        if not provided_fields:
+        """Ensure at least one field is provided for update. A null that a client has sent is one."""
+        if not self.model_fields_set:
             msg = "At least one field must be provided for update"
             raise ValueError(msg)
         return self

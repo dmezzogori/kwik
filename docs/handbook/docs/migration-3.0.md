@@ -103,6 +103,34 @@ still run:
 
 `AutoCRUD` takes `Context[User]` for a model with audit columns, as it takes `UserCtx`.
 
+What `create` and `update` of `crud_users`, `crud_roles` and `crud_permissions` write goes by
+[what the schema declares][declared-columns]. With the schemas of kwik nothing changes. For a schema of your own, look at
+these points:
+
+- **`crud_users.create` writes every column that the schema declares.** kwik 2.9 wrote `name`, `surname`, `email`,
+  `is_active` and the hash, and left the others out without a word. Code that sets the column after the call is no longer
+  needed. If a client should not set it, take the field out of the schema. A default of the schema is written too, also
+  when the client has not sent the field, so the default of the database counts only for a column that the schema does not
+  declare.
+- **A field for `id`, `hashed_password` or an audit column is a `TypeError`**, if the class has that column. `create` of
+  `crud_users` passed over it before, and `update` wrote it. Hand such a value to `create_from_values` or
+  `update_from_values`.
+- **What is in the dump of a schema and is no field of it is not written any more**, as an extra of `extra="allow"`, a
+  computed field or a name that a serializer adds. Declare the field.
+- **`create` of `crud_roles` and `crud_permissions` passes over a field that is no column**, where it raised a
+  `TypeError`.
+
+An update that has only a null is one now: `AtLeastOneFieldMixin`, `UserProfileUpdate`, `RoleUpdate` and `UserSelfUpdate`
+count what the client has sent, and no longer what has a value. So `{"team_id": null}` takes the value away, where the
+answer was a 422. A default of the schema does not count as sent. The fields of kwik refuse a null as before. In a schema of
+your own that is derived from one of these, a field such as `name: str | None = None` takes a null also if its column needs
+a value, and the database refuses that, which is a 500. Together with another field it was so before. Write
+`name: str = Field(default=None)` there: the client may leave it out, and a null is a 422.
+
+The `select_options` of `crud_users`, `crud_roles` and `crud_permissions` count in more places: for the user of an API key,
+and for the lists of users, roles and permissions [that belong to each other][select-options], as `GET /roles/{id}/users`.
+Each of these sends the statements that the options need. Options that leave rows out leave them out there too.
+
 ## Parts of kwik that you replace {#parts}
 
 An application whose users follow another rule set the class of `crud_users`. In 3.0 it gives kwik an instance of its
@@ -203,8 +231,10 @@ The table has each name that kwik 3.0 removes, with what to use instead. An impo
 The methods of the classes in `kwik.crud` are the same. For the four of `kwik.models`: where your application declares
 a class of its own, import that one and not the plain one, see [Models](#models).
 
+[declared-columns]: autocrud.md#declared-columns
 [own-models]: own-models.md
 [own-types]: own-models.md#types
+[select-options]: autocrud.md#select-options
 [use-settings]: writing-endpoints.md#use-settings
 [using]: autocrud.md#replacing-in-tests
 [changelog]: https://github.com/dmezzogori/kwik/blob/main/CHANGELOG.md

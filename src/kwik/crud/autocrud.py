@@ -637,6 +637,14 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
 
         return await self._reload(db_obj, context)
 
+    def _values_of_schema(self, obj_in: BaseModel, *, exclude_unset: bool) -> dict[str, Any]:
+        """
+        Return what `create` and `update` take from a schema, by name: here everything in its dump.
+
+        The classes for users, roles and permissions take less, since their rows say what somebody may do.
+        """
+        return obj_in.model_dump(exclude_unset=exclude_unset)
+
     async def create(self, *, obj_in: CreateSchemaType, context: Ctx) -> ModelType:
         """
         Create new record from schema data, flush it, and return it reloaded with ``select_options``.
@@ -647,7 +655,7 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
             DuplicatedEntityError: If the class has ``refuse_duplicates``, and a row with the same unique values exists
 
         """
-        return await self._insert_row(obj_in.model_dump(), context)
+        return await self._insert_row(self._values_of_schema(obj_in, exclude_unset=False), context)
 
     async def create_from_values(self, *, values: Mapping[str, object], context: Ctx) -> ModelType:
         """
@@ -736,7 +744,7 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
         # Check the class, not the object: reading an unloaded attribute of the object would load it, which an
         # async session cannot do implicitly. Setting it needs no load.
         mapped_class = type(db_obj)
-        data = obj_in.model_dump(exclude_unset=True)
+        data = self._values_of_schema(obj_in, exclude_unset=True)
         return await self._change_row(
             db_obj, {name: value for name, value in data.items() if hasattr(mapped_class, name)}, context
         )

@@ -296,6 +296,8 @@ class ProductCRUD(AutoCRUD[UserCtx, Product, ProductCreate, ProductUpdate, int])
 
 `get()`, `get_if_exist()`, `get_multi()` and `create_if_not_exist()` read with the options, and `create()` and `update()` return the object with them loaded. The options also load deferred columns (`undefer`).
 
+The methods of Kwik that list users, roles or permissions by what they have to do with each other apply the options of the class for the rows that they return: `crud_roles.get_users_with()` and `get_users_without()` those of `crud_users`, `crud_users.get_roles()` those of `crud_roles`, and so on. So do the routes that answer with them, as `GET /roles/{id}/users`. Options that leave rows out, as `with_loader_criteria`, leave them out of these lists too. They do not change what somebody may do: `has_permissions()`, `has_roles()` and the [escalation guard](authentication.md#escalation-guard) count every row.
+
 `update()` reads the object again and unloads every relationship that `select_options` does not name, also one that a query of your own had loaded before. If a response contains it, name it in `select_options`, or load it again after the update with `await context.session.refresh(product, ["creator"])`. An update that replaces a whole collection needs that collection in `select_options` too.
 
 What `get()` does with an object that the session already holds depends on the options:
@@ -417,6 +419,34 @@ What `use_crud_users` returns is the object that `kwik.crud.crud_users` is too. 
 `use_crud_roles`, `use_crud_permissions` and `use_crud_api_keys` do the same for `crud_roles`, `crud_permissions` and `crud_api_keys`, with the classes `CRUDRoles[Role]`, `CRUDPermissions[Permission]` and `CRUDApiKeys[ApiKey]`.
 
 Derive the class from `CRUDUsers` so that it keeps every method Kwik calls: besides those above these are `get_by_email`, `authenticate`, `change_password`, `reset_password`, `admin_reset_password`, `permission_names`, `dormant_permission_names`, `has_permissions`, `get_permissions` and `get_roles`. Kwik awaits each and passes `context=`. An override that is a plain function, or that takes no `context`, fails at the first request that needs it.
+
+### What a schema writes {#declared-columns}
+
+The rows of users, roles and permissions say what somebody may do. So `create()` and `update()` of `crud_users`, `crud_roles` and `crud_permissions` write a field only if the schema declares it and the class has a column of that name. An endpoint of yours can take a column of yours with a schema of yours:
+
+```python
+from kwik.dependencies import NoUserContext
+from kwik.schemas import UserProfile, UserRegistration
+
+from myapp.models import User
+from myapp.users import crud_users
+
+
+class CompanyRegistration(UserRegistration):
+    company: str  # a column of your `User`
+
+
+@router.post("/sign-up", response_model=UserProfile)
+async def sign_up(user_in: CompanyRegistration, context: NoUserContext) -> User:
+    return await crud_users.create(obj_in=user_in, context=context)
+```
+
+- **The values are those of `model_dump()`**, and `create()` also writes the defaults of the schema. `crud_users.create()` writes the hash in place of the `password`.
+- **Anything else in the dump is passed over**: what a client has added to a schema with `extra="allow"`, a computed field, an alias, and a name that a serializer adds.
+- **A field that is no column is passed over too**, such as a relationship, a synonym or a hybrid property. An override of `create()` or `update()` can read it.
+- **`id`, `hashed_password`, `creation_time`, `last_modification_time`, `creator_user_id` and `last_modifier_user_id` are for the server.** A schema that declares one which the class has is a `TypeError` at each use, also under another name that the class gives to the column. For such a value use [`create_from_values()` or `update_from_values()`](#server-values).
+
+Whoever may send the schema may set its columns. So leave out of a schema for one's own account what an administrator should decide. A class of yours that is derived from `AutoCRUD` directly takes everything in the dump, as before.
 
 ### Another object in a test {#replacing-in-tests}
 

@@ -97,8 +97,8 @@ class UserSelfUpdate(BaseModel):
 
     @model_validator(mode="after")
     def require_at_least_one_field(self) -> Self:
-        """Ensure at least one profile field is provided for update."""
-        if self.name is None and self.surname is None and self.email is None:
+        """Ensure at least one profile field is provided for update. A null that a client has sent is one."""
+        if not self.model_fields_set - {"current_password"}:
             msg = "At least one field must be provided for update"
             raise ValueError(msg)
         return self

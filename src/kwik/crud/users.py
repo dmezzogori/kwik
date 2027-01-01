@@ -38,14 +38,16 @@ from kwik.models._registry import declared, refuse_other_model
 from kwik.schemas import UserPasswordChange, UserProfileUpdate, UserRegistration
 
 from ._duplicates import refuse_duplicate
-from ._loading import roles_with_user_count
+from ._loading import options_of, roles_with_user_count
 from ._names import ExactName, by_each_spelling, email_spelling, schema_spelling
+from ._values import values_from
 from .autocrud import AutoCRUD
 from .context import MaybeUserCtx
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
+    from pydantic import BaseModel
     from sqlalchemy import ColumnElement, FromClause, Label, Row, Select
     from sqlalchemy.ext.asyncio import AsyncSession
     from sqlalchemy.orm import Session, UOWTransaction
@@ -277,26 +279,26 @@ class CRUDUsers[U: UserColumns = UserColumns](AutoCRUD[MaybeUserCtx, U, UserRegi
         stmt = select(self.model).where(self.model.email == email)
         return (await context.session.execute(stmt)).scalar_one_or_none()
 
+    def _values_of_schema(self, obj_in: BaseModel, *, exclude_unset: bool) -> dict[str, Any]:
+        """Take the columns that the schema declares, and nothing else that is in its dump."""
+        return values_from(obj_in, self.model, exclude_unset=exclude_unset)
+
     async def create(self, *, obj_in: UserRegistration, context: MaybeUserCtx) -> U:
         """
         Create new user with hashed password, flush it, and return it reloaded with ``select_options``.
 
-        This method overrides the superclass to ensure that the user's password
-        is securely hashed before being stored in the database. The base class
-        does not handle password hashing, so this override is necessary for
-        proper security.
+        It writes each column that the schema declares, and the hash in place of the password. For a value that the
+        server decides, an override hands it with the others to `create_from_values`, which hashes nothing.
 
         Raises:
             DuplicatedEntityError: If a user with the email exists
+            TypeError: If the schema declares a field for the key, the hash of the password or an audit column
 
         """
-        db_obj = self.model(
-            name=obj_in.name,
-            surname=obj_in.surname,
-            email=obj_in.email,
-            is_active=obj_in.is_active,
-            hashed_password=await hash_password(obj_in.password),
-        )
+        values = self._values_of_schema(obj_in, exclude_unset=False)
+        # Also where the application has a column of this name.
+        values.pop("password", None)
+        db_obj = self.model(**values, hashed_password=await hash_password(obj_in.password))
         async with refuse_duplicate(context.session, self.model):
             context.session.add(db_obj)
             await context.session.flush()
@@ -305,11 +307,12 @@ class CRUDUsers[U: UserColumns = UserColumns](AutoCRUD[MaybeUserCtx, U, UserRegi
 
     async def update(self, *, entity_id: int, obj_in: UserProfileUpdate, context: MaybeUserCtx) -> U:
         """
-        Update a user as `AutoCRUD.update` does.
+        Update a user as `AutoCRUD.update` does, with the columns that the schema declares.
 
         Raises:
             EntityNotFoundError: If the user does not exist
             DuplicatedEntityError: If another user has the new email
+            TypeError: As `create`
 
         """
         async with refuse_duplicate(context.session, self.model):
@@ -539,7 +542,12 @@ class CRUDUsers[U: UserColumns = UserColumns](AutoCRUD[MaybeUserCtx, U, UserRegi
 
     async def has_roles(self, *, user: U, roles: Sequence[str], context: MaybeUserCtx) -> bool:
         """Check if the user holds all the roles provided; inactive roles are held by no one."""
-        user_role_names = {role.name for role in await self.get_roles(user=user, context=context)}
+        if self._is_kwiks_own("get_roles"):
+            # Without the `select_options`, which may leave a role out and load what only an answer needs.
+            held = await roles_with_user_count(context.session, self._roles_of(user))
+        else:
+            held = await self.get_roles(user=user, context=context)
+        user_role_names = {role.name for role in held}
         return all(role in user_role_names for role in roles)
 
     async def get_permissions(self, *, user: U, context: MaybeUserCtx) -> list[PermissionColumns]:
@@ -548,7 +556,8 @@ class CRUDUsers[U: UserColumns = UserColumns](AutoCRUD[MaybeUserCtx, U, UserRegi
 
         One query: the permissions of each active role the user holds, role by role in assignment order. A class that
         overrides `permission_names` gets the rows with those names, in the order of the names; one that has no row is
-        held all the same, and not listed.
+        held all the same, and not listed. They come with the ``select_options`` of `crud_permissions`, each of which
+        may send another query.
         """
         if self._is_kwiks_own("permission_names"):
             stmt = (
@@ -566,6 +575,7 @@ class CRUDUsers[U: UserColumns = UserColumns](AutoCRUD[MaybeUserCtx, U, UserRegi
                 .where(declared.Permission.name.in_(names))
                 .order_by(declared.Permission.name)
             )
+        stmt = stmt.options(*options_of("crud_permissions"))
         return list((await context.session.scalars(stmt)).unique().all())
 
     async def get_roles(self, *, user: U, context: MaybeUserCtx) -> list[RoleColumns]:
@@ -574,15 +584,20 @@ class CRUDUsers[U: UserColumns = UserColumns](AutoCRUD[MaybeUserCtx, U, UserRegi
 
         One query, which also loads each role's current ``user_count``, so the roles serialize as role profiles.
         A deactivated role is held by no one. ``user.roles`` stays the raw
-        assignment list, for screens that manage assignments.
+        assignment list, for screens that manage assignments. The roles come with the ``select_options`` of
+        `crud_roles`, each of which may send another query.
         """
-        stmt = (
+        return await roles_with_user_count(context.session, self._roles_of(user).options(*options_of("crud_roles")))
+
+    @staticmethod
+    def _roles_of(user: UserColumns) -> Select[RoleColumns]:
+        """Return the select of the active roles of a user, in assignment order."""
+        return (
             select(declared.Role)
             .join(UserRole, UserRole.role_id == declared.Role.id)
             .where(UserRole.user_id == user.id, declared.Role.is_active.is_(True))
             .order_by(UserRole.id)
         )
-        return await roles_with_user_count(context.session, stmt)
 
 
 # As they are here: a function that somebody assigns to the class later is not kwik's own.
@@ -593,6 +608,7 @@ _KWIKS_OWN: Final = {
         "dormant_permission_names",
         "has_permissions",
         "get_permissions",
+        "get_roles",
         "authenticate",
         "change_password",
     )

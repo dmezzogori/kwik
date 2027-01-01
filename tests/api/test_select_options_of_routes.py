@@ -1,0 +1,232 @@
+"""
+The routes whose statement is not that of a CRUD class load what the class for their rows asks for all the same.
+
+Ten routes of kwik list users, roles or permissions by what they have to do with each other. An application shows a
+relationship there as in the other routes, so they apply the `select_options` of `crud_users`, `crud_roles` or
+`crud_permissions`, whichever is in use when the request comes.
+"""
+
+from http import HTTPStatus
+from typing import TYPE_CHECKING, Any, ClassVar
+
+import pytest
+from sqlalchemy import inspect, select
+from sqlalchemy.orm import joinedload, selectinload, undefer, with_loader_criteria
+
+from kwik._access import ACCESS_ADMINISTRATION
+from kwik.core.enum import Permissions
+from kwik.crud import CRUDPermissions, CRUDRoles, CRUDUsers, crud_permissions, crud_roles, crud_users
+from kwik.seed import ADMIN_ROLE
+from kwik.testing import Scenario, captured_statements, using
+from tests.app_models import Permission, Role, User
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from sqlalchemy.sql.base import ExecutableOption
+
+    from kwik.crud import UserCtx
+    from kwik.database import KwikAsyncSession
+    from kwik.testing import IdentityAwareTestClient
+    from kwik.testing.fixtures.factories import PermissionFactory, RoleFactory, UserFactory
+
+API = "/api/v1"
+ROLE = "bakers"
+OTHER_ROLE = "millers"
+PERMISSION = "bread:bake"
+MEMBER = "baker"
+# One more for the rows of the answer, and one for the user who asks, whom kwik reads through `crud_users`.
+ONE_MORE, TWO_MORE = 1, 2
+
+
+def _with_options(*options: ExecutableOption) -> dict[type, Any]:
+    """Return an object of each CRUD class with the options, by the class."""
+    made = {}
+    for kind in (CRUDUsers, CRUDRoles, CRUDPermissions):
+
+        class Own(kind):
+            select_options: ClassVar[tuple[ExecutableOption, ...]] = options
+
+        made[kind] = Own()
+    return made
+
+
+@pytest.fixture
+async def ids(
+    role_factory: RoleFactory, user_factory: UserFactory, admin_context: UserCtx, session: KwikAsyncSession
+) -> dict[str, int]:
+    """Return the ids of a user, of their role, and of the permission that it grants; the session holds none of them."""
+    role = await role_factory(name=ROLE, permissions=[PERMISSION])
+    await role_factory(name=OTHER_ROLE)
+    user = await user_factory(name=MEMBER)
+    await crud_roles.assign_user(role=role, user=user, context=admin_context)
+    (permission,) = await crud_roles.get_permissions_assigned_to(role=role, context=admin_context)
+    found = {"user": user.id, "role": role.id, "permission": permission.id}
+    session.expunge_all()
+    return found
+
+
+@pytest.mark.parametrize(
+    ("path", "part", "options", "more"),
+    [
+        ("/roles/{role}/users", "crud_users", [selectinload(User.roles)], TWO_MORE),
+        ("/roles/{role}/available-users", "crud_users", [selectinload(User.roles)], TWO_MORE),
+        ("/roles/{role}/permissions", "crud_permissions", [selectinload(Permission.roles)], ONE_MORE),
+        ("/roles/{role}/available-permissions", "crud_permissions", [selectinload(Permission.roles)], ONE_MORE),
+        ("/users/{user}/roles", "crud_roles", [selectinload(Role.permissions)], ONE_MORE),
+        ("/users/{user}/permissions", "crud_permissions", [selectinload(Permission.roles)], ONE_MORE),
+        ("/users/me/roles", "crud_roles", [selectinload(Role.permissions)], ONE_MORE),
+        ("/users/me/permissions", "crud_permissions", [selectinload(Permission.roles)], ONE_MORE),
+        ("/permissions/{permission}/roles", "crud_roles", [selectinload(Role.permissions)], ONE_MORE),
+        ("/permissions/{permission}/available-roles", "crud_roles", [selectinload(Role.permissions)], ONE_MORE),
+    ],
+)
+async def test_a_route_sends_one_statement_more_for_a_relationship(  # noqa: PLR0913, PLR0917
+    identity_aware_client: IdentityAwareTestClient,
+    admin_user: User,
+    session: KwikAsyncSession,
+    ids: dict[str, int],
+    path: str,
+    part: str,
+    options: list[ExecutableOption],
+    more: int,
+) -> None:
+    """The answer is the same, and the route asks the object that is in use at the request."""
+    kinds = {"crud_users": CRUDUsers, "crud_roles": CRUDRoles, "crud_permissions": CRUDPermissions}
+    own = _with_options(*options)[kinds[part]]
+
+    with captured_statements(session) as before:
+        plain = await identity_aware_client.get_as(admin_user, API + path.format(**ids))
+    with using(**{part: own}), captured_statements(session) as after:
+        loaded = await identity_aware_client.get_as(admin_user, API + path.format(**ids))
+
+    assert (plain.status_code, loaded.status_code) == (HTTPStatus.OK, HTTPStatus.OK)
+    assert plain.json()
+    assert loaded.json() == plain.json()
+    assert len(after) - len(before) == more
+    # The list is the last statement without options, and stays as it is with one for a statement of its own.
+    assert before[-1] in after
+
+
+@pytest.mark.parametrize("load", [selectinload, joinedload])
+async def test_the_rows_have_what_the_options_load(
+    session: KwikAsyncSession, admin_context: UserCtx, ids: dict[str, int], load: Callable[..., ExecutableOption]
+) -> None:
+    """Each once, also with a join that repeats the rows, and a role with its count."""
+    user = await session.get_one(User, ids["user"])
+    role = await session.get_one(Role, ids["role"])
+    permission = await session.get_one(Permission, ids["permission"])
+    users = _with_options(load(User.roles))[CRUDUsers]
+    roles = _with_options(load(Role.permissions), load(Role.users), undefer(Role.user_count))[CRUDRoles]
+    permissions = _with_options(load(Permission.roles))[CRUDPermissions]
+
+    with using(crud_users=users, crud_roles=roles, crud_permissions=permissions):
+        lists = {
+            "roles": [
+                await crud_roles.get_users_with(role=role, context=admin_context),
+                await crud_roles.get_users_without(role_id=role.id, context=admin_context),
+                await crud_roles.get_permissions_assigned_to(role=role, context=admin_context),
+                await crud_roles.get_permissions_assignable_to(role=role, context=admin_context),
+                await crud_users.get_permissions(user=user, context=admin_context),
+            ],
+            "permissions": [
+                await crud_users.get_roles(user=user, context=admin_context),
+                await crud_permissions.get_roles_assigned_to(permission=permission, context=admin_context),
+                await crud_permissions.get_roles_assignable_to(permission=permission, context=admin_context),
+            ],
+        }
+
+    for relationship, found in lists.items():
+        for rows in found:
+            assert rows
+            assert len({row.id for row in rows}) == len(rows)
+            assert all(relationship not in inspect(row).unloaded for row in rows)
+    assert [row.user_count for rows in lists["permissions"] for row in rows] == [1, 1, 1, 0]
+
+
+class TestWhatOptionsLeaveOut:
+    """Options may leave rows out of an answer. What kwik decides by these rows does not go by that."""
+
+    @pytest.fixture
+    async def helper(self, session: KwikAsyncSession, admin_user: User) -> User:
+        """Return somebody who may assign users to roles and delete permissions, and does not hold `PERMISSION`."""
+        rights = [Permissions.role_update, Permissions.user_update, Permissions.permission_delete]
+        scenario = Scenario().with_role("helpers", permissions=rights).with_user(name="helper", roles=["helpers"])
+        return (await scenario.build(session=session, admin_user=admin_user)).users["helper"]
+
+    async def test_a_role_grants_what_its_list_does_not_show(
+        self, identity_aware_client: IdentityAwareTestClient, helper: User, ids: dict[str, int]
+    ) -> None:
+        """Nobody gives a role to somebody that grants more than they hold themselves."""
+        hidden = _with_options(with_loader_criteria(Permission, Permission.name != PERMISSION))
+        path, body = f"{API}/roles/{ids['role']}/users", {"user_id": helper.id}
+
+        with using(crud_permissions=hidden[CRUDPermissions]):
+            response = await identity_aware_client.post_as(helper, path, json=body)
+
+        assert response.status_code == HTTPStatus.FORBIDDEN
+        assert response.json() == {"detail": "The role grants permissions that you lack"}
+
+    async def test_a_permission_is_in_a_role_that_its_list_does_not_show(
+        self, identity_aware_client: IdentityAwareTestClient, helper: User, ids: dict[str, int]
+    ) -> None:
+        """Nobody deletes a permission that they lack while a role has it."""
+        hidden = _with_options(with_loader_criteria(Role, Role.name != ROLE))
+
+        with using(crud_roles=hidden[CRUDRoles]):
+            response = await identity_aware_client.delete_as(helper, f"{API}/permissions/{ids['permission']}")
+
+        assert response.status_code == HTTPStatus.FORBIDDEN
+        assert response.json() == {"detail": "Roles have the permission, and you lack it"}
+
+    async def test_the_last_administrator_stays(
+        self, identity_aware_client: IdentityAwareTestClient, session: KwikAsyncSession, admin_user: User
+    ) -> None:
+        """The right to administer access control counts where the list of the role does not show it."""
+        hidden = _with_options(with_loader_criteria(Permission, Permission.name.not_in(ACCESS_ADMINISTRATION)))
+        role_id = await session.scalar(select(Role.id).where(Role.name == ADMIN_ROLE))
+
+        with using(crud_permissions=hidden[CRUDPermissions]):
+            response = await identity_aware_client.put_as(
+                admin_user, f"{API}/roles/{role_id}", json={"is_active": False}
+            )
+
+        assert response.status_code == HTTPStatus.CONFLICT
+
+    async def test_a_user_has_a_role_that_the_list_does_not_show(
+        self, session: KwikAsyncSession, admin_context: UserCtx, ids: dict[str, int]
+    ) -> None:
+        """`has_roles` goes by the assignments, and loads nothing that only an answer needs."""
+        user = await session.get_one(User, ids["user"])
+        hidden = _with_options(with_loader_criteria(Role, Role.name != ROLE), selectinload(Role.permissions))
+
+        with using(crud_roles=hidden[CRUDRoles]), captured_statements(session) as statements:
+            assert await crud_users.get_roles(user=user, context=admin_context) == []
+            statements.clear()
+            assert await crud_users.has_roles(user=user, roles=[ROLE], context=admin_context)
+        assert len(statements) == 1
+
+    @pytest.mark.parametrize("options", [[], [selectinload(Permission.roles)]])
+    async def test_an_override_counts_too(  # noqa: PLR0913, PLR0917
+        self,
+        identity_aware_client: IdentityAwareTestClient,
+        helper: User,
+        ids: dict[str, int],
+        role_factory: RoleFactory,
+        permission_factory: PermissionFactory,
+        options: list[ExecutableOption],
+    ) -> None:
+        """A class may let a role grant more than its rows do, and the guard asks it as before."""
+        implied = await permission_factory(name="bread:sell")
+        role = await role_factory(name="sellers")
+
+        class Own(CRUDRoles):
+            async def get_permissions_assigned_to(self, **given: Any) -> list[Any]:  # noqa: ANN401
+                return [*await super().get_permissions_assigned_to(**given), implied]
+
+        with using(crud_roles=Own(), crud_permissions=_with_options(*options)[CRUDPermissions]):
+            response = await identity_aware_client.post_as(
+                helper, f"{API}/roles/{role.id}/users", json={"user_id": ids["user"]}
+            )
+
+        assert response.status_code == HTTPStatus.FORBIDDEN

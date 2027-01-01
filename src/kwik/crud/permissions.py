@@ -26,12 +26,16 @@ from kwik.models._registry import declared, refuse_other_model
 from kwik.schemas import PermissionDefinition, PermissionUpdate
 
 from ._duplicates import refuse_duplicate
-from ._loading import reload_loaded, roles_with_user_count
+from ._loading import options_of, reload_loaded, roles_with_user_count
 from ._names import by_each_spelling
+from ._values import values_from
 from .autocrud import AutoCRUD
 from .context import UserCtx
 
 if TYPE_CHECKING:
+    from pydantic import BaseModel
+    from sqlalchemy import Select
+
     from kwik.models import RoleColumns
 
 
@@ -51,12 +55,17 @@ class CRUDPermissions[P: PermissionColumns = PermissionColumns](
         """Get a permission by name, written as in the database or as for `create`, if any."""
         return await self._find_by_filters({"name": name}, context)
 
+    def _values_of_schema(self, obj_in: BaseModel, *, exclude_unset: bool) -> dict[str, Any]:
+        """Take the columns that the schema declares, and nothing else that is in its dump."""
+        return values_from(obj_in, self.model, exclude_unset=exclude_unset)
+
     async def create(self, *, obj_in: PermissionDefinition, context: UserCtx) -> P:
         """
-        Create a permission as `AutoCRUD.create` does.
+        Create a permission as `AutoCRUD.create` does, with the columns that the schema declares.
 
         Raises:
             DuplicatedEntityError: If a permission of the name exists
+            TypeError: If the schema declares a field for the key or an audit column
 
         """
         async with refuse_duplicate(context.session, self.model):
@@ -64,11 +73,12 @@ class CRUDPermissions[P: PermissionColumns = PermissionColumns](
 
     async def update(self, *, entity_id: int, obj_in: PermissionUpdate, context: UserCtx) -> P:
         """
-        Update a permission as `AutoCRUD.update` does.
+        Update a permission as `AutoCRUD.update` does, with the columns that the schema declares.
 
         Raises:
             EntityNotFoundError: If the permission does not exist
             DuplicatedEntityError: If another permission has the new name
+            TypeError: As `create`
 
         """
         async with refuse_duplicate(context.session, self.model):
@@ -117,21 +127,46 @@ class CRUDPermissions[P: PermissionColumns = PermissionColumns](
         await self.purge_all_roles(permission_id=entity_id, context=context)
         return await super().delete(entity_id=entity_id, context=context)
 
-    async def get_roles_assigned_to(self, *, permission: P, context: UserCtx) -> list[RoleColumns]:
-        """Get all roles assigned to a specific permission, in assignment order, in one query."""
-        stmt = (
+    @staticmethod
+    def _roles_of(permission: PermissionColumns) -> Select[RoleColumns]:
+        """Return the select of the roles that have a permission, in assignment order."""
+        return (
             select(declared.Role)
             .join(RolePermission, RolePermission.role_id == declared.Role.id)
             .where(RolePermission.permission_id == permission.id)
             .order_by(RolePermission.id)
         )
+
+    async def get_roles_assigned_to(self, *, permission: P, context: UserCtx) -> list[RoleColumns]:
+        """
+        Get all roles assigned to a specific permission, in assignment order, in one query.
+
+        They come with the ``select_options`` of `crud_roles`, each of which may send another one.
+        """
+        stmt = self._roles_of(permission).options(*options_of("crud_roles"))
         return await roles_with_user_count(context.session, stmt)
 
+    async def _is_in_a_role(self, *, permission: P, context: UserCtx) -> bool:
+        """
+        Return whether a role has the permission, for what kwik decides by that.
+
+        An override of `get_roles_assigned_to` counts, and so does a role that the ``select_options`` leave out of it.
+        """
+        if await self.get_roles_assigned_to(permission=permission, context=context):
+            return True
+        if not options_of("crud_roles"):
+            return False
+        return (await context.session.scalars(self._roles_of(permission))).first() is not None
+
     async def get_roles_assignable_to(self, *, permission: P, context: UserCtx) -> list[RoleColumns]:
-        """Get all roles not assigned to the specified permission."""
+        """Get all roles not assigned to the specified permission, with the ``select_options`` of `crud_roles`."""
         # Get all roles that do not have a role-permission association with this permission
         assigned_role_ids_subq = select(RolePermission.role_id).where(RolePermission.permission_id == permission.id)
-        stmt = select(declared.Role).where(declared.Role.id.notin_(assigned_role_ids_subq))
+        stmt = (
+            select(declared.Role)
+            .where(declared.Role.id.notin_(assigned_role_ids_subq))
+            .options(*options_of("crud_roles"))
+        )
         return await roles_with_user_count(context.session, stmt)
 
 

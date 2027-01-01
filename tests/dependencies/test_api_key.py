@@ -3,13 +3,14 @@
 import hashlib
 import secrets
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, ClassVar
 
 import pytest
-from fastapi import FastAPI, Request, status
+from fastapi import FastAPI, HTTPException, Request, status
 from sqlalchemy import event, inspect
-from sqlalchemy.orm import with_loader_criteria
+from sqlalchemy.orm import selectinload, with_loader_criteria
 
+from kwik.crud import CRUDUsers
 from kwik.database import KwikAsyncSession
 from kwik.dependencies.api_key import ApiKeyContext, verify_api_key
 from kwik.dependencies.permissions import has_permission
@@ -18,6 +19,7 @@ from kwik.models.user import RolePermission, UserRole
 from kwik.routers import ApiKeyRouter
 from kwik.security import hash_password
 from kwik.settings import BaseKwikSettings
+from kwik.testing import using
 from kwik.testing.client import KwikClient
 from kwik.testing.fixtures import bind_app_sessions
 from tests.app_models import ApiKey, Permission, Role, User
@@ -27,6 +29,10 @@ if TYPE_CHECKING:
 
     from sqlalchemy.ext.asyncio import AsyncSession
     from sqlalchemy.orm import ORMExecuteState
+    from sqlalchemy.sql.base import ExecutableOption
+
+    from kwik.crud import MaybeUserCtx, UserCtx
+    from kwik.models import UserColumns
 
 KEY_PREFIX = "kwk_"
 KEY_BYTES = 48
@@ -165,6 +171,71 @@ class TestVerifyApiKeyValid:
         assert not state.expired_attributes
         await session.refresh(api_key)
         assert api_key.last_used_at is not None
+
+
+class TestTheUserOfAKey:
+    """With `select_options` on `crud_users` the user of a key comes as the one of a bearer token does."""
+
+    class Users(CRUDUsers):
+        """It notes whom it was asked for."""
+
+        def __init__(self) -> None:
+            """Begin with nobody."""
+            super().__init__()
+            self.asked_for: list[int] = []
+
+        async def get(self, *, entity_id: int, context: MaybeUserCtx) -> UserColumns | None:
+            """Note the id."""
+            self.asked_for.append(entity_id)
+            return await super().get(entity_id=entity_id, context=context)
+
+    class UsersWithRoles(Users):
+        """It loads the roles of each user."""
+
+        select_options: ClassVar[tuple[ExecutableOption, ...]] = (selectinload(User.roles),)
+
+    class ActiveUsers(Users):
+        """It leaves a user out whose name says that they are gone."""
+
+        select_options: ClassVar[tuple[ExecutableOption, ...]] = (with_loader_criteria(User, User.name != "Test"),)
+
+    async def _verified(self, session: KwikAsyncSession, users: Users) -> UserCtx:
+        """Return the context of a request with a key, in a new session of the same connection."""
+        plaintext, key_hash = _make_key()
+        await _create_api_key(session, await _create_user(session), plaintext, key_hash)
+        await session.commit()
+        session.expunge_all()
+        request = Request({"type": "http"})
+        with using(crud_users=users):
+            context = await verify_api_key(request=request, x_api_key=plaintext, session=session)
+        assert request.state.api_key_user is context.user
+        return context
+
+    async def test_it_has_what_the_options_load(self, session: KwikAsyncSession) -> None:
+        """It is read through `crud_users.get`, with the connection given back afterwards."""
+        users = self.UsersWithRoles()
+
+        context = await self._verified(session, users)
+
+        assert users.asked_for == [context.user.id]
+        assert context.user.roles == []
+        assert not session.in_transaction()
+
+    async def test_without_options_it_comes_with_the_key(self, session: KwikAsyncSession) -> None:
+        """Nothing else is read, as before."""
+        users = self.Users()
+
+        context = await self._verified(session, users)
+
+        assert users.asked_for == []
+        assert "roles" in inspect(context.user).unloaded
+
+    async def test_a_user_that_the_options_leave_out(self, session: KwikAsyncSession) -> None:
+        """Nobody comes in with the key of somebody whom the application does not find."""
+        with pytest.raises(HTTPException) as caught:
+            await self._verified(session, self.ActiveUsers())
+
+        assert caught.value.status_code == status.HTTP_401_UNAUTHORIZED
 
 
 class TestVerifyApiKeyRejection:

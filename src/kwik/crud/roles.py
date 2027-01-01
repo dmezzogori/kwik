@@ -31,13 +31,15 @@ from kwik.models._registry import declared, refuse_other_model
 from kwik.schemas import RoleDefinition, RoleUpdate
 
 from ._duplicates import refuse_duplicate
-from ._loading import one_or_none, reload_loaded, roles_with_user_count
+from ._loading import one_or_none, options_of, reload_loaded, roles_with_user_count
 from ._names import by_each_spelling
 from ._query import is_out_of_range
+from ._values import values_from
 from .autocrud import AutoCRUD
 from .context import UserCtx
 
 if TYPE_CHECKING:
+    from pydantic import BaseModel
     from sqlalchemy import Select
 
     from kwik.models import PermissionColumns, UserColumns
@@ -94,12 +96,17 @@ class CRUDRoles[R: RoleColumns = RoleColumns](AutoCRUD[UserCtx, R, RoleDefinitio
             await context.session.refresh(reloaded, loaded)
         return reloaded
 
+    def _values_of_schema(self, obj_in: BaseModel, *, exclude_unset: bool) -> dict[str, Any]:
+        """Take the columns that the schema declares, and nothing else that is in its dump."""
+        return values_from(obj_in, self.model, exclude_unset=exclude_unset)
+
     async def create(self, *, obj_in: RoleDefinition, context: UserCtx) -> R:
         """
-        Create a role as `AutoCRUD.create` does.
+        Create a role as `AutoCRUD.create` does, with the columns that the schema declares.
 
         Raises:
             DuplicatedEntityError: If a role of the name exists
+            TypeError: If the schema declares a field for the key or an audit column
 
         """
         async with refuse_duplicate(context.session, self.model):
@@ -107,11 +114,12 @@ class CRUDRoles[R: RoleColumns = RoleColumns](AutoCRUD[UserCtx, R, RoleDefinitio
 
     async def update(self, *, entity_id: int, obj_in: RoleUpdate, context: UserCtx) -> R:
         """
-        Update a role as `AutoCRUD.update` does.
+        Update a role as `AutoCRUD.update` does, with the columns that the schema declares.
 
         Raises:
             EntityNotFoundError: If the role does not exist
             DuplicatedEntityError: If another role has the new name
+            TypeError: As `create`
 
         """
         async with refuse_duplicate(context.session, self.model):
@@ -122,43 +130,74 @@ class CRUDRoles[R: RoleColumns = RoleColumns](AutoCRUD[UserCtx, R, RoleDefinitio
         return await self._find_by_filters({"name": name}, context)
 
     async def get_users_with(self, *, role: R, context: UserCtx) -> list[UserColumns]:
-        """Get all users associated with a specific role, in assignment order, in one query."""
+        """
+        Get all users associated with a specific role, in assignment order, in one query.
+
+        They come with the ``select_options`` of `crud_users`, each of which may send another one.
+        """
         stmt = (
             select(declared.User)
             .join(UserRole, UserRole.user_id == declared.User.id)
             .where(UserRole.role_id == role.id)
             .order_by(UserRole.id)
+            .options(*options_of("crud_users"))
         )
-        return list((await context.session.scalars(stmt)).all())
+        return list((await context.session.scalars(stmt)).unique().all())
 
     async def get_users_without(self, *, role_id: int, context: UserCtx) -> list[UserColumns]:
         """
         Get all users not involved in the given role, each once, including users with no role.
 
-        Nobody is involved in a role that does not exist, so then they are all users.
+        Nobody is involved in a role that does not exist, so then they are all users. They come with the
+        ``select_options`` of `crud_users`.
         """
-        stmt = select(declared.User)
+        stmt = select(declared.User).options(*options_of("crud_users"))
         if not is_out_of_range(role_id, UserRole.role_id.type):
             involved = select(UserRole.user_id).where(UserRole.role_id == role_id)
             stmt = stmt.where(declared.User.id.not_in(involved))
-        return list((await context.session.scalars(stmt)).all())
+        return list((await context.session.scalars(stmt)).unique().all())
 
-    async def get_permissions_assigned_to(self, *, role: R, context: UserCtx) -> list[PermissionColumns]:
-        """Get all permissions assigned to a specific role, in assignment order, in one query."""
-        stmt = (
+    @staticmethod
+    def _permissions_of(role: RoleColumns) -> Select[PermissionColumns]:
+        """Return the select of the permissions of a role, in assignment order."""
+        return (
             select(declared.Permission)
             .join(RolePermission, RolePermission.permission_id == declared.Permission.id)
             .where(RolePermission.role_id == role.id)
             .order_by(RolePermission.id)
         )
-        return list((await context.session.scalars(stmt)).all())
+
+    async def get_permissions_assigned_to(self, *, role: R, context: UserCtx) -> list[PermissionColumns]:
+        """
+        Get all permissions assigned to a specific role, in assignment order, in one query.
+
+        They come with the ``select_options`` of `crud_permissions`, each of which may send another one.
+        """
+        stmt = self._permissions_of(role).options(*options_of("crud_permissions"))
+        return list((await context.session.scalars(stmt)).unique().all())
+
+    async def _names_granted_by(self, *, role: R, context: UserCtx) -> set[str]:
+        """
+        Return the names of the permissions that the role grants, for what kwik decides by them.
+
+        An override of `get_permissions_assigned_to` counts. But the ``select_options`` may leave rows out of its
+        answer, as a ``with_loader_criteria`` or an inner join does, and the role grants these all the same.
+        """
+        granted = list(await self.get_permissions_assigned_to(role=role, context=context))
+        if options_of("crud_permissions"):
+            granted.extend(await context.session.scalars(self._permissions_of(role)))
+        return {permission.name for permission in granted}
 
     async def get_permissions_assignable_to(self, *, role: R, context: UserCtx) -> list[PermissionColumns]:
-        """Get all permissions not assigned to the specified role."""
+        """Get all permissions not assigned to the specified role, with the ``select_options`` of `crud_permissions`."""
         # Get all permissions that are NOT assigned to this specific role
         assigned_permission_ids = select(RolePermission.permission_id).where(RolePermission.role_id == role.id)
-        stmt = select(declared.Permission).where(declared.Permission.id.not_in(assigned_permission_ids))
-        return list((await context.session.scalars(stmt)).all())
+        stmt = (
+            select(declared.Permission)
+            .where(declared.Permission.id.not_in(assigned_permission_ids))
+            .options(*options_of("crud_permissions"))
+        )
+        return list((await context.session.scalars(stmt)).unique().all())
 
     async def remove_all_users(self, *, role: R, context: UserCtx) -> R:
         """Remove all user associated with the role."""

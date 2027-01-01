@@ -38,10 +38,9 @@ async def _forbid_granting(role: RoleColumns, context: UserContext, settings: Se
         AccessDeniedError: If the caller lacks one of the permissions of the role.
 
     """
-    granted = await crud_roles.get_permissions_assigned_to(role=role, context=context)
     await refuse_beyond(
         actor=context.user,
-        permissions=(permission.name for permission in granted),
+        permissions=await crud_roles._names_granted_by(role=role, context=context),  # noqa: SLF001
         settings=settings,
         context=context,
         subject=f"role {role.id}",
