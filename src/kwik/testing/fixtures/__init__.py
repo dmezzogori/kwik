@@ -20,6 +20,9 @@ the worker's database on the server that all of them share. |
 pytest-xdist it has to name another database for each worker. |
 | `engine` | session | A pooled `AsyncEngine` on the worker's database. |
 | `kwik_schema` | session | Creates the tables on `engine`; an override may do nothing when they exist. |
+| `kwik_user_columns` | session | A mapping of values for the columns that the application has added to its users, \
+empty by default. `admin_user`, `regular_user`, `user_factory` and `Scenario` take them. It may request `engine` and \
+`kwik_schema`, to make the row that a value refers to. |
 | `admin_user`, `regular_user` | session | Seeded once, idempotently, and shared: every test of a worker gets the same \
 two detached objects. What a test changes on them is put back after it, also when a session took one in because an \
 object that refers to it was added; only a user that nothing but `request.getfixturevalue` asks for is not put back. \
@@ -100,12 +103,14 @@ from kwik.testing.fixtures.app_client import (
 from kwik.testing.fixtures.bcrypt_memo import _kwik_bcrypt_memo, _kwik_bcrypt_memo_scope  # noqa: F401
 from kwik.testing.fixtures.concurrent import concurrent_client
 from kwik.testing.fixtures.core_fixtures import (
+    _kwik_columns_for_scenarios,  # noqa: F401
     _kwik_shared_users,  # noqa: F401
     admin_context,
     admin_user,
     engine,
     engine_registry,  # noqa: F401
     kwik_schema,
+    kwik_user_columns,
     no_user_context,
     postgres,
     regular_user,
@@ -137,6 +142,7 @@ __all__ = [
     "kwik_allowed_thread_prefixes",
     "kwik_app",
     "kwik_schema",
+    "kwik_user_columns",
     "no_user_context",
     "permission_factory",
     "postgres",

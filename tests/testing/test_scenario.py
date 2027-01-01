@@ -11,16 +11,15 @@ from kwik.crud import CRUDPermissions, CRUDRoles, CRUDUsers
 from kwik.exceptions import DuplicatedEntityError
 from kwik.models import UserRole
 from kwik.schemas import RoleProfile
-from kwik.testing import assert_max_queries
+from kwik.testing import assert_max_queries, captured_statements
 from kwik.testing.scenario import Scenario, ScenarioResult
-from tests.app_models import Permission
+from tests.app_models import Permission, User
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
     from kwik.crud import UserCtx
     from kwik.database import KwikAsyncSession
-    from tests.app_models import User
 
 MANY_PERMISSIONS = 8
 EDITOR_PERMISSION = "posts:read"
@@ -525,3 +524,21 @@ async def test_permissions_are_created_in_the_order_of_their_names_in_the_scenar
     assert list(result.permissions) == names
     ids = [permission.id for permission in result.permissions.values()]
     assert ids == sorted(ids)
+
+
+async def test_a_wrong_name_of_a_column_is_refused_before_anything_is_sent(
+    session: KwikAsyncSession, admin_user: User
+) -> None:
+    """Also when it is that of the last user, so that nothing of the scenario is there."""
+    scenario = (
+        Scenario()
+        .with_role("editor", permissions=[EDITOR_PERMISSION])
+        .with_user(name="anna")
+        .with_user(name="ben", columns={"nmae": EDITOR_PERMISSION})
+    )
+
+    with captured_statements(session.get_bind()) as statements, pytest.raises(TypeError) as caught:
+        await scenario.build(session=session, admin_user=admin_user)
+
+    assert str(caught.value) == f"{User.__name__} has no column for: nmae"
+    assert statements == []

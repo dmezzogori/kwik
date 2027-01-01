@@ -62,7 +62,7 @@ class Project(Base, RecordInfoMixin):
     name: Mapped[str]
 ```
 
-- **Give a column of yours a default, or let it be NULL.** Kwik creates users too, as [the first administrator](authentication.md#first-administrator) and those of the fixtures in `kwik.testing`, and knows nothing of your column there. Its routes know it when you give them [your schemas](#schemas).
+- **Give a column of yours a default, let it be NULL, or give Kwik a value.** Kwik creates users too, and knows nothing of your column there: for [the first administrator](authentication.md#first-administrator) the seed takes `columns`, and for the users of your tests you override the fixture [`kwik_user_columns`](testing-fixtures.md#user-columns). A column of a role or a permission needs a default or NULL. Its routes know your columns when you give them [your schemas](#schemas).
 - **`lazy="raise"`** makes a relationship that nobody has loaded raise an error that names it, as those of Kwik do. See [Relationships in responses](writing-endpoints.md#relationships).
 
 Name your class in the brackets of `CRUDUsers`, and what its methods take and return is your `User`:
@@ -267,7 +267,7 @@ target_metadata = Base.metadata
 
 ## In tests {#tests}
 
-The `conftest.py` imports your models, directly or with your application. The fixtures of [`kwik.testing`](testing-fixtures.md) then work with your classes: `admin_user` is a `User` of yours. `using` takes an object for the length of a test, see [Another object in a test](autocrud.md#replacing-in-tests).
+The `conftest.py` imports your models, directly or with your application. The fixtures of [`kwik.testing`](testing-fixtures.md) then work with your classes: `admin_user` is a `User` of yours. A column without a default gets its value from [`kwik_user_columns`](testing-fixtures.md#user-columns). `using` takes an object for the length of a test, see [Another object in a test](autocrud.md#replacing-in-tests).
 
 ## Limits {#limits}
 

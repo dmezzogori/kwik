@@ -521,6 +521,34 @@ blocking = false
 note = "A field of an update that may be left out and is no null: name: Given[str] = None"
 
 [[symbol]]
+name = "kwik.seed.register_first_administrator"
+kind = "function"
+fate = "retyped"
+aliases = []
+instance_of = ""
+bases = []
+added_params = ["columns"]
+optional_params = ["columns"]
+replacement = ""
+context_manager = false
+blocking = false
+note = "Awaited; columns has the values for the columns of the application, for the user that is created"
+
+[[symbol]]
+name = "kwik.seed.seed_admin_user"
+kind = "function"
+fate = "retyped"
+aliases = []
+instance_of = ""
+bases = []
+added_params = ["columns"]
+optional_params = ["columns"]
+replacement = ""
+context_manager = false
+blocking = false
+note = "Awaited; columns has the values for the columns of the application, for an administrator that is created"
+
+[[symbol]]
 name = "kwik.settings.use_settings"
 kind = "function"
 fate = "new"
@@ -532,6 +560,19 @@ replacement = ""
 context_manager = false
 blocking = false
 note = "Gives kwik the settings of the application: takes the class or a function that returns them, and returns an object that reads as they do"
+
+[[symbol]]
+name = "kwik.testing.fixtures._kwik_columns_for_scenarios"
+kind = "fixture"
+fate = "new"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Internal, autouse; gives a Scenario of the test the value of kwik_user_columns"
 
 [[symbol]]
 name = "kwik.testing.fixtures.core_fixtures.admin_user"
@@ -547,6 +588,19 @@ blocking = false
 note = "Of the application's own class"
 
 [[symbol]]
+name = "kwik.testing.fixtures.core_fixtures.kwik_user_columns"
+kind = "fixture"
+fate = "new"
+aliases = ["kwik.testing.fixtures.kwik_user_columns"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Values for the columns of the application, for the users of the tests; override it"
+
+[[symbol]]
 name = "kwik.testing.fixtures.core_fixtures.regular_user"
 kind = "fixture"
 fate = "retyped"
@@ -560,17 +614,32 @@ blocking = false
 note = "Of the application's own class"
 
 [[symbol]]
+name = "kwik.testing.fixtures.core_fixtures.seed_admin_user"
+kind = "function"
+fate = "retyped"
+aliases = ["kwik.testing.fixtures.seed_admin_user"]
+instance_of = ""
+bases = []
+added_params = ["columns"]
+optional_params = ["columns"]
+replacement = ""
+context_manager = false
+blocking = false
+note = "Awaited; the same function as kwik.seed.seed_admin_user, which takes columns"
+
+[[symbol]]
 name = "kwik.testing.fixtures.factories.permission_factory"
 kind = "fixture"
 fate = "retyped"
 aliases = ["kwik.testing.fixtures.permission_factory", "kwik.testing.permission_factory"]
 instance_of = ""
 bases = []
-added_params = []
+added_params = ["columns"]
+optional_params = ["columns"]
 replacement = ""
 context_manager = false
 blocking = false
-note = "Gives objects of the application's own class"
+note = "Gives objects of the application's own class; other keyword arguments are columns of its permission"
 
 [[symbol]]
 name = "kwik.testing.fixtures.factories.role_factory"
@@ -579,11 +648,12 @@ fate = "retyped"
 aliases = ["kwik.testing.fixtures.role_factory", "kwik.testing.role_factory"]
 instance_of = ""
 bases = []
-added_params = []
+added_params = ["columns"]
+optional_params = ["columns"]
 replacement = ""
 context_manager = false
 blocking = false
-note = "Gives objects of the application's own class"
+note = "Gives objects of the application's own class; other keyword arguments are columns of its role"
 
 [[symbol]]
 name = "kwik.testing.fixtures.factories.user_factory"
@@ -592,11 +662,26 @@ fate = "retyped"
 aliases = ["kwik.testing.fixtures.user_factory", "kwik.testing.user_factory"]
 instance_of = ""
 bases = []
-added_params = []
+added_params = ["columns"]
+optional_params = ["columns"]
 replacement = ""
 context_manager = false
 blocking = false
-note = "Gives objects of the application's own class"
+note = "Gives objects of the application's own class; other keyword arguments are columns of its user"
+
+[[symbol]]
+name = "kwik.testing.scenario.Scenario.with_user"
+kind = "method"
+fate = "retyped"
+aliases = ["kwik.testing.Scenario.with_user"]
+instance_of = ""
+bases = []
+added_params = ["columns"]
+optional_params = ["columns"]
+replacement = ""
+context_manager = false
+blocking = false
+note = "columns has the values for the columns of the application, over those of kwik_user_columns"
 
 [[symbol]]
 name = "kwik.testing.using"
@@ -612,12 +697,28 @@ blocking = false
 note = "A context manager; replaces parts of kwik, as crud_users, or the settings, for the length of a block"
 
 [[fixture]]
+name = "_kwik_columns_for_scenarios"
+scope = "function"
+async = false
+type = "None"
+fate = "new"
+note = "Internal, autouse; gives a Scenario of the test the value of kwik_user_columns"
+
+[[fixture]]
 name = "admin_user"
 scope = "session"
 async = true
 type = "kwik.models.UserColumns"
 fate = "retyped"
 note = "Of the application's own class. Seeded once; detached, with its roles and permissions loaded, and put back to that after each test"
+
+[[fixture]]
+name = "kwik_user_columns"
+scope = "session"
+async = false
+type = "collections.abc.Mapping[str, object]"
+fate = "new"
+note = "Values for the columns of the application, for the users of the tests; empty, override it"
 
 [[fixture]]
 name = "permission_factory"

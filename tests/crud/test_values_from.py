@@ -7,6 +7,7 @@ no database: what comes back is what `create` and `update` of users, roles and p
 
 import warnings
 from copy import copy
+from dataclasses import dataclass
 from datetime import datetime  # noqa: TC003 - pydantic and SQLAlchemy resolve annotations at runtime
 from typing import TYPE_CHECKING, Any, NamedTuple
 
@@ -25,7 +26,7 @@ from sqlalchemy import JSON, Column, ForeignKey, String, Table, inspect
 from sqlalchemy.ext.hybrid import hybrid_property
 from sqlalchemy.orm import DeclarativeBase, Mapped, column_property, composite, mapped_column, relationship, synonym
 
-from kwik.crud._values import _SERVER_COLUMNS, values_from
+from kwik.crud._values import _SERVER_COLUMNS, refuse_columns_for, values_from, with_columns
 from kwik.models import RecordInfoMixin
 from kwik.schemas import UserProfileUpdate, UserRegistration
 from tests.app_models import Role, User
@@ -38,6 +39,8 @@ EMAIL = "anna@example.com"
 OTHER_EMAIL = "mallory@example.com"
 HASH = "$2b$12$the-hash-of-somebody"
 PASSWORD = "correct horse battery"
+SHORT_PASSWORD = "short"
+COMPANY = "Bakery"
 LEVEL = 3
 
 
@@ -144,6 +147,35 @@ class Account(_ColumnsOfKwik, _Base):
 Account.login = column_property(Account.__table__.c.email)
 Account.rank = column_property(Account.__table__.c.level)
 Member.shout = column_property(Member.__table__.c.name + "!")
+
+
+class Kitchen(_Base):
+    """A model whose columns have the names of kwik's, of methods of a schema, and of what no schema declares."""
+
+    __tablename__ = "kitchens"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str]
+    surname: Mapped[str]
+    email: Mapped[str]
+    is_active: Mapped[bool]
+    company: Mapped[str]
+    extras: Mapped[dict[str, Any]] = mapped_column(JSON)
+    copy: Mapped[str]
+    json: Mapped[str]
+    schema: Mapped[str]
+    register: Mapped[str]
+    password: Mapped[str]
+    model_config: Mapped[str] = mapped_column("config")
+    model_dump: Mapped[str] = mapped_column("dumped")
+    _private: Mapped[str] = mapped_column("private")
+
+
+@dataclass
+class Oven:
+    """A value that a dump of a schema would turn into a dict."""
+
+    degrees: int
 
 
 class Change(BaseModel):
@@ -527,3 +559,101 @@ def test_the_schema_stays_as_it_is() -> None:
 
     assert schema == before
     assert schema.model_extra == {"nickname": "An"}
+
+
+def registration() -> UserRegistration:
+    """Return a registration as the seeds make one: with a password that the policy would refuse."""
+    data = {"name": NAME, "surname": NAME, "email": EMAIL, "password": SHORT_PASSWORD}
+    return UserRegistration.model_validate(data, context={"password_policy": False})
+
+
+def given(columns: dict[str, object], schema: BaseModel | None = None) -> dict[str, object]:
+    """Return what `create` of a user writes into a `Kitchen` when `columns` are given."""
+    derived = with_columns(schema or registration(), Kitchen, columns)
+    return values_from(derived, Kitchen, exclude_unset=False, apart_from={"password"})
+
+
+class TestColumnsThatAreGivenByName:
+    """What the seeds and the test data of kwik put onto a schema for the columns of an application."""
+
+    @pytest.mark.parametrize("columns", [None, {}])
+    def test_without_columns_the_schema_is_the_same(self, columns: dict[str, object] | None) -> None:
+        """So nothing changes for an application that gives none."""
+        schema = registration()
+
+        assert with_columns(schema, Kitchen, columns) is schema
+
+    def test_they_are_written_beside_the_fields_of_the_schema(self) -> None:
+        """And an override finds each as an attribute. The schema that was given stays as it is."""
+        schema = registration()
+
+        derived: Any = with_columns(schema, Kitchen, {"company": COMPANY})
+
+        assert isinstance(derived, UserRegistration)
+        assert (derived.company, derived.password) == (COMPANY, SHORT_PASSWORD)
+        assert values_from(derived, Kitchen, exclude_unset=False, apart_from={"password"}) == {
+            "name": NAME,
+            "surname": NAME,
+            "email": EMAIL,
+            "is_active": True,
+            "company": COMPANY,
+        }
+        assert not hasattr(schema, "company")
+
+    def test_they_count_as_set(self) -> None:
+        """So a write of what somebody has set has them too."""
+        derived = with_columns(registration(), Kitchen, {"company": COMPANY})
+
+        assert values_from(derived, Kitchen, exclude_unset=True, apart_from={"password"})["company"] == COMPANY
+
+    @pytest.mark.parametrize(
+        "value",
+        [Oven(LEVEL), Change(name=NAME), [Oven(LEVEL)], {"oven": Change(name=NAME)}, {LEVEL}, iter([LEVEL]), None],
+        ids=["a dataclass", "a model", "a list", "a dict", "a set", "an iterator", "nothing"],
+    )
+    def test_a_value_arrives_as_it_was_given(self, value: object) -> None:
+        """A dump of Pydantic would make dicts of some of them; the row gets the object itself."""
+        derived: Any = with_columns(registration(), Kitchen, {"extras": value})
+
+        assert given({"extras": value})["extras"] is value
+        assert derived.extras is value
+        assert derived.model_dump()["extras"] is value
+
+    def test_a_dump_that_asks_for_less_or_for_json_is_as_pydantic_makes_it(self) -> None:
+        """Only a dump of the objects themselves has the value as it was given."""
+        derived = with_columns(registration(), Kitchen, {"extras": Oven(LEVEL)})
+
+        assert "extras" not in derived.model_dump(exclude={"extras"})
+        assert derived.model_dump(mode="json")["extras"] == {"degrees": LEVEL}
+
+    def test_a_column_may_be_called_as_a_method_of_a_schema(self) -> None:
+        """Pydantic warns of such a field, and a test suite that turns warnings into errors has to pass."""
+        columns: dict[str, object] = dict.fromkeys(("copy", "json", "schema", "register"), COMPANY)
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            written = given(columns)
+
+        assert {name: written[name] for name in columns} == columns
+
+    @pytest.mark.parametrize(
+        ("name", "said"),
+        [
+            ("nmae", "Kitchen has no column for: nmae"),
+            ("id", "kwik sets these columns of Kitchen itself: id"),
+        ],
+    )
+    def test_a_name_that_is_no_column_of_the_application(self, name: str, said: str) -> None:
+        """The error names it and the class, and no value."""
+        with pytest.raises(TypeError) as caught:
+            with_columns(registration(), Kitchen, {name: HASH})
+
+        assert str(caught.value) == said
+
+    @pytest.mark.parametrize("name", ["_private", "model_config", "model_dump", "password"])
+    def test_a_name_that_no_schema_can_carry(self, name: str) -> None:
+        """It is refused, where the value would be lost or would take the place of the password."""
+        with pytest.raises(TypeError) as caught:
+            refuse_columns_for({name: HASH}, Kitchen, UserRegistration)
+
+        assert str(caught.value) == f"a schema cannot carry a value for these columns of Kitchen: {name}"

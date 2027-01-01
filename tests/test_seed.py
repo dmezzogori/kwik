@@ -29,6 +29,8 @@ from tests.app_models import Permission, Role, User
 from tests.support import running, until_one_waits
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable, Mapping
+
     from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 BUILT_IN = {permission.value for permission in Permissions}
@@ -489,6 +491,38 @@ async def test_a_first_administrator_in_production_needs_a_password_of_their_own
         with pytest.raises(ValueError, match="in production with the default password"):
             await register_first_administrator(session, production)
     assert await counted(sessions) == [0] * len(SEEDED)
+
+
+async def seed_the_regular_user(
+    session: AsyncSession, _settings: BaseKwikSettings, columns: Mapping[str, object]
+) -> object:
+    """Await `seed_regular_user`, which takes no settings, as the other two seeds are awaited."""
+    return await seed.seed_regular_user(session=session, email=OTHER_EMAIL, columns=columns)
+
+
+@pytest.mark.parametrize("seeder", [seed_admin_user, register_first_administrator, seed_the_regular_user])
+@pytest.mark.parametrize(
+    ("name", "said"),
+    [
+        ("nmae", f"{User.__name__} has no column for: nmae"),
+        ("email", f"kwik sets these columns of {User.__name__} itself: email"),
+    ],
+)
+async def test_a_wrong_name_of_a_column_is_seen_at_each_start(
+    session: AsyncSession,
+    settings: BaseKwikSettings,
+    seeder: Callable[..., Awaitable[object]],
+    name: str,
+    said: str,
+) -> None:
+    """Also when the account is there, and before anything is sent: not first with the next empty database."""
+    await seed.seed_regular_user(session=session, email=OTHER_EMAIL)
+
+    with captured_statements(session.get_bind()) as statements, pytest.raises(TypeError) as caught:
+        await seeder(session, settings, columns={name: OWN_PASSWORD})
+
+    assert str(caught.value) == said
+    assert statements == []
 
 
 def test_the_old_import_paths_give_the_same_function() -> None:

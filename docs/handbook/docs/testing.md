@@ -129,6 +129,7 @@ Notes:
 - The result gives you dictionaries for `users`, `roles`, and `permissions` by name.
 - The users come with their roles and the roles' permissions loaded, the roles with their permissions.
 - A role must have a new name; `admin` exists with `admin_user`, and admin users of the scenario get that role. A permission that exists is used.
+- `with_user(columns={"company": "Mill"})` gives the user values for [columns of yours](own-models.md), over those of the fixture [`kwik_user_columns`](testing-fixtures.md#user-columns).
 
 ## Factories: quick entities in tests
 

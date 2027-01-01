@@ -19,6 +19,7 @@ from sqlalchemy.orm import selectinload, undefer
 from kwik._access import ACCESS_ADMINISTRATION
 from kwik.core.enum import Permissions
 from kwik.crud import Context, crud_roles, crud_users
+from kwik.crud._values import refuse_columns_for, with_columns
 from kwik.logging import logger
 from kwik.models import RolePermission
 from kwik.models._registry import declared
@@ -26,7 +27,7 @@ from kwik.schemas import PermissionDefinition, RoleDefinition, RoleUpdate, UserR
 from kwik.settings import BaseKwikSettings, _plain
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Iterable, Mapping
 
     from sqlalchemy import ColumnElement
     from sqlalchemy.ext.asyncio import AsyncSession
@@ -138,9 +139,11 @@ def _has_default_password(settings: BaseKwikSettings) -> bool:
     return _plain(settings.FIRST_SUPERUSER_PASSWORD) == _DEFAULT_PASSWORD
 
 
-async def _register_first_administrator(session: AsyncSession, settings: BaseKwikSettings) -> UserColumns:
+async def _register_first_administrator(
+    session: AsyncSession, settings: BaseKwikSettings, columns: Mapping[str, object] | None
+) -> UserColumns:
     """
-    Create the user of the first administrator, without a role.
+    Create the user of the first administrator, without a role, with the values of `columns`.
 
     Raises:
         ValueError: If the application is in production and its settings have kwik's default password, or if the email
@@ -173,7 +176,9 @@ async def _register_first_administrator(session: AsyncSession, settings: BaseKwi
             f"settings: {reasons}"
         )
         raise ValueError(msg) from None
-    return await crud_users.create(obj_in=registration, context=Context(session=session, user=None))
+    return await crud_users.create(
+        obj_in=with_columns(registration, declared.User, columns), context=Context(session=session, user=None)
+    )
 
 
 async def seed_permissions(names: Iterable[str], *, context: UserCtx) -> None:
@@ -201,7 +206,9 @@ async def seed_permissions(names: Iterable[str], *, context: UserCtx) -> None:
         )
 
 
-async def register_first_administrator(session: AsyncSession, settings: BaseKwikSettings) -> UserColumns | None:
+async def register_first_administrator(
+    session: AsyncSession, settings: BaseKwikSettings, *, columns: Mapping[str, object] | None = None
+) -> UserColumns | None:
     """
     Create the first user of an empty database, and return them; None when the database has a user already.
 
@@ -214,16 +221,23 @@ async def register_first_administrator(session: AsyncSession, settings: BaseKwik
     It can run at every start and in several processes at the same time, which wait for each other in the database until
     the end of the transaction: one of them gets the user. Nothing is committed.
 
+    `columns` has the values for columns that the application has added to its users, by the names of their attributes,
+    as a column without a default needs one. They are written as they are, and only into a user that is created.
+
     Raises:
+        TypeError: If `columns` names a column that kwik has or sets, or what is no column of the class
         ValueError: If the user has to be created in production and the settings have kwik's default password, or if the
             email or the password of the settings cannot be used.
 
     """
+    # Before anything is sent, and also with users there: a wrong name is seen at the first start.
+    if columns:
+        refuse_columns_for(columns, declared.User, UserRegistration)
     await session.execute(select(func.pg_advisory_xact_lock(_SEED_LOCK)))
     if await session.scalar(select(declared.User.id).limit(1)) is not None:
         logger.info("No first administrator created: the database has users.")
         return None
-    user = await _register_first_administrator(session, settings)
+    user = await _register_first_administrator(session, settings, columns)
     has_default_password = _has_default_password(settings)
     logger.log(
         "WARNING" if has_default_password else "INFO",
@@ -234,7 +248,9 @@ async def register_first_administrator(session: AsyncSession, settings: BaseKwik
     return user
 
 
-async def seed_admin_user(session: AsyncSession, settings: BaseKwikSettings) -> UserColumns:
+async def seed_admin_user(
+    session: AsyncSession, settings: BaseKwikSettings, *, columns: Mapping[str, object] | None = None
+) -> UserColumns:
     """
     Create the built-in permissions and the first administrator, where they are missing, and return the administrator.
 
@@ -257,14 +273,23 @@ async def seed_admin_user(session: AsyncSession, settings: BaseKwikSettings) -> 
     One line in the log says who was created, or who was found and by what. It is a warning when the one who was created
     has kwik's default password, or when nobody can administer access control.
 
+    `columns` has the values for columns that the application has added to its users, by the names of their attributes,
+    as a column without a default needs one: ``seed_db=partial(seed_admin_user, columns={"company": "Example"})``. They
+    are written as they are, and only into a user that is created. A column of roles or permissions needs a default in
+    the database.
+
     Returns:
         The administrator, or the user who was found in place of one, with the roles and their permissions loaded.
 
     Raises:
+        TypeError: If `columns` names a column that kwik has or sets, or what is no column of the class
         ValueError: If the user has to be created in production and the settings have kwik's default password, or if the
             email or the password of the settings cannot be used, such as a password of more than 72 bytes.
 
     """
+    # Before anything is sent, and also with the administrator there: a wrong name is seen at the first start.
+    if columns:
+        refuse_columns_for(columns, declared.User, UserRegistration)
     # Until the end of the transaction. The one who waits here sees what the other has committed.
     await session.execute(select(func.pg_advisory_xact_lock(_SEED_LOCK)))
     found = await _find_admin(session, settings)
@@ -274,7 +299,7 @@ async def seed_admin_user(session: AsyncSession, settings: BaseKwikSettings) -> 
         await _log_found_admin(session, admin, reason)
         return await load_user(session, admin.id)
 
-    admin = await _register_first_administrator(session, settings)
+    admin = await _register_first_administrator(session, settings, columns)
     context = Context(session=session, user=admin)
     await seed_permissions(Permissions, context=context)
     role = await add_admin_role(context)

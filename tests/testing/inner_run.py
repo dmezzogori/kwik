@@ -14,17 +14,8 @@ asyncio_default_fixture_loop_scope = session
 asyncio_default_test_loop_scope = session
 """
 
-# Puts an inner run on the database of the outer one, whose tables it neither creates nor drops.
-CONFTEST = f'''
-import os
-
-import pytest
-
-from kwik.models.plain import ApiKey, Permission, Role, User
-
-pytest_plugins = ("kwik.testing.fixtures",)
-
-
+# The fixture `postgres` of an inner run, which has the database of the outer one or another one on its server.
+OUTER_POSTGRES = f'''
 class OuterContainer:
     """The outer run's PostgreSQL."""
 
@@ -43,7 +34,19 @@ class OuterContainer:
 @pytest.fixture(scope="session")
 def postgres() -> OuterContainer:
     return OuterContainer()
+'''
 
+# Puts an inner run on the database of the outer one, whose tables it neither creates nor drops.
+CONFTEST = f'''
+import os
+
+import pytest
+
+from kwik.models.plain import ApiKey, Permission, Role, User
+
+pytest_plugins = ("kwik.testing.fixtures",)
+
+{OUTER_POSTGRES}
 
 @pytest.fixture(scope="session")
 def kwik_schema() -> None:

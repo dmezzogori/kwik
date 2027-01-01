@@ -36,6 +36,25 @@ from kwik.seed import seed_admin_user
 kwik_app = Kwik(settings=settings, api_router=api_router, seed_db=seed_admin_user)
 ```
 
+A column of your users without a default needs a value, or the start fails with an error of the database that names it. Give it with `columns`:
+
+```python
+from functools import partial
+
+seed_db = partial(seed_admin_user, columns={"company": "Example"})
+kwik_app = Kwik(settings=settings, api_router=api_router, seed_db=seed_db)
+```
+
+The values are for the user that is created: an administrator who is there keeps what they have. They are written as they are, and a name that is none of your columns is a `TypeError` at each start. For a column with a foreign key a seed of yours makes the row first, and hands on its id:
+
+```python
+async def seed(session: AsyncSession, settings: BaseKwikSettings) -> None:
+    company = await find_or_add_company(session, "Example")  # yours, also for several workers at once
+    await seed_admin_user(session, settings, columns={"company_id": company.id})
+```
+
+A column of your roles or permissions needs a default in the database (`server_default`), or must let NULL: the seeds have no values for them, and the error of the database names the column.
+
 It runs at every start of a worker, also of several at the same time. Once there is an administrator, it creates no user and changes none: the administrator can change the password and the email, the role can get another name, and the password is not needed in the settings any more. As the administrator counts a user with that email, one who holds `role_update` and `permission_update`, [the right to administer access control](#escalation-guard), through roles of any name, also inactive ones, or one who has the role `admin`. If nobody is left who counts as one, the next start of a worker creates one again, with the email and the password of the settings. In production the application does not start while it would have to create the user with the default password. A password of more than 72 bytes ends the start too, and not only in production. A settings class of yours can declare the password as a `SecretStr`.
 
 One line in the log says what it did: that it created the administrator, or which user it found and by what. If a role `admin` exists that nobody has and that is inactive, the first administrator gets it and it is activated; the line says so. The line is a warning when the new administrator has the default password: change it if others can reach the application. Production only refuses to create an administrator with that password; one who has it already keeps it. The line is a warning too when no active user holds the two permissions through active roles, for example because an ordinary user has the email: nobody can assign roles or permissions through the routes then. Give a user a role with both.
@@ -61,7 +80,7 @@ async def seed(session: AsyncSession, settings: BaseKwikSettings) -> None:
 
 `seed_permissions` writes who has created a permission, so it needs a user at each start that has a new one to create. At the later starts, when `register_first_administrator` returns `None`, that is one that your application finds, such as one of its administrators.
 
-In production `register_first_administrator` refuses to create the user with the default password, as `seed_admin_user` does.
+It takes `columns` too. In production `register_first_administrator` refuses to create the user with the default password, as `seed_admin_user` does.
 
 ### The last administrator {#last-administrator}
 

@@ -1,27 +1,35 @@
 """
-What a schema gives to write into a row of users, roles or permissions.
+What a schema gives to write into a row of users, roles or permissions, and which columns of the application there are.
 
 A dump of a schema can have more names than the schema declares: those of a client, with ``extra="allow"``, and those of
 computed fields, aliases and serializers. And a class has more names than it has columns. `values_from` lets a name
 through only when it is a field of the one and a column of the other.
 """
 
+import warnings
 from copy import copy
-from typing import TYPE_CHECKING, Any, Final, NamedTuple
+from typing import TYPE_CHECKING, Any, Final, NamedTuple, cast
 
-from pydantic import RootModel
+from pydantic import BaseModel, RootModel, create_model
 from sqlalchemy import Column, inspect
 from sqlalchemy.ext.hybrid import hybrid_property
 
 if TYPE_CHECKING:
-    from collections.abc import Collection
+    from collections.abc import Callable, Collection, Mapping
 
-    from pydantic import BaseModel
     from sqlalchemy.orm import Mapper
 
     from kwik.models import Base
 
-__all__ = ["Names", "names_of", "names_of_the_hash", "values_from"]
+__all__ = [
+    "Names",
+    "names_of",
+    "names_of_the_hash",
+    "refuse_columns",
+    "refuse_columns_for",
+    "values_from",
+    "with_columns",
+]
 
 # The column with the hash of a password, and the attribute that kwik has for it.
 _HASH: Final = "hashed_password"
@@ -126,6 +134,92 @@ def names_of(model: type[Base]) -> Names:
         elif target in names.writable or target in names.indirect:
             names.indirect[name] = f"a synonym of {target!r}"
     return names
+
+
+def refuse_columns(columns: Mapping[str, object], model: type[Base], said_of_kwiks: Callable[[list[str]], str]) -> None:
+    """
+    Raise a `TypeError` for a name that is none of the columns that the application has added to `model`.
+
+    For values that are given by name. `said_of_kwiks` returns the text for the names of columns that kwik has or sets;
+    the error for any other name says that `model` has no such column. No value is in a text.
+
+    Raises:
+        TypeError: If there is such a name
+
+    """
+    names = names_of(model)
+    refused = columns.keys() - names.added
+    if taken := sorted(refused & names.kwiks):
+        raise TypeError(said_of_kwiks(taken))
+    if refused:
+        # A key can be anything that a mapping takes, also what cannot be sorted or joined.
+        unknown = sorted(name if isinstance(name, str) else repr(name) for name in refused)
+        msg = f"{model.__name__} has no column for: {', '.join(unknown)}"
+        raise TypeError(msg)
+
+
+def _is_no_field(name: str) -> bool:
+    """Return whether no schema can declare a field of this name: Pydantic drops one, or refuses it."""
+    method = name.startswith(("model_dump", "model_validate")) and hasattr(BaseModel, name)
+    return name.startswith("_") or name == "model_config" or method
+
+
+def refuse_columns_for(columns: Mapping[str, object], model: type[Base], schema: type[BaseModel]) -> None:
+    """
+    Raise a `TypeError` for a name that `with_columns` cannot put onto a `schema` for a row of `model`.
+
+    That is a name that `refuse_columns` refuses, one that no schema can declare, and one of a field that `schema` has,
+    whose value it would replace, as that of the password.
+
+    Raises:
+        TypeError: If there is such a name
+
+    """
+    refuse_columns(
+        columns, model, lambda taken: f"kwik sets these columns of {model.__name__} itself: {', '.join(taken)}"
+    )
+    if lost := sorted(name for name in columns if _is_no_field(name) or name in schema.model_fields):
+        msg = f"a schema cannot carry a value for these columns of {model.__name__}: {', '.join(lost)}"
+        raise TypeError(msg)
+
+
+def _with_fields(schema: type[BaseModel], names: tuple[str, ...]) -> type[BaseModel]:
+    """Return a class derived from `schema` with a field of any type for each name, whose dump keeps the value."""
+    fields: dict[str, Any] = dict.fromkeys(names, (Any, ...))
+    with warnings.catch_warnings():
+        # Pydantic warns of a field that is called as a method of a schema, as `copy`.
+        warnings.simplefilter("ignore", UserWarning)
+        derived = create_model(schema.__name__, __base__=schema, **fields)
+
+    def model_dump(self: BaseModel, *, mode: str = "python", **arguments: Any) -> dict[str, Any]:  # noqa: ANN401 - as Pydantic
+        dump = schema.model_dump(self, mode=mode, **arguments)
+        # A field of any type is dumped by what its value is: a dataclass or a model would arrive as a dict.
+        if mode == "python":
+            dump.update({name: self.__dict__[name] for name in names if name in dump})
+        return dump
+
+    derived.model_dump = model_dump  # type: ignore[method-assign]
+    return derived
+
+
+def with_columns[S: BaseModel](schema: S, model: type[Base], columns: Mapping[str, object] | None) -> S:
+    """
+    Return `schema` with the values of `columns` for columns that the application has added to `model`.
+
+    For kwik's seeds and test data, whose schemas are kwik's own. Without columns it is `schema` itself. With them it is
+    an object of a class derived from that of `schema`, which declares a field for each, so that `values_from` lets them
+    through. Nothing is validated again, and the values are the objects that were given.
+
+    Raises:
+        TypeError: As `refuse_columns_for`
+
+    """
+    if not columns:
+        return schema
+    refuse_columns_for(columns, model, type(schema))
+    derived = _with_fields(type(schema), tuple(columns))
+    values: dict[str, Any] = {**schema.__dict__, **columns}
+    return cast("S", derived.model_construct(_fields_set=schema.model_fields_set | columns.keys(), **values))
 
 
 def _fields_to_write(schema: type[BaseModel], model: type[Base], apart_from: Collection[str]) -> set[str]:

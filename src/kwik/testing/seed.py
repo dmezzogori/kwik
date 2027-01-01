@@ -15,11 +15,14 @@ from sqlalchemy import select
 from sqlalchemy.orm import selectinload, undefer
 
 from kwik.crud import Context, crud_users
+from kwik.crud._values import with_columns
 from kwik.models._registry import declared
 from kwik.schemas import UserRegistration
 from kwik.seed import ADMIN_ROLE, add_admin_role, load_user, seed_admin_user
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     from sqlalchemy.ext.asyncio import AsyncSession
 
     from kwik.models import RoleColumns, UserColumns
@@ -38,17 +41,29 @@ async def load_role(session: AsyncSession, role_id: int) -> RoleColumns:
     return (await session.scalars(statement)).one()
 
 
-async def seed_regular_user(*, session: AsyncSession, email: str) -> UserColumns:
-    """Create an active regular user without roles, with the email ``email``. Idempotent."""
+async def seed_regular_user(
+    *, session: AsyncSession, email: str, columns: Mapping[str, object] | None = None
+) -> UserColumns:
+    """
+    Create an active regular user without roles, with the email ``email``. Idempotent.
+
+    `columns` has the values for columns of the application, as `seed_admin_user` takes them; a user that exists keeps
+    what it has.
+
+    Raises:
+        TypeError: If `columns` names a column that kwik has or sets, or what is no column of the class
+
+    """
+    registration = UserRegistration(
+        name="regular",
+        surname="user",
+        email=email,
+        password="regularpassword123",  # noqa: S106 - a test user's password
+        is_active=True,
+    )
+    # Before anything is sent, and also when the user is there: a wrong name is refused at once.
+    registration = with_columns(registration, declared.User, columns)
     regular_user = await crud_users.create_if_not_exist(
-        obj_in=UserRegistration(
-            name="regular",
-            surname="user",
-            email=email,
-            password="regularpassword123",  # noqa: S106 - a test user's password
-            is_active=True,
-        ),
-        context=Context(session=session, user=None),
-        filters={"email": email},
+        obj_in=registration, context=Context(session=session, user=None), filters={"email": email}
     )
     return await load_user(session, regular_user.id)

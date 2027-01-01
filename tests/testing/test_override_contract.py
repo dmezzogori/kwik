@@ -2,7 +2,8 @@
 The contract of the fixtures an application overrides, as the docstring of the fixtures package states it.
 
 One test per row of that table. This module overrides every fixture of the table that a module can override at once, as
-an application's own conftest may; the database fixtures are overridden in a pytest run of their own.
+an application's own conftest may; the database fixtures are overridden in a pytest run of their own, and so is
+`kwik_user_columns`, in `tests/own_models/test_seeding.py`.
 """
 
 from http import HTTPStatus
@@ -49,6 +50,7 @@ TABLE_ROWS = (
     "settings",
     "engine",
     "kwik_schema",
+    "kwik_user_columns",
     "admin_user",
     "regular_user",
     "session",

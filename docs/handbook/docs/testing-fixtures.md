@@ -79,6 +79,46 @@ Import the modules of your models before that, for example with the application 
 
 Override: If your project requires Alembic migrations instead of `create_all`, override this fixture and run them there, see [below](#run-migrations-instead-of-create_all). An override may do nothing when the tables exist.
 
+### kwik_user_columns (session) {#user-columns}
+
+The values for the columns that your application has [added to its users](own-models.md), by the names of their attributes. It is empty by default. A column without a default needs a value, or the first test with the database stops with an error of the database that names the column:
+
+```python
+# conftest.py
+import pytest
+
+
+@pytest.fixture(scope="session")
+def kwik_user_columns() -> dict[str, object]:
+    return {"company": "Example"}
+```
+
+- `admin_user`, `regular_user`, `user_factory` and the users of a `Scenario` get them. `user_factory(company="Mill")` and `with_user(columns={"company": "Mill"})` give a value of their own, which counts over that of the fixture, name by name.
+- The values are written as they are. A name that is none of your columns is a `TypeError`.
+- `admin_user` and `regular_user` are made once in a run: a directory with a `kwik_user_columns` of its own does not change theirs.
+- Roles and permissions have no such fixture: give a column of theirs a default in the database (`server_default`), or let it be NULL. The seeds of Kwik fail otherwise, with an error of the database that names the column. `role_factory` and `permission_factory` take values as keyword arguments.
+- A `Scenario` that is built in a fixture of module or session scope does not get the values: give them with `with_user(columns=...)`.
+- A column with unique values cannot come from one fixture for several users: override `regular_user` or `admin_user` with the seed and its `columns` (`seed_regular_user` of `kwik.testing.seed`, `seed_admin_user` of `kwik.seed`), and give the value to `user_factory`.
+
+A column with a foreign key needs a row first. The fixture can make it: it may request `engine` and `kwik_schema`, and has to commit, so that the users can refer to the row:
+
+```python
+# conftest.py
+import pytest
+from kwik.database import async_session_scope, create_async_session
+from myapp.models import Department
+from sqlalchemy import insert
+from sqlalchemy.ext.asyncio import AsyncEngine
+
+
+@pytest.fixture(scope="session")
+async def kwik_user_columns(engine: AsyncEngine, kwik_schema: None) -> dict[str, object]:
+    async with async_session_scope(session=create_async_session(engine), commit=True) as session:
+        ovens = insert(Department).values(name="ovens").returning(Department.id)
+        works_in_id = await session.scalar(ovens)
+    return {"company": "Example", "works_in_id": works_in_id}
+```
+
 ### admin_user (session)
 
 Creates a shared admin user and ensures an `admin` role exists with all permissions assigned. The user’s email and password come from `BaseKwikSettings.FIRST_SUPERUSER` and `FIRST_SUPERUSER_PASSWORD`.
@@ -90,7 +130,7 @@ What it does, through `await seed_admin_user(session=..., settings=...)`, the fu
 - Creates an `admin` role and links the permissions to it, in one bulk statement
 - Assigns the admin user to the `admin` role
 
-`seed_admin_user` is idempotent: when the admin user already exists it returns it.
+`seed_admin_user` is idempotent: when the admin user already exists it returns it. A new one has the values of [`kwik_user_columns`](#user-columns).
 
 The permissions of your application are not among them. Give them to a user of the test with a `Scenario`.
 
@@ -103,7 +143,7 @@ Creates a shared, active non-admin user with:
 - Email: `regular@example.com`
 - Password: `regularpassword123`
 
-This user is useful for testing authorization boundaries and non-privileged flows. It is detached and shared like `admin_user`.
+This user is useful for testing authorization boundaries and non-privileged flows. It is detached and shared like `admin_user`, and has the values of [`kwik_user_columns`](#user-columns) too.
 
 ### session (function)
 
@@ -288,6 +328,7 @@ Creates a `User` with configurable attributes. Arguments:
 - `is_active: bool = True`
 - `admin: bool = False`
 - `roles: list[str] | None = None`
+- any other keyword argument is the value of a column of yours, over that of [`kwik_user_columns`](#user-columns)
 
 Behavior:
 
@@ -312,6 +353,7 @@ Creates a `Role` and assigns optional permissions. A permission that exists is u
 - `name: str | None = None` (defaults to `"test_role"`, and for the next roles without a name to `"test_role_2"` and so on)
 - `is_active: bool = True`
 - `permissions: list[str] | None = None`
+- any other keyword argument is the value of a column of yours on the role; the permissions that are made on the way get none
 
 Example:
 
@@ -327,6 +369,7 @@ async def test_role_factory(role_factory):
 Creates a `Permission` by name, which must be a new one.
 
 - `name: str | None = None` (defaults to `"test_permission"`, and for the next ones to `"test_permission_2"` and so on)
+- any other keyword argument is the value of a column of yours on the permission
 
 Example:
 

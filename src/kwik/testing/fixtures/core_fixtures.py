@@ -7,13 +7,14 @@ Database fixtures of the kwik testing plugin.
 - `engine`: a pooled `AsyncEngine` over `settings`, disposed at the end of the test session.
 - `kwik_schema`: creates the tables on `engine` and drops them at the end; override it to skip or change that. In a
   database that has one of them already it creates and drops nothing, and stops the run.
+- `kwik_user_columns`: values for the columns of the application, for the users of the tests; none by default.
 - `admin_user`/`regular_user`: users seeded once, returned detached with their roles and the roles' permissions
   loaded. In an application without kwik's tables each is a `MissingUser`, which raises when a test uses it.
 - `session`: a `KwikAsyncSession` per test whose work, commits included, is rolled back.
 - `no_user_context`/`admin_context`: CRUD contexts over `session`, without a user and with `admin_user`.
 
 None of them is autouse: the container, the schema and the users are created by the first test that requests them.
-`_kwik_shared_users` is, and does nothing for a test without the users.
+`_kwik_shared_users` and `_kwik_columns_for_scenarios` are, and do nothing for a test without the users or the values.
 The default `settings` needs Testcontainers and Docker, through `postgres`; a project that uses a running PostgreSQL
 overrides `settings` so that `postgres` is never requested.
 """
@@ -38,12 +39,13 @@ from kwik.testing._missing_users import MissingUser, raise_missing
 from kwik.testing.fixtures.transactions import LOCK_TIMEOUT, rolled_back_session
 from kwik.testing.leaks import TaskCheck
 from kwik.testing.open_connections import describe_connections, open_connections
+from kwik.testing.scenario import columns_of_the_test
 from kwik.testing.seed import seed_admin_user, seed_regular_user
 from kwik.testing.shared_server import DATABASE, PASSWORD, POSTGRES_PORT, USER, new_container, worker_database
 from kwik.testing.shared_users import put_back
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Generator
+    from collections.abc import AsyncGenerator, Generator, Mapping
 
     from sqlalchemy import Connection, Table
     from sqlalchemy.engine import Engine
@@ -223,28 +225,40 @@ async def kwik_schema(request: pytest.FixtureRequest, engine: AsyncEngine) -> As
 
 
 @pytest.fixture(scope="session")
+def kwik_user_columns() -> Mapping[str, object]:
+    """
+    Return the values for the columns that the application has added to its users, for those of the tests: none.
+
+    Override it where a column needs a value. `admin_user`, `regular_user`, `user_factory` and `Scenario` take them.
+    """
+    return {}
+
+
+@pytest.fixture(scope="session")
 async def admin_user(
     settings: BaseKwikSettings,
     engine: AsyncEngine,
     kwik_schema: None,  # noqa: ARG001 - the tables
+    kwik_user_columns: Mapping[str, object],
 ) -> UserColumns:
     """Seed the admin user, an admin role holding every permission, and their links; idempotent."""
     if not has_models():
         return cast("UserColumns", MissingUser("admin_user"))
     async with async_session_scope(session=create_async_session(engine), commit=True) as session:
-        return await seed_admin_user(session=session, settings=settings)
+        return await seed_admin_user(session=session, settings=settings, columns=kwik_user_columns)
 
 
 @pytest.fixture(scope="session")
 async def regular_user(
     engine: AsyncEngine,
     kwik_schema: None,  # noqa: ARG001 - the tables
+    kwik_user_columns: Mapping[str, object],
 ) -> UserColumns:
     """Seed a regular user without roles; idempotent."""
     if not has_models():
         return cast("UserColumns", MissingUser("regular_user"))
     async with async_session_scope(session=create_async_session(engine), commit=True) as session:
-        return await seed_regular_user(session=session, email=_REGULAR_EMAIL)
+        return await seed_regular_user(session=session, email=_REGULAR_EMAIL, columns=kwik_user_columns)
 
 
 @pytest.fixture(autouse=True)
@@ -260,12 +274,25 @@ def _kwik_shared_users(request: pytest.FixtureRequest) -> Generator[None]:
         yield
 
 
+@pytest.fixture(autouse=True)
+def _kwik_columns_for_scenarios(request: pytest.FixtureRequest) -> Generator[None]:
+    """
+    Give a `Scenario` that the test builds the value of `kwik_user_columns`, which it cannot request.
+
+    Only when the fixture was set up for the test anyway: one of an application may need the database.
+    """
+    values = getattr(request.node, "funcargs", {})
+    with columns_of_the_test(values.get("kwik_user_columns", {})):
+        yield
+
+
 @pytest.fixture
 async def session(
     engine: AsyncEngine,
     kwik_schema: None,  # noqa: ARG001 - the tables
     admin_user: UserColumns,  # noqa: ARG001 - the baseline
     regular_user: UserColumns,  # noqa: ARG001 - the baseline
+    kwik_user_columns: Mapping[str, object],  # noqa: ARG001 - for a `Scenario`, also when the users are overridden
 ) -> AsyncGenerator[KwikAsyncSession]:
     """
     Yield a session whose work, commits included, is rolled back after the test.

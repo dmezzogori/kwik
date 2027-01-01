@@ -10,8 +10,8 @@ from kwik.core.enum import Permissions
 from kwik.exceptions import DuplicatedEntityError
 from kwik.models import RolePermission, UserRole
 from kwik.schemas import RoleProfile
-from kwik.testing import assert_max_queries
-from tests.app_models import Role, User
+from kwik.testing import assert_max_queries, captured_statements
+from tests.app_models import Permission, Role, User
 from tests.test_api_table import load_table
 
 if TYPE_CHECKING:
@@ -287,6 +287,31 @@ class TestPermissionFactory:
 
         assert _permission.name == "custom:action"
         assert _permission.creator_user_id == admin_context.user.id
+
+
+@pytest.mark.parametrize(
+    ("factory", "model", "arguments"),
+    [
+        ("user_factory", User, {"admin": True}),
+        ("role_factory", Role, {"permissions": ["kwik-test:read"]}),
+        ("permission_factory", Permission, {}),
+    ],
+)
+async def test_a_wrong_name_of_a_column_is_refused_before_anything_is_sent(
+    request: pytest.FixtureRequest,
+    session: KwikAsyncSession,
+    factory: str,
+    model: type,
+    arguments: dict[str, object],
+) -> None:
+    """The error names it and the class. Nothing of what the factory makes on the way is there then."""
+    make = request.getfixturevalue(factory)
+
+    with captured_statements(session.get_bind()) as statements, pytest.raises(TypeError) as caught:
+        await make(**arguments, nmae=DEFAULT_PASSWORD)
+
+    assert str(caught.value) == f"{model.__name__} has no column for: nmae"
+    assert statements == []
 
 
 def loaded_relationships(instance: object, seen: frozenset[object] = frozenset()) -> set[str]:

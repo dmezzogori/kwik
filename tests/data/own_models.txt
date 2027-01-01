@@ -5,6 +5,7 @@ It is no Python file, so that the checks of kwik's own sources do not find what 
 """
 
 from collections.abc import Sequence
+from functools import partial
 from typing import Annotated, Any, assert_type
 
 from fastapi import APIRouter, Depends
@@ -50,8 +51,9 @@ from kwik.schemas import (
     UserSelfUpdate,
 )
 from kwik.schemas.mixins import AtLeastOneFieldMixin
+from kwik.seed import register_first_administrator, seed_admin_user
 from kwik.settings import BaseKwikSettings, use_settings
-from kwik.testing import using
+from kwik.testing import Scenario, using
 
 
 class User(UserColumns, Base):
@@ -160,6 +162,7 @@ assert_type(use_settings(make_settings), Settings)
 sender = SmtpSender()
 runner = AsyncRunner()
 kwik_app = Kwik(api_router=APIRouter())
+seeded = Kwik(api_router=APIRouter(), seed_db=partial(seed_admin_user, columns={"company": "Bakery"}))
 
 
 class ProjectUpdate(AtLeastOneFieldMixin):
@@ -268,6 +271,13 @@ async def make_a_key(user: CurrentUser, context: AppUserContext) -> str:
     assert_type(noted, NewApiKey[ApiKey])
     assert_type(await crud_api_keys.revoke_any(key_id=1, context=context), ApiKey)
     return issued.key
+
+
+async def seed(session: AsyncSession, app_settings: BaseKwikSettings) -> None:
+    """Seed with a value for the column of the application, and build users with it for a test."""
+    await seed_admin_user(session, app_settings, columns={"company": "Bakery"})
+    await register_first_administrator(session, app_settings, columns={"company": "Bakery"})
+    await Scenario().with_user(name="anna", columns={"company": "Bakery"}).build(session=session)
 
 
 def email_and_user(context: UserCtx, maybe: MaybeUserCtx) -> tuple[str, UserColumns | None]:

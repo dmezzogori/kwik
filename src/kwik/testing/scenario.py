@@ -7,6 +7,9 @@ roles, permissions, and other entities in a declarative, chainable manner.
 ``build`` is a coroutine. The users it returns come loaded with their roles and the roles' permissions, the roles with
 their permissions, so they can be read without another query.
 
+The users take the values that the fixture `kwik_user_columns` has for columns of the application, in a test for which
+it was set up. Not in a fixture of a wider scope: give them there with ``with_user(columns=...)``.
+
 Example usage:
     from kwik.testing.scenario import Scenario
 
@@ -24,19 +27,37 @@ Example usage:
     editor_role = scenario.roles["editor"]
 """
 
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from kwik.core.enum import Permissions
 from kwik.crud import Context, crud_permissions, crud_roles, crud_users
+from kwik.crud._values import refuse_columns_for, with_columns
+from kwik.models._registry import declared
 from kwik.schemas import PermissionDefinition, RoleDefinition, UserRegistration
 from kwik.testing._missing_users import refuse_without_models
 from kwik.testing.seed import ADMIN_ROLE, add_admin_role, load_role, load_user
 
 if TYPE_CHECKING:
+    from collections.abc import Generator, Mapping
+
     from sqlalchemy.ext.asyncio import AsyncSession
 
     from kwik.models import PermissionColumns, RoleColumns, UserColumns
+
+# The values of `kwik_user_columns`, the last for the test that runs: a `Scenario` is no fixture and cannot request it.
+_columns_of_tests: list[Mapping[str, object]] = [{}]
+
+
+@contextmanager
+def columns_of_the_test(columns: Mapping[str, object]) -> Generator[None]:
+    """Give the scenarios that are built in the block these values for their users."""
+    _columns_of_tests.append(columns)
+    try:
+        yield
+    finally:
+        _columns_of_tests.pop()
 
 
 @dataclass
@@ -59,6 +80,7 @@ class UserSpec:
     is_active: bool = True
     admin: bool = False
     roles: list[str] = field(default_factory=list)
+    columns: dict[str, object] = field(default_factory=dict)
 
 
 @dataclass
@@ -95,6 +117,7 @@ class Scenario:
         is_active: bool = True,
         admin: bool = False,
         roles: list[str] | None = None,
+        columns: Mapping[str, object] | None = None,
     ) -> Scenario:
         """
         Add a user to the scenario.
@@ -107,6 +130,8 @@ class Scenario:
             is_active: Whether user is active (defaults to True)
             admin: Whether user should have admin privileges (defaults to False)
             roles: List of role names to assign to user
+            columns: Values for columns that the application has added to its users, by the names of their attributes.
+                Over those of the fixture `kwik_user_columns`, name by name.
 
         Returns:
             Self for method chaining
@@ -131,6 +156,7 @@ class Scenario:
                 is_active=is_active,
                 admin=admin,
                 roles=user_roles,
+                columns=dict(columns or {}),
             )
         )
 
@@ -223,6 +249,7 @@ class Scenario:
         Raises:
             ValueError: If scenario configuration is invalid or admin_user is required but not provided
             DuplicatedEntityError: If a role of a name given to `with_role` exists
+            TypeError: If a user has a value for what is no column that the application has added
             ModelNotDeclaredError: If the application has no class for kwik's tables
 
         """
@@ -241,6 +268,11 @@ class Scenario:
         if needs_admin and not admin_user:
             msg = "admin_user is required for scenarios with permissions, roles, admin users, or role assignments"
             raise ValueError(msg)
+
+        # Before anything is written.
+        given = [{**_columns_of_tests[-1], **spec.columns} for spec in self._user_specs]
+        for columns in filter(None, given):
+            refuse_columns_for(columns, declared.User, UserRegistration)
 
         # Create custom permissions first; one that exists, as the built-in ones do, is used as it is
         for permission_name in self._custom_permissions:
@@ -293,16 +325,16 @@ class Scenario:
             result.roles[ADMIN_ROLE] = await add_admin_role(admin_context)
 
         # Create users using standard CRUD operations
-        for user_spec in self._user_specs:
+        for user_spec, columns in zip(self._user_specs, given, strict=True):
+            registration = UserRegistration(
+                name=user_spec.name,
+                surname=user_spec.surname,
+                email=user_spec.email,
+                password=user_spec.password,
+                is_active=user_spec.is_active,
+            )
             user = await crud_users.create(
-                obj_in=UserRegistration(
-                    name=user_spec.name,
-                    surname=user_spec.surname,
-                    email=user_spec.email,
-                    password=user_spec.password,
-                    is_active=user_spec.is_active,
-                ),
-                context=no_user_context,
+                obj_in=with_columns(registration, declared.User, columns), context=no_user_context
             )
             result.users[user_spec.name] = user
 

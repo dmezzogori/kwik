@@ -17,7 +17,7 @@ from kwik.models._registry import declared_model, refuse_other_model
 
 from ._generics import ModelAttribute, types_for
 from ._query import is_out_of_range
-from ._values import names_of
+from ._values import refuse_columns
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -139,20 +139,16 @@ class CRUDApiKeys[K: ApiKeyColumns = ApiKeyColumns]:
 
     def _refuse_columns(self, columns: Mapping[str, object]) -> None:
         """Raise a `TypeError` for a name that is no column of the application."""
-        names = names_of(self.model)
-        refused = columns.keys() - names.added
-        if taken := sorted(refused & names.kwiks):
+
+        def said_of_kwiks(taken: list[str]) -> str:
             msg = f"kwik sets these columns itself: {', '.join(taken)}"
             if arguments := [f"`{name}`" for name in taken if name in _ARGUMENTS]:
                 *others, last = arguments
                 said = f"{', '.join(others)} and {last} are arguments" if others else f"{last} is an argument"
                 msg = f"{msg}; {said} of `issue`"
-            raise TypeError(msg)
-        if refused:
-            # A key can be anything that a mapping takes, also what cannot be sorted or joined.
-            unknown = sorted(name if isinstance(name, str) else repr(name) for name in refused)
-            msg = f"{self.model.__name__} has no column for: {', '.join(unknown)}"
-            raise TypeError(msg)
+            return msg
+
+        refuse_columns(columns, self.model, said_of_kwiks)
 
     async def check(self, api_key: K, request: HTTPConnection) -> None:
         """

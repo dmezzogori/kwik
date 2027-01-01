@@ -29,7 +29,7 @@ from kwik.testing.open_connections import describe_connections, open_connections
 
 if TYPE_CHECKING:
     import weakref
-    from collections.abc import AsyncGenerator, Iterable
+    from collections.abc import AsyncGenerator, Iterable, Mapping
 
     from sqlalchemy.engine import Engine
     from sqlalchemy.pool import ConnectionPoolEntry, Pool
@@ -264,6 +264,7 @@ async def concurrent_client(  # noqa: PLR0913, PLR0917 - fixtures
     engine_registry: weakref.WeakSet[Engine | AsyncEngine],
     _kwik_lifespans: LifespanRegistry,
     kwik_allowed_thread_prefixes: tuple[str, ...],
+    kwik_user_columns: Mapping[str, object],  # noqa: ARG001 - for a `Scenario`, also when the users are overridden
 ) -> AsyncGenerator[KwikClient]:
     """
     Yield a client of `kwik_app` whose requests may run at the same time, on a database of the test's own.
