@@ -21,6 +21,7 @@ The schemas write the domain of an email in lower case. `create_if_not_exist` lo
 then as the schemas write it. `get_by_email`, and with it the login, compares exactly.
 """
 
+import asyncio
 from annotationlib import Format
 from contextlib import asynccontextmanager, contextmanager, suppress
 from contextvars import ContextVar
@@ -289,15 +290,26 @@ def _loaded_of(held: object) -> dict[str, Any]:
     """
     Return what an object has loaded, by the names of its columns and relationships, for `set_committed_value`.
 
-    Of a collection these are its items at this moment, since the collection itself may be changed later.
+    Of a collection these are its items at this moment, since the collection itself may be changed later. One that is
+    write-only or dynamic is never loaded: SQLAlchemy only notes there that something was added, and it is left out.
     """
     state = inspect(held)
     relationships = state.mapper.relationships
-    return {
-        name: list(collection_adapter(value)) if name in relationships and relationships[name].uselist else value
-        for name, value in state.dict.items()
-        if name in state.mapper.column_attrs or name in relationships
-    }
+    loaded = {}
+    for name, value in state.dict.items():
+        if name in relationships and relationships[name].uselist:
+            with suppress(AttributeError):  # no adapter, so no collection
+                loaded[name] = list(collection_adapter(value))
+        elif name in state.mapper.column_attrs or name in relationships:
+            loaded[name] = value
+    return loaded
+
+
+def _is_the_same(now: object, before: object) -> bool:
+    """Return whether two values of `_loaded_of` for a relationship have the same objects, without comparing these."""
+    if isinstance(now, list) and isinstance(before, list):
+        return len(now) == len(before) and all(one is other for one, other in zip(now, before, strict=True))
+    return now is before
 
 
 @contextmanager
@@ -338,7 +350,7 @@ async def _put_back(session: AsyncSession, held: object, before: dict[str, Any] 
     if added := now.keys() - before.keys():
         session.expire(held, added)
     for name in before.keys() & relationships.keys():
-        if name not in now or now[name] != before[name]:
+        if name not in now or not _is_the_same(now[name], before[name]):
             set_committed_value(held, name, before[name])
 
 
@@ -371,10 +383,15 @@ async def _undone_in_objects(session: AsyncSession) -> AsyncGenerator[None]:
 
 @dataclass(slots=True, eq=False)
 class _GuardedWrite:
-    """A call that writes a user and looks itself at what it gives. What runs inside of it needs no guard of its own."""
+    """
+    A call that writes a user and looks itself at what it gives. What its task runs inside of it needs no guard.
 
-    # None as soon as the call is over: a task that it has started keeps the context variable, and goes on.
+    Another task that it starts has one: that may still write when the call is over and has looked.
+    """
+
+    # Both None as soon as the call is over: a task that it has started keeps the context variable, and goes on.
     session: Session | None
+    task: asyncio.Task[Any] | None
     key: tuple[Any, ...]
     created: list[object] = field(default_factory=list)
 
@@ -421,13 +438,14 @@ def _with_guard(cls: type[CRUDUsers[Any]], name: str) -> Callable[..., Any] | No
             return await write(*args, **given)
         key = _NO_ACCOUNT if creates else tuple(self._key_values(entity_id))
         session = _session_itself(context.session).sync_session
+        task = asyncio.current_task()
         for around in _guarded_writes.get():
-            if around.session is session and around.key == key:
+            if around.session is session and around.task is task and around.key == key:
                 # Inside of a call that looks at the result itself.
                 result = await write(*args, **given)
                 around.created.append(result)
                 return result
-        call = _GuardedWrite(session, key)
+        call = _GuardedWrite(session, task, key)
         token = _guarded_writes.set((*_guarded_writes.get(), call))
         try:
             async with self._rights_kept(key, context=context, created=call.created if creates else ()):
@@ -435,7 +453,7 @@ def _with_guard(cls: type[CRUDUsers[Any]], name: str) -> Callable[..., Any] | No
                 call.created.append(result)
                 return result
         finally:
-            call.session = None
+            call.session = call.task = None
             _guarded_writes.reset(token)
 
     if not isfunction(found):

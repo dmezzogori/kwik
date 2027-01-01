@@ -8,6 +8,7 @@ tests the surname of a user is their level, since kwik's own class has no column
 import asyncio
 import inspect
 from annotationlib import Format
+from contextlib import suppress
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Any, Final
 
@@ -19,14 +20,14 @@ from sqlalchemy.orm import selectinload, with_loader_criteria
 
 from kwik.core.enum import Permissions
 from kwik.crud import Context, CRUDUsers, crud_roles, crud_users
-from kwik.crud.users import _nothing_unloaded
+from kwik.crud.users import _guarded_writes, _nothing_unloaded
 from kwik.exceptions import AccessDeniedError, DuplicatedEntityError, EntityNotFoundError
 from kwik.models import UserRole
 from kwik.runner import AsyncRunner
 from kwik.schemas import UserProfileUpdate, UserRegistration
 from kwik.testing import using
 from tests.app_models import Permission, Role, User
-from tests.crud.models_for_tests import Child, Parent
+from tests.crud.models_for_tests import Child, Folder, Note, Parent
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -91,6 +92,16 @@ def registration(level: str, *, name: str = "New", email: str = "new@example.com
 async def level_in_the_database(session: KwikAsyncSession, user_id: int) -> str | None:
     """Return the level in the row, whatever an object has."""
     return await session.scalar(select(User.surname).where(User.id == user_id))
+
+
+async def level_after_the_end(session: KwikAsyncSession, user_id: int) -> str | None:
+    """Commit, or roll back where SQLAlchemy allows nothing else, which takes the account too, and read the level."""
+    try:
+        await session.commit()
+    except SQLAlchemyError:
+        await session.rollback()
+    # Past the session, which may not go on even then.
+    return await session.bind.scalar(select(User.surname).where(User.id == user_id))
 
 
 async def set_level(caller: User, target: User, level: str, session: KwikAsyncSession) -> User:
@@ -510,6 +521,58 @@ class TestAnOverride:
         assert staff[JUNIOR].surname == CLERK
         assert await level_in_the_database(session, staff[JUNIOR].id) == CLERK
 
+    async def test_that_starts_a_task_for_the_same_account(
+        self, session: KwikAsyncSession, staff: dict[str, User], replace_crud_users: ReplaceCRUDUsers
+    ) -> None:
+        """One that is under way when the call ends is no part of it, and what it writes then gives nobody anything."""
+        is_in, is_over = asyncio.Event(), asyncio.Event()
+        started: list[asyncio.Task[User]] = []
+
+        class StartsATask(ByLevel):
+            async def update(self, *, entity_id: int, obj_in: UserProfileUpdate, context: MaybeUserCtx) -> User:
+                user = await super().update(entity_id=entity_id, obj_in=obj_in, context=context)
+                if obj_in.name == "Outer":
+                    inner = self.update(entity_id=entity_id, obj_in=UserProfileUpdate(name="Inner"), context=context)
+                    started.append(asyncio.create_task(inner))
+                    await is_in.wait()
+                else:
+                    is_in.set()
+                    await is_over.wait()
+                    user.surname = MANAGER
+                return user
+
+        replace_crud_users(StartsATask)
+        target_id = staff[JUNIOR].id
+        context = Context(session=session, user=staff[CLERK])
+        with suppress(SQLAlchemyError):
+            await crud_users.update(entity_id=target_id, obj_in=UserProfileUpdate(name="Outer"), context=context)
+        is_over.set()
+
+        (result,) = await asyncio.gather(*started, return_exceptions=True)
+
+        assert isinstance(result, Exception)
+        # The task keeps the variable, and with it neither the session nor the task of the call.
+        (call,) = started[0].get_context()[_guarded_writes]
+        assert (call.session, call.task) == (None, None)
+        assert await level_after_the_end(session, target_id) in {JUNIOR, None}
+
+    async def test_that_waits_for_kwik_in_a_task(
+        self, session: KwikAsyncSession, staff: dict[str, User], replace_crud_users: ReplaceCRUDUsers
+    ) -> None:
+        """What it writes in there has a guard of its own, and a refusal leaves a session that goes on."""
+
+        class InATask(ByLevel):
+            async def update(self, *, entity_id: int, obj_in: UserProfileUpdate, context: MaybeUserCtx) -> User:
+                given = super().update(entity_id=entity_id, obj_in=obj_in, context=context)
+                (user,) = await asyncio.gather(given)
+                return user
+
+        replace_crud_users(InATask)
+        with pytest.raises(AccessDeniedError):
+            await set_level(staff[CLERK], staff[JUNIOR], MANAGER, session)
+        assert (await set_level(staff[CLERK], staff[JUNIOR], CLERK, session)).surname == CLERK
+        await session.commit()
+
     async def test_that_hands_over(
         self, session: KwikAsyncSession, staff: dict[str, User], replace_crud_users: ReplaceCRUDUsers
     ) -> None:
@@ -574,13 +637,7 @@ class TestTwoCallsAtOnce:
         results = await asyncio.gather(write("First"), second(), return_exceptions=True)
 
         assert any(isinstance(result, Exception) for result in results), results
-        try:
-            await session.commit()
-        except SQLAlchemyError:
-            await session.rollback()
-        # Past the session, which SQLAlchemy may not let go on: a rollback has taken the account too.
-        row = select(User.surname).where(User.id == target_id)
-        assert await session.bind.scalar(row) in {JUNIOR, None}
+        assert await level_after_the_end(session, target_id) in {JUNIOR, None}
 
 
 class TestTheWrapper:
@@ -937,6 +994,70 @@ class TestAfterARefusal:
         assert not session.dirty
         await session.commit()
         assert await crud_users.get_roles(user=target, context=admin_context) == [bakers]
+
+
+class TestRelationshipsThatAreNoList:
+    """A session may hold an object whose relationship only notes that something was added to it."""
+
+    @pytest.mark.parametrize("when", ["before the call", "in the call"])
+    @pytest.mark.parametrize("relationship", ["notes", "drafts"])
+    async def test_a_write_and_a_refusal(
+        self,
+        session: KwikAsyncSession,
+        staff: dict[str, User],
+        replace_crud_users: ReplaceCRUDUsers,
+        relationship: str,
+        when: str,
+    ) -> None:
+        """Both are as without it, and the notes are those of the write that went through."""
+        folder = Folder(name="Letters")
+        session.add(folder)
+        await session.flush()
+
+        class AddsANote(ByLevel):
+            async def update(self, *, entity_id: int, obj_in: UserProfileUpdate, context: MaybeUserCtx) -> User:
+                if when == "in the call":
+                    getattr(folder, relationship).add(Note())
+                return await super().update(entity_id=entity_id, obj_in=obj_in, context=context)
+
+        replace_crud_users(AddsANote)
+        if when == "before the call":
+            getattr(folder, relationship).add(Note())
+
+        assert (await set_level(staff[CLERK], staff[JUNIOR], CLERK, session)).surname == CLERK
+        with pytest.raises(AccessDeniedError):
+            await set_level(staff[CLERK], staff[JUNIOR], MANAGER, session)
+
+        assert folder.name == "Letters"
+        assert staff[JUNIOR].surname == CLERK
+        await session.commit()
+        assert len((await session.scalars(select(Note))).all()) == 1
+
+    @pytest.mark.parametrize("relationship", ["folder", "folders"])
+    async def test_objects_that_compare_themselves(
+        self, session: KwikAsyncSession, staff: dict[str, User], relationship: str
+    ) -> None:
+        """Their class may read there what is not loaded, so which object it is decides."""
+        letters, bills = Folder(name="Letters"), Folder(name="Bills")
+        note = Note(folder=letters)
+        session.add_all([note, bills])
+        await session.flush()
+        await session.refresh(note, [relationship])
+        session.expire(letters)
+
+        with pytest.raises(LookupError):  # noqa: PT012 - the block is what is tested
+            async with crud_users._rights_kept((), context=Context(session=session, user=staff[CLERK])):
+                await session.execute(
+                    update(Note).values(folder_id=bills.id), execution_options={"synchronize_session": False}
+                )
+                await session.refresh(note, ["folder_id"])
+                await session.refresh(note, [relationship])
+                assert getattr(note, relationship) in (bills, [bills])
+                raise LookupError
+
+        # Not with the value of the tuple, which would compare the folders.
+        found = getattr(note, relationship)
+        assert (found if relationship == "folder" else found[0]) is letters
 
 
 class TestOtherSources:

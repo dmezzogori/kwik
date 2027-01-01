@@ -5,12 +5,14 @@ Models the CRUD tests run against, on kwik's declarative base so that `kwik_sche
 belongs to a parent.
 `Shelf` maps its `books` with `lazy="joined"`, so every select of shelves joins their books. `Seat` has a composite key.
 `Loan` keeps who has written it, and has two unique columns and a foreign key.
+`Folder` has notes that it never loads as a list, one relationship write-only and the other dynamic; each `Note` is in a
+folder, and two folders are equal when they have the same name.
 `Reader` is a user of an application, with a relationship that kwik's own `User` has not: a session that a reader is
 added to takes the bookmarks too.
 """
 
 from sqlalchemy import ForeignKey, SmallInteger, String, Text
-from sqlalchemy.orm import Mapped, attribute_keyed_dict, mapped_column, relationship
+from sqlalchemy.orm import DynamicMapped, Mapped, WriteOnlyMapped, attribute_keyed_dict, mapped_column, relationship
 
 from kwik.models import Base, RecordInfoMixin, TimeStampsMixin
 from tests.app_models import User
@@ -63,6 +65,35 @@ class Book(Base):
     title: Mapped[str] = mapped_column(String(100))
     shelf_id: Mapped[int] = mapped_column(ForeignKey(Shelf.id))
     shelf: Mapped[Shelf] = relationship(back_populates="books")
+
+
+class Folder(Base):
+    """A folder whose notes are added and asked for with statements."""
+
+    __tablename__ = "kwik_test_folder"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(String(100))
+    notes: WriteOnlyMapped[Note] = relationship(back_populates="folder", foreign_keys="Note.folder_id")
+    drafts: DynamicMapped[Note] = relationship(foreign_keys="Note.draft_of_id")
+
+    def __eq__(self, other: object) -> bool:
+        """Compare the names, which a folder may not have loaded."""
+        return isinstance(other, Folder) and self.name == other.name
+
+    __hash__ = Base.__hash__
+
+
+class Note(Base):
+    """A note in a folder, or a draft for one."""
+
+    __tablename__ = "kwik_test_note"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    folder_id: Mapped[int | None] = mapped_column(ForeignKey(Folder.id))
+    draft_of_id: Mapped[int | None] = mapped_column(ForeignKey(Folder.id))
+    folder: Mapped[Folder | None] = relationship(back_populates="notes", foreign_keys=folder_id)
+    folders: Mapped[list[Folder]] = relationship(viewonly=True, uselist=True, foreign_keys=folder_id)
 
 
 class Loan(RecordInfoMixin, Base):
