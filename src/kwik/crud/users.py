@@ -1098,6 +1098,7 @@ def use_crud_users[C: CRUDUsers[Any]](own: C) -> C:
     Raises:
         TypeError: If `own` is no instance of `CRUDUsers`, or if its class is for another one than the application's
             ``User``
+        ModelNotDeclaredError: If the application has no class for the table ``users``
         RuntimeError: If it was called already, or if kwik has used its own object
 
     """

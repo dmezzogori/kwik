@@ -48,6 +48,23 @@ def kwik_app(settings: BaseKwikSettings) -> Kwik:
     return Kwik(settings=settings, api_router=api_router)
 ```
 
+If your settings are a class of your own, override `settings` there too. Without that the application has a `BaseKwikSettings` in its tests, and reading a field of yours is an `AttributeError`:
+
+```python
+from myapp.settings import Settings
+
+
+@pytest.fixture(scope="session")
+def settings(postgres) -> Settings:
+    return Settings(
+        POSTGRES_SERVER=postgres.get_container_host_ip(),
+        POSTGRES_PORT=str(postgres.get_exposed_port(5432)),
+        POSTGRES_DB=postgres.dbname,
+        POSTGRES_USER=postgres.username,
+        POSTGRES_PASSWORD=postgres.password,
+    )
+```
+
 A test is an `async def` function, without a marker:
 
 ```python
@@ -153,6 +170,8 @@ async def test_role_and_user(user_factory, role_factory, admin_context):
 - `await permission_factory(name=...)` returns a `Permission`
 
 These use `admin_context` automatically for operations that require elevated privileges, and flush what they create. To create a user together with its roles, use a `Scenario`.
+
+What the factories and a `Scenario` give are objects of [your classes](own-models.md), and for a type checker `UserColumns`, `RoleColumns` and `PermissionColumns`: for a column of yours, narrow first, as with `assert isinstance(user, User)`.
 
 ## IdentityAwareTestClient: authenticated requests
 

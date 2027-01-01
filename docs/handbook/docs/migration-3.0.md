@@ -25,10 +25,11 @@ are errors, as in tests with `-W error`.
 Your own code can keep `from __future__ import annotations`.
 
 Code that reads the annotations of kwik may need a change. Some of them name what kwik imports for type checkers only,
-and for a function of kwik that has such a name:
+and for a function or a class of kwik that has such a name, as `Kwik`, `Email`, `AutoCRUD` or `Context`:
 
-- `inspect.signature` and `typing.get_type_hints` raise a `NameError`. `annotationlib.get_annotations(function,
-  format=Format.FORWARDREF)` reads the annotations, with `Format` from `annotationlib`.
+- `inspect.signature` and `typing.get_type_hints` can raise a `NameError`.
+  `inspect.signature(it, annotation_format=Format.FORWARDREF)` and `typing.get_type_hints(it, format=Format.FORWARDREF)`
+  do not, with `Format` from `annotationlib`.
 - On Python 3.14.0, `mock` with `autospec=True` on something of kwik fails for the same reason. It works on 3.14.4, so
   use the newest 3.14.
 
@@ -45,8 +46,8 @@ from kwik.models import ApiKey, Permission, Role, User
 from kwik.models.plain import ApiKey, Permission, Role, User
 ```
 
-With all four imports the tables are the same but for one column, which [may be NULL now](#without-a-password). Import `ApiKey` too when no route of
-yours takes API keys: kwik 2.9 made the table `api_keys` for every application, and without the class the next
+With all four imports the tables are the same but for one column, which [may be NULL now](#without-a-password). Import
+`ApiKey` too when no route of yours takes API keys: kwik 2.9 made the table `api_keys` for every application, and without the class the next
 `alembic revision --autogenerate` drops it.
 
 An application that has columns of its own for a user [declares the class][own-models] in place of that import, and
@@ -146,9 +147,9 @@ a route of your own that calls one of their functions with a schema of yours:
   for when the email that would be written is another one, also if a serializer or an alias puts it there.
 - **`create_role`, `update_role`, `create_permission` and `update_permission`** answer with a 403 when the client sends a
   column of yours and the caller does not have both `role_update` and `permission_update`.
-- **`update_user`, `update_role` and `update_permission` go by what would be written.** A default of your schema that the
-  client has not sent, as `is_active: bool = False`, no longer counts as a deactivation. A null counts as one, where your
-  column takes it.
+- **`update_user`, `update_role` and `update_permission` go by what would be written.** A default of your schema that
+  the client has not sent, as `is_active: bool = False`, no longer counts as a deactivation. A null counts as one, where
+  your column takes it.
 
 A class of `crud_users` that replaces `permission_names`, `dormant_permission_names` or `get_permissions` gets [a guard
 at each write of a user][rights-by-column], since a column may decide about rights there. With kwik's own rule it sends
@@ -193,19 +194,40 @@ ALTER TABLE users ALTER COLUMN hashed_password DROP NOT NULL;
 The autogenerate of Alembic finds the change. An application that makes no such account works without it. One that does needs it
 first: until then the database refuses the row with an `IntegrityError`, for the `NOT NULL` of the column. If you want a
 password for every account, leave the database as it is and declare the column again in your class, which Alembic goes by:
-`hashed_password: Mapped[str] = mapped_column()`. The annotation alone does not change the column.
+`hashed_password: Mapped[str] = mapped_column()`. The annotation alone does not change the column. For Pyright the line
+needs `# pyright: ignore[reportIncompatibleVariableOverride]` at its end, since the type is narrower than that of kwik.
+
+If your application has given accounts without a password a placeholder, as `""` or a random value, set these to NULL
+too: `POST /login/request-password-reset` goes on sending a link to an account that has one. For `""`:
+
+```sql
+UPDATE users SET hashed_password = NULL WHERE hashed_password = '';
+```
 
 With accounts that have a password everything is as before. Some things are new for your code:
 
 - **`create_token(password_hash=None)` says that the account has no password.** It was the same as leaving the argument
   out. Code of 2.x that writes `password_hash=None` out gets tokens that no account with a password can use: they are a
   401. Leave the argument out, or better, give it the `user.hashed_password`. Look at a function of yours that hands on
-  an argument of its own with the default None.
+  an argument of its own with the default None: for None it has to call `create_token` without `password_hash`.
+
+    ```python
+    if password_hash is None:
+        return create_token(user_id=user_id, settings=settings)
+    return create_token(user_id=user_id, password_hash=password_hash, settings=settings)
+    ```
+
 - **For a type checker `user.hashed_password` is `str | None`.** `verify_password`, `check_password`,
   `password_fingerprint` and `create_token` take both. `generate_password_reset_token` does not: None is a `ValueError`,
   so ask first whether the account has a password.
-- **The `reason` of an `AuthenticationFailedError` and of a sign-in event can be `"no_password"`.** Code that looks at
-  each reason needs a case for it.
+- **The `reason` of an `AuthenticationFailedError` and of a sign-in event can be `"no_password"`**, and that of the
+  event `password_changed` can be `"invitation"`. Code that looks at each reason needs a case for these.
+- **`crud_users` has the methods `invite` and `set_first_password`** for [an invitation][inviting]. A method of your
+  class that has one of these names replaces that of kwik, and `POST /login/reset-password` calls `set_first_password`
+  with `user_id`, `email`, `password` and `context`.
+- **The routes for a new password do not use `verify_password_reset_token` any more**, since they take the link of an
+  invitation too. A test that patches it in `kwik.api.endpoints.login` or `kwik.api.endpoints.password_reset` does not
+  find the name there. Give the route a token of `generate_password_reset_token` instead.
 
 ## Parts of kwik that you replace {#parts}
 
@@ -309,6 +331,7 @@ a class of its own, import that one and not the plain one, see [Models](#models)
 
 [after-commit]: database.md#after-commit
 [declared-columns]: autocrud.md#declared-columns
+[inviting]: authentication.md#inviting
 [own-models]: own-models.md
 [own-schemas]: writing-endpoints.md#own-schemas
 [own-types]: own-models.md#types

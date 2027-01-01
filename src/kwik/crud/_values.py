@@ -174,8 +174,9 @@ def _is_no_field(name: str) -> bool:
     """
     Return whether no schema can carry a value under this name.
 
-    Pydantic keeps no field that begins with an underscore, `model_construct` has `cls` for its class, and what
-    `BaseModel` has of ``model_`` is refused as a field or read as its own.
+    Pydantic keeps no field that begins with an underscore, and `model_construct` has `cls` for its class. A name that
+    begins with ``model_`` and that `BaseModel` has is refused as a field or read as its own, and one as
+    ``model_copy`` is refused since its field would hide a member of the schema.
     """
     return name.startswith("_") or name == "cls" or (name.startswith("model_") and hasattr(BaseModel, name))
 

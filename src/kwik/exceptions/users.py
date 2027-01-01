@@ -23,7 +23,8 @@ class AuthenticationFailedError(KwikError):
     - ``"unknown"``: nobody has the email, so ``user_id`` is None.
     - ``"password"``: the password is wrong, whether the account is active or not.
     - ``"no_password"``: the account has no password, whether it is active or not, so that none is right.
-    - ``"inactive"``: the password is right, or the external login is linked, and the account is not active.
+    - ``"inactive"``: the password is right, or the external login is linked, and the account is not active. At a
+      login by a link it is also an account that ``crud_users.get`` does not find.
     - ``"changed"``: the password was right, but it was replaced, or the user deactivated or deleted, while it was
       checked. Or the link to an external login was removed, or the user deactivated or deleted, while the session was
       opened.

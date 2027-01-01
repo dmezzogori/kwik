@@ -218,6 +218,7 @@ async def end_own_session(session_id: str, user: current_user, session: Session,
     row = await session.get(UserSession, session_id)
     if row is None or row.user_id != user.id or row.impersonator_user_id is not None:
         raise EntityNotFoundError
+    assert store is not None  # this application has sessions
     await revoke_session(session_id=session_id, store=store)
 ```
 
@@ -378,6 +379,7 @@ async with limited_attempt(request, username=email):
     user = await crud_users.authenticate(email=email, password=password, context=context)
 account = await CheckedAccount.of(user, context.session)
 ...  # whatever else the login needs
+assert store is not None  # this application has sessions
 issued = await open_checked_session(account, session=context.session, settings=settings, store=store)
 issued.record  # the record that the store has, as for its id
 return send_refresh_cookie(request, response, issued.token, settings=settings)
@@ -745,7 +747,7 @@ For such an account every password is a wrong one:
 - **`PUT /users/me/password` sets no first password**, also where your `authenticate` lets the user in: it replaces one. The same goes for `crud_users.change_password`.
 - **`generate_password_reset_token` raises a `ValueError` for None**, and no token resets the password of such an account.
 
-An application that wants a password for every account declares the column again in its class, `hashed_password: Mapped[str] = mapped_column()`. The annotation alone does not change the column.
+An application that wants a password for every account declares the column again in its class, `hashed_password: Mapped[str] = mapped_column()`. The annotation alone does not change the column. For Pyright the line needs `# pyright: ignore[reportIncompatibleVariableOverride]` at its end, since the type is narrower than that of Kwik.
 
 ### Inviting somebody {#inviting}
 
@@ -848,10 +850,11 @@ async def ask_provider(answer: ProviderAnswer) -> Person:
         claims = (await client.get(f"{PROVIDER}/userinfo", headers=bearer)).raise_for_status().json()
     if not claims.get("sub"):
         raise BadRequestError("The provider does not say who this is")
-    name, _, surname = claims["name"].partition(" ")
+    # A provider may leave the email or the name out, which only somebody who gets an account needs.
+    name, _, surname = (claims.get("name") or "").partition(" ")
     return Person(
         subject=claims["sub"],
-        email=claims["email"],
+        email=claims.get("email") or "",
         email_is_verified=claims.get("email_verified") is True,
         name=name,
         surname=surname,
@@ -872,6 +875,7 @@ async def log_in_externally(
     settings: Settings,
     store: AuthSessions,
 ) -> Token:
+    assert store is not None  # this application has sessions
     try:
         issued = await open_linked_session(
             provider=PROVIDER,
@@ -962,13 +966,13 @@ async def log_in_staff(
     settings: Settings,
     store: AuthSessions,
 ) -> Token:
-    login = {"provider": PROVIDER, "subject": person.subject, "session": context.session}
-    may_join = person.is_staff and person.email_is_verified
-    if may_join and await linked_logins.find(**login) is None:
+    session = context.session
+    may_join = person.is_staff and person.email_is_verified and "" not in (person.email, person.name)
+    if may_join and await linked_logins.find(provider=PROVIDER, subject=person.subject, session=session) is None:
         values = {"name": person.name, "surname": person.surname, "email": person.email}
         user = await crud_users.create_from_values(values=values, context=context)
-        await linked_logins.link(user=user, **login)
-    return await log_in_externally(person, request, response, context.session, settings, store)
+        await linked_logins.link(user=user, provider=PROVIDER, subject=person.subject, session=session)
+    return await log_in_externally(person, request, response, session, settings, store)
 ```
 
 Account, link and session are one transaction: if the session is refused, there is no account either. Only a [store](#store) with a database connection of its own does not see the account yet, so commit before the last line there.
@@ -1101,6 +1105,7 @@ The guard counts on a few things:
 
 - **The rule answers from the rows as they are now.** With a cache, the time or another service in it, its two answers can differ for another reason than the write. Then the guard refuses too much, or sees too little.
 - **An override keeps the names of the arguments** that Kwik has, `entity_id` and `context`, and returns the account that it has written. Of one that takes them by position under other names, only what `super()` writes is looked at, and so for an account that `create` has written without `super()` and does not return.
+- **An override awaits the writes of `crud_users` one after the other**, those of `super()` too, and not in an `asyncio.TaskGroup`: out of a task group a refusal comes as an `ExceptionGroup`, and the answer is a `500` in place of the `403`.
 - **The methods are those of the class statement**, also from a base class. One that is set on the class or the object later, as by a test, is not looked at.
 - **The session holds few objects.** With a rule of your own, each of these writes looks at every object that the session holds, so a task that imports many rows in the name of a user works in portions, with a session for each.
 
@@ -1226,13 +1231,13 @@ async def issue_key_to_read(user_id: int, context: Context) -> NewApiKey[ApiKey]
     return await crud_api_keys.issue(name="reports", user_id=user_id, context=context, columns={"scopes": ["read"]})
 ```
 
-With the router in your application, a key from `issue_key_to_read` can `GET /report/{year}` and gets a `403` for a `POST` there. A key that has both scopes can do both.
+With the router in your application, a key from `issue_key_to_read` can `GET /report/{year}` and gets a `403` for a `POST` there. A key that has both scopes can do both. The keys that are there when the column is added have no scope, and open nothing: if they are to go on as before, let the migration run `UPDATE api_keys SET scopes = '{read,write}'` after it has added the column.
 
 - `columns` has values for the columns that you have added, by the names of their attributes. A column that Kwik has or sets, also an audit column of your class such as `creator_user_id`, or a name that is no column, as that of a relationship, is a `TypeError`. A column that needs a value and gets none is an error of the database, as for any model.
 - Your class for the keys may have the audit columns of `RecordInfoMixin` or `UserMixin`. `issue` writes the user of its context as `creator_user_id`, and `revoke`, `revoke_any` and `revoke_all_of` write it as `last_modifier_user_id`. That is who has done it, whoever the key belongs to. For a context without a user it is the one that [`set_audit_user`](database.md#audit-user) has named. With neither of them, `issue` leaves the column empty, which the `creator_user_id` of the mixins does not take, and a revoke leaves `last_modifier_user_id` as it was, so that it can name whoever has changed the key before. A use of a key writes `last_used_at` and leaves `last_modification_time` as it was, unless a `check` of yours changes the row of the key, which is a change like any other.
 - Kwik awaits `check` last, for a key that exists, is not revoked and has not expired, and whose user is active. What `check` raises is the answer, and the key does not count as used then: `last_used_at` stays as it was. Write `check` with `async def`.
 - `check` gets no session: `async_object_session(api_key)`, of `sqlalchemy.ext.asyncio`, is that of the request. What it writes for a key that it lets in is committed before the endpoint begins, with the user of the key as its audit user where [`RECORD_AUDIT_USER`](database.md#audit-user) records that. If a dependency has queried with the session before, it is committed or rolled back with the request instead.
-- What `check` writes there for a key that it refuses is rolled back with the request, so count refused attempts elsewhere, as in the log or in a session of their own.
+- What `check` writes there for a key that it refuses is rolled back with the request, so count refused attempts elsewhere, as in the log. A dependency of yours that catches the error of `verify_api_key` and goes on calls `session.rollback()`, or what `check` has written is committed with the request.
 - `check` can only refuse more: `has_permission` of a route counts as before, with the permissions of the user.
 - The route `issue_key` above gives no scopes, so its keys would open nothing here. Let it hand `columns={"scopes": ...}` to `issue`, with a schema of yours that says which scopes a client may ask for.
 

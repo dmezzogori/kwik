@@ -63,7 +63,7 @@ class Project(Base, RecordInfoMixin):
 ```
 
 - **Give a column of yours a default, let it be NULL, or give Kwik a value.** Kwik creates users too, and knows nothing of your column there: for [the first administrator](authentication.md#first-administrator) the seed takes `columns`, and for the users of your tests you override the fixture [`kwik_user_columns`](testing-fixtures.md#user-columns). A column of a role or a permission needs a default or NULL. Its routes know your columns when you give them [your schemas](#schemas).
-- **`lazy="raise"`** makes a relationship that nobody has loaded raise an error that names it, as those of Kwik do. See [Relationships in responses](writing-endpoints.md#relationships).
+- **`lazy="raise"`** makes a relationship that nobody has loaded raise an error that names it, as those of Kwik do, except `user` of an API key, which comes with the key. See [Relationships in responses](writing-endpoints.md#relationships).
 
 Name your class in the brackets of `CRUDUsers`, and what its methods take and return is your `User`:
 
@@ -167,6 +167,7 @@ async def create_project(project_in: ProjectDefinition, context: UserContext) ->
 - **Import `crud_users` from your own module.** `kwik.crud.crud_users` is the same object, but for a type checker it returns `UserColumns`, the columns of Kwik alone.
 - **Name the class: `CRUDUsers[User]`.** An override of `permission_names(self, *, user: User, context: ...)` in a class that is derived from `CRUDUsers` alone is an error, since the method has to take every user with the columns of Kwik.
 - **What comes from another table has the columns of Kwik**: `user.roles` and `crud_users.get_roles(...)` are lists of `RoleColumns`. At run time they are objects of your class.
+- **The user of the context of an override has the columns of Kwik too.** Before you read a column of yours there, narrow it with `isinstance(context.user, User)`, which is False where there is no user.
 - **This holds for the plain classes too.** `current_user` is not a `User` of `kwik.models.plain` for a type checker. A function of yours that gets `context.user` takes a `UserColumns`, or the endpoint has a `UserContext` as above.
 - **Write a class statement for the class in the brackets**, also for an empty one: `class AppUsers(CRUDUsers[User]): ...`. Python tells `CRUDUsers[Reader]()` what is in the brackets when the object is made already. Such an object raises a `TypeError` as soon as it needs the class, unless that is the one which Kwik has found without the brackets.
 

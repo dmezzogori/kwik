@@ -188,6 +188,7 @@ def use_crud_permissions[C: CRUDPermissions[Any]](own: C) -> C:
     Raises:
         TypeError: If `own` is no instance of `CRUDPermissions`, or if its class is for another one than the
             application's ``Permission``
+        ModelNotDeclaredError: If the application has no class for the table ``permissions``
         RuntimeError: If it was called already, or if kwik has used its own object
 
     """

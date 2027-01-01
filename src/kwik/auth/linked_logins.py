@@ -64,7 +64,9 @@ class LinkedLoginColumns:
     ``class LinkedLogin(LinkedLoginColumns, Base)`` with a ``__tablename__`` is enough, and may add columns of its own;
     the application makes the migration. ``provider`` and ``subject`` are unique together, so a person there has one
     account here, and an account may have several links. Whoever deletes a user deletes the links with it. A model may
-    declare a column again. A ``__table_args__`` of its own replaces this one, and has to have the constraint too.
+    declare a column again, ``provider`` and ``subject`` with a ``String`` or a ``Text``: with another type
+    `LinkedLogins` is a `TypeError`. A ``__table_args__`` of its own replaces this one, and has to have the constraint
+    too.
     """
 
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -228,8 +230,9 @@ class LinkedLogins[L: LinkedLoginColumns = Any]:
 
         Raises:
             DuplicatedEntityError: If the person is linked to another account, if another unique constraint of the model
-                refuses the link, or if the user has the link and a rule of the session hides it. The transaction can go
-                on
+                refuses the link, or if the user has the link and a rule of the session hides it. Also for the user's
+                own link, where ``get_bind`` goes by the kind of the statement and a replica lags behind. The
+                transaction can go on
             UserNotFoundError: If the user is gone
             TypeError: If ``columns`` has one that kwik sets, or a name that is no column; as `find`
             ValueError: If the user has no id, since nothing has flushed them yet; as `find`
@@ -420,6 +423,9 @@ async def open_linked_session(  # noqa: PLR0913
     none is open while the store saves the session.
 
     It sends no sign-in event, and no login limiter counts it. ``now`` is that of ``open_session``.
+
+    The account is looked up with ``crud_users.get``, which does not ask a rule of the session about a user whom the
+    session holds already. What an override of it raises comes out as it is, and no session is saved.
 
     Raises:
         AuthenticationFailedError: With the reason ``"not_linked"``, if no account is linked to the person; with

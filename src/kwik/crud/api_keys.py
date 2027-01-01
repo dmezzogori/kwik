@@ -166,7 +166,8 @@ class CRUDApiKeys[K: ApiKeyColumns = ApiKeyColumns]:
 
         ``async_object_session(api_key)`` is the session of the request. With ``RECORD_AUDIT_USER`` the user of the key
         is its audit user. What is written for a key that passes is committed before the endpoint, or with the request
-        if the session was in a transaction before. For a key that is refused it is rolled back with the request.
+        if the session was in a transaction before. For a key that is refused it is rolled back with the request; code
+        that catches the error of `verify_api_key` and goes on rolls back itself.
 
         Args:
             api_key: The row of the key, with its user
@@ -265,6 +266,7 @@ def use_crud_api_keys[C: CRUDApiKeys[Any]](own: C) -> C:
     Raises:
         TypeError: If `own` is no instance of `CRUDApiKeys`, or if its class is for another one than the application's
             ``ApiKey``
+        ModelNotDeclaredError: If the application has no class for the table ``api_keys``
         RuntimeError: If it was called already, or if kwik has used its own object
 
     """

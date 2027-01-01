@@ -32,7 +32,7 @@ dependencies = [
     # With an older one `import kwik` warns of a module of opentelemetry that is deprecated since 1.46, which is an
     # error where warnings are errors, as in the tests of an application.
     "fastapi[standard]>=0.165.2,<1",
-    # 3.2.3 and psycopg 3.2.10 are the first with wheels for Python 3.14.
+    # 3.2.3 and psycopg 3.2.10 are the first with wheels for Python 3.14 on Linux with glibc.
     "greenlet>=3.2.3",
     "gunicorn>=26.2.1,<28",
     "httptools>=0.8.0,<0.10",

@@ -327,6 +327,7 @@ def use_crud_roles[C: CRUDRoles[Any]](own: C) -> C:
     Raises:
         TypeError: If `own` is no instance of `CRUDRoles`, or if its class is for another one than the application's
             ``Role``
+        ModelNotDeclaredError: If the application has no class for the table ``roles``
         RuntimeError: If it was called already, or if kwik has used its own object
 
     """
