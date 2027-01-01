@@ -726,6 +726,8 @@ registration = OpenRegistration(name="Grace", surname="Hopper", email="grace@exa
 user = await crud_users.create(obj_in=registration, context=context)
 ```
 
+`create_from_values` checks none of the values, so give it only what `UserProfile` takes: an account with an empty surname, or with an email such as `ada@corp.local`, makes each answer that shows it a `500`. A schema that is derived from `UserRegistration` checks the name, the surname and the email.
+
 `UserRegistration`, and with it `POST /users/`, needs a password as before. A database that kwik 2.9 has made needs [a statement](migration-3.0.md#without-a-password) first.
 
 For such an account every password is a wrong one:
@@ -850,8 +852,8 @@ async def ask_provider(answer: ProviderAnswer) -> Person:
         claims = (await client.get(f"{PROVIDER}/userinfo", headers=bearer)).raise_for_status().json()
     if not claims.get("sub"):
         raise BadRequestError("The provider does not say who this is")
-    # A provider may leave the email or the name out, or give a name of one word. Only somebody who gets an account
-    # needs all three.
+    # A provider may leave the email or the name out, or give a name of one word. That matters only for somebody who
+    # gets an account.
     name, _, surname = (claims.get("name") or "").partition(" ")
     return Person(
         subject=claims["sub"],
@@ -956,6 +958,12 @@ Who may have an account is for you to say. Here everybody may whom the company c
 ```python
 from kwik.crud import crud_users
 from kwik.dependencies import NoUserContext
+from kwik.schemas import UserRegistration
+from pydantic import ValidationError
+
+
+class ExternalRegistration(UserRegistration):
+    password: None = None  # type: ignore[assignment]
 
 
 @router.post("/login/staff", response_model=Token)
@@ -968,20 +976,26 @@ async def log_in_staff(
     store: AuthSessions,
 ) -> Token:
     session = context.session
-    may_join = person.is_staff and person.email_is_verified and "" not in (person.email, person.name, person.surname)
+    may_join = person.is_staff and person.email_is_verified
     if may_join and await linked_logins.find(provider=PROVIDER, subject=person.subject, session=session) is None:
-        values = {"name": person.name, "surname": person.surname, "email": person.email}
-        user = await crud_users.create_from_values(values=values, context=context)
+        try:
+            registration = ExternalRegistration(name=person.name, surname=person.surname, email=person.email)
+        except ValidationError:
+            # Without the error of Pydantic, which has the values.
+            raise BadRequestError("The provider gives no name or address with which an account can be made") from None
+        user = await crud_users.create(obj_in=registration, context=context)
         await linked_logins.link(user=user, provider=PROVIDER, subject=person.subject, session=session)
     return await log_in_externally(person, request, response, session, settings, store)
 ```
+
+The account is made with a schema, so Kwik's rules for a name, a surname and an email decide, as at a registration. Where what the provider says does not pass them, as a name of one word or the address `ada@corp.local`, the answer is a `400` that says so, and there is no account.
 
 Account, link and session are one transaction: if the session is refused, there is no account either. Only a [store](#store) with a database connection of its own does not see the account yet, so commit before the last line there.
 
 - **The email has to be verified**, since the link for a [forgotten password](#reset-link) and that of [an invitation](#inviting) go there later. Providers say so with the claim `email_verified`, and some never do: then ask for the address yourself, and let the person confirm it.
 - **`is_staff` is asked only when the account is made.** Somebody who leaves the staff later still signs in by the link. If you want it asked each time, refuse everybody else at the top of the route, and give them no other route by which the link opens a session.
 
-If somebody has the email already, `create_from_values` raises a `DuplicatedEntityError`, and that is right: it may be another person. Whoever it is signs in as before, and links the account. When the same person comes for the first time with two requests at once, one of them gets this `409` too, and the next attempt works.
+If somebody has the email already, `create` raises a `DuplicatedEntityError`, and that is right: it may be another person. Whoever it is signs in as before, and links the account. When the same person comes for the first time with two requests at once, one of them gets this `409` too, and the next attempt works.
 
 ## The store contract {#store}
 

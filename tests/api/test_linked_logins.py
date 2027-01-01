@@ -105,6 +105,7 @@ OTHER_PROVIDER = "https://accounts.example.org"
 SUBJECT = "248289761001"
 OTHER_SUBJECT = "248289761002"
 EMAIL = "ada@example.com"
+NO_ACCOUNT_FOR_IT = "The provider gives no name or address with which an account can be made"
 LONGEST = 255
 SHORT_PROVIDER = 20
 SHORT_SUBJECT = 10
@@ -1763,7 +1764,9 @@ class TestHandbook:
         ):
             assert refused.status_code == HTTPStatus.FORBIDDEN
 
-    async def test_the_first_sign_in(self, users: IdentityAwareTestClient, session: KwikAsyncSession) -> None:
+    async def test_the_first_sign_in(
+        self, users: IdentityAwareTestClient, session: KwikAsyncSession, admin_user: User
+    ) -> None:
         """It makes the account for whom the application lets in, once, and the only link of it stays."""
         refused = await self.come_back(users, "staff", "guest")
         assert refused.status_code == HTTPStatus.UNAUTHORIZED
@@ -1775,6 +1778,8 @@ class TestHandbook:
             (await users._client.get(ME, headers={"Authorization": f"Bearer {token}"})).json() for token in tokens
         ]
         assert [profile["email"] for profile in profiles] == [EMAIL] * TWO
+        # The new account can be shown, also in the list of all.
+        assert (await users.get_as(admin_user, "/api/v1/users/")).status_code == HTTPStatus.OK
         made = (await session.scalars(select(User).where(User.email == EMAIL))).one()
         assert made.hashed_password is None
         (link_id,) = [each.id for each in await PAGE["linked_logins"].of(user=made, session=session)]
@@ -1800,10 +1805,10 @@ class TestHandbook:
 
     @pytest.mark.parametrize(
         ("claim", "said"),
-        [("email", None), ("name", None), ("name", "Ada")],
-        ids=["no email", "no name", "a name of one word"],
+        [("email", None), ("name", None), ("name", "Ada"), ("email", "ada@corp.local")],
+        ids=["no email", "no name", "a name of one word", "an address that no profile takes"],
     )
-    async def test_a_provider_that_leaves_out_what_a_new_account_needs(  # noqa: PLR0913, PLR0917
+    async def test_a_provider_that_says_too_little_for_a_new_account(  # noqa: PLR0913, PLR0917
         self,
         users: IdentityAwareTestClient,
         people: dict[str, dict[str, Any]],
@@ -1812,14 +1817,18 @@ class TestHandbook:
         claim: str,
         said: str | None,
     ) -> None:
-        """Nobody gets an account without it, and whoever is linked signs in all the same."""
+        """The answer says so, there is no account and no link, and whoever is linked signs in all the same."""
         del people["ada"][claim]
         if said is not None:
             people["ada"][claim] = said
         accounts = select(func.count()).select_from(User)
         before = await session.scalar(accounts)
-        assert (await self.come_back(users, "staff", "ada")).status_code == HTTPStatus.UNAUTHORIZED
+
+        refused = await self.come_back(users, "staff", "ada")
+
+        assert (refused.status_code, refused.json()) == (HTTPStatus.BAD_REQUEST, {"detail": NO_ACCOUNT_FOR_IT})
         assert await session.scalar(accounts) == before
+        assert await PAGE["linked_logins"].find(provider=PROVIDER, subject=SUBJECT, session=session) is None
 
         linked = await users.post_as(regular_user, LINKS, json={"code": "ada", "state": "x"})
 
