@@ -15,7 +15,7 @@ from kwik.exceptions import BadRequestError, EntityNotFoundError
 from kwik.models import ApiKeyColumns
 from kwik.models._registry import declared_model, refuse_other_model
 
-from ._generics import types_for
+from ._generics import ModelAttribute, types_for
 from ._query import is_out_of_range
 
 if TYPE_CHECKING:
@@ -30,6 +30,10 @@ _RANDOM_BYTES = 32
 _SUFFIX_LENGTH = 4
 # As the column has it.
 _LONGEST_PREFIX = 8
+_NO_CLASS = (
+    "A class for API keys names the class that has the table: class AppApiKeys(CRUDApiKeys[ApiKey]), or none, as "
+    "class AppApiKeys(CRUDApiKeys)"
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -48,12 +52,25 @@ class CRUDApiKeys[K: ApiKeyColumns = ApiKeyColumns]:
     the caller.
     """
 
-    model: type[K]
+    if TYPE_CHECKING:
+        model: type[K]
+    else:
+        model = ModelAttribute()
 
     def __init__(self) -> None:
-        """Find the class for the keys: the one that a class in brackets names, or else the one of the application."""
-        (model,) = types_for(CRUDApiKeys, type(self), model_at=0) or (ApiKeyColumns,)
-        self.model = declared_model(model)
+        """
+        Find the class for the keys: the one that the class names in brackets, or else the one of the application.
+
+        Raises:
+            ValueError: If it names something else than a class
+
+        """
+        self.model = self._model_from(type(self))
+
+    def _model_from(self, annotation: object) -> type[K]:
+        """Return the class for the keys of a class, or of one with types in brackets."""
+        (model,) = types_for(CRUDApiKeys, annotation, model_at=0, example=_NO_CLASS)
+        return declared_model(model)
 
     async def issue(
         self,

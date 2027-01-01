@@ -476,6 +476,161 @@ def test_a_model_that_is_named_comes_before_a_bound() -> None:
     assert Both().model is ModelWithoutAuditFields
 
 
+class _SpecialModel(ModelWithAuditFields):
+    """A model derived from the bound of `_AuditedRepository`, with the same table."""
+
+
+class _Linked[First: ModelWithAuditFields, Model: Base = First](_Repository[Model]):
+    """A base class whose second parameter is the first one when nobody names it."""
+
+
+class _After[*Others, Model: Base](_Repository[Model]):
+    """A base class that takes any number of types before its model."""
+
+
+class _Before[Model: Base, *Others](_Repository[Model]):
+    """A base class that takes any number of types after its model."""
+
+
+class _PassedOn[*Others, Model: Base](_After[*Others, Model]):
+    """A base class that hands all of them on."""
+
+
+type _Named[Model: Base] = Model
+
+
+@pytest.mark.parametrize(
+    "base",
+    [
+        _Linked[_SpecialModel],
+        _After[int, ModelWithoutAuditFields, _SpecialModel],
+        _After[_SpecialModel],
+        _Before[_SpecialModel, int, ModelWithoutAuditFields],
+        _PassedOn[int, str, _SpecialModel],
+        _Repository[_Named[_SpecialModel]],
+    ],
+    ids=["default_of_a_parameter", "after_two", "after_none", "before_two", "passed_on", "alias"],
+)
+def test_the_model_reaches_the_class_through_every_kind_of_parameter(base: Any) -> None:  # noqa: ANN401 - a type
+    """It is the one that a type checker finds there."""
+
+    class Derived(base):
+        """It names the model for a base class."""
+
+    assert Derived().model is _SpecialModel
+
+
+def test_a_default_that_is_a_parameter_nobody_names() -> None:
+    """It is the bound of that one then."""
+    assert _Linked().model is ModelWithAuditFields
+
+
+@dataclass(slots=True, frozen=True)
+class _LinkedContext[First: UserColumns | None, U: UserColumns | None = First](Context[U]):
+    """A context whose user is its first parameter when nobody names the second."""
+
+
+@dataclass(slots=True, frozen=True)
+class _ContextAfter[*Others, U: UserColumns | None](Context[U]):
+    """A context that takes any number of types before its user."""
+
+
+type _LinkedCtx[First: UserColumns | None, U: UserColumns | None = First] = Context[U]
+
+
+class _AuditedWithDefault[First, Ctx: Context = Context[First]](_AuditedFor[Ctx]):
+    """A base class whose context is made of its first parameter."""
+
+
+@pytest.mark.parametrize(
+    ("fits", "does_not_fit"),
+    [
+        (_AuditedFor[_LinkedContext[User]], _AuditedFor[_LinkedContext[User | None]]),
+        (_AuditedFor[_LinkedCtx[User]], _AuditedFor[_LinkedCtx[None]]),
+        (_AuditedFor[_ContextAfter[int, None, User]], _AuditedFor[_ContextAfter[int, User, None]]),
+        (_AuditedWithDefault[User], _AuditedWithDefault[None]),
+    ],
+    ids=["default_of_a_parameter", "alias", "after_two", "default_with_a_parameter_inside"],
+)
+def test_the_user_reaches_the_context_through_every_kind_of_parameter(fits: Any, does_not_fit: Any) -> None:  # noqa: ANN401 - types
+    """So a context whose user may be None is not taken for one that has a user, nor the other way round."""
+
+    class Fits(fits):
+        """There is a user."""
+
+    class DoesNotFit(does_not_fit):
+        """There may be none."""
+
+    assert Fits().record_creator_user_id
+    with pytest.raises(ValueError, match="Use UserCtx as the first generic parameter"):
+        DoesNotFit()
+
+
+def test_an_alias_with_too_few_types_is_refused() -> None:
+    """Python lets them pass, and nobody knows which parameter got which."""
+    type Two[First, U: UserColumns | None] = Context[U]
+
+    class Derived(_AuditedFor[Two[User]]):
+        """It leaves out the user."""
+
+    with pytest.raises(TypeError, match=rf"Two\[.*{User.__name__}\] does not name every type that Two needs"):
+        Derived()
+
+
+def test_a_model_that_is_no_class_is_refused() -> None:
+    """A name in quotes is one: the error has the class, and what to write."""
+
+    class Quoted(_Repository["ModelWithAuditFields"]):
+        """It names the model in quotes."""
+
+    with pytest.raises(ValueError, match=r"Quoted names ForwardRef\('ModelWithAuditFields'.* write the class itself"):
+        Quoted()
+
+
+def test_brackets_without_a_class_statement() -> None:
+    """Python tells an object its brackets after `__init__`, so one that has missed another model is refused."""
+    assert _AuditedRepository[ModelWithAuditFields]().model is ModelWithAuditFields
+
+    made = _AuditedRepository[_SpecialModel]()
+    for _ in range(2):
+        with pytest.raises(TypeError, match=r"_SpecialModel.*ModelWithAuditFields.*class .*\(_AuditedRepository\["):
+            _ = made.model
+
+
+async def test_the_first_use_of_an_object_that_has_missed_its_brackets(admin_context: UserCtx) -> None:
+    """No method works with the other class before somebody looks at `model`."""
+    made = _AuditedRepository[_SpecialModel]()
+
+    with pytest.raises(TypeError, match="write a class statement"):
+        await made.get(entity_id=1, context=admin_context)
+    with pytest.raises(TypeError, match="write a class statement"):
+        await made.create(obj_in=_CreateSchema(name="a"), context=admin_context)
+
+
+def test_a_context_in_brackets_without_a_class_statement() -> None:
+    """A context that does not fit the model is missed in the same way."""
+
+    class Open[Ctx: Context = UserCtx](_AuditedFor[Ctx]):
+        """A base class with a context for those that name none."""
+
+    assert Open[_AppCtx]().model is ModelWithAuditFields
+    with pytest.raises(TypeError, match="write a class statement"):
+        _ = Open[NoUserCtx]().model
+
+
+def test_the_model_is_an_attribute_like_every_other() -> None:
+    """A class has none, and that of an object can be replaced and put back."""
+    crud = _AuditedCRUD()
+
+    assert not hasattr(_AuditedCRUD, "model")
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(crud, "model", _SpecialModel)
+        assert crud.model is _SpecialModel
+    assert crud.model is ModelWithAuditFields
+    del crud.model
+    assert not hasattr(crud, "model")
+
+
 class _Listed(_LocalBase):
     """A model with every kind of attribute that a list can be filtered by, and a relationship."""
 

@@ -223,18 +223,35 @@ def refuse_other_model(table: str, own: Any) -> None:  # noqa: ANN401 - an objec
     kwik would write rows of the one class, and read those of the other.
 
     Raises:
-        TypeError: If it has another class
+        TypeError: If it has another class, or none
         ModelNotDeclaredError: If there is none for the table
 
     """
     model = noted(table)
-    if own.model is not model:
-        crud = f"CRUD{_NAMES[table]}s"
-        msg = (
-            f"use_crud_{table} takes an object for {_path_of(model)}, the class of the application for the table "
-            f"{table}, and {_path_of(type(own))} is for {_path_of(own.model)}: derive it from {crud}[{model.__name__}]"
+    crud = f"CRUD{_NAMES[table]}s"
+    try:
+        other = getattr(own, "model", None)
+    except TypeError as error:
+        problem = f"got one that has missed its class: {error}"
+        raise TypeError(_wrong_object(table, model, problem)) from error
+    if other is model:
+        return
+    if isinstance(other, type):
+        problem = f"{_path_of(type(own))} is for {_path_of(other)}: derive it from {crud}[{model.__name__}]"
+    else:
+        problem = (
+            f"this {_path_of(type(own))} has no model: an __init__ of a class derived from {crud} calls "
+            f"super().__init__(), and a mock is given model={model.__name__}"
         )
-        raise TypeError(msg)
+    raise TypeError(_wrong_object(table, model, problem))
+
+
+def _wrong_object(table: str, model: type, problem: str) -> str:
+    """Return the text for an object that `use_crud_users`, or the one for another `table`, does not take."""
+    return (
+        f"use_crud_{table} takes an object for {_path_of(model)}, the class of the application for the table {table}, "
+        f"and {problem}"
+    )
 
 
 def require(table: str, why: str) -> None:

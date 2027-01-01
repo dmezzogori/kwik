@@ -167,6 +167,11 @@ async def make_a_key(user: CurrentUser, context: AppUserContext) -> str:
     return issued.key
 
 
+def email_and_user(context: UserCtx, maybe: MaybeUserCtx) -> tuple[str, UserColumns | None]:
+    """Take two contexts of kwik."""
+    return context.user.email, maybe.user
+
+
 async def with_kwiks_own_names(context: UserContext, mine: AppUserCtx, session: AsyncSession) -> None:
     """Use kwik's objects and contexts, which know the columns of kwik and not those of the application."""
     assert_type(kwiks_users, CRUDUsers[UserColumns])
@@ -175,9 +180,8 @@ async def with_kwiks_own_names(context: UserContext, mine: AppUserCtx, session: 
     assert_type(await kwiks_api_keys.issue(name="till", user_id=1, context=mine), NewApiKey[ApiKeyColumns])
     assert_type(CRUDUsers(), CRUDUsers[UserColumns])
     # A context with the application's user is one of kwik's, and not the other way round.
-    kwiks: UserCtx = mine
-    maybe: MaybeUserCtx = mine
-    assert_type((kwiks.user.email, maybe.user), tuple[str, UserColumns | None])
+    assert_type(email_and_user(mine, mine), tuple[str, UserColumns | None])
+    assert_type(email_and_user(context, context), tuple[str, UserColumns | None])
     assert_type(Context(session=session, user=None), Context[None])
     assert_type((await session.scalars(select(User))).all(), Sequence[User])
     with using(crud_users=AppUsers(), crud_api_keys=AppApiKeys()):

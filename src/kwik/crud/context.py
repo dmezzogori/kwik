@@ -14,7 +14,7 @@ has an alias for that: ``type UserCtx = Context[User]``. Such a context fits whe
 """
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Generic, TypeVar
 
 from sqlalchemy.orm import Session
 
@@ -24,8 +24,14 @@ if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
 
 
+# Not in brackets after the name of the class, as everywhere else in kwik, since these cannot say that a parameter is
+# covariant. mypy finds that out. pyright takes a frozen dataclass as invariant from Python 3.13 on, and would refuse a
+# context that has a user where one is wanted that may have none.
+U_co = TypeVar("U_co", bound=UserColumns | None, covariant=True)
+
+
 @dataclass(slots=True, frozen=True)
-class Context[U: UserColumns | None]:
+class Context(Generic[U_co]):  # noqa: UP046 - as above
     """
     A context object that holds database session and user information meant to be used at the CRUD layer level.
 
@@ -35,7 +41,7 @@ class Context[U: UserColumns | None]:
 
     Parameters
     ----------
-    U : type
+    U_co : type
         A class with `UserColumns`, as the ``User`` of the application, None, or
         either of the two, to represent different authentication states.
 
@@ -43,7 +49,7 @@ class Context[U: UserColumns | None]:
     ----------
     session : AsyncSession
         The SQLAlchemy async database session.
-    user : U
+    user : U_co
         The user object, or None, depending on the authentication state.
 
     Raises
@@ -54,7 +60,7 @@ class Context[U: UserColumns | None]:
     """
 
     session: AsyncSession
-    user: U
+    user: U_co
 
     def __post_init__(self) -> None:
         """Refuse a sync session."""

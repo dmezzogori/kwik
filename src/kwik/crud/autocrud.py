@@ -56,7 +56,7 @@ from kwik.models import Base, UserColumns
 from kwik.models._registry import declared_model
 
 from ._duplicates import refuse_duplicate
-from ._generics import resolved, types_for, types_given_to
+from ._generics import ModelAttribute, resolved, types_for, types_given_to
 from ._loading import one_or_none
 from .context import Context
 
@@ -89,7 +89,10 @@ def _always_has_a_user(context: object) -> bool:
 class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, UpdateSchemaType: BaseModel, PkType]:
     """Complete CRUD implementation combining create, read, update, and delete operations."""
 
-    model: type[ModelType]
+    if TYPE_CHECKING:
+        model: type[ModelType]
+    else:
+        model = ModelAttribute()
     # The fields that clients may filter and sort lists by. Unset, there are none: an equality filter on a column
     # reveals its value, also when the response leaves the column out. `ALL_FIELDS` allows every mapped column whose
     # name does not suggest a secret (password, secret, token, hash).
@@ -121,17 +124,12 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
         the default of the parameter, or else its bound.
 
         Raises:
-            ValueError: If neither gives a model, or if the model has audit columns and the user of the context may be
-                None
+            ValueError: If neither gives a model, or if the model has audit columns and the context is none of those
+                that always have a user
 
         """
         # Extract the types of the context and of the model from the generic parameters
-        given = types_for(AutoCRUD, type(self), model_at=1)
-        if given is None:
-            raise ValueError(_NO_PARAMETERS)
-        ctx_type, model, *_ = given
-        # kwik's own classes name the columns of a table, and work with the class that the application has declared.
-        self.model = declared_model(model)
+        self.model = self._model_from(type(self))
 
         # Check for audit trail fields using SQLAlchemy introspection
         model_columns = inspect(self.model).columns
@@ -145,15 +143,28 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
             self._list_allowed_fields = set(self.list_allowed_fields or ())
         self._check_lists()
 
+    def _model_from(self, annotation: object) -> type[ModelType]:
+        """
+        Return the model of a class, or of one with types in brackets, whose context has to fit it.
+
+        Raises:
+            ValueError: As `__init__`
+
+        """
+        ctx_type, named, *_ = types_for(AutoCRUD, annotation, model_at=1, example=_NO_PARAMETERS)
+        # kwik's own classes name the columns of a table, and work with the class that the application has declared.
+        model = declared_model(named)
+        columns = inspect(model).columns
         # Validate consistency: if model has audit fields, the user of the context cannot be None
-        if (self.record_creator_user_id or self.record_modifier_user_id) and not _always_has_a_user(ctx_type):
+        if ("creator_user_id" in columns or "last_modifier_user_id" in columns) and not _always_has_a_user(ctx_type):
             msg = (
-                f"Model {self.model.__name__} has audit trail fields (creator_user_id/last_modifier_user_id) "
+                f"Model {model.__name__} has audit trail fields (creator_user_id/last_modifier_user_id) "
                 f"but Context parameter is {getattr(ctx_type, '__name__', ctx_type)}. "
-                f"Use UserCtx as the first generic parameter: AutoCRUD[UserCtx, {self.model.__name__}, ...] "
+                f"Use UserCtx as the first generic parameter: AutoCRUD[UserCtx, {model.__name__}, ...] "
                 f"to ensure user information is available for audit trail functionality."
             )
             raise ValueError(msg)
+        return model
 
     def _check_lists(self) -> None:
         """

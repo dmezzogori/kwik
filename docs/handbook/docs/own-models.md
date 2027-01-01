@@ -160,7 +160,7 @@ async def create_project(project_in: ProjectDefinition, context: UserContext) ->
 ```
 
 - **`Context[User]` fits wherever Kwik takes a context of its own**, as in `crud_users.get`. A context of Kwik does not fit where you ask for `Context[User]`.
-- **For a model with audit columns** `AutoCRUD` takes every context that always has a user: `UserCtx` of `kwik.crud`, `Context[User]`, or a name that you give it. With `Context[User | None]`, `MaybeUserCtx`, `NoUserCtx` or `Context` without a class it raises a `ValueError`, since there may be nobody to write into them.
+- **For a model with audit columns** `AutoCRUD` takes a context whose user is of one class with the columns of Kwik: `UserCtx` of `kwik.crud`, `Context[User]`, or a name that you give it. `Context[User | Reader]`, with two classes, is refused. With `Context[User | None]`, `MaybeUserCtx`, `NoUserCtx` or `Context` without a class it raises a `ValueError`, since there may be nobody to write into them.
 
 ### What a type checker sees {#type-checker}
 
@@ -168,7 +168,7 @@ async def create_project(project_in: ProjectDefinition, context: UserContext) ->
 - **Name the class: `CRUDUsers[User]`.** An override of `permission_names(self, *, user: User, context: ...)` in a class that is derived from `CRUDUsers` alone is an error, since the method has to take every user with the columns of Kwik.
 - **What comes from another table has the columns of Kwik**: `user.roles` and `crud_users.get_roles(...)` are lists of `RoleColumns`. At run time they are objects of your class.
 - **This holds for the plain classes too.** `current_user` is not a `User` of `kwik.models.plain` for a type checker. A function of yours that gets `context.user` takes a `UserColumns`, or the endpoint has a `UserContext` as above.
-- We check this with mypy. pyright 1.1.414 has one more complaint: from Python 3.13 on it does not let a `Context[User]` pass for a `MaybeUserCtx`, nor a `UserCtx` of Kwik.
+- **Write a class statement for the class in the brackets**, also for an empty one: `class AppUsers(CRUDUsers[User]): ...`. Python tells `CRUDUsers[Reader]()` what is in the brackets when the object is made already. Such an object raises a `TypeError` as soon as it needs the class, unless that is the one which Kwik has found without the brackets.
 
 ## The rules {#rules}
 

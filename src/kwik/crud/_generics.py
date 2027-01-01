@@ -1,27 +1,66 @@
 """
-What a class says with the types in its brackets, as `class AppUsers(CRUDUsers[User])`.
+What a class says with the types in its brackets, as `class AppUsers(CRUDUsers[User])`, and the `model` that follows.
 
 A class may name them itself, or leave some of them to a class that is derived from it. What nobody names is what a
 type checker takes for it too: the default of the parameter, or else its bound.
 """
 
 from types import get_original_bases
-from typing import TYPE_CHECKING, Annotated, Any, TypeAliasType, TypeVar, get_args, get_origin
+from typing import TYPE_CHECKING, Annotated, Any, NoDefault, TypeAliasType, TypeVar, TypeVarTuple, get_args, get_origin
 
 from sqlalchemy import inspect
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
-__all__ = ["resolved", "types_for", "types_given_to"]
+__all__ = ["ModelAttribute", "resolved", "types_for", "types_given_to"]
+
+
+def _is_open(annotation: object) -> bool:
+    """Return whether there is a parameter in `annotation`, or whether it is one."""
+    return isinstance(annotation, TypeVar) or (bool(get_args(annotation)) and bool(annotation.__parameters__))  # type: ignore[attr-defined]
 
 
 def _filled_in(annotation: Any, known: dict[Any, Any]) -> Any:  # noqa: ANN401 - whatever stands in brackets
     """Return `annotation` with the types that are known in place of its parameters, also of those further inside."""
     if isinstance(annotation, TypeVar):
         return known.get(annotation, annotation)
-    parameters = getattr(annotation, "__parameters__", ()) if get_args(annotation) else ()
-    return annotation[tuple(known.get(each, each) for each in parameters)] if parameters else annotation
+    if not _is_open(annotation):
+        return annotation
+    given: list[Any] = []
+    for parameter in annotation.__parameters__:
+        if isinstance(parameter, TypeVarTuple):
+            given.extend(known.get(parameter, parameter))
+        else:
+            given.append(known.get(parameter, parameter))
+    return annotation[tuple(given)]
+
+
+def _lined_up(annotation: Any, parameters: tuple[Any, ...]) -> dict[Any, Any]:  # noqa: ANN401 - as above
+    """
+    Return what `annotation` has in its brackets for each of the `parameters` of what stands before them.
+
+    Raises:
+        TypeError: If it has too few types, or too many, which Python lets pass for an alias
+
+    """
+    given = get_args(annotation)
+    for position, parameter in enumerate(parameters):
+        if isinstance(parameter, TypeVarTuple):  # It has whatever the others leave, and there is only one.
+            end = len(given) - (len(parameters) - position - 1)
+            given = (*given[:position], given[position:end], *given[end:])
+    # Python fills in the defaults for a class, and not for an alias.
+    given = (*given, *(parameter.__default__ for parameter in parameters[len(given) :]))
+    if len(given) != len(parameters) or NoDefault in given:
+        name = get_origin(annotation).__name__
+        msg = f"{annotation!r} does not name every type that {name} needs, or names too many"
+        raise TypeError(msg)
+    known: dict[Any, Any] = {}
+    for parameter, each in zip(parameters, given, strict=True):
+        # A default may name a parameter before it: `[First, Second = First]`.
+        is_default = _is_open(each) and not isinstance(parameter, TypeVarTuple) and each == parameter.__default__
+        known[parameter] = _filled_in(each, known) if is_default else each
+    return known
 
 
 def _is_from(generic: type, annotation: object) -> bool:
@@ -40,11 +79,10 @@ def types_given_to(generic: type, annotation: object) -> Iterator[tuple[Any, ...
     for each in waiting:
         origin = get_origin(each) or each
         parameters = getattr(origin, "__parameters__", ())
-        given = get_args(each) or parameters
+        known = _lined_up(each, parameters) if get_args(each) else {}
         if origin is generic:
-            yield given
+            yield tuple(known.get(parameter, parameter) for parameter in parameters)
         else:
-            known = dict(zip(parameters, given, strict=False))
             bases = (base for base in get_original_bases(origin) if _is_from(generic, base))
             waiting.extend(_filled_in(base, known) for base in bases)
 
@@ -56,8 +94,7 @@ def resolved(annotation: Any) -> Any:  # noqa: ANN401 - as above
         if isinstance(annotation, TypeAliasType):
             annotation = annotation.__value__
         elif isinstance(origin, TypeAliasType):
-            known = dict(zip(origin.__type_params__, get_args(annotation), strict=False))
-            annotation = _filled_in(origin.__value__, known)
+            annotation = _filled_in(origin.__value__, _lined_up(annotation, origin.__type_params__))
         elif origin is Annotated:
             annotation = annotation.__origin__
         elif isinstance(annotation, TypeVar):
@@ -71,18 +108,83 @@ def _is_a_model(annotation: object) -> bool:
     return hasattr(annotation, "__kwik_table__") or inspect(annotation, raiseerr=False) is not None
 
 
-def types_for(generic: type, cls: type, *, model_at: int) -> tuple[Any, ...] | None:
+def types_for(generic: type, annotation: Any, *, model_at: int, example: str) -> tuple[Any, ...]:  # noqa: ANN401 - as above
     """
-    Return what `cls` gives the parameters of `generic`, of which the one at `model_at` is a model, or None.
+    Return what a class, or one with types in brackets, gives the parameters of `generic`, with a class for the model.
 
-    A model that is named counts before one that only the default or the bound of a parameter has.
+    The model is the one at `model_at`. One that is named counts before one that only the default or the bound of a
+    parameter has.
+
+    Raises:
+        ValueError: If nobody names a model, or if it is no class. The text ends with the `example`, which says what to
+            write.
+
     """
-    ways = list(types_given_to(generic, cls))
-    for given in ways:
-        if not isinstance(given[model_at], TypeVar):
-            return given
-    for given in ways:
+    ways = list(types_given_to(generic, annotation))
+    named = [given for given in ways if not isinstance(given[model_at], TypeVar)]
+    for given in named or ways:
         model = resolved(given[model_at])
-        if _is_a_model(model):
+        if named and not isinstance(model, type):
+            owner = annotation if get_args(annotation) else f"{annotation.__module__}.{annotation.__qualname__}"
+            msg = (
+                f"{owner} names {model!r} as its model, which is no class: write the class itself, not in quotes. "
+                f"{example}"
+            )
+            raise ValueError(msg)
+        if named or _is_a_model(model):
             return (*given[:model_at], model, *given[model_at + 1 :])
-    return None
+    raise ValueError(example)
+
+
+class ModelAttribute:
+    """
+    The `model` of a CRUD object, which its `__init__` sets.
+
+    `CRUDUsers[Reader]()` makes an object without a class that says `Reader`, and Python puts the brackets on it when
+    `__init__` is over. So that object works with another class than a type checker takes it for. Every method that
+    reads or writes rows of the model asks for it first, and here such an object is refused.
+    """
+
+    def __get__(self, crud: Any, owner: type) -> type:  # noqa: ANN401 - an object with `_model_from`
+        """
+        Return the model of the object.
+
+        Raises:
+            TypeError: If the object was made from brackets that it does not go by
+
+        """
+        held = {} if crud is None else vars(crud)
+        if "model" not in held:
+            msg = f"{owner.__name__!r} has no attribute 'model'"
+            raise AttributeError(msg)
+        brackets = held.get("__orig_class__")
+        if brackets is not None and held.get("_brackets_seen") is not brackets:
+            self._refuse_missed(crud, brackets, held["model"])
+            held["_brackets_seen"] = brackets
+        return held["model"]
+
+    def __set__(self, crud: object, model: type) -> None:
+        """Set the model."""
+        vars(crud)["model"] = model
+
+    def __delete__(self, crud: object) -> None:
+        """Delete the model, as `monkeypatch` may do."""
+        del vars(crud)["model"]
+
+    @staticmethod
+    def _refuse_missed(crud: Any, brackets: Any, model: type) -> None:  # noqa: ANN401 - as above
+        """Raise unless the brackets say what the object has found without them."""
+        cause = None
+        try:
+            if crud._model_from(brackets) is model:  # noqa: SLF001 - of the class that has this attribute
+                return
+        except (TypeError, ValueError) as error:
+            cause = error
+        name = brackets.__origin__.__name__
+        inside = ", ".join(getattr(each, "__name__", repr(each)) for each in get_args(brackets))
+        msg = (
+            f"{brackets!r}() does not go by its brackets, which Python adds when the object is made, and would work "
+            f"with {model.__module__}.{model.__qualname__}: write a class statement, "
+            f"class App{name.removeprefix('CRUD')}({name}[{inside}]), and make an object of that"
+        )
+        raise TypeError(msg) from cause

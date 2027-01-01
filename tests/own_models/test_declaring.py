@@ -776,6 +776,7 @@ FOUR = [("users", "CRUDUsers", UserColumns), ("roles", "CRUDRoles", RoleColumns)
         ("permissions", "CRUDPermissions", PermissionColumns), ("api_keys", "CRUDApiKeys", ApiKeyColumns)]
 
 """
+NAMES = ("CRUDUsers", "CRUDRoles", "CRUDPermissions", "CRUDApiKeys")
 ALL_FOUR = f"""
 {USER}
 {ROLE}
@@ -898,4 +899,56 @@ class Project(Base):
 
 class Wrong(CRUDUsers[Project]): ...
 print(refusal(TypeError, lambda: use_crud_users(Wrong())))
+""")
+
+    def test_an_object_that_has_missed_its_brackets_is_refused(self) -> None:
+        """`CRUDUsers[Reader]()` is one for `User`, whatever a type checker says, and with `User` it is right."""
+        printed = run_python(f"""
+{CRUD}
+{ALL_FOUR}
+for table, name, _ in FOUR:
+    generic, use = getattr(crud, name), getattr(crud, f"use_crud_{{table}}")
+    Other = type(f"Other{{name}}", (noted(table),), {{"__mapper_args__": {{"polymorphic_identity": "other"}}}})
+    made = generic[Other]()
+    print(refusal(TypeError, lambda: use(made)))
+    assert "write a class statement" in refusal(TypeError, lambda: made.model)
+    assert use(generic[noted(table)]()).model is noted(table)
+""")
+
+        for line, table, crud in zip(
+            printed.splitlines(), ("users", "roles", "permissions", "api_keys"), NAMES, strict=True
+        ):
+            assert line.startswith(f"use_crud_{table} takes an object for __main__.")
+            assert f"[__main__.Other{crud}]" in line
+            assert "write a class statement" in line
+
+    def test_an_object_without_a_model_is_refused(self) -> None:
+        """A mock has none, and neither has an object whose `__init__` does not call the one of kwik."""
+        run_python(f"""
+from unittest.mock import Mock
+{CRUD}
+{ALL_FOUR}
+for table, name, _ in FOUR:
+    generic, use = getattr(crud, name), getattr(crud, f"use_crud_{{table}}")
+    class Silent(generic[noted(table)]):
+        def __init__(self): ...
+    for given in (Silent(), Mock(spec=generic), Mock(spec=generic())):
+        text = refusal(TypeError, lambda: use(given))
+        assert f"takes an object for __main__.{{noted(table).__name__}}, " in text, text
+        assert "has no model" in text and "super().__init__()" in text, text
+    fits = Mock(spec=generic, model=noted(table))
+    assert use(fits).model is noted(table)
+""")
+
+    def test_a_class_for_keys_that_names_no_class(self) -> None:
+        """A name in quotes, or a parameter that says nothing, is an error with what to write."""
+        run_python(f"""
+from kwik.crud import CRUDApiKeys
+{ALL_FOUR}
+class Quoted(CRUDApiKeys["ApiKey"]): ...
+class Open[Key](CRUDApiKeys[Key]): ...
+
+assert "__main__.Quoted names ForwardRef('ApiKey'" in refusal(ValueError, Quoted)
+for wrong in (Quoted, Open):
+    assert "class AppApiKeys(CRUDApiKeys[ApiKey])" in refusal(ValueError, wrong)
 """)

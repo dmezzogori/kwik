@@ -31,8 +31,8 @@ class MyCRUD(AutoCRUD[UserCtx, Model, CreateSchema, UpdateSchema, int]): ...
 
 Important:
 
-- If your model has audit columns (`creator_user_id`, `last_modifier_user_id`), you must use `UserCtx`, or another context that always has a user. AutoCRUD validates this at construction and raises a `ValueError` otherwise.
-- AutoCRUD takes the model type from the generics, so a class without them cannot be constructed. A base class of yours may leave it open: `class Repository[M: Base](AutoCRUD[UserCtx, M, ...])`. What nobody names is the default of the parameter, or else its bound, if that is a model. The constructor takes no arguments: `MyCRUD()`.
+- If your model has audit columns (`creator_user_id`, `last_modifier_user_id`), you must use `UserCtx`, or a context with [your own user](own-models.md#types), which is never None. AutoCRUD validates this at construction and raises a `ValueError` otherwise.
+- AutoCRUD takes the model type from the generics, so a class without them cannot be constructed. A base class of yours may leave it open: `class Repository[M: Base](AutoCRUD[UserCtx, M, ...])`. What nobody names is the default of the parameter, or else its bound, if that is a model. The constructor takes no arguments: `MyCRUD()`. Write a class statement, and not `Repository[Product]()`: Python tells that object its brackets too late, and it is refused.
 
 ## Context and Audit Fields {#context-audit}
 
