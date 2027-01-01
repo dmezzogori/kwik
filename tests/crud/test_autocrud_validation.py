@@ -618,6 +618,41 @@ def test_a_context_in_brackets_without_a_class_statement() -> None:
         _ = Open[NoUserCtx]().model
 
 
+class _Replaces[Kind](_Repository[ModelWithAuditFields]):
+    """A base class that sets its model itself, and whose parameter is about something else."""
+
+    def __init__(self) -> None:
+        """Work with another class than the one that is named."""
+        super().__init__()
+        self.model = _SpecialModel
+
+
+class _Handed[Model: Base](_Repository[Model]):
+    """A base class that names no model, and works with the one that it is given."""
+
+    def __init__(self, model: type[Model]) -> None:
+        """Take the model."""
+        self.model = model
+
+
+def test_a_class_that_sets_its_model_itself_may_have_brackets() -> None:
+    """The brackets are compared with what the class says without them, and not with what its `__init__` has set."""
+    assert _Replaces[int]().model is _SpecialModel
+    assert _Handed[_SpecialModel](_SpecialModel).model is _SpecialModel
+    assert _Handed[ModelWithAuditFields](_SpecialModel).model is _SpecialModel
+
+
+def test_brackets_that_name_the_model_that_the_object_was_given() -> None:
+    """They hold, although the class says something else without them."""
+
+    class WithDefault[Model: Base = ModelWithoutAuditFields](_Handed[Model]):
+        """It names a model for those that name none."""
+
+    assert WithDefault[_SpecialModel](_SpecialModel).model is _SpecialModel
+    with pytest.raises(TypeError, match="write a class statement"):
+        _ = WithDefault[_SpecialModel](ModelWithAuditFields).model
+
+
 def test_the_model_is_an_attribute_like_every_other() -> None:
     """A class has none, and that of an object can be replaced and put back."""
     crud = _AuditedCRUD()

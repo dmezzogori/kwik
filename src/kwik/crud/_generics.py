@@ -173,13 +173,25 @@ class ModelAttribute:
 
     @staticmethod
     def _refuse_missed(crud: Any, brackets: Any, model: type) -> None:  # noqa: ANN401 - as above
-        """Raise unless the brackets say what the object has found without them."""
+        """
+        Raise if the brackets say something else than the class does without them.
+
+        An `__init__` may have set another model than both, which is no reason to refuse them. They hold too when they
+        name the model that it has set, or when the class says nothing without them.
+        """
         cause = None
+        named = None
         try:
-            if crud._model_from(brackets) is model:  # noqa: SLF001 - of the class that has this attribute
-                return
+            named = crud._model_from(brackets)  # noqa: SLF001 - of the class that has this attribute
         except (TypeError, ValueError) as error:
             cause = error
+        if named is model:
+            return
+        try:
+            if crud._model_from(type(crud)) is named:  # noqa: SLF001 - as above
+                return
+        except TypeError, ValueError:
+            return
         name = brackets.__origin__.__name__
         inside = ", ".join(getattr(each, "__name__", repr(each)) for each in get_args(brackets))
         msg = (
