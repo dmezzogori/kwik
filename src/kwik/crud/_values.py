@@ -21,6 +21,8 @@ if TYPE_CHECKING:
 
     from kwik.models import Base
 
+    from .context import Context
+
 __all__ = [
     "Names",
     "names_of",
@@ -28,6 +30,7 @@ __all__ = [
     "refuse_columns",
     "refuse_columns_for",
     "values_from",
+    "who_writes",
     "with_columns",
 ]
 
@@ -44,6 +47,15 @@ _SERVER_COLUMNS: Final = frozenset(
         "last_modifier_user_id",
     }
 )
+
+
+def who_writes(column: str, *, kept: bool, context: Context[Any]) -> dict[str, int]:
+    """
+    Return the user of the context as the value of an audit column, if the class keeps it and the context has a user.
+
+    Without a value a row gets the user that `kwik.database.set_audit_user` has named, if it has named one.
+    """
+    return {column: context.user.id} if kept and context.user is not None else {}
 
 
 class Names(NamedTuple):

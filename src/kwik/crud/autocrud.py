@@ -58,6 +58,7 @@ from kwik.models._registry import declared_model
 from ._duplicates import refuse_duplicate
 from ._generics import ModelAttribute, resolved, types_for, types_given_to
 from ._loading import one_or_none
+from ._values import who_writes
 from .context import Context
 
 if TYPE_CHECKING:
@@ -614,9 +615,7 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
 
     async def _insert_row(self, values: Mapping[str, object], context: Ctx) -> ModelType:
         """Add a row with `values`, which name its creator if the model keeps one, and return it reloaded."""
-        data = dict(values)
-        if context.user is not None and self.record_creator_user_id:
-            data["creator_user_id"] = context.user.id
+        data = dict(values) | who_writes("creator_user_id", kept=self.record_creator_user_id, context=context)
 
         async with self._write_row(context):
             db_obj = self.model(**data)
@@ -626,9 +625,7 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
 
     async def _change_row(self, db_obj: ModelType, values: Mapping[str, object], context: Ctx) -> ModelType:
         """Set `values` on a row, and who has changed it if the model keeps that, and return it reloaded."""
-        data = dict(values)
-        if context.user is not None and self.record_modifier_user_id:
-            data["last_modifier_user_id"] = context.user.id
+        data = dict(values) | who_writes("last_modifier_user_id", kept=self.record_modifier_user_id, context=context)
 
         async with self._write_row(context):
             for name, value in data.items():

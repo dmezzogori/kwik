@@ -5,33 +5,16 @@ Each application runs in a process of its own, with an empty database, since its
 tests run with both sets of models.
 """
 
-import os
 import re
-import subprocess
-import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
-from uuid import uuid4
 
 import pytest
-from sqlalchemy import text
 
-from tests.testing.inner_run import (
-    DATABASE_VARIABLE,
-    HOST_VARIABLE,
-    INI,
-    LIMIT_SECONDS,
-    OUTER_POSTGRES,
-    PORT_VARIABLE,
-    WARNINGS_ARE_ERRORS,
-)
+from tests.testing.inner_run import OUTER_POSTGRES
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator
-
-    from sqlalchemy.ext.asyncio import AsyncEngine
-
-    from kwik.settings import BaseKwikSettings
+    from tests.own_models.conftest import Application
 
 FIXTURES_PAGE = Path(__file__).resolve().parents[2] / "docs" / "handbook" / "docs" / "testing-fixtures.md"
 EXAMPLES_HEADING = "{#user-columns}"
@@ -412,73 +395,11 @@ runner.run(main)
 """
 
 
-class Application:
-    """An application with the models of `MODELS`, in a directory of its own and with an empty database."""
-
-    def __init__(self, pytester: pytest.Pytester) -> None:
-        """Write the models into the directory."""
-        self.pytester = pytester
-        self.write("myapp/__init__.py", "")
-        self.write("myapp/models.py", MODELS)
-
-    def write(self, path: str, content: str) -> None:
-        """Write a file of the application."""
-        file = self.pytester.path / path
-        file.parent.mkdir(parents=True, exist_ok=True)
-        file.write_text(content, "utf-8")
-
-    def test(self, passed: int, files: dict[str, str]) -> None:
-        """Write the files of a test suite, run it, and expect this many tests to pass."""
-        self.pytester.makeini(f"{INI}filterwarnings =\n    error\n")
-        for path, content in files.items():
-            self.write(path, content)
-        result = self.pytester.runpytest_subprocess("-p", "no:cacheprovider", timeout=LIMIT_SECONDS)
-        result.assert_outcomes(passed=passed)
-
-    def run(self, script: str) -> None:
-        """Run a script of the application, where every warning is an error."""
-        done = subprocess.run(  # noqa: S603 - the scripts of this module
-            [sys.executable, *WARNINGS_ARE_ERRORS, "-c", f"import myapp.models\n{script}"],
-            cwd=self.pytester.path,
-            env={**os.environ, "PYTHONPATH": str(self.pytester.path)},
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=LIMIT_SECONDS,
-        )
-        assert done.returncode == 0, done.stderr
-
-
 @pytest.fixture
-async def application(
-    pytester: pytest.Pytester,
-    monkeypatch: pytest.MonkeyPatch,
-    engine: AsyncEngine,
-    settings: BaseKwikSettings,
-) -> AsyncGenerator[Application]:
-    """Return an application whose tests and scripts have an empty database on the server of this run."""
-    name = f"kwik_seeding_{uuid4().hex}"
-    autocommit = engine.execution_options(isolation_level="AUTOCOMMIT")
-    async with autocommit.connect() as connection:
-        await connection.execute(text(f"CREATE DATABASE {name}"))
-    environment = {
-        HOST_VARIABLE: settings.POSTGRES_SERVER,
-        PORT_VARIABLE: settings.POSTGRES_PORT,
-        DATABASE_VARIABLE: name,
-        "KWIK_SECRET_KEY": "a-secret-key-that-is-only-for-this-test",
-        "KWIK_POSTGRES_SERVER": settings.POSTGRES_SERVER,
-        "KWIK_POSTGRES_PORT": settings.POSTGRES_PORT,
-        "KWIK_POSTGRES_USER": settings.POSTGRES_USER,
-        "KWIK_POSTGRES_PASSWORD": settings.POSTGRES_PASSWORD,
-        "KWIK_POSTGRES_DB": name,
-    }
-    for variable, value in environment.items():
-        monkeypatch.setenv(variable, str(value))
-    try:
-        yield Application(pytester)
-    finally:
-        async with autocommit.connect() as connection:
-            await connection.execute(text(f"DROP DATABASE {name} WITH (FORCE)"))
+def application(empty_application: Application) -> Application:
+    """Return an application with the models of `MODELS`."""
+    empty_application.write("myapp/models.py", MODELS)
+    return empty_application
 
 
 def test_the_seeds_of_an_application(application: Application) -> None:

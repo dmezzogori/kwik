@@ -1051,7 +1051,7 @@ def set_audit_user(session: AsyncSession | Session, user_id: int | None) -> None
     A new row gets the user as its ``creator_user_id``, and a changed one as its ``last_modifier_user_id``, if the model
     has the column and nobody has set it: with the mixins of `kwik.models` or without them, by ``session.add``, by a
     changed attribute, or by a relationship. A row of which no column has changed is left alone. An ``insert()`` and an
-    ``update()`` write what they say, and an `AutoCRUD` goes by the user of its context.
+    ``update()`` write what they say, and `AutoCRUD` and `crud_api_keys` go by the user of their context.
 
     With the setting ``RECORD_AUDIT_USER`` a request does this for whoever is signed in. A task does it itself::
 

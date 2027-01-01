@@ -18,7 +18,7 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Annotated, Final
 
 from fastapi import Depends, Header, HTTPException, status
-from sqlalchemy import or_, select, update
+from sqlalchemy import inspect, or_, select, update
 
 from kwik._security_core import hash_api_key
 from kwik._state import settings_if_any
@@ -52,7 +52,14 @@ def _write_of_use(key_id: int, now: datetime) -> Update:
         .where(declared.ApiKey.id == key_id, is_old)
         .with_for_update(skip_locked=True, key_share=True)
     )
-    write = update(declared.ApiKey).where(declared.ApiKey.id == free.scalar_subquery()).values(last_used_at=now)
+    # A use is no change of the key. An update would set the time of the last change by itself, unless it is given.
+    columns = inspect(declared.ApiKey).columns
+    unchanged = {name: columns[name] for name in ("last_modification_time",) if name in columns}
+    write = (
+        update(declared.ApiKey)
+        .where(declared.ApiKey.id == free.scalar_subquery())
+        .values(last_used_at=now, **unchanged)
+    )
     # A key that is loaded already stays as it is. SQLAlchemy could expire some of its values.
     return write.execution_options(synchronize_session=False)
 

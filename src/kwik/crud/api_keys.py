@@ -6,7 +6,7 @@ from datetime import UTC, datetime
 from functools import partial
 from typing import TYPE_CHECKING, Any, Final, cast
 
-from sqlalchemy import select
+from sqlalchemy import inspect, select
 
 from kwik._parts import PARTS, Part, handle_of
 from kwik._removed_names import removed_names
@@ -17,7 +17,7 @@ from kwik.models._registry import declared_model, refuse_other_model
 
 from ._generics import ModelAttribute, types_for
 from ._query import is_out_of_range
-from ._values import refuse_columns
+from ._values import refuse_columns, who_writes
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -53,7 +53,8 @@ class CRUDApiKeys[K: ApiKeyColumns = ApiKeyColumns]:
     Issue, list and revoke API keys, and with `check` refuse one at its use.
 
     Whose keys somebody may issue, see or revoke is for the caller to say. Each method that writes flushes and leaves
-    the commit to the caller.
+    the commit to the caller. Where the class for the keys has the audit columns of kwik, the method notes the user of
+    its context, as `AutoCRUD` does.
     """
 
     if TYPE_CHECKING:
@@ -132,10 +133,15 @@ class CRUDApiKeys[K: ApiKeyColumns = ApiKeyColumns]:
             key_suffix=key[-_SUFFIX_LENGTH:],
             expires_at=expires_at,
             **own,
+            **self._who_writes("creator_user_id", context),
         )
         context.session.add(api_key)
         await context.session.flush()
         return NewApiKey(api_key, key)
+
+    def _who_writes(self, column: str, context: Context) -> dict[str, int]:
+        """Return who writes a key, as a value for an audit column of the class, as `who_writes` does."""
+        return who_writes(column, kept=column in inspect(self.model).columns, context=context)
 
     def _refuse_columns(self, columns: Mapping[str, object]) -> None:
         """Raise a `TypeError` for a name that is no column of the application."""
@@ -180,7 +186,7 @@ class CRUDApiKeys[K: ApiKeyColumns = ApiKeyColumns]:
         """
         Revoke a key of the user, which stops working with the commit, and return it.
 
-        A key that is revoked already keeps its time.
+        A key that is revoked already keeps its time, and who is noted as having changed it.
 
         Raises:
             EntityNotFoundError: If there is no such key, or if it belongs to somebody else
@@ -229,10 +235,11 @@ class CRUDApiKeys[K: ApiKeyColumns = ApiKeyColumns]:
         # statement would overwrite it, also on the user of a key.
         await context.session.flush()
         keys = (await context.session.scalars(locked.execution_options(populate_existing=True))).all()
-        now = datetime.now(UTC)
+        revoked = {"revoked_at": datetime.now(UTC), **self._who_writes("last_modifier_user_id", context)}
         for key in keys:
             if key.revoked_at is None:
-                key.revoked_at = now
+                for name, value in revoked.items():
+                    setattr(key, name, value)
         await context.session.flush()
         return keys
 
