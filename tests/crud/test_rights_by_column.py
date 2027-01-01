@@ -938,6 +938,22 @@ class TestAfterARefusal:
         assert "roles" in sqlalchemy_inspect(caller).unloaded
         assert (caller.name, found[0].name) == (f"A {CLERK}", f"A {MANAGER}")
 
+    async def test_what_came_into_the_session_of_a_cancelled_block(
+        self, session: KwikAsyncSession, staff: dict[str, User]
+    ) -> None:
+        """Nothing is sent after a cancellation: such an object is expired, and not read again."""
+        caller, other = staff[CLERK], staff[MANAGER]
+        other_id = other.id
+        session.expunge(other)
+        found: list[User] = []
+
+        with pytest.raises(asyncio.CancelledError):  # noqa: PT012 - the block is what is tested
+            async with crud_users._rights_kept((caller.id,), context=Context(session=session, user=caller)):
+                found.append(await session.get_one(User, other_id))
+                raise asyncio.CancelledError
+
+        assert sqlalchemy_inspect(found[0]).expired_attributes >= {"name", "surname"}
+
     async def test_what_waited_before(self, session: KwikAsyncSession, staff: dict[str, User]) -> None:
         """An object that was added before the call is in the database, and has what it had."""
         parent = Parent(name="Anna")

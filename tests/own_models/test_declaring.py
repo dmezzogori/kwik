@@ -635,6 +635,15 @@ class Customer(UserColumns, Base):
         ("Customer", 'a __table__ with the name "users"', "'customers'"),
     ),
     Refused(
+        "a table without the schema of the others",
+        'Base.metadata.schema = "app"',
+        """
+class User(UserColumns, Base):
+    __table__ = Table("users", MetaData(), Column("id", Integer, primary_key=True))
+""",
+        ("User", "the schema None", "'app'", "Base.metadata.schema"),
+    ),
+    Refused(
         "a role with a user_count of its own",
         "",
         """
@@ -1102,7 +1111,7 @@ print(refusal(ModelNotDeclaredError, lambda: start(kwik_app)))
 start(kwik_app)
 """)
 
-        assert "from kwik.models.plain import User" in text
+        assert "from kwik.models.plain import User, Role, Permission" in text
         assert "/mine" in text
 
     @pytest.mark.parametrize("module", ["login", "password_reset"])

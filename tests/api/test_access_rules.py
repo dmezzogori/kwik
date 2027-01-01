@@ -289,6 +289,23 @@ class TestTakingRightsAway:
 
         assert response.status_code == HTTPStatus.OK
 
+    async def test_rights_of_an_inactive_role_stay(
+        self,
+        identity_aware_client: IdentityAwareTestClient,
+        holder_of: HolderFactory,
+        strong_user: User,
+        role_factory: RoleFactory,
+        admin_context: UserCtx,
+    ) -> None:
+        """Somebody may activate it, so nobody who lacks what it grants takes somebody else out of it."""
+        holder = await holder_of(Permissions.role_update, Permissions.user_update)
+        dormant = await role_factory(name=OTHER_ROLE, is_active=False, permissions=[STRONG_PERMISSION])
+        await crud_roles.assign_user(role=dormant, user=strong_user, context=admin_context)
+
+        response = await identity_aware_client.delete_as(holder, f"{API}/roles/{dormant.id}/users/{strong_user.id}")
+
+        assert response.status_code == HTTPStatus.FORBIDDEN
+
     async def test_switching_a_role_off_takes_its_rights_away(
         self,
         identity_aware_client: IdentityAwareTestClient,

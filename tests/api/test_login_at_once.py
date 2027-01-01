@@ -39,6 +39,7 @@ from kwik.auth import (
     store_for,
 )
 from kwik.crud import Context, CRUDUsers, crud_users
+from kwik.crud._written_rows import WrittenRow
 from kwik.database import KwikAsyncSession
 from kwik.dependencies import AuthSessions, NoUserContext, Settings  # noqa: TC001 - as above
 from kwik.exceptions import AuthenticationFailedError
@@ -515,6 +516,31 @@ async def test_a_store_that_fails_when_a_login_is_refused(  # noqa: PLR0913, PLR
     (line,) = [message for message in loguru_messages if "could not be revoked" in message]
     assert left.id in line
     assert "ConnectionError" in line
+
+
+async def test_an_error_after_the_store_has_saved_leaves_no_session_in_use(
+    concurrent_client: KwikClient,
+    sessions: async_sessionmaker[KwikAsyncSession],
+    regular_user: User,
+    monkeypatch: pytest.MonkeyPatch,
+    log_in: LogIn,
+) -> None:
+    """Also when the second look at the account fails: nobody gets the tokens, and the session is revoked."""
+    await use_store(concurrent_client, sessions, ON_ITS_OWN)
+
+    async def fail(*_: object) -> None:
+        raise ConnectionError(STAMP)
+
+    async def change() -> None:
+        monkeypatch.setattr(WrittenRow, "lock", fail)
+
+    then(monkeypatch, OwnConnectionStore, "create", change)
+
+    with pytest.raises(ConnectionError):
+        await log_in()
+
+    assert len(await saved(concurrent_client, regular_user)) == 1
+    assert await usable(concurrent_client, regular_user) == []
 
 
 @pytest.mark.parametrize("changed", [False, True])

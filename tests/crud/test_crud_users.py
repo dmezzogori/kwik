@@ -20,7 +20,7 @@ from kwik.exceptions import (
 from kwik.models import RolePermission, UserRole
 from kwik.schemas import RoleProfile, UserPasswordChange, UserProfileUpdate, UserRegistration
 from kwik.security import verify_password
-from kwik.testing import assert_max_queries
+from kwik.testing import assert_max_queries, using
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -602,6 +602,20 @@ class TestUserCRUD:
         # Check has_roles (should be False)
         result = await crud_users.has_roles(user=user, roles=["some_role"], context=no_user_context)
         assert not result
+
+    async def test_has_roles_asks_a_replaced_get_roles(
+        self, no_user_context: NoUserCtx, user_factory: UserFactory, role_factory: RoleFactory
+    ) -> None:
+        """A class that says which roles a user holds is asked, and not the assignments."""
+        user = await user_factory()
+        given = await role_factory(name="guest")
+
+        class FromElsewhere(CRUDUsers):
+            async def get_roles(self, *, user: User, context: NoUserCtx) -> list[Role]:  # noqa: ARG002
+                return [given]
+
+        with using(crud_users=FromElsewhere()):
+            assert await crud_users.has_roles(user=user, roles=["guest"], context=no_user_context)
 
     async def test_get_multi_with_sort_ascending(self, no_user_context: NoUserCtx, user_factory: UserFactory) -> None:
         """Test get_multi with ascending sort on name field."""

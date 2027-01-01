@@ -98,6 +98,14 @@ class Person(_ColumnsOfKwik, _Base):
         return self.name
 
 
+class Renamed(_ColumnsOfKwik, _Base):
+    """A class whose column for the hash has another name in the database."""
+
+    __tablename__ = "renamed"
+
+    hashed_password: Mapped[str] = mapped_column("password_digest")
+
+
 Person.login = column_property(Person.__table__.c.email)
 Person.secret = column_property(Person.__table__.c.hashed_password)
 Person.shout = column_property(Person.__table__.c.name + "!")
@@ -358,6 +366,17 @@ class TestTheProfiles:
 
             with pytest.raises(ValueError, match=rf"profile=Own would show .*{name!r}.* hash of a password"):
                 give(own)
+
+    def test_the_hash_in_a_column_of_another_name(self) -> None:
+        """The attribute stays kwik's, also where the application declares it for a column that it calls otherwise."""
+        users = CRUDUsers()
+        users.model = Renamed
+
+        class Own(UserProfile):
+            hashed_password: str
+
+        with using(crud_users=users), pytest.raises(ValueError, match=r"'hashed_password' of Renamed, the hash"):
+            build_api_router(user_schemas=UserSchemas(profile=Own))
 
     def test_everything_else(self) -> None:
         """The key and the audit columns are for the server to write, and for everybody to read."""

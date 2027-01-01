@@ -309,6 +309,25 @@ async def test_a_reset_without_a_token_needs_none(
     assert verify_password(NEW_PASSWORD, (await stored(sessions, regular_user)).hashed_password)
 
 
+@pytest.mark.parametrize("name", RESETS)
+async def test_a_password_for_somebody_else_leaves_the_token_what_it_is(
+    sessions: Sessions, regular_user: User, admin_user: User, settings: BaseKwikSettings, name: str
+) -> None:
+    """A token stays one for the password that it was made for, whoever gets one meanwhile in the same session."""
+    async with sessions() as session:
+        context = Context(session=session, user=None)
+        token = reset_token(regular_user, settings)
+        assert await verify_password_reset_token(token, settings=settings, context=context) == regular_user.email
+        await CHANGES[name](admin_user, OTHER_PASSWORD, context)
+        await session.commit()
+        await set_password(sessions, regular_user, LAST_PASSWORD)
+
+        with pytest.raises(TokenValidationError):
+            await CHANGES[name](regular_user, NEW_PASSWORD, context)
+
+    assert verify_password(LAST_PASSWORD, (await stored(sessions, regular_user)).hashed_password)
+
+
 async def test_a_reset_token_works_once_also_at_the_same_time(
     concurrent_client: KwikClient,
     sessions: Sessions,

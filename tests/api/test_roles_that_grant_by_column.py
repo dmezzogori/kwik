@@ -26,6 +26,7 @@ if TYPE_CHECKING:
 
     from kwik.crud import MaybeUserCtx, UserCtx
     from kwik.database import KwikAsyncSession
+    from kwik.models import PermissionColumns
     from kwik.settings import BaseKwikSettings
     from kwik.testing import IdentityAwareTestClient
     from kwik.testing.fixtures.factories import RoleFactory, UserFactory
@@ -88,6 +89,22 @@ class ByName(CRUDUsers[User]):
         """Ask whether the user is in that role."""
         held = await super().permission_names(user=user, context=context)
         return held | LEVELS[TOP] if await self.has_roles(user=user, roles=[TOP], context=context) else held
+
+
+class WithTheList(CRUDUsers[User]):
+    """A rule that is in `get_permissions`, and here adds nothing to kwik's."""
+
+    async def get_permissions(self, *, user: User, context: MaybeUserCtx) -> list[PermissionColumns]:
+        """Return what kwik does."""
+        return await super().get_permissions(user=user, context=context)
+
+
+class WithWhatSleeps(CRUDUsers[User]):
+    """A rule that is in `dormant_permission_names`, and here adds nothing to kwik's."""
+
+    async def dormant_permission_names(self, *, user: User, context: MaybeUserCtx) -> frozenset[str]:
+        """Return what kwik does."""
+        return await super().dormant_permission_names(user=user, context=context)
 
 
 class WithoutRestriction(ByRole):
@@ -185,6 +202,23 @@ class TestAnAssignment:
         line = f"refused user {helper.id} an action on role {role.id}: missing permissions ['permission_update']"
         assert any(line in message for message in loguru_messages)
         assert (await assign(identity_aware_client, admin_user, role, helper)).status_code == HTTPStatus.OK
+
+    @pytest.mark.parametrize("rule", [WithTheList, WithWhatSleeps])
+    async def test_of_an_inactive_role_with_a_rule_in_another_method(
+        self,
+        identity_aware_client: IdentityAwareTestClient,
+        helper: User,
+        role_factory: RoleFactory,
+        replace_crud_users: ReplaceCRUDUsers,
+        rule: type[CRUDUsers[User]],
+    ) -> None:
+        """Each of the methods that say what somebody may do is a rule of the application, which may read a column."""
+        replace_crud_users(rule)
+        role = await role_factory(name="bakers", is_active=False)
+
+        given = await assign(identity_aware_client, helper, role, helper)
+
+        assert given.status_code == (HTTPStatus.FORBIDDEN if OWN_MODELS else HTTPStatus.OK), given.text
 
     async def test_with_the_guard_off(  # noqa: PLR0913, PLR0917
         self,
