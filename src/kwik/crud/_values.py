@@ -21,13 +21,15 @@ if TYPE_CHECKING:
 
     from kwik.models import Base
 
-__all__ = ["Names", "names_of", "values_from"]
+__all__ = ["Names", "names_of", "names_of_the_hash", "values_from"]
 
+# The column with the hash of a password, and the attribute that kwik has for it.
+_HASH: Final = "hashed_password"
 # What the server alone decides: the key, the password, and who has written a row and when.
 _SERVER_COLUMNS: Final = frozenset(
     {
         "id",
-        "hashed_password",
+        _HASH,
         "creation_time",
         "last_modification_time",
         "creator_user_id",
@@ -69,6 +71,26 @@ def _second_names(mapper: Mapper[Any], kwiks: set[str]) -> dict[str, str]:
     }
 
 
+def _target_of(name: str, mapper: Mapper[Any]) -> str:
+    """Return the name to which a synonym leads, also through others. Any other name is its own."""
+    while name in mapper.synonyms:
+        name = mapper.synonyms[name].name
+    return name
+
+
+def names_of_the_hash(model: type[Base]) -> set[str]:
+    """Return the names under which an object of `model` has the hash of a password."""
+    mapper = inspect(model)
+    hashes = {
+        column
+        for each in mapper.column_attrs
+        for column in each.columns
+        if isinstance(column, Column) and _HASH in {each.key, column.name}
+    }
+    names = {each.key for each in mapper.column_attrs if not hashes.isdisjoint(each.columns)}
+    return names | {name for name in mapper.synonyms.keys() if _target_of(name, mapper) in names}  # noqa: SIM118 - as below
+
+
 def names_of(model: type[Base]) -> Names:
     """Return the names for the columns of `model`. One with which nothing is written is not among them."""
     mapper = inspect(model)
@@ -93,9 +115,7 @@ def names_of(model: type[Base]) -> Names:
         if isinstance(descriptor, hybrid_property) and descriptor.fset is not None:
             names.indirect[name] = "a hybrid property"
     for name in mapper.synonyms.keys():  # noqa: SIM118 - no dict: it gives the synonyms and not their names
-        target = name
-        while target in mapper.synonyms:
-            target = mapper.synonyms[target].name
+        target = _target_of(name, mapper)
         if target in names.refused:
             names.refused.add(name)
         elif target in names.writable or target in names.indirect:

@@ -10,7 +10,9 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 from pydantic import (
+    AliasChoices,
     AliasGenerator,
+    AliasPath,
     BaseModel,
     ConfigDict,
     Field,
@@ -27,8 +29,10 @@ from kwik.api import PermissionSchemas, RoleSchemas, UserSchemas, build_api_rout
 from kwik.crud import CRUDPermissions, CRUDRoles, CRUDUsers
 from kwik.schemas import (
     PermissionDefinition,
+    PermissionProfile,
     PermissionUpdate,
     RoleDefinition,
+    RoleProfile,
     RoleUpdate,
     UserProfile,
     UserProfileUpdate,
@@ -96,6 +100,7 @@ class Person(_ColumnsOfKwik, _Base):
 
 
 Person.login = column_property(Person.__table__.c.email)
+Person.secret = column_property(Person.__table__.c.hashed_password)
 Person.shout = column_property(Person.__table__.c.name + "!")
 
 
@@ -125,6 +130,14 @@ PLACES: dict[str, tuple[type[BaseModel], Callable[[Any], object]]] = {
         lambda own: build_api_router(permission_schemas=PermissionSchemas(update=own)),
     ),
 }
+
+
+# The same for the profiles.
+PROFILES: list[tuple[type[Any], Callable[[Any], object]]] = [
+    (UserProfile, lambda own: build_api_router(user_schemas=UserSchemas(profile=own))),
+    (RoleProfile, lambda own: build_api_router(role_schemas=RoleSchemas(profile=own))),
+    (PermissionProfile, lambda own: build_api_router(permission_schemas=PermissionSchemas(profile=own))),
+]
 
 
 @pytest.fixture(autouse=True)
@@ -320,6 +333,44 @@ class TestTheFields:
 
         for told in ("'id' is for", "'nickname' is no", "'level' has the", "'initials' is a", "extra='allow'"):
             assert told in str(refused.value)
+
+
+class TestTheProfiles:
+    """What an answer shows: anything but the hash of a password."""
+
+    @pytest.mark.parametrize(
+        ("name", "key"),
+        [
+            ("hashed_password", {}),
+            # Other names that the class has for the column.
+            ("password_hash", {}),
+            ("secret", {}),
+            # A profile reads the attribute that the key names.
+            ("shown", {"validation_alias": "hashed_password"}),
+            ("shown", {"alias": "secret"}),
+            ("shown", {"validation_alias": AliasChoices("nothing", "password_hash")}),
+            ("shown", {"validation_alias": AliasPath("hashed_password")}),
+        ],
+    )
+    def test_the_hash_of_a_password(self, name: str, key: dict[str, Any]) -> None:
+        """It is refused by the column, whatever its name is, in each of the three profiles."""
+        for kwiks, give in PROFILES:
+            own = type("Own", (kwiks,), {"__annotations__": {name: str}, name: Field(**key)})
+
+            with pytest.raises(ValueError, match=rf"profile=Own would show .*{name!r}.* hash of a password"):
+                give(own)
+
+    def test_everything_else(self) -> None:
+        """The key and the audit columns are for the server to write, and for everybody to read."""
+        for kwiks, give in PROFILES:
+
+            class Own(kwiks):
+                creation_time: datetime
+                level: int | None
+                login: str
+                position: int | None = Field(validation_alias=AliasChoices("rank", "level"))
+
+            give(Own)
 
 
 class TestThePasswords:

@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Annotated, Any
 from fastapi import Depends, Request
 
 from kwik._access import administrator_kept, refuse_own_deactivation
-from kwik.api.endpoints._changes import changes_of_oneself
+from kwik.api.endpoints._changes import changes_of_oneself, switched_to
 from kwik.api.endpoints._events import acting_on
 from kwik.api.endpoints._password import limited_password
 from kwik.auth.limiter import _limiter_of
@@ -239,7 +239,7 @@ async def update_user(  # noqa: PLR0913, PLR0917
 
     """
     target = await crud_users.get_if_exist(entity_id=user_id, context=context)
-    deactivates = values_from(user_in, crud_users.model, exclude_unset=True).get("is_active") is False
+    deactivates = switched_to(user_in, values_from(user_in, crud_users.model, exclude_unset=True)) is False
     was_active = target.is_active
     if deactivates:
         impersonator_id = None if token is None else token.kwik_impersonate

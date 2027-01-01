@@ -80,7 +80,8 @@ def build_api_router(
             at import instead of silently restoring an unguarded route, or dropping one), if it
             matches a route that also serves methods that are not named (the route would take
             those with it), or if both arguments are given. Also if a schema that writes could
-            write something else than the columns that it declares; the text says what to write.
+            write something else than the columns that it declares, or if a profile shows the
+            hash of a password; the text says what to write.
         TypeError: If a schema is not derived from kwik's of its place.
 
     """

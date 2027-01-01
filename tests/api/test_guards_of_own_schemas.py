@@ -9,12 +9,15 @@ from typing import TYPE_CHECKING
 
 import pytest
 from pydantic import field_serializer
+from sqlalchemy import select
 
 from kwik.api import RoleSchemas, UserSchemas, build_api_router
 from kwik.api.endpoints._changes import without_name
 from kwik.core.enum import Permissions
 from kwik.schemas import Given, PermissionUpdate, RoleUpdate, UserProfileUpdate
+from kwik.seed import ADMIN_ROLE
 from kwik.testing import Scenario
+from tests.app_models import Role
 from tests.support import serving
 
 if TYPE_CHECKING:
@@ -41,6 +44,38 @@ class InvertedUser(UserProfileUpdate):
     @field_serializer("is_active")
     def _inverted(self, value: bool | None) -> bool | None:  # noqa: FBT001
         return None if value is None else not value
+
+
+class AsANumber(RoleUpdate):
+    """A 0 is off for the database too."""
+
+    @field_serializer("is_active")
+    def _number(self, value: bool | None) -> int | None:  # noqa: FBT001
+        return None if value is None else int(value)
+
+
+class UserAsANumber(UserProfileUpdate):
+    """As `AsANumber`, for a user."""
+
+    @field_serializer("is_active")
+    def _number(self, value: bool | None) -> int | None:  # noqa: FBT001
+        return None if value is None else int(value)
+
+
+class AsAText(RoleUpdate):
+    """A text is on for Python, whatever it says."""
+
+    @field_serializer("is_active")
+    def _text(self, value: bool | None) -> str | None:  # noqa: FBT001
+        return None if value is None else str(value).lower()
+
+
+class UserAsAText(UserProfileUpdate):
+    """As `AsAText`, for a user."""
+
+    @field_serializer("is_active")
+    def _text(self, value: bool | None) -> str | None:  # noqa: FBT001
+        return None if value is None else str(value).lower()
 
 
 class OffByDefault(UserProfileUpdate):
@@ -83,6 +118,72 @@ async def test_a_user_who_is_switched_off(settings: BaseKwikSettings, session: K
     assert refused.status_code == HTTPStatus.FORBIDDEN
     await session.refresh(helper)
     assert helper.is_active
+
+
+@pytest.mark.parametrize("is_active", [True, False])
+async def test_a_role_that_is_switched_with_a_number(
+    settings: BaseKwikSettings,
+    session: KwikAsyncSession,
+    helper: User,
+    role_factory: RoleFactory,
+    is_active: bool,  # noqa: FBT001
+) -> None:
+    """Nobody switches a role that grants more than they hold, on or off, when a 1 or a 0 is written for it."""
+    role = await role_factory(name="bakers", permissions=["bread:bake"], is_active=not is_active)
+    router = build_api_router(role_schemas=RoleSchemas(update=AsANumber))
+
+    async with serving(router, settings, session) as client:
+        refused = await client.put_as(helper, f"{API}/roles/{role.id}", json={"is_active": is_active})
+
+    assert refused.status_code == HTTPStatus.FORBIDDEN
+    await session.refresh(role)
+    assert role.is_active is not is_active
+
+
+async def test_the_last_administrator_and_a_number(
+    settings: BaseKwikSettings, session: KwikAsyncSession, admin_user: User
+) -> None:
+    """The role that gives the right to administer access control stays on."""
+    role_id = await session.scalar(select(Role.id).where(Role.name == ADMIN_ROLE))
+    router = build_api_router(role_schemas=RoleSchemas(update=AsANumber))
+
+    async with serving(router, settings, session) as client:
+        refused = await client.put_as(admin_user, f"{API}/roles/{role_id}", json={"is_active": False})
+
+    assert refused.status_code == HTTPStatus.CONFLICT
+
+
+async def test_a_user_who_is_switched_off_with_a_number(
+    settings: BaseKwikSettings, session: KwikAsyncSession, helper: User
+) -> None:
+    """Nobody deactivates their own account in this way either."""
+    router = build_api_router(user_schemas=UserSchemas(update=UserAsANumber))
+
+    async with serving(router, settings, session) as client:
+        refused = await client.put_as(helper, f"{API}/users/{helper.id}", json={"is_active": False})
+        nothing = await client.put_as(helper, f"{API}/users/{helper.id}", json={"is_active": True})
+
+    assert (refused.status_code, nothing.status_code) == (HTTPStatus.FORBIDDEN, HTTPStatus.OK)
+    await session.refresh(helper)
+    assert helper.is_active
+
+
+@pytest.mark.parametrize("is_active", [True, False])
+async def test_a_text_for_it_is_an_error(
+    settings: BaseKwikSettings,
+    session: KwikAsyncSession,
+    helper: User,
+    role_factory: RoleFactory,
+    is_active: bool,  # noqa: FBT001
+) -> None:
+    """Python and a database read it differently, so kwik reads it in no way, and says so before it asks anything."""
+    role = await role_factory(name="bakers")
+    router = build_api_router(role_schemas=RoleSchemas(update=AsAText), user_schemas=UserSchemas(update=UserAsAText))
+
+    async with serving(router, settings, session) as client:
+        for name, path in (("AsAText", f"/roles/{role.id}"), ("UserAsAText", f"/users/{helper.id}")):
+            with pytest.raises(TypeError, match=f"^{name} writes a str for 'is_active'.* True or False"):
+                await client.put_as(helper, f"{API}{path}", json={"is_active": is_active})
 
 
 async def test_a_default_that_is_not_written(

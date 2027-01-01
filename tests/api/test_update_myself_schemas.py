@@ -14,8 +14,9 @@ from fastapi import APIRouter
 from pydantic import ConfigDict, EmailStr, Field, PlainSerializer, field_serializer, model_serializer
 
 from kwik.api import UserSchemas, build_api_router
+from kwik.api.endpoints._changes import changes_of_oneself
 from kwik.api.endpoints.users import update_myself
-from kwik.crud import Context, CRUDUsers
+from kwik.crud import Context, CRUDUsers, crud_users
 from kwik.dependencies import UserContext, current_user  # noqa: TC001 - FastAPI resolves annotations at runtime
 from kwik.schemas import Given, UserProfile, UserProfileUpdate, UserSelfUpdate
 from kwik.testing import using
@@ -259,6 +260,15 @@ class TestTheValues:
         (given,) = seen
         assert type(given) is Update
         assert (given.name, given.email, given.reviewed, given.model_fields_set) == (NAME, None, "not yet", {"name"})
+
+    def test_a_field_that_nobody_has_sent_is_as_by_default(self) -> None:
+        """An override that reads the name does not find what was sent as the surname, whose name is its key."""
+        sent = UserSelfUpdate(surname=FORGED)
+
+        changes, written = changes_of_oneself(sent, WithAnotherKeyForTheName, crud_users.model)
+
+        assert (changes.surname, changes.name, changes.model_fields_set) == (FORGED, None, {"surname"})
+        assert written == {"surname": FORGED}
 
 
 class TestACallWithoutTheSchema:

@@ -935,7 +935,7 @@ Each is a class derived from the one of Kwik for its place, and what you leave o
 - **A relationship in a profile** has to be loaded by the `select_options` of `crud_users`, `crud_roles` or `crud_permissions`, see [Relationships in Responses](#relationships). Every route with that profile loads them.
 - **`exclude` and `only`** work as above.
 
-A schema that could write anything but the columns that it declares is an error when the router is built. The text names the schema, each field and what to write. For every schema besides the profiles these are:
+A schema that could write anything but the columns that it declares is an error when the router is built, and so is a profile that shows the hash of a password. The text names the schema, each field and what to write. All but the last line of the table are about the schemas that write:
 
 | Refused | Write |
 |---|---|
@@ -949,7 +949,8 @@ A schema that could write anything but the columns that it declares is an error 
 | a serialization alias, also one from `alias=` or an `alias_generator` | `validation_alias=`, or `AliasGenerator(validation_alias=...)` |
 | `extra="allow"` | `extra="ignore"` or `extra="forbid"` |
 | a column of yours in a schema of users, while your `crud_users` replaces `has_permissions` and not `permission_names` | an override of [`permission_names`](autocrud.md#permission-source) |
+| `hashed_password` in a profile, also under another name that your class has for the column, or as an alias | nothing: no answer shows it. `id` and the audit columns may be in a profile |
 
-A schema that is not derived from the one of Kwik is a `TypeError`, and everything in the table is a `ValueError`.
+A schema that is not derived from the one of Kwik is a `TypeError`, and everything in the table is a `ValueError`. A `field_serializer` for `is_active` has to give `True`, `False`, or a 1 or 0: anything else is a `TypeError` at the request.
 
 A route of your own that calls `update_myself` with a schema of yours gives it the schema for an update as well: `update_schema=AppUpdate`. Without it that is `UserProfileUpdate`, and a field that this does not have is a `TypeError`.

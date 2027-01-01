@@ -14,12 +14,12 @@ from types import FunctionType
 from typing import TYPE_CHECKING, Annotated, Any, Final, cast, get_args, get_origin
 
 from fastapi.params import Depends
-from pydantic import BaseModel
+from pydantic import AliasChoices, AliasPath, BaseModel
 from sqlalchemy import inspect
 from sqlalchemy.ext.hybrid import hybrid_property
 
 from kwik.crud import crud_permissions, crud_roles, crud_users
-from kwik.crud._values import names_of
+from kwik.crud._values import names_of, names_of_the_hash
 from kwik.schemas import (
     PermissionDefinition,
     PermissionProfile,
@@ -39,6 +39,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping, Sequence
 
     from fastapi.routing import APIRoute
+    from pydantic.fields import FieldInfo
 
     from kwik.crud._values import Names
     from kwik.models import Base
@@ -177,6 +178,32 @@ def _wrong_about_users(schemas: UserSchemas, place: str, columns: set[str], name
         )
 
 
+def _keys_of(name: str, field: FieldInfo) -> set[str]:
+    """Return the names of the attributes that a field of a profile may be read from."""
+    given = field.validation_alias
+    keys = given.choices if isinstance(given, AliasChoices) else [given or name]
+    return {name, *(str(key.path[0] if isinstance(key, AliasPath) else key) for key in keys)}
+
+
+def _refuse_what_shows_the_hash(schemas: _Schemas, model: type[Base]) -> None:
+    """
+    Refuse a profile with the hash of a password, under whatever name `model` has it.
+
+    Raises:
+        ValueError: With each of its fields that would show it
+
+    """
+    _, profile = _by_place(schemas)[_PROFILE]
+    hidden = names_of_the_hash(model)
+    shown = [name for name, field in profile.model_fields.items() if hidden & _keys_of(name, field)]
+    if shown:
+        msg = (
+            f"{type(schemas).__name__}: {_PROFILE}={profile.__name__} would show {', '.join(map(repr, shown))} of "
+            f"{model.__name__}, the hash of a password, which no answer has: leave it out"
+        )
+        raise ValueError(msg)
+
+
 def _refuse_what_writes_too_much(schemas: _Schemas, model: type[Base]) -> None:
     """
     Refuse the first schema that could write something else than the columns of `model` that it declares.
@@ -209,7 +236,8 @@ def schemas_to_swap(
 
     Raises:
         TypeError: If an argument is of another class, or if a schema is not derived from kwik's of its place
-        ValueError: If a schema that writes could write something else than the columns that it declares
+        ValueError: If a schema that writes could write something else than the columns that it declares, or if a
+            profile shows the hash of a password
 
     """
     swap: dict[type[BaseModel], type[BaseModel]] = {}
@@ -230,6 +258,7 @@ def schemas_to_swap(
             raise TypeError(msg)
         _refuse_other_classes(schemas)
         _refuse_what_writes_too_much(schemas, crud.model)
+        _refuse_what_shows_the_hash(schemas, crud.model)
         swap |= dict(_by_place(schemas).values())
     return swap or None
 

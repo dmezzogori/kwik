@@ -21,7 +21,7 @@ if TYPE_CHECKING:
     from kwik.models import Base
     from kwik.schemas import UserProfileUpdate, UserSelfUpdate
 
-__all__ = ["changes_of_oneself", "refuse_own_columns", "without_name"]
+__all__ = ["changes_of_oneself", "refuse_own_columns", "switched_to", "without_name"]
 
 # The field of a self update that `update_myself` reads, and nobody writes.
 _PASSWORD: Final = "current_password"  # noqa: S105 - the name of a field
@@ -92,10 +92,33 @@ def changes_of_oneself[Update: UserProfileUpdate](
 
 def _made[Update: BaseModel](schema: type[Update], values: dict[str, object]) -> Update:
     """Return an object of `schema` in which the fields of `values` are set, without a validation."""
-    made = schema.model_construct(_fields_set=set(values), **values)
-    # `model_construct` goes by the aliases, and one may be the name of another field.
+    # `model_construct` goes by the aliases, and one may be the name of another field. So it does not get the values.
+    made = schema.model_construct(_fields_set=set(values))
     vars(made).update(values)
     return made
+
+
+def switched_to(update: BaseModel, written: Mapping[str, object]) -> bool | None:
+    """
+    Return whether `update` switches a user or a role on or off, or None when it does neither.
+
+    `written` is what `values_from` gives for it. A serializer may write a 1 or a 0, which are true and false for the
+    database too. Anything else that is no `bool`, as a text, Python and a database may read differently.
+
+    Raises:
+        TypeError: If there is such a value
+
+    """
+    value = written.get("is_active")
+    if value is None:
+        return None
+    if value not in (True, False):  # a 1 and a 0 are equal to these
+        msg = (
+            f"{type(update).__name__} writes a {type(value).__name__} for 'is_active', and not True or False: look at "
+            "its serializer"
+        )
+        raise TypeError(msg)
+    return bool(value)
 
 
 async def refuse_own_columns(sent: Mapping[str, object], *, model: type[Base], context: UserCtx) -> None:
