@@ -11,19 +11,32 @@ Everything here locks the user first, then the link, and then the sessions, as a
 from datetime import datetime  # noqa: TC003 - SQLAlchemy resolves the annotations of the columns
 from typing import TYPE_CHECKING, Any, Final
 
-from sqlalchemy import Column, DateTime, ForeignKey, String, UniqueConstraint, func, select
+from sqlalchemy import (
+    Column,
+    DateTime,
+    Enum,
+    ForeignKey,
+    String,
+    UniqueConstraint,
+    func,
+    inspect,
+    select,
+)
+from sqlalchemy.dialects import postgresql
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Mapped, declared_attr, mapped_column
+from sqlalchemy.orm.exc import ObjectDeletedError
 
+from kwik.crud import Context, crud_users
 from kwik.crud._duplicates import refuse_duplicate
-from kwik.crud._written_rows import WrittenRow, read_parts, written_rows
+from kwik.crud._written_rows import WrittenRow, read_parts, written_object, written_rows
 from kwik.crud.users import _UserRow
 from kwik.database import _session_itself
 from kwik.exceptions import AuthenticationFailedError, DuplicatedEntityError, LastLoginError, UserNotFoundError
 from kwik.models._registry import noted
 
 from .checked import _open, _read_before
-from .service import revoke_user_sessions
+from .service import _revoke_user_sessions
 from .sql_limiter import _mapper_of
 
 if TYPE_CHECKING:
@@ -71,6 +84,30 @@ class LinkedLoginColumns:
         return (UniqueConstraint("provider", "subject"),)
 
 
+def _limit_of(model: type, name: str, column: Column) -> int:
+    """
+    Return how many characters of a text the column of a `model` takes, and 255 at most.
+
+    PostgreSQL cuts spaces at the end that are too many for a ``varchar``, without an error. What it keeps could be the
+    name of somebody else.
+
+    Raises:
+        TypeError: If the type of the column does not keep a text as it is, or if nobody can tell, as of a
+            `TypeDecorator`
+
+    """
+    dialect = postgresql.dialect()
+    # What a variant of the type is there, whose name only its text in a `CREATE TABLE` has.
+    kept, written = column.type.dialect_impl(dialect), column.type.compile(dialect=dialect)
+    if not isinstance(kept, String) or isinstance(kept, Enum) or written.startswith(("CHAR", "NCHAR")):
+        msg = (
+            f"the {name} of {model.__name__} must keep a text as it is, or a login there could lead to the account of "
+            f"somebody else: give the column a String or a Text, and not {column.type!r}"
+        )
+        raise TypeError(msg)
+    return min(kept.length or _LENGTH, _LENGTH)
+
+
 def _has_unique(table: FromClause, pair: set[Column]) -> bool:
     """Return whether the database takes no second row of `table` with the same two values in the columns of `pair`."""
     constraints = (
@@ -85,7 +122,7 @@ def _has_unique(table: FromClause, pair: set[Column]) -> bool:
     return pair in (*constraints, *indexes)
 
 
-def _check_names(provider: str, subject: str) -> None:
+def _check_names(provider: str, subject: str, limits: Mapping[str, int]) -> None:
     """
     Refuse what names no provider or nobody there, before anything is sent. No text has the value.
 
@@ -101,8 +138,8 @@ def _check_names(provider: str, subject: str) -> None:
         if not isinstance(value, str):
             msg = f"{name} must be a str, and {type(value).__name__} is not: hand an id that is a number on as str(...)"
             raise TypeError(msg)
-        if len(value) > _LENGTH:
-            msg = f"{name} must not have more than {_LENGTH} characters, and has {len(value)}"
+        if len(value) > limits[name]:
+            msg = f"{name} must not have more than {limits[name]} characters, and has {len(value)}"
             raise ValueError(msg)
         # PostgreSQL keeps no NUL, and nothing has a half of a surrogate pair in UTF-8.
         if any(each == "\0" or "\ud800" <= each <= "\udfff" for each in value):
@@ -128,8 +165,9 @@ class LinkedLogins[L: LinkedLoginColumns]:
         Set the table.
 
         Raises:
-            TypeError: If ``model`` is no mapped class with the columns of `LinkedLoginColumns`, or if ``provider`` and
-                ``subject`` are not unique together in its table
+            TypeError: If ``model`` is no mapped class with the columns of `LinkedLoginColumns`, if ``provider`` and
+                ``subject`` are not unique together in its table, or if the type of one of them does not keep a text as
+                it is, as a ``CHAR``
 
         """
         mapper = _mapper_of(model, LinkedLoginColumns, _COLUMNS)
@@ -142,6 +180,7 @@ class LinkedLogins[L: LinkedLoginColumns]:
                 "of LinkedLoginColumns"
             )
             raise TypeError(msg)
+        self._limits = {name: _limit_of(model, name, columns[name]) for name in ("provider", "subject")}
         self.model = model
         self._attributes = frozenset(mapper.column_attrs.keys())
         self._parts = read_parts(table, "kwik_link")
@@ -155,11 +194,11 @@ class LinkedLogins[L: LinkedLoginColumns]:
 
         Raises:
             TypeError: If one of the two is no text
-            ValueError: If one of the two is None, empty, only spaces, longer than 255 characters, or a text that the
-                database cannot keep
+            ValueError: If one of the two is None, empty, only spaces, longer than its column and than 255 characters in
+                any case, or a text that the database cannot keep
 
         """
-        _check_names(provider, subject)
+        _check_names(provider, subject, self._limits)
         statement = select(self.model).where(self.model.provider == provider, self.model.subject == subject)
         links = await session.scalars(statement.execution_options(populate_existing=True))
         # A column of the application may have a collation for which two people are the same.
@@ -183,14 +222,15 @@ class LinkedLogins[L: LinkedLoginColumns]:
         ``columns`` are values for the columns of the application in a new link. One that is there stays as it is.
 
         Raises:
-            DuplicatedEntityError: If the person is linked to another account, or if another unique constraint of the
-                model refuses the link. The transaction can go on
+            DuplicatedEntityError: If the person is linked to another account, if another unique constraint of the model
+                refuses the link, or if the user has the link and a rule of the session hides it. The transaction can go
+                on
             UserNotFoundError: If the user is gone
             TypeError: If ``columns`` has one that kwik sets, or a name that is no column; as `find`
             ValueError: If the user has no id, since nothing has flushed them yet; as `find`
 
         """
-        _check_names(provider, subject)
+        _check_names(provider, subject, self._limits)
         own = self._own(columns or {}) | {"provider": provider, "subject": subject}
         holder = _session_itself(session)
         await holder.flush()
@@ -214,9 +254,10 @@ class LinkedLogins[L: LinkedLoginColumns]:
                     raise
             else:
                 return link
-        if there.user_id != user_id:
+        held = await written_object(session, self.model, there.id) if there.user_id == user_id else None
+        if held is None:
             raise DuplicatedEntityError
-        return await session.get_one(self.model, there.id, populate_existing=True)
+        return held
 
     async def of(self, *, user: UserColumns, session: AsyncSession) -> list[L]:
         """Return the links of a user, the oldest first."""
@@ -226,16 +267,22 @@ class LinkedLogins[L: LinkedLoginColumns]:
 
     async def unlink(
         self, link: L, *, session: AsyncSession, store: AuthSessionStore | None, even_if_last: bool = False
-    ) -> None:
+    ) -> tuple[str, ...]:
         """
         Delete a link, and end every session of its user, since a session does not know by which link it was opened.
+
+        It returns the ids of the sessions that have ended, and none when the store does not say. It sends no sign-in
+        event: a route of the application does, with these ids.
 
         With None as the ``store`` no session ends: whoever is signed in by this link stays so for as long as they
         refresh their session. That is right only for an application that has no sessions, or ends them itself.
 
-        A link that is gone already is no error, and the sessions end all the same. The row of the user is locked until
-        the commit, so a store with a connection of its own must not lock that row in ``revoke_user``, as for a change
-        of the password.
+        A link that is gone already is no error, and the sessions end all the same. They cannot when `link` has to be
+        read again, as after a rollback: nobody knows then whose link it was, so nothing happens, and the answer is
+        empty.
+
+        The row of the user is locked until the commit, so a store with a connection of its own must not lock that row
+        in ``revoke_user``, as for a change of the password.
 
         Raises:
             LastLoginError: If the account has no password and no other link, so that nobody could sign in any more.
@@ -245,10 +292,18 @@ class LinkedLogins[L: LinkedLoginColumns]:
         """
         holder = _session_itself(session)
         await holder.flush()
-        link_id, user_id = await holder.run_sync(lambda _: (link.id, link.user_id))
+        written = self._written
+        try:
+            link_id, user_id = await holder.run_sync(lambda _: (link.id, link.user_id))
+        except ObjectDeletedError:
+            # Or only a replica that lags behind does not have it.
+            (link_id,) = inspect(link).identity
+            whose = await written_rows(session, self.model, select(written["user_id"]).where(written["id"] == link_id))
+            if not whose:
+                return ()
+            user_id = whose[0][0]
         account = await self._row_of(user_id, session).lock()
         # After the lock: of two requests that remove the last two links, the second one sees what the first has left.
-        written = self._written
         links = await written_rows(session, self.model, select(written["id"]).where(written["user_id"] == user_id))
         ids = {row[0] for row in links}
         if link_id in ids:
@@ -256,9 +311,9 @@ class LinkedLogins[L: LinkedLoginColumns]:
             if not even_if_last and len(ids) == 1 and account is not None and account.hashed_password is None:
                 raise LastLoginError
             # The session may have another object for a link that was read elsewhere.
-            await holder.delete(holder.identity_map.get(holder.identity_key(instance=link), link))
+            await holder.delete(holder.identity_map.get(inspect(link).key, link))
             await holder.flush()
-        await revoke_user_sessions(user_id=user_id, store=store)
+        return await _revoke_user_sessions(user_id=user_id, store=store)
 
     def _own(self, columns: Mapping[str, Any]) -> dict[str, Any]:
         """Return the values for the columns of the application, or raise a `TypeError` for a name that is none."""
@@ -340,7 +395,8 @@ async def open_linked_session(  # noqa: PLR0913
 
     Raises:
         AuthenticationFailedError: With the reason ``"not_linked"``, if no account is linked to the person; with
-            ``"inactive"``, if the account is not active; with ``"changed"``, if the link was removed, or the user
+            ``"inactive"``, if the account is not active, or if ``crud_users.get`` does not find it, as one that a rule
+            of the application hides; with ``"changed"``, if the link was removed, or the user
             deactivated or deleted, while the session was opened. No session is left, and `session` has been rolled
             back, with all that the request has written in this transaction. The error has the id of the user, if there
             is one.
@@ -357,6 +413,10 @@ async def open_linked_session(  # noqa: PLR0913
         raise AuthenticationFailedError(reason="not_linked")
     user_id = link.user_id
     found = {"id": link.id, "user_id": user_id, "provider": provider, "subject": subject}
+    # As everywhere else: whom the application does not find does not sign in.
+    if await crud_users.get(entity_id=user_id, context=Context(session=session, user=None)) is None:
+        await session.rollback()
+        raise AuthenticationFailedError(reason="inactive", user_id=user_id)
     row = _UserRow(user_id, session, risk="a session that is opened while the link is removed can stay open after that")
     account = await _read_before(row, goes_on=goes_on, session=session)
     changed = AuthenticationFailedError(reason="changed", user_id=user_id)

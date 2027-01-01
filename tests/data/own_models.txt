@@ -361,7 +361,7 @@ async def change_links(user: User, session: AsyncSession, store: AuthSessionStor
     assert_type(made, LinkedLogin)
     for link in assert_type(await linked_logins.of(user=user, session=session), list[LinkedLogin]):
         if link.created_at < made.created_at:
-            await linked_logins.unlink(link, session=session, store=store)
+            assert_type(await linked_logins.unlink(link, session=session, store=store), tuple[str, ...])
 
 
 def email_and_user(context: UserCtx, maybe: MaybeUserCtx) -> tuple[str, UserColumns | None]:

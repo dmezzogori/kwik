@@ -4,12 +4,13 @@ What kwik needs of SQLAlchemy and nothing public gives, each in one function, wh
 A release of SQLAlchemy can change these names, also one that kwik's requirement allows. A function that does not find
 what it knows raises `RuntimeError`, which names the versions and says what to do. It never goes on with a guess.
 
-`is_flushing` is for `kwik.bridge`, `connection_of_a_flush` for the login and the links to external logins,
-`has_free_connection` for the login limiter and the cookie sessions, `has_begun_to_map` for the columns of kwik's
-tables, `cuts_or_merges_rows` and `locks_rows` for the lists of the CRUD classes, and the others are for the testing
-plugin.
+`is_flushing` is for `kwik.bridge`, `where_a_flush_writes` and `connection_of_a_flush` for the login and the links to
+external logins, `has_free_connection` for the login limiter and the cookie sessions, `has_begun_to_map` for the columns
+of kwik's tables, `cuts_or_merges_rows` and `locks_rows` for the lists of the CRUD classes, and the others are for the
+testing plugin.
 """
 
+from contextlib import contextmanager
 from functools import cache, wraps
 from typing import TYPE_CHECKING, Any, NoReturn
 
@@ -20,7 +21,7 @@ from sqlalchemy.pool import QueuePool
 from sqlalchemy.sql.selectable import ForUpdateArg
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Generator
 
     from sqlalchemy import Select
     from sqlalchemy.engine import Connection
@@ -99,21 +100,29 @@ def has_begun_to_map(cls: type) -> bool:
     return manager is not None
 
 
-def connection_of_a_flush(session: Session, **bind_arguments: object) -> Connection:
+@contextmanager
+def where_a_flush_writes(session: Session) -> Generator[None]:
     """
-    Return the connection to which a flush of `session` writes what `bind_arguments` name, without a flush.
+    Let `session` send the statements of the block where a flush would send its own, without a flush.
 
-    Sets `Session._flushing` while the session looks for it. A session that reads from a replica tells a flush by this
-    flag in its `get_bind`, as the documentation of SQLAlchemy shows it. A real flush needs an object that has changed,
-    and tells every ``before_flush`` listener of it.
+    Sets `Session._flushing` meanwhile. A session that reads from a replica tells a flush by this flag in its
+    `get_bind`, as the documentation of SQLAlchemy shows it. A real flush needs an object that has changed, and tells
+    every ``before_flush`` listener of it. Nothing that is pending is flushed before a statement of the block.
     """
     if is_flushing(session):
-        return session.connection(bind_arguments=bind_arguments)
+        yield
+        return
     session._flushing = True  # noqa: SLF001 - see above
     try:
-        return session.connection(bind_arguments=bind_arguments)
+        yield
     finally:
         session._flushing = False  # noqa: SLF001
+
+
+def connection_of_a_flush(session: Session, **bind_arguments: object) -> Connection:
+    """Return the connection to which a flush of `session` writes what `bind_arguments` name, without a flush."""
+    with where_a_flush_writes(session):
+        return session.connection(bind_arguments=bind_arguments)
 
 
 def cuts_or_merges_rows(statement: Select[Any]) -> bool:

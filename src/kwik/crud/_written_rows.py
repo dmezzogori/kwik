@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, NamedTuple
 
 from sqlalchemy import and_, column, func, inspect, select, table, update
 
-from kwik._sqlalchemy_private import connection_of_a_flush
+from kwik._sqlalchemy_private import connection_of_a_flush, where_a_flush_writes
 from kwik.database import _session_itself
 
 if TYPE_CHECKING:
@@ -20,7 +20,7 @@ if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
     from sqlalchemy.orm import Session
 
-__all__ = ["ReadParts", "WrittenRow", "read_parts", "written_rows"]
+__all__ = ["ReadParts", "WrittenRow", "read_parts", "written_object", "written_rows"]
 
 _TYPES = table("pg_type", column("oid"), column("typrelid"), schema="pg_catalog")
 
@@ -55,6 +55,20 @@ async def written_rows(session: AsyncSession, model: type, statement: Select) ->
         return connection.execute(statement).all()
 
     return await _session_itself(session).run_sync(fetch)
+
+
+async def written_object[M](session: AsyncSession, model: type[M], key: object) -> M | None:
+    """
+    Return the object with a primary key, read again on the connection to which a flush would write it.
+
+    The rules of the session hold, as a ``with_loader_criteria`` that an application adds to each statement.
+    """
+
+    def get(sync_session: Session) -> M | None:
+        with where_a_flush_writes(sync_session):
+            return sync_session.get(model, key, populate_existing=True)
+
+    return await _session_itself(session).run_sync(get)
 
 
 class WrittenRow:

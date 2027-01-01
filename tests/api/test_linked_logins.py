@@ -7,6 +7,7 @@ removed, or the account changed, at the same moment.
 
 import asyncio
 import re
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from functools import partial
@@ -19,19 +20,28 @@ import httpx2
 import pytest
 from fastapi import APIRouter
 from sqlalchemy import (
+    CHAR,
+    NCHAR,
+    Enum,
     Index,
+    Integer,
+    LargeBinary,
     String,
+    Text,
+    TypeDecorator,
     UniqueConstraint,
     delete,
     event,
     func,
     insert,
+    null,
     select,
     text,
     update,
 )
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import async_sessionmaker
-from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
+from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, with_loader_criteria
 
 import kwik.auth.checked as checked_module
 from kwik.api.api import build_api_router
@@ -45,13 +55,14 @@ from kwik.auth import (
     open_linked_session,
     store_for,
 )
-from kwik.crud import Context, crud_api_keys, crud_users
+from kwik.crud import Context, CRUDUsers, crud_api_keys, crud_users
 from kwik.database import KwikAsyncSession, set_audit_user
 from kwik.exceptions import AuthenticationFailedError, DuplicatedEntityError, LastLoginError, UserNotFoundError
 from kwik.models import Base
 from kwik.testing import IdentityAwareTestClient, KwikClient
 from kwik.testing.fixtures import bind_app_sessions
 from kwik.testing.query_counting import captured_statements
+from tests.api.test_invitations import HidingUsers, StrictUsers
 from tests.api.test_login_at_once import (
     CLASSES,
     IN_MEMORY,
@@ -75,12 +86,15 @@ from tests.support import running
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Awaitable, Callable
 
-    from sqlalchemy import Engine, Table
+    from sqlalchemy import ColumnElement, Dialect, Engine, Table
+    from sqlalchemy.orm import ORMExecuteState
+    from sqlalchemy.types import TypeEngine
 
     from kwik.auth import SignInEvent
     from kwik.crud import NoUserCtx
     from kwik.settings import BaseKwikSettings
     from kwik.testing.fixtures.factories import UserFactory
+    from tests.shared import ReplaceCRUDUsers
 
     type Sessions = async_sessionmaker[KwikAsyncSession]
 
@@ -92,6 +106,8 @@ SUBJECT = "248289761001"
 OTHER_SUBJECT = "248289761002"
 EMAIL = "ada@example.com"
 LONGEST = 255
+SHORT_PROVIDER = 20
+SHORT_SUBJECT = 10
 LARGE_ID = 999_999
 NO_PASSWORD = None
 HASH = "a hash"
@@ -137,6 +153,24 @@ class CaselessLogin(LinkedLoginColumns, OtherBase):
     subject: Mapped[str] = mapped_column(String(LONGEST, collation="kwik_test_caseless"))
 
 
+class ShortLogin(LinkedLoginColumns, OtherBase):
+    """The links in a table whose columns hold less than those of kwik."""
+
+    __tablename__ = "kwik_test_short_logins"
+
+    provider: Mapped[str] = mapped_column(String(SHORT_PROVIDER))
+    subject: Mapped[str] = mapped_column(String(SHORT_SUBJECT))
+
+
+class LongLogin(LinkedLoginColumns, OtherBase):
+    """The links in a table whose columns hold more."""
+
+    __tablename__ = "kwik_test_long_logins"
+
+    provider: Mapped[str] = mapped_column(Text)
+    subject: Mapped[str] = mapped_column(String(LONGEST + 1))
+
+
 class IndexedLogin(LinkedLoginColumns, OtherBase):
     """The links with a unique index in the place of the constraint."""
 
@@ -150,6 +184,17 @@ class UnboundLogin(LinkedLoginColumns, OtherBase):
     __tablename__ = "kwik_test_unbound_logins"
 
     user_id: Mapped[int] = mapped_column()
+
+
+class LowerCase(TypeDecorator[str]):
+    """A type of an application that writes another text than it was given."""
+
+    impl = String
+    cache_ok = True
+
+    def process_bind_param(self, value: str | None, _dialect: Dialect) -> str | None:
+        """Write it in lower case."""
+        return None if value is None else value.lower()
 
 
 class NoLogin(OtherBase):
@@ -222,6 +267,16 @@ async def find(session: KwikAsyncSession, subject: str = SUBJECT, provider: str 
     return await logins.find(provider=provider, subject=subject, session=session)
 
 
+def hide(session: KwikAsyncSession, model: type, rule: ColumnElement[bool]) -> None:
+    """Let a session find only the rows for which a rule holds, as an application does for what counts as deleted."""
+
+    def add_rule(state: ORMExecuteState) -> None:
+        if state.is_select and not state.is_column_load:
+            state.statement = state.statement.options(with_loader_criteria(model, rule))
+
+    event.listen(session.sync_session, "do_orm_execute", add_rule)
+
+
 async def count(session: KwikAsyncSession, model: type = Login) -> int:
     """Return how many links there are."""
     return await session.scalar(select(func.count()).select_from(model))
@@ -283,6 +338,31 @@ class TestColumns:
         with pytest.raises(TypeError, match=r"must be unique together"):
             LinkedLogins(Loose)
 
+    @pytest.mark.parametrize("name", ["provider", "subject"])
+    @pytest.mark.parametrize(
+        "kind",
+        [
+            CHAR(LONGEST),
+            NCHAR(LONGEST),
+            String(LONGEST).with_variant(CHAR(LONGEST), "postgresql"),
+            Enum("a", "b", name="kwik_test_enum"),
+            Integer(),
+            LargeBinary(),
+            LowerCase(LONGEST),
+        ],
+        ids=["CHAR", "NCHAR", "a variant", "an enum", "a number", "bytes", "a type of the application"],
+    )
+    def test_a_column_that_does_not_keep_a_text(self, kind: TypeEngine[Any], name: str) -> None:
+        """PostgreSQL fills a `CHAR` with spaces and passes over them, and a type of one's own may change a text."""
+
+        class AnyBase(DeclarativeBase):
+            """A base of its own, since each of these has the same table."""
+
+        columns = {"__tablename__": "kwik_test_changed_logins", name: mapped_column(kind)}
+        changed = type("Changed", (LinkedLoginColumns, AnyBase), columns)
+        with pytest.raises(TypeError, match=rf"^the {name} of Changed must keep a text as it is"):
+            LinkedLogins(changed)
+
 
 WRONG_VALUES = pytest.mark.parametrize(
     ("value", "error"),
@@ -337,6 +417,47 @@ class TestWhoIsNamed:
         subject = "è" * LONGEST
         made = await link(session, user, subject)
         assert await find(session, subject) is made
+
+    @pytest.mark.parametrize(
+        ("name", "value", "limit"),
+        [
+            ("subject", "abcdefghij", SHORT_SUBJECT),
+            ("provider", "https://login.exampl", SHORT_PROVIDER),
+        ],
+    )
+    @pytest.mark.parametrize("call", ["find", "link", "open"])
+    async def test_a_column_that_holds_less(  # noqa: PLR0913, PLR0917
+        self,
+        session: KwikAsyncSession,
+        user: User,
+        store: MemoryStore,
+        settings: BaseKwikSettings,
+        call: str,
+        name: str,
+        value: str,
+        limit: int,
+    ) -> None:
+        """PostgreSQL would cut spaces off without an error, and the link would be that of another person."""
+        await (await session.connection()).run_sync(ShortLogin.__table__.create)
+        links = LinkedLogins(ShortLogin)
+        given: dict[str, Any] = {"provider": "https://b.example", "subject": "1", "session": session} | {name: value}
+        made = await links.link(user=user, **given)
+        assert await links.find(**given) is made
+        given[name] = f"{value}  "
+        calls: dict[str, Callable[[], Awaitable[object]]] = {
+            "find": lambda: links.find(**given),
+            "link": lambda: links.link(user=user, **given),
+            "open": lambda: open_linked_session(links=links, settings=settings, store=store, **given),
+        }
+        with pytest.raises(ValueError, match=rf"^{name} must not have more than {limit} characters"):
+            await calls[call]()
+
+    @pytest.mark.parametrize("name", ["provider", "subject"])
+    async def test_a_column_that_holds_more(self, session: KwikAsyncSession, name: str) -> None:
+        """The limit stays that of kwik."""
+        given = {"provider": PROVIDER, "subject": SUBJECT} | {name: "x" * (LONGEST + 1)}
+        with pytest.raises(ValueError, match=rf"^{name} must not have more than {LONGEST} characters"):
+            await LinkedLogins(LongLogin).find(session=session, **given)
 
     async def test_an_enum_that_is_a_text(self, session: KwikAsyncSession, user: User) -> None:
         """An application may keep the names of its providers so."""
@@ -484,6 +605,19 @@ class TestLinking:
         assert refused.value.constraint == "uq_kwik_test_one_login_each_user"
         assert await count(session, OneEach) == 1
 
+    async def test_an_error_that_is_no_duplicate(self, session: KwikAsyncSession, user: User) -> None:
+        """It comes out as it is, and the transaction can go on."""
+        with pytest.raises(IntegrityError, match="null value"):
+            await logins.link(user=user, provider=PROVIDER, subject=SUBJECT, session=session, columns={"note": null()})
+        assert await count(session) == 0
+
+    async def test_a_link_that_a_rule_hides(self, session: KwikAsyncSession, user: User) -> None:
+        """The person is linked, and the application does not want to see it."""
+        made = await link(session, user)
+        hide(session, Login, Login.id != made.id)
+        with pytest.raises(DuplicatedEntityError):
+            await link(session, user)
+
     async def test_a_table_that_compares_in_another_way(
         self, session: KwikAsyncSession, user: User, other: User, store: MemoryStore, settings: BaseKwikSettings
     ) -> None:
@@ -540,8 +674,11 @@ class TestUnlinking:
         await link(session, user, OTHER_SUBJECT)
         for each in (user, user, other):
             await self.sign_in(each, store, settings)
+        own = {record.id for record in await store.everything() if record.user_id == user.id}
 
-        assert await logins.unlink(made, session=session, store=store) is None
+        ended = await logins.unlink(made, session=session, store=store)
+
+        assert (type(ended), len(ended), set(ended)) == (tuple, TWO, own)
 
         assert await find(session) is None
         assert await find(session, OTHER_SUBJECT) is not None
@@ -551,7 +688,7 @@ class TestUnlinking:
     async def test_without_a_store(self, session: KwikAsyncSession, user: User) -> None:
         """The link goes, and nothing is asked of a store."""
         made = await link(session, user)
-        await logins.unlink(made, session=session, store=None, even_if_last=True)
+        assert await logins.unlink(made, session=session, store=None, even_if_last=True) == ()
         assert await count(session) == 0
 
     async def test_the_last_way_to_sign_in(  # noqa: PLR0913, PLR0917
@@ -676,6 +813,19 @@ class TestUnlinking:
 
         assert await count(session) == 0
 
+    async def test_an_object_that_cannot_be_read_again(
+        self, session: KwikAsyncSession, user: User, store: MemoryStore, settings: BaseKwikSettings
+    ) -> None:
+        """Nobody knows whose link it was, so it is no error, and no session ends."""
+        made = await link(session, user)
+        record = await self.sign_in(user, store, settings)
+        await session.execute(delete(Login).execution_options(synchronize_session=False))
+        session.expire(made)
+
+        assert await logins.unlink(made, session=session, store=store) == ()
+
+        assert (await store.get(record.id)).revoked_at is None
+
     async def test_what_the_session_has_to_read_again(self, session: KwikAsyncSession, user: User) -> None:
         """As after a rollback, or a commit in a session that forgets its objects then."""
         made = await link(session, user)
@@ -767,29 +917,6 @@ class TestOpening:
             assert await who(concurrent_client, issued) == (HTTPStatus.OK, user.email)
             assert await usable(concurrent_client, user) == [issued.record]
 
-    async def test_who_is_not_linked(
-        self, concurrent_client: KwikClient, sessions: Sessions, linked: User, sign_in: SignIn
-    ) -> None:
-        """The client gets the answer to a wrong password, and the application a reason without an account."""
-        for subject, provider in ((OTHER_SUBJECT, PROVIDER), (SUBJECT, OTHER_PROVIDER)):
-            async with sessions() as db:
-                with pytest.raises(AuthenticationFailedError) as refused:
-                    await sign_in(subject, db, provider=provider)
-                assert not db.in_transaction()
-            assert why(refused) == ("not_linked", None)
-            assert (refused.value.status_code, refused.value.detail) == (401, AuthenticationFailedError.detail)
-        assert await usable(concurrent_client, linked) == []
-
-    async def test_an_account_that_is_not_active(
-        self, concurrent_client: KwikClient, sessions: Sessions, linked: User, sign_in: SignIn
-    ) -> None:
-        """No session opens, which would work once somebody activates the user."""
-        await write(sessions, update(User).where(User.id == linked.id).values(is_active=False))
-        with pytest.raises(AuthenticationFailedError) as refused:
-            await sign_in()
-        assert why(refused) == ("inactive", linked.id)
-        assert await usable(concurrent_client, linked) == []
-
     @pytest.mark.parametrize("stage", ["before the store", "after the store"])
     @pytest.mark.parametrize(
         "change", ["unlinked", "link gone", "link moved", "another person", "deactivated", "deleted"]
@@ -837,22 +964,6 @@ class TestOpening:
             assert why(refused) == ("changed", linked.id)
         for user in (linked, regular_user):
             assert await usable(concurrent_client, user) == []
-
-    async def test_a_user_who_is_deleted_right_after_the_link_was_found(
-        self,
-        concurrent_client: KwikClient,
-        sessions: Sessions,
-        linked: User,
-        sign_in: SignIn,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        """The account was there a moment ago, so it is a change too."""
-        gone = delete(User).where(User.id == linked.id)
-        then(monkeypatch, LinkedLogins, "find", lambda: write(sessions, gone))
-        with pytest.raises(AuthenticationFailedError) as refused:
-            await sign_in()
-        assert why(refused) == ("changed", linked.id)
-        assert await usable(concurrent_client, linked) == []
 
     @pytest.mark.parametrize("outcome", ["opened", "not_linked", "inactive", "changed"])
     async def test_what_the_request_has_written_before(  # noqa: PLR0913, PLR0917
@@ -910,6 +1021,85 @@ class TestOpening:
 
         assert await who(concurrent_client, issued) == (HTTPStatus.OK, EMAIL)
 
+    async def test_the_statements(self, sessions: Sessions, kind_of_store: str, linked: User, sign_in: SignIn) -> None:
+        """The user is locked before the link, both after the store, and nobody is looked up by an email."""
+        with captured_statements(sessions.kw["bind"].sync_engine) as statements:
+            await sign_in()
+
+        of_the_store = {
+            ON_REQUEST: ["INSERT INTO kwik_test_login_session"],
+            ON_ITS_OWN: ["SELECT users.id", "INSERT INTO kwik_test_login_session"],
+            IN_MEMORY: [],
+        }[kind_of_store]
+        account, its_link = "SELECT kwik_user.is_active, kwik_user.hashed_password", "SELECT kwik_link."
+        expected = [
+            "SELECT kwik_test_linked_logins.",
+            "SELECT users.",
+            account,
+            *of_the_store,
+            account,
+            its_link,
+            its_link,
+        ]
+        assert [sent[: len(start)] for sent, start in zip(statements, expected, strict=True)] == expected
+        locks = [sent.split()[1].split(".")[0] for sent in statements if sent.endswith("FOR NO KEY UPDATE")]
+        assert locks == ["kwik_user", "kwik_link"]
+        assert not any("email" in sent.partition("WHERE")[2] for sent in statements)
+        assert linked.email == EMAIL
+
+
+class TestOpeningWithOneStore:
+    """What does not depend on where the sessions are."""
+
+    @pytest.fixture(autouse=True)
+    async def _store(self, concurrent_client: KwikClient, sessions: Sessions) -> None:
+        await use_store(concurrent_client, sessions, ON_REQUEST)
+
+    async def test_who_is_not_linked(
+        self, concurrent_client: KwikClient, sessions: Sessions, linked: User, sign_in: SignIn
+    ) -> None:
+        """The client gets the answer to a wrong password, and the application a reason without an account."""
+        for subject, provider in ((OTHER_SUBJECT, PROVIDER), (SUBJECT, OTHER_PROVIDER)):
+            async with sessions() as db:
+                with pytest.raises(AuthenticationFailedError) as refused:
+                    await sign_in(subject, db, provider=provider)
+                assert not db.in_transaction()
+            assert why(refused) == ("not_linked", None)
+            assert (refused.value.status_code, refused.value.detail) == (401, AuthenticationFailedError.detail)
+        assert await usable(concurrent_client, linked) == []
+
+    async def test_an_account_that_is_not_active(
+        self, concurrent_client: KwikClient, sessions: Sessions, linked: User, sign_in: SignIn
+    ) -> None:
+        """No session opens, which would work once somebody activates the user."""
+        await write(sessions, update(User).where(User.id == linked.id).values(is_active=False))
+        with pytest.raises(AuthenticationFailedError) as refused:
+            await sign_in()
+        assert why(refused) == ("inactive", linked.id)
+        assert await usable(concurrent_client, linked) == []
+
+    @pytest.mark.parametrize(
+        ("owner", "name", "reason"), [(LinkedLogins, "find", "inactive"), (CRUDUsers, "get", "changed")]
+    )
+    async def test_a_user_who_is_deleted_at_the_first_look(  # noqa: PLR0913, PLR0917
+        self,
+        concurrent_client: KwikClient,
+        sessions: Sessions,
+        linked: User,
+        sign_in: SignIn,
+        monkeypatch: pytest.MonkeyPatch,
+        owner: type,
+        name: str,
+        reason: str,
+    ) -> None:
+        """It is a change only once the account was found."""
+        gone = delete(User).where(User.id == linked.id)
+        then(monkeypatch, owner, name, lambda: write(sessions, gone))
+        with pytest.raises(AuthenticationFailedError) as refused:
+            await sign_in()
+        assert why(refused) == (reason, linked.id)
+        assert await usable(concurrent_client, linked) == []
+
     async def test_a_refusal_takes_back_an_account_that_was_made_just_now(
         self, sessions: Sessions, sign_in: SignIn
     ) -> None:
@@ -927,15 +1117,10 @@ class TestOpening:
             assert await count(db) == 0
             assert await db.scalar(select(func.count()).where(User.email == EMAIL)) == 0
 
-    async def test_a_link_that_was_not_flushed(
-        self, sessions: Sessions, kind_of_store: str, regular_user: User, sign_in: SignIn
-    ) -> None:
+    async def test_a_link_that_was_not_flushed(self, sessions: Sessions, regular_user: User, sign_in: SignIn) -> None:
         """A session without autoflush has it in hand only."""
         async with sessions(autoflush=False) as db:
             db.add(Login(user_id=regular_user.id, provider=PROVIDER, subject=SUBJECT))
-            if kind_of_store == ON_ITS_OWN:
-                # The new row refers to the user, whom this store locks on its own connection.
-                await db.commit()
             assert (await sign_in(db=db)).record.user_id == regular_user.id
             await db.commit()
 
@@ -944,24 +1129,6 @@ class TestOpening:
         """`now` is when the session began."""
         before = datetime.now(UTC).replace(microsecond=0) - timedelta(hours=1)
         assert (await sign_in(now=before)).record.created_at == before
-
-    async def test_the_statements(self, sessions: Sessions, kind_of_store: str, linked: User, sign_in: SignIn) -> None:
-        """The user is locked before the link, both after the store, and nobody is looked up by an email."""
-        with captured_statements(sessions.kw["bind"].sync_engine) as statements:
-            await sign_in()
-
-        of_the_store = {
-            ON_REQUEST: ["INSERT INTO kwik_test_login_session"],
-            ON_ITS_OWN: ["SELECT users.id", "INSERT INTO kwik_test_login_session"],
-            IN_MEMORY: [],
-        }[kind_of_store]
-        account, its_link = "SELECT kwik_user.is_active, kwik_user.hashed_password", "SELECT kwik_link."
-        expected = ["SELECT kwik_test_linked_logins.", account, *of_the_store, account, its_link, its_link]
-        assert [sent[: len(start)] for sent, start in zip(statements, expected, strict=True)] == expected
-        locks = [sent.split()[1].split(".")[0] for sent in statements if sent.endswith("FOR NO KEY UPDATE")]
-        assert locks == ["kwik_user", "kwik_link"]
-        assert not any("email" in sent for sent in statements)
-        assert linked.email == EMAIL
 
     @pytest.mark.usefixtures("linked")
     async def test_no_listener_hears_of_the_user_or_the_link(self, sign_in: SignIn) -> None:
@@ -1001,9 +1168,76 @@ class TestOpening:
             assert await count(db) == 1
         assert not [message for message in loguru_messages if "not lock it" in message]
 
+    @pytest.mark.parametrize("by", ["a rule of the session", "a method of the application"])
+    async def test_a_user_whom_the_application_hides(  # noqa: PLR0913, PLR0917
+        self,
+        concurrent_client: KwikClient,
+        sessions: Sessions,
+        linked: User,
+        sign_in: SignIn,
+        replace_crud_users: ReplaceCRUDUsers,
+        by: str,
+    ) -> None:
+        """Somebody who counts as deleted does not sign in, as they do not with a password."""
+        await write(sessions, update(User).where(User.id == linked.id).values(surname="Hidden"))
+        if by == "a method of the application":
+            replace_crud_users(HidingUsers)
+        async with sessions() as db:
+            if by == "a rule of the session":
+                hide(db, User, User.surname != "Hidden")
+            with pytest.raises(AuthenticationFailedError) as refused:
+                await sign_in(db=db)
+            assert not db.in_transaction()
+        assert why(refused) == ("inactive", linked.id)
+        assert await usable(concurrent_client, linked) == []
+
+    async def test_the_column_says_who_is_active(
+        self, sessions: Sessions, linked: User, sign_in: SignIn, replace_crud_users: ReplaceCRUDUsers
+    ) -> None:
+        """And not `is_active` of the application, as at the login with a password."""
+        await write(sessions, update(User).where(User.id == linked.id).values(surname="Suspended"))
+        replace_crud_users(StrictUsers)
+        assert (await sign_in()).record.user_id == linked.id
+
 
 class TestLinkOfTheReplica:
     """What a session reads in a replica that lags behind."""
+
+    @staticmethod
+    @asynccontextmanager
+    async def lagging(sessions: Sessions) -> AsyncGenerator[KwikAsyncSession]:
+        """Give a session whose reads see nothing that is committed, or written by itself, from now on."""
+        primary = sessions.kw["bind"]
+        replica = primary.execution_options(isolation_level="REPEATABLE READ")
+
+        class RoutingSession(KwikAsyncSession.sync_session_class):
+            def get_bind(self, *_: object, **__: object) -> Engine:
+                return (primary if self._flushing else replica).sync_engine
+
+        routing = async_sessionmaker(class_=KwikAsyncSession, sync_session_class=RoutingSession, expire_on_commit=False)
+        async with routing() as db:
+            await db.execute(select(Login.id))
+            yield db
+
+    async def test_a_link_that_is_there_in_the_primary(self, sessions: Sessions, linked: User) -> None:
+        """Whoever links once more gets it."""
+        async with self.lagging(sessions) as db:
+            async with sessions.begin() as meanwhile:
+                made = await link(meanwhile, linked, OTHER_SUBJECT)
+            assert await find(db, OTHER_SUBJECT) is None
+            again = await link(db, linked, OTHER_SUBJECT)
+        assert (again.id, again.user_id, again.subject) == (made.id, linked.id, OTHER_SUBJECT)
+
+    async def test_an_object_that_the_replica_does_not_have(self, sessions: Sessions, linked: User) -> None:
+        """The link is there, so it goes, although the session cannot read it again."""
+        store = MemoryStore()
+        async with self.lagging(sessions) as db:
+            made = await link(db, linked, OTHER_SUBJECT)
+            db.expire(made)
+            await logins.unlink(made, session=db, store=store)
+            await db.commit()
+        async with sessions() as db:
+            assert [each.subject for each in await logins.of(user=linked, session=db)] == [SUBJECT]
 
     async def test_a_link_that_is_gone_in_the_primary(
         self,
@@ -1054,6 +1288,7 @@ class TestWithoutTheLock:
         sign_in: SignIn,
         limited_role: str,  # noqa: F811 - the fixture
         loguru_messages: list[str],
+        monkeypatch: pytest.MonkeyPatch,
         reason: str,
     ) -> None:
         """Nobody changes a link, so a role may have no right to. The row of the user is locked all the same."""
@@ -1073,11 +1308,12 @@ class TestWithoutTheLock:
         assert issued.record.user_id == linked.id
         assert not [message for message in loguru_messages if "not lock it" in message]
 
-        await write(sessions, delete(Login))
+        then(monkeypatch, MemoryStore, "create", lambda: write(sessions, delete(Login)))
         async with sessions() as db:
             await db.execute(text(f"SET LOCAL ROLE {limited_role}"))
-            with pytest.raises(AuthenticationFailedError):
+            with pytest.raises(AuthenticationFailedError) as refused:
                 await sign_in(db=db)
+        assert why(refused) == ("changed", linked.id)
 
     async def test_a_link_that_is_removed(
         self,
@@ -1204,12 +1440,9 @@ class TestAtOnce:
                 await sign_in()
 
 
+@pytest.mark.usefixtures("kind_of_store")
 class TestChangesAtOnce:
-    """Two requests that change the links of an account, or the account, with real commits."""
-
-    @pytest.fixture(autouse=True)
-    async def _table(self, concurrent_client: KwikClient, sessions: Sessions) -> None:
-        await use_store(concurrent_client, sessions, ON_REQUEST)
+    """Two requests that change the links of an account, or the account, with real commits and each kind of store."""
 
     async def test_the_last_two_links(self, concurrent_client: KwikClient, sessions: Sessions, linked: User) -> None:
         """Of two removals one is refused, whose link stays."""
@@ -1243,32 +1476,6 @@ class TestChangesAtOnce:
         async with sessions() as db:
             assert await count(db) == 1
 
-    @pytest.mark.parametrize("whose", ["the same user", "another user"])
-    @pytest.mark.parametrize("model", [Login, OtherLogin])
-    async def test_two_requests_link_the_same_person(
-        self, sessions: Sessions, linked: User, regular_user: User, model: type[LinkedLoginColumns], whose: str
-    ) -> None:
-        """The second waits, and gets the link, or the error when it is somebody else's. Its transaction goes on."""
-        async with sessions.begin() as db:
-            await (await db.connection()).run_sync(OtherLogin.__table__.create)
-        links = LinkedLogins(model)
-        user = linked if whose == "the same user" else regular_user
-        given = {"provider": PROVIDER, "subject": OTHER_SUBJECT}
-        async with sessions.begin() as first, sessions.begin() as second:
-            made = await links.link(user=linked, session=first, **given)
-            other = Meanwhile(sessions, lambda: links.link(user=user, session=second, **given))
-            await other()
-            assert not other.request.done()
-            await first.commit()
-            if user is linked:
-                assert (await other.response()).id == made.id
-            else:
-                with pytest.raises(DuplicatedEntityError):
-                    await other.response()
-            assert (
-                await second.scalar(select(func.count()).select_from(model).where(model.subject == OTHER_SUBJECT)) == 1
-            )
-
     @pytest.mark.parametrize("first", ["the removal", "the deletion"])
     async def test_a_user_who_is_deleted(
         self, concurrent_client: KwikClient, sessions: Sessions, linked: User, first: str
@@ -1288,22 +1495,6 @@ class TestChangesAtOnce:
         await second.response()
         async with sessions() as db:
             assert (await count(db), await db.get(User, linked.id)) == (0, None)
-
-    async def test_a_link_for_a_user_who_is_being_deleted(self, sessions: Sessions, linked: User) -> None:
-        """It waits, and then there is nobody."""
-        second = Meanwhile(sessions, lambda: self.link_again(sessions, linked))
-        async with sessions.begin() as db:
-            await db.execute(delete(User).where(User.id == linked.id))
-            await second()
-            assert not second.request.done()
-        with pytest.raises(UserNotFoundError):
-            await second.response()
-
-    @staticmethod
-    async def link_again(sessions: Sessions, user: User) -> None:
-        """Make another link in a request of its own."""
-        async with sessions.begin() as db:
-            await link(db, user, OTHER_SUBJECT)
 
     @pytest.mark.parametrize("first", ["the removal", "the password"])
     async def test_a_password_that_is_set_or_taken_away(
@@ -1359,6 +1550,52 @@ class TestChangesAtOnce:
         assert await usable(concurrent_client, linked) == []
 
 
+class TestLinkingAtOnce:
+    """Two requests that link somebody, with real commits."""
+
+    @pytest.mark.parametrize("whose", ["the same user", "another user"])
+    @pytest.mark.parametrize("model", [Login, OtherLogin])
+    async def test_two_requests_link_the_same_person(
+        self, sessions: Sessions, linked: User, regular_user: User, model: type[LinkedLoginColumns], whose: str
+    ) -> None:
+        """The second waits, and gets the link, or the error when it is somebody else's. Its transaction goes on."""
+        async with sessions.begin() as db:
+            await (await db.connection()).run_sync(OtherLogin.__table__.create)
+        links = LinkedLogins(model)
+        user = linked if whose == "the same user" else regular_user
+        given = {"provider": PROVIDER, "subject": OTHER_SUBJECT}
+        async with sessions.begin() as first, sessions.begin() as second:
+            made = await links.link(user=linked, session=first, **given)
+            other = Meanwhile(sessions, lambda: links.link(user=user, session=second, **given))
+            await other()
+            assert not other.request.done()
+            await first.commit()
+            if user is linked:
+                assert (await other.response()).id == made.id
+            else:
+                with pytest.raises(DuplicatedEntityError):
+                    await other.response()
+            assert (
+                await second.scalar(select(func.count()).select_from(model).where(model.subject == OTHER_SUBJECT)) == 1
+            )
+
+    async def test_a_link_for_a_user_who_is_being_deleted(self, sessions: Sessions, linked: User) -> None:
+        """It waits, and then there is nobody."""
+        second = Meanwhile(sessions, lambda: self.link_again(sessions, linked))
+        async with sessions.begin() as db:
+            await db.execute(delete(User).where(User.id == linked.id))
+            await second()
+            assert not second.request.done()
+        with pytest.raises(UserNotFoundError):
+            await second.response()
+
+    @staticmethod
+    async def link_again(sessions: Sessions, user: User) -> None:
+        """Make another link in a request of its own."""
+        async with sessions.begin() as db:
+            await link(db, user, OTHER_SUBJECT)
+
+
 class TestHandbook:
     """The routes of the handbook, with a provider that knows some people."""
 
@@ -1366,7 +1603,7 @@ class TestHandbook:
     def people(self, monkeypatch: pytest.MonkeyPatch) -> dict[str, dict[str, Any]]:
         """Return what the provider says about whoever has each code, and answer the requests of the page with it."""
         known: dict[str, dict[str, Any]] = {
-            code: {"sub": subject, "email": EMAIL, "name": "Ada Lovelace", "groups": groups}
+            code: {"sub": subject, "email": EMAIL, "email_verified": True, "name": "Ada Lovelace", "groups": groups}
             for code, subject, groups in (("ada", SUBJECT, ["staff"]), ("guest", OTHER_SUBJECT, []))
         }
 
@@ -1396,12 +1633,12 @@ class TestHandbook:
             yield IdentityAwareTestClient(client, settings)
 
     @pytest.fixture
-    def events(self, users: IdentityAwareTestClient) -> list[tuple[str, int | None, str | None]]:
-        """Return the name, the account and the reason of each sign-in event."""
-        told: list[tuple[str, int | None, str | None]] = []
+    def events(self, users: IdentityAwareTestClient) -> list[SignInEvent]:
+        """Return the sign-in events."""
+        told: list[SignInEvent] = []
 
         async def listen(event: SignInEvent, _session: KwikAsyncSession) -> None:
-            told.append((event.name, event.user_id, event.reason))
+            told.append(event)
 
         users._client.app.state.on_sign_in_event = listen
         return told
@@ -1412,7 +1649,7 @@ class TestHandbook:
         return await users._client.post(f"/api/v1/login/{route}", json={"code": code, "state": "x"})
 
     async def test_an_account_that_exists(
-        self, users: IdentityAwareTestClient, regular_user: User, events: list[tuple[str, int | None, str | None]]
+        self, users: IdentityAwareTestClient, regular_user: User, events: list[SignInEvent]
     ) -> None:
         """Nobody gets in before the link is there, nor after it is gone, and a session ends with it."""
         answer = {"code": "ada", "state": "x"}
@@ -1432,7 +1669,9 @@ class TestHandbook:
         assert (await users._client.get(ME, headers=headers)).status_code == HTTPStatus.UNAUTHORIZED
         assert (await self.come_back(users, "external", "ada")).status_code == HTTPStatus.UNAUTHORIZED
         refusal = ("sign_in_refused", None, "not_linked")
-        assert events == [refusal, ("signed_in", regular_user.id, None), refusal]
+        opening, unlinking = ("signed_in", regular_user.id, None), ("myapp.login_unlinked", regular_user.id, None)
+        assert [(each.name, each.user_id, each.reason) for each in events] == [refusal, opening, unlinking, refusal]
+        assert events[1].session_id in events[2].ended_session_ids
 
     async def test_who_may_change_which_link(
         self, users: IdentityAwareTestClient, regular_user: User, admin_user: User, settings: BaseKwikSettings
@@ -1479,6 +1718,20 @@ class TestHandbook:
         assert made.hashed_password is None
         (link_id,) = [each.id for each in await PAGE["linked_logins"].of(user=made, session=session)]
         assert (await users.delete_as(made, f"{LINKS}/{link_id}")).status_code == HTTPStatus.CONFLICT
+
+    @pytest.mark.parametrize("verified", [False, None])
+    async def test_an_email_that_nobody_has_verified(
+        self,
+        users: IdentityAwareTestClient,
+        people: dict[str, dict[str, Any]],
+        session: KwikAsyncSession,
+        *,
+        verified: bool | None,
+    ) -> None:
+        """A link for a password would go there later, so there is no account."""
+        people["ada"]["email_verified"] = verified
+        assert (await self.come_back(users, "staff", "ada")).status_code == HTTPStatus.UNAUTHORIZED
+        assert await session.scalar(select(func.count()).where(User.email == EMAIL)) == 0
 
     async def test_an_email_that_somebody_has(
         self, users: IdentityAwareTestClient, user: User, session: KwikAsyncSession

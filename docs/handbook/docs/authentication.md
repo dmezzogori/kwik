@@ -588,7 +588,7 @@ No field has a password, a token or the email that somebody has typed: people ty
 | `name` | When | `user_id` | `by_user_id` | `session_id` | `reason` |
 |---|---|---|---|---|---|
 | `signed_in` | A login. | who | | the new one | |
-| `sign_in_refused` | A login with a wrong email or password, or for an inactive account. | who, None for an email that nobody has | | | `unknown`, `password`, `no_password` for an account [without one](#without-a-password), `inactive`, or `changed` when the account was changed during the check |
+| `sign_in_refused` | A login with a wrong email or password, or for an inactive account. | who, None for an email that nobody has | | | `unknown`, `password`, `no_password` for an account [without one](#without-a-password), `inactive`, or `changed` when the account was changed during the check. A route of yours with [`open_linked_session`](#linked-logins) sends `not_linked` too |
 | `password_refused` | A wrong old password, when somebody who is signed in changes a password or their email. | whose password | the person, if another | the one of the request | as above |
 | `signed_out` | A logout. One for each session that a token names, if it ends now. | whose session | the impersonator | the one that the token names | |
 | `token_reused` | A refresh token came back after [a later one had replaced it](#rotation). Somebody else may have it, so the session has ended. | whose session | the impersonator | the one that has ended | |
@@ -788,7 +788,7 @@ Whoever has the link gets the account. So the route asks for what `PUT /users/{i
 - **A route of your own for the page** hands the id and the email that `verify_invitation_token` returns to `crud_users.set_first_password`, which looks at all of it again, and then calls `kwik.auth.revoke_user_sessions`.
 
 !!! warning "If you take a password away"
-    A link that has not expired works again when you set `hashed_password` to None, and so does a token without a session from before the first password. So revoke the sessions of the account then, and deactivate it until the older links have expired if that matters.
+    A link that has not expired works again when you set `hashed_password` to None, and so does a token without a session from before the first password. So revoke the sessions of the account then, and deactivate it until the older links have expired if that matters. Somebody who is to go on signing in needs a [link to a login](#linked-logins) at somebody else. Look for it first, with the row of the user locked, so that nobody removes the last one meanwhile: `select(User.id).where(User.id == user.id).with_for_update(key_share=True)`.
 
 ## Signing in through somebody else {#linked-logins}
 
@@ -826,6 +826,7 @@ class ProviderAnswer(BaseModel):
 class Person(NamedTuple):
     subject: str
     email: str
+    email_is_verified: bool
     name: str
     surname: str
     is_staff: bool
@@ -833,20 +834,29 @@ class Person(NamedTuple):
 
 async def ask_provider(answer: ProviderAnswer) -> Person:
     # Compare `answer.state` with the one that you gave to this browser before it went to the provider, and refuse
-    # another one: else somebody can sign a victim in to their own account.
+    # another one. Without that an attacker can have the browser of a victim send the attacker's own code. At the route
+    # that adds a link, the login of the attacker then belongs to the account of the victim, and opens it from then on.
+    # At those that sign in, the victim is in the account of the attacker.
     async with httpx2.AsyncClient() as client:
         form = {"grant_type": "authorization_code", "code": answer.code} | CLIENT
         tokens = await client.post(f"{PROVIDER}/token", data=form)
         if tokens.is_error:
             raise BadRequestError("The provider does not know this code")
         # Let a library for OpenID Connect check the ID token that is in `tokens` too: its signature, issuer, audience
-        # and expiry, and that its `nonce` is the one that you sent.
+        # and expiry, and that its `nonce` is the one that you sent. Its `sub` has to be that of the `claims` below.
         bearer = {"Authorization": f"Bearer {tokens.json()['access_token']}"}
         claims = (await client.get(f"{PROVIDER}/userinfo", headers=bearer)).raise_for_status().json()
     if not claims.get("sub"):
         raise BadRequestError("The provider does not say who this is")
     name, _, surname = claims["name"].partition(" ")
-    return Person(claims["sub"], claims["email"], name, surname, is_staff="staff" in claims.get("groups", []))
+    return Person(
+        subject=claims["sub"],
+        email=claims["email"],
+        email_is_verified=claims.get("email_verified") is True,
+        name=name,
+        surname=surname,
+        is_staff="staff" in claims.get("groups", []),
+    )
 
 
 ExternalPerson = Annotated[Person, Depends(ask_provider)]
@@ -893,11 +903,16 @@ async def link_own_account(person: ExternalPerson, user: current_user, session: 
 
 
 @router.delete("/users/me/logins/{login_id}", status_code=204, dependencies=oneself)
-async def unlink_own_account(login_id: int, user: current_user, session: Session, store: AuthSessions) -> None:
-    for link in await linked_logins.of(user=user, session=session):
-        if link.id == login_id:
-            return await linked_logins.unlink(link, session=session, store=store)
-    raise EntityNotFoundError
+async def unlink_own_account(
+    login_id: int, user: current_user, request: Request, session: Session, store: AuthSessions
+) -> None:
+    links = await linked_logins.of(user=user, session=session)
+    link = next((each for each in links if each.id == login_id), None)
+    if link is None:
+        raise EntityNotFoundError
+    ended = await linked_logins.unlink(link, session=session, store=store)
+    name = "myapp.login_unlinked"
+    after_commit(session, emit_sign_in_event, request, name, user_id=user.id, ended_session_ids=ended)
 ```
 
 The browser comes back from the provider to a page of yours, which sends the `code` and the `state` to one of these routes. Somebody who has an account signs in to it as before, links it once with the second route, and from then on uses the first.
@@ -906,12 +921,12 @@ Whoever a link leads to is signed in. So:
 
 - **No function looks for an account by its email.** At some providers people can change their address, or type any they like, and accounts were taken over that way: whoever had written the address of somebody else there got their account here. Do not do it yourself either. Somebody who has an account shows that it is theirs by signing in to it, and links it then.
 - **`provider` is the issuer with its tenant**, the claim `iss`, and not a name like `microsoft`: a `subject` is unique only within its issuer, and whoever runs a tenant of their own decides what it says. Accept no issuer that you do not know.
-- **`subject` is the id that the person has there**, the claim `sub`, and never the email or a name, which can go to somebody else. Kwik compares both exactly, with their case and their spaces. None, an empty text, and one of more than 255 characters are a `ValueError`, since a provider that sends no `sub` would otherwise be one person for everybody, and a number is a `TypeError`: hand on `str(...)` of it.
+- **`subject` is the id that the person has there**, the claim `sub`, and never the email or a name, which can go to somebody else. Kwik compares both exactly, with their case and their spaces. None, an empty text, and one that is longer than its column, or than 255 characters, are a `ValueError`, since a provider that sends no `sub` would otherwise be one person for everybody, and a number is a `TypeError`: hand on `str(...)` of it.
 - **A session goes on after the provider has switched the person off.** A refresh does not ask there. A `lifetime` of [the table of the sessions](#session-table) sets a limit to that. When you hear that somebody has left, deactivate the account, which ends its sessions.
 - **A new link is a new key to the account.** So the route for it refuses an [impersonation](#impersonation), after which the link would stay. A route with which an administrator links others asks for what `PUT /users/{id}/reset-password` asks for, and calls [`forbid_privilege_escalation`](#escalation-guard). If a stolen token must not be enough for a link, ask for the password once more, as `PUT /users/me/password` does.
 - **A new password ends no link.** It ends the sessions, and whoever is linked signs in again. If somebody else has had the account, look at its links with `of`, and `unlink` those that are not the user's.
 
-`open_linked_session` raises `AuthenticationFailedError`, for which the client gets the answer to a wrong password. Its `reason` is `"not_linked"` when nobody is linked to that person, `"inactive"` when the account is not active, and `"changed"` when the link was removed, or the account deactivated or deleted, while the session was opened. No session is left then, and the database session is rolled back, with all that the request has written. Otherwise the rows of the user and of the link stay locked until the commit, as at [a login of your own](#own-login). It sends no [event](#own-sign-in-events), so the route does, and the [login limit](#login-limit) does not count it: nobody guesses there.
+`open_linked_session` raises `AuthenticationFailedError`, for which the client gets the answer to a wrong password. Its `reason` is `"not_linked"` when nobody is linked to that person, `"inactive"` when the account is not active, or when [`crud_users.get`](autocrud.md#overriding) does not find it, as one that a rule of your application hides, and `"changed"` when the link was removed, or the account deactivated or deleted, while the session was opened. The column `is_active` counts for that, and not a method `is_active` of your class, as at the login with a password. No session is left after a refusal, and the database session is rolled back, with all that the request has written. Otherwise the rows of the user and of the link stay locked until the commit, as at [a login of your own](#own-login). It sends no [event](#own-sign-in-events), so the route does, and the [login limit](#login-limit) does not count it: nobody guesses there.
 
 `LinkedLogins` has four methods, which commit nothing:
 
@@ -920,11 +935,13 @@ Whoever a link leads to is signed in. So:
 | `find(provider=, subject=, session=)` | The link, or None. |
 | `link(user=, provider=, subject=, session=, columns=None)` | Makes a link, or returns the one that the user has already. If the person is linked to another account it is a `DuplicatedEntityError`, a `409`. `columns` are values for columns of yours. |
 | `of(user=, session=)` | All links of a user, the oldest first. |
-| `unlink(link, session=, store=, even_if_last=False)` | Deletes a link and ends every session of the user, since a session does not know by which link it was opened. With None as the `store` none ends. |
+| `unlink(link, session=, store=, even_if_last=False)` | Deletes a link and ends every session of the user, since a session does not know by which link it was opened. It returns the ids of those sessions, and nothing when the store does not say. With None as the `store` none ends. |
 
+- **`unlink` sends no [event](#own-sign-in-events)**, so the route above does, with the sessions that have ended.
 - **The last way to sign in stays.** `unlink` raises `LastLoginError`, a `409`, for an account that has neither a [password](#without-a-password) nor another link. API keys and open sessions do not count. `even_if_last=True` is for an administrator who wants just that.
 - **Somebody can have several links**, also at one provider. Whoever deletes a user deletes the links with it.
-- **Columns of yours** go into the class, as in the table of the sessions. If you write a `__table_args__`, which replaces the one of Kwik, put `UniqueConstraint("provider", "subject")` into it: without that `LinkedLogins` is a `TypeError`, since one person could have two accounts.
+- **Columns of yours** go into the class, as in the table of the sessions. If you write a `__table_args__`, which replaces the one of Kwik, put `UniqueConstraint("provider", "subject")` into it: without that `LinkedLogins` is a `TypeError`, since one person could have two accounts. You can declare `provider` and `subject` again, with a `String` or a `Text`. Another type is a `TypeError`, such as `CHAR` or one of your own: it may change a text, and the link would be that of somebody else.
+- **The migration has to have the constraint too.** `LinkedLogins` looks at the class and not at the database.
 - **All of it is for `READ COMMITTED`**, the default of PostgreSQL, as the store of the sessions is.
 
 ### An account at the first sign-in {#first-external-login}
@@ -946,7 +963,8 @@ async def log_in_staff(
     store: AuthSessions,
 ) -> Token:
     login = {"provider": PROVIDER, "subject": person.subject, "session": context.session}
-    if person.is_staff and await linked_logins.find(**login) is None:
+    may_join = person.is_staff and person.email_is_verified
+    if may_join and await linked_logins.find(**login) is None:
         values = {"name": person.name, "surname": person.surname, "email": person.email}
         user = await crud_users.create_from_values(values=values, context=context)
         await linked_logins.link(user=user, **login)
@@ -955,7 +973,10 @@ async def log_in_staff(
 
 Account, link and session are one transaction: if the session is refused, there is no account either. Only a [store](#store) with a database connection of its own does not see the account yet, so commit before the last line there.
 
-If somebody has the email already, `create_from_values` raises a `DuplicatedEntityError`, and that is right: it may be another person. Whoever it is signs in as before, and links the account.
+- **The email has to be verified**, since the link for a [forgotten password](#reset-link) and that of [an invitation](#inviting) go there later. Providers say so with the claim `email_verified`, and some never do: then ask for the address yourself, and let the person confirm it.
+- **`is_staff` is asked only when the account is made.** Somebody who leaves the staff later still signs in by the link. If you want it asked each time, refuse everybody else at the top of the route, and give them no other route by which the link opens a session.
+
+If somebody has the email already, `create_from_values` raises a `DuplicatedEntityError`, and that is right: it may be another person. Whoever it is signs in as before, and links the account. When the same person comes for the first time with two requests at once, one of them gets this `409` too, and the next attempt works.
 
 ## The store contract {#store}
 
