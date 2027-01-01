@@ -37,6 +37,20 @@ TOO_LONG_NAME = "x" * 256
 NO_ID = 2**63
 HOUR = timedelta(hours=1)
 PATH = "/api/v1/erp/stock"
+# The columns of `ApiKeyColumns`, which no caller gives, in the order in which an error has them.
+KWIK_COLUMNS = (
+    "created_at",
+    "expires_at",
+    "id",
+    "key_hash",
+    "key_suffix",
+    "last_used_at",
+    "name",
+    "prefix",
+    "revoked_at",
+    "user_id",
+)
+VALUE = "a value of the caller"
 
 
 async def issue(context: Context, user: User, **given: object) -> NewApiKey:
@@ -102,6 +116,27 @@ async def test_an_expiry_that_cannot_be(admin_context: Context, regular_user: Us
     assert not isinstance(caught.value, BadRequestError)
     with pytest.raises(BadRequestError):
         await issue(admin_context, regular_user, expires_at=datetime.now(UTC) - HOUR)
+
+
+async def test_the_columns_that_kwik_sets(admin_context: Context, regular_user: User) -> None:
+    """None of them can be given, the error has their names alone, and no key is made."""
+    columns = dict.fromkeys(reversed(KWIK_COLUMNS), VALUE)
+
+    with pytest.raises(TypeError) as caught:
+        await issue(admin_context, regular_user, columns=columns)
+
+    assert str(caught.value) == f"kwik sets these columns itself: {', '.join(KWIK_COLUMNS)}"
+    assert await crud_api_keys.keys_of(user_id=regular_user.id, context=admin_context) == []
+
+
+@pytest.mark.parametrize("name", ["user", "scopse"])
+async def test_a_name_that_is_no_column(admin_context: Context, regular_user: User, name: str) -> None:
+    """A relationship is none, and neither is a name that the class does not have."""
+    with pytest.raises(TypeError) as caught:
+        await issue(admin_context, regular_user, columns={name: VALUE})
+
+    assert str(caught.value) == f"{ApiKey.__name__} has no column for: {name}"
+    assert await crud_api_keys.keys_of(user_id=regular_user.id, context=admin_context) == []
 
 
 async def test_a_key_for_nobody(admin_context: Context, session: KwikAsyncSession) -> None:

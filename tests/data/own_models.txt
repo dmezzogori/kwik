@@ -8,6 +8,7 @@ from collections.abc import Sequence
 from typing import Annotated, Any, assert_type
 
 from fastapi import APIRouter, Depends
+from fastapi.requests import HTTPConnection
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Mapped, mapped_column, selectinload
@@ -120,7 +121,13 @@ class AppRoles(CRUDRoles[Role]): ...
 class AppPermissions(CRUDPermissions[Permission]): ...
 
 
-class AppApiKeys(CRUDApiKeys[ApiKey]): ...
+class AppApiKeys(CRUDApiKeys[ApiKey]):
+    """What the application asks of a key, with its own class in the signature."""
+
+    async def check(self, api_key: ApiKey, request: HTTPConnection) -> None:
+        """Do as kwik does, after a look at the column of the application."""
+        assert_type(api_key.note, str)
+        await super().check(api_key, request)
 
 
 crud_users = use_crud_users(AppUsers())
@@ -257,6 +264,8 @@ async def make_a_key(user: CurrentUser, context: AppUserContext) -> str:
     assert_type(issued, NewApiKey[ApiKey])
     assert_type(issued.api_key.note, str)
     assert_type(await crud_api_keys.keys_of(user_id=user.id, context=context), list[ApiKey])
+    noted = await crud_api_keys.issue(name="till", user_id=user.id, context=context, columns={"note": "night shift"})
+    assert_type(noted, NewApiKey[ApiKey])
     assert_type(await crud_api_keys.revoke_any(key_id=1, context=context), ApiKey)
     return issued.key
 

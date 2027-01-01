@@ -872,6 +872,65 @@ async def revoke_key(key_id: int, context: UserContext, token: current_token) ->
 
 For keys that you import from another system, `kwik.security.hash_api_key` is the hash that belongs in `key_hash`.
 
+#### Columns of yours, and a check at each use {#api-key-columns}
+
+[Your class for the keys](own-models.md) may have columns of its own, such as what a key may be used for. `issue` takes their values as `columns`, and the method `check` of `crud_api_keys` sees each request with a valid key. It does nothing until you override it, and refuses by raising. This module gives each key scopes, and its class takes the place of `ApiKey` of `kwik.models.plain`:
+
+```python
+# myapp/api_keys.py
+from fastapi.requests import HTTPConnection
+from sqlalchemy import ARRAY, String
+from sqlalchemy.orm import Mapped, mapped_column
+
+from kwik.crud import Context, CRUDApiKeys, NewApiKey, use_crud_api_keys
+from kwik.dependencies import ApiKeyContext
+from kwik.exceptions import AccessDeniedError
+from kwik.models import ApiKeyColumns, Base
+from kwik.models.plain import Permission, Role, User  # or your own
+from kwik.routers import ApiKeyRouter
+
+
+class ApiKey(ApiKeyColumns, Base):
+    __tablename__ = "api_keys"
+
+    # What the key may be used for, as "report" or "export". A key without a scope opens nothing.
+    scopes: Mapped[list[str]] = mapped_column(ARRAY(String), server_default="{}")
+
+
+class AppApiKeys(CRUDApiKeys[ApiKey]):
+    async def check(self, api_key: ApiKey, request: HTTPConnection) -> None:
+        # The tags of a route say what it is about. An `ApiKeyRouter` takes its prefix, unless you give it others.
+        if set(request.scope["route"].tags).isdisjoint(api_key.scopes):
+            raise AccessDeniedError("This key has no scope for this route")
+
+
+crud_api_keys = use_crud_api_keys(AppApiKeys())
+
+reports_router = ApiKeyRouter(prefix="/report")
+exports_router = ApiKeyRouter(prefix="/export")
+
+
+@reports_router.get("/{year}")
+async def report_of_year(year: int, context: ApiKeyContext) -> str:
+    return f"The report of {year} for {context.user.name}"
+
+
+@exports_router.get("/{year}")
+async def export_of_year(year: int, context: ApiKeyContext) -> str:
+    return f"The export of {year} for {context.user.name}"
+
+
+async def issue_key_for_reports(user_id: int, context: Context) -> NewApiKey[ApiKey]:
+    return await crud_api_keys.issue(name="reports", user_id=user_id, context=context, columns={"scopes": ["report"]})
+```
+
+With both routers in your application, a key from `issue_key_for_reports` opens `/report/{year}` and gets a `403` from `/export/{year}`.
+
+- `columns` has values for the columns that you have added, by the names of their attributes. A column of Kwik, or a name that is no column, as that of a relationship, is a `TypeError`. A column that needs a value and gets none is an error of the database, as for any model.
+- Kwik awaits `check` last, for a key that exists, is not revoked and has not expired, and whose user is active. What `check` raises is the answer, and the key does not count as used then: `last_used_at` stays as it was. Write `check` with `async def`.
+- `check` can only refuse more: `has_permission` of a route counts as before, with the permissions of the user.
+- The route `issue_key` above gives no scopes, so its keys would open nothing here. Let it hand `columns={"scopes": ...}` to `issue`, with a schema of yours that says which scopes a client may ask for.
+
 ## Outside FastAPI {#outside-fastapi}
 
 For SSE endpoints, [WebSocket routes](writing-endpoints.md#websockets), workers and scripts, `authenticate_from_token` takes the store, so the session check applies there too:

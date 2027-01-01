@@ -21,7 +21,7 @@ from sqlalchemy import or_, select, update
 
 from kwik._security_core import hash_api_key
 from kwik._state import settings_if_any
-from kwik.crud import Context, UserCtx, crud_users
+from kwik.crud import Context, UserCtx, crud_api_keys, crud_users
 from kwik.database import _commit_own_transaction, _session_itself, set_audit_user
 from kwik.models._registry import declared
 
@@ -72,6 +72,7 @@ async def _verify_api_key(  # noqa: C901
     3. Key is not revoked (``revoked_at`` is null).
     4. Key is not expired (``expires_at`` is null or in the future).
     5. Linked user is active.
+    6. ``crud_api_keys.check`` does not raise. What it raises is the answer.
 
     The user comes with the key, in one query. When `crud_users` has
     ``select_options``, they are read through ``crud_users.get`` as well, as
@@ -103,7 +104,7 @@ async def _verify_api_key(  # noqa: C901
         Authenticated user context.
 
     Raises:
-        HTTPException: 401 Unauthorized if any validation check fails.
+        HTTPException: 401 Unauthorized if any check but the last fails.
 
     """
     if x_api_key is None:
@@ -148,6 +149,9 @@ async def _verify_api_key(  # noqa: C901
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="API key owner is inactive",
         )
+
+    # What the application asks of a key. Before anything is written: a key that it refuses does not count as used.
+    await crud_api_keys.check(api_key, request)
 
     # Whether the time is due or not, so that an endpoint always begins in the same state. And before the write, since a
     # session may send that to another engine: no request holds one connection while it waits for another.

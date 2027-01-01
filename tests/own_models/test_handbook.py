@@ -130,6 +130,63 @@ asyncio.run(main())
 """
 
 
+TRY_SCOPES = f"""{SERVE}
+from fastapi import APIRouter
+from kwik import Kwik
+from kwik.crud import Context, crud_api_keys as kwiks, crud_users
+from kwik.models import Base
+from kwik.runner import AsyncRunner
+from kwik.schemas import UserRegistration
+from kwik.settings import BaseKwikSettings
+from myapp.api_keys import crud_api_keys, exports_router, issue_key_for_reports, reports_router
+
+assert crud_api_keys is kwiks
+runner = AsyncRunner(BaseKwikSettings)
+keys = {{}}
+
+async def fill():
+    async with runner.transaction() as session:
+        await (await session.connection()).run_sync(Base.metadata.create_all)
+        context = Context(session=session, user=None)
+        registration = UserRegistration(name="ada", surname="Rossi", email="ada@example.com", password="a" * 12)
+        ada = await crud_users.create(obj_in=registration, context=context)
+        keys["reports"] = (await issue_key_for_reports(ada.id, context)).key
+        columns = {{"scopes": ["export"]}}
+        keys["export"] = (await kwiks.issue(name="export", user_id=ada.id, context=context, columns=columns)).key
+        keys["nothing"] = (await kwiks.issue(name="nothing", user_id=ada.id, context=context)).key
+
+async def main():
+    api_router = APIRouter()
+    api_router.include_router(reports_router)
+    api_router.include_router(exports_router)
+    async with serving(Kwik(settings=BaseKwikSettings(), api_router=api_router)) as client:
+        async def get(area, key):
+            answer = await client.get(f"/api/v1/{{area}}/2026", headers={{"X-API-Key": keys[key]}})
+            return answer.status_code, answer.json()
+
+        refused = (403, {{"detail": "This key has no scope for this route"}})
+        assert await get("export", "reports") == refused
+        assert await get("report", "export") == refused
+        assert await get("report", "nothing") == refused
+        assert await get("export", "nothing") == refused
+        assert await get("report", "reports") == (200, "The report of 2026 for ada")
+
+async def read():
+    async with runner.transaction() as session:
+        context = Context(session=session, user=None)
+        found = await kwiks.keys_of(user_id=1, context=context)
+        return {{key.name: (key.scopes, key.last_used_at is not None) for key in found}}
+
+runner.run(fill)
+asyncio.run(main())
+assert runner.run(read) == {{
+    "reports": (["report"], True),
+    "export": (["export"], False),
+    "nothing": ([], False),
+}}
+"""
+
+
 @pytest.fixture
 async def run_python(
     engine: AsyncEngine, settings: BaseKwikSettings, tmp_path: Path
@@ -198,3 +255,10 @@ def test_the_application_with_models_of_its_own(tmp_path: Path, run_python: Call
 
     run_python("migrations/env.py")
     run_python(TRY_OWN_MODELS)
+
+
+def test_the_api_keys_with_scopes(tmp_path: Path, run_python: Callable[[str], str]) -> None:
+    """The module of the page runs as it is: a key opens the routes of its scopes, and counts as used there alone."""
+    assert write_files_of("authentication.md", tmp_path) == {"myapp/api_keys.py"}
+
+    run_python(TRY_SCOPES)

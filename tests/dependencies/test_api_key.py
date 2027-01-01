@@ -3,18 +3,19 @@
 import hashlib
 import secrets
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar
 
 import pytest
 from fastapi import FastAPI, HTTPException, Request, status
 from sqlalchemy import event, inspect
+from sqlalchemy.ext.asyncio import async_object_session
 from sqlalchemy.orm import selectinload, with_loader_criteria
 
-from kwik.crud import CRUDUsers
+from kwik.crud import CRUDApiKeys, CRUDUsers
 from kwik.database import KwikAsyncSession
 from kwik.dependencies.api_key import ApiKeyContext, verify_api_key
 from kwik.dependencies.permissions import has_permission
-from kwik.exceptions import KwikError, kwik_exception_handler
+from kwik.exceptions import AccessDeniedError, KwikError, kwik_exception_handler
 from kwik.models.user import RolePermission, UserRole
 from kwik.routers import ApiKeyRouter
 from kwik.security import hash_password
@@ -27,12 +28,13 @@ from tests.app_models import ApiKey, Permission, Role, User
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Callable
 
+    from fastapi.requests import HTTPConnection
     from sqlalchemy.ext.asyncio import AsyncSession
     from sqlalchemy.orm import ORMExecuteState
     from sqlalchemy.sql.base import ExecutableOption
 
     from kwik.crud import MaybeUserCtx, UserCtx
-    from kwik.models import UserColumns
+    from kwik.models import ApiKeyColumns, UserColumns
 
 KEY_PREFIX = "kwk_"
 KEY_BYTES = 48
@@ -40,6 +42,9 @@ SUFFIX_LENGTH = 4
 ONE_SECOND = timedelta(seconds=1)
 READ_ONLY = 1
 READ_AND_WRITE = 2
+# One commit ends the reading of the key, one the noting of its use.
+COMMITS_OF_A_USE = 2
+REFUSAL = "This key is not for here"
 
 
 def _make_key() -> tuple[str, str]:
@@ -236,6 +241,129 @@ class TestTheUserOfAKey:
             await self._verified(session, self.ActiveUsers())
 
         assert caught.value.status_code == status.HTTP_401_UNAUTHORIZED
+
+
+class TestTheCheckOfTheApplication:
+    """`check` of `crud_api_keys` sees each key that is valid, and refuses by raising."""
+
+    class Keys(CRUDApiKeys):
+        """It notes what it was asked about, and can refuse it."""
+
+        def __init__(self, *, refuses: bool = False) -> None:
+            """Begin with nothing."""
+            super().__init__()
+            self.refuses = refuses
+            self.asked: list[tuple[ApiKeyColumns, HTTPConnection]] = []
+
+        async def check(self, api_key: ApiKeyColumns, request: HTTPConnection) -> None:
+            """Note both, and write into the row before a refusal."""
+            self.asked.append((api_key, request))
+            if self.refuses:
+                api_key.name = REFUSAL
+                session = async_object_session(api_key)
+                assert session is not None
+                await session.flush()
+                raise AccessDeniedError(REFUSAL)
+
+    class PlainFunction(CRUDApiKeys):
+        """Its `check` is no coroutine function."""
+
+        def check(self, api_key: ApiKeyColumns, request: HTTPConnection) -> None:  # type: ignore[override]
+            """Let the key pass, if anybody came so far."""
+
+    async def _key(self, session: KwikAsyncSession, **given: Any) -> tuple[ApiKey, str]:  # noqa: ANN401
+        """Make a user with a key, and commit both."""
+        plaintext, key_hash = _make_key()
+        api_key = await _create_api_key(session, await _create_user(session), plaintext, key_hash, **given)
+        await session.commit()
+        return api_key, plaintext
+
+    async def test_it_is_asked_at_each_request(
+        self, client: KwikClient, session: KwikAsyncSession, count_statements: Callable[[], int]
+    ) -> None:
+        """Once for each, also when the time of the use is not due, and with no statement more than without it."""
+        api_key, plaintext = await self._key(session)
+        keys = self.Keys()
+        statements = []
+
+        with using(crud_api_keys=keys):
+            for _ in range(2):
+                before = count_statements()
+                response = await client.get("/test/protected", headers={"X-API-Key": plaintext})
+                statements.append(count_statements() - before)
+                assert response.status_code == status.HTTP_200_OK
+
+        asked = [(key.id, key.user.id, request.url.path) for key, request in keys.asked]
+        assert asked == [(api_key.id, api_key.user_id, "/test/protected")] * 2
+        assert statements == [READ_AND_WRITE, READ_ONLY]
+
+    async def test_what_it_raises_is_the_answer(
+        self, client: KwikClient, session: KwikAsyncSession, count_statements: Callable[[], int]
+    ) -> None:
+        """The key does not count as used then, and what the check has written is rolled back."""
+        api_key, plaintext = await self._key(session)
+        before = count_statements()
+
+        with using(crud_api_keys=self.Keys(refuses=True)):
+            response = await client.get("/test/protected", headers={"X-API-Key": plaintext})
+
+        assert (response.status_code, response.json()["detail"]) == (status.HTTP_403_FORBIDDEN, REFUSAL)
+        # The one that reads the key, and the one with which the check has written: none for the time of the use.
+        assert count_statements() - before == READ_AND_WRITE
+        await session.refresh(api_key)
+        assert (api_key.name, api_key.last_used_at) == ("Test Key", None)
+
+    async def test_nothing_is_committed_before_it(self, session: KwikAsyncSession) -> None:
+        """So a rollback takes back what it has written, and a key that it lets pass is committed twice as before."""
+        api_key, plaintext = await self._key(session)
+        commits: list[object] = []
+        event.listen(session.sync_session, "after_commit", commits.append)
+        request = Request({"type": "http"})
+
+        with using(crud_api_keys=self.Keys(refuses=True)), pytest.raises(AccessDeniedError):
+            await verify_api_key(request=request, x_api_key=plaintext, session=session)
+        assert commits == []
+        await session.rollback()
+        await session.refresh(api_key)
+        assert (api_key.name, api_key.last_used_at) == ("Test Key", None)
+        await session.commit()
+        commits.clear()
+
+        keys = self.Keys()
+        with using(crud_api_keys=keys):
+            await verify_api_key(request=request, x_api_key=plaintext, session=session)
+        assert keys.asked == [(api_key, request)]
+        assert len(commits) == COMMITS_OF_A_USE
+
+    @pytest.mark.parametrize("refused", ["unknown", "revoked", "expired", "of an inactive user"])
+    async def test_it_is_not_asked_about_a_key_that_is_refused(
+        self, client: KwikClient, session: KwikAsyncSession, refused: str
+    ) -> None:
+        """Every other test of the key comes first."""
+        yesterday = datetime.now(UTC) - timedelta(days=1)
+        given = {"revoked": {"revoked_at": yesterday}, "expired": {"expires_at": yesterday}}.get(refused, {})
+        api_key, plaintext = await self._key(session, **given)
+        if refused == "of an inactive user":
+            (await session.get_one(User, api_key.user_id)).is_active = False
+            await session.commit()
+        keys = self.Keys()
+
+        with using(crud_api_keys=keys):
+            sent = KEY_PREFIX + "bogus" if refused == "unknown" else plaintext
+            response = await client.get("/test/protected", headers={"X-API-Key": sent})
+
+        assert response.status_code == status.HTTP_401_UNAUTHORIZED
+        assert keys.asked == []
+
+    async def test_a_plain_function_lets_nobody_in(self, session: KwikAsyncSession) -> None:
+        """The first request fails, and the key does not count as used."""
+        api_key, plaintext = await self._key(session)
+
+        with using(crud_api_keys=self.PlainFunction()), pytest.raises(TypeError, match="await"):
+            await verify_api_key(request=Request({"type": "http"}), x_api_key=plaintext, session=session)
+
+        await session.refresh(api_key)
+        assert api_key.last_used_at is None
 
 
 class TestVerifyApiKeyRejection:

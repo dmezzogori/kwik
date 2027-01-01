@@ -4,9 +4,10 @@ import secrets
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from functools import partial
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Final, cast
 
-from sqlalchemy import select
+from sqlalchemy import Column, inspect, select
+from sqlalchemy.orm import MappedColumn
 
 from kwik._parts import PARTS, Part, handle_of
 from kwik._removed_names import removed_names
@@ -19,8 +20,9 @@ from ._generics import ModelAttribute, types_for
 from ._query import is_out_of_range
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Mapping, Sequence
 
+    from fastapi.requests import HTTPConnection
     from sqlalchemy import ColumnElement
 
     from .context import Context
@@ -30,6 +32,8 @@ _RANDOM_BYTES = 32
 _SUFFIX_LENGTH = 4
 # As the column has it.
 _LONGEST_PREFIX = 8
+# The columns that kwik's class for the table has. `issue` sets each, or leaves it to the database.
+_KWIK_COLUMNS: Final = frozenset(name for name, value in vars(ApiKeyColumns).items() if isinstance(value, MappedColumn))
 _NO_CLASS = (
     "A class for API keys names the class that has the table: class AppApiKeys(CRUDApiKeys[ApiKey]), or none, as "
     "class AppApiKeys(CRUDApiKeys)"
@@ -46,10 +50,10 @@ class NewApiKey[K: ApiKeyColumns = ApiKeyColumns]:
 
 class CRUDApiKeys[K: ApiKeyColumns = ApiKeyColumns]:
     """
-    Issue, list and revoke API keys.
+    Issue, list and revoke API keys, and with `check` refuse one at its use.
 
-    Whose keys somebody may issue, see or revoke is for the caller to say. Each method flushes and leaves the commit to
-    the caller.
+    Whose keys somebody may issue, see or revoke is for the caller to say. Each method that writes flushes and leaves
+    the commit to the caller.
     """
 
     if TYPE_CHECKING:
@@ -72,7 +76,7 @@ class CRUDApiKeys[K: ApiKeyColumns = ApiKeyColumns]:
         (model,) = types_for(CRUDApiKeys, annotation, model_at=0, example=_NO_CLASS)
         return declared_model(model)
 
-    async def issue(
+    async def issue(  # noqa: PLR0913 - what a key has, each by its name
         self,
         *,
         name: str,
@@ -80,6 +84,7 @@ class CRUDApiKeys[K: ApiKeyColumns = ApiKeyColumns]:
         context: Context,
         prefix: str = "kwik_",
         expires_at: datetime | None = None,
+        columns: Mapping[str, object] | None = None,
     ) -> NewApiKey[K]:
         """
         Make a key with which requests are those of the user, and return it with its row.
@@ -96,12 +101,17 @@ class CRUDApiKeys[K: ApiKeyColumns = ApiKeyColumns]:
             prefix: What the key begins with, so that people and scanners for secrets recognise it: at most 8 printable
                 ASCII characters
             expires_at: When the key stops working, with a time zone. Without it, never.
+            columns: Values for the columns of the application, by the names of their attributes. They are written as
+                they are, so do not hand on what a client has sent under names of its choice.
 
         Raises:
             BadRequestError: If the expiry has passed
+            TypeError: If `columns` names a column that kwik sets, or what is no column of the class
             ValueError: If the prefix is too long or has another character, or if the expiry has no time zone
 
         """
+        own = dict(columns or {})
+        self._refuse_columns(own)
         if len(prefix) > _LONGEST_PREFIX or not all("!" <= character <= "~" for character in prefix):
             msg = f"the prefix of a key has at most {_LONGEST_PREFIX} printable ASCII characters and no space"
             raise ValueError(msg)
@@ -120,10 +130,48 @@ class CRUDApiKeys[K: ApiKeyColumns = ApiKeyColumns]:
             key_hash=hash_api_key(key),
             key_suffix=key[-_SUFFIX_LENGTH:],
             expires_at=expires_at,
+            **own,
         )
         context.session.add(api_key)
         await context.session.flush()
         return NewApiKey(api_key, key)
+
+    def _refuse_columns(self, columns: Mapping[str, object]) -> None:
+        """Raise a `TypeError` for a name that is no column of the application."""
+        of_columns = {
+            each.key: each.columns
+            for each in inspect(self.model).column_attrs
+            # An expression of a `column_property` is an attribute of this kind too.
+            if all(isinstance(column, Column) for column in each.columns)
+        }
+        # By the column too: an application can map one of kwik's under a name of its own.
+        kwiks = {
+            column
+            for name, mapped in of_columns.items()
+            for column in mapped
+            if not _KWIK_COLUMNS.isdisjoint((name, column.name))
+        }
+        reserved = {name for name, mapped in of_columns.items() if not kwiks.isdisjoint(mapped)}
+        if taken := sorted(columns.keys() & reserved):
+            msg = f"kwik sets these columns itself: {', '.join(taken)}"
+            raise TypeError(msg)
+        if unknown := sorted(columns.keys() - of_columns.keys()):
+            msg = f"{self.model.__name__} has no column for: {', '.join(unknown)}"
+            raise TypeError(msg)
+
+    async def check(self, api_key: K, request: HTTPConnection) -> None:
+        """
+        Refuse, by raising, a request with a key that is valid. It does nothing: override it, as for scopes.
+
+        `verify_api_key` awaits it at each request with an API key, once the key was found, is not revoked, has not
+        expired and its user is active. What it raises is the answer, as an ``AccessDeniedError``. The key does not
+        count as used then, and kwik has committed nothing before. Override it with ``async def``.
+
+        Args:
+            api_key: The row of the key, with its user
+            request: The request that has the key
+
+        """
 
     async def keys_of(self, *, user_id: int, context: Context) -> list[K]:
         """Return the keys of a user, the newest first, with those that are revoked or have expired."""

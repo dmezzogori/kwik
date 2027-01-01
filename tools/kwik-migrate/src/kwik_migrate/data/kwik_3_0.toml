@@ -104,6 +104,33 @@ blocking = false
 note = "The class of crud_roles, to derive from, with the application's own class: CRUDRoles[Role]"
 
 [[symbol]]
+name = "kwik.crud.api_keys.CRUDApiKeys.check"
+kind = "method"
+fate = "new"
+aliases = ["kwik.crud.CRUDApiKeys.check"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Awaited by verify_api_key for a key that is valid; override it to refuse one, as for scopes"
+
+[[symbol]]
+name = "kwik.crud.api_keys.CRUDApiKeys.issue"
+kind = "method"
+fate = "retyped"
+aliases = ["kwik.crud.CRUDApiKeys.issue"]
+instance_of = ""
+bases = []
+added_params = ["columns"]
+optional_params = ["columns"]
+replacement = ""
+context_manager = false
+blocking = false
+note = "Awaited; columns has the values for the columns of the application"
+
+[[symbol]]
 name = "kwik.crud.api_keys.NewApiKey"
 kind = "class"
 fate = "retyped"

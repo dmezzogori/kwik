@@ -132,6 +132,15 @@ async def test_an_api_key(baker: Any, admin_context: UserCtx) -> None:  # noqa: 
     assert await crud_api_keys.keys_of(user_id=baker.id, context=admin_context) == [key]
 
 
+async def test_an_api_key_with_the_column(baker: Any, admin_context: UserCtx) -> None:  # noqa: ANN401 - as above
+    """`issue` writes what `columns` has for the column of the application."""
+    issued = await crud_api_keys.issue(name="till", user_id=baker.id, context=admin_context, columns={"note": COMPANY})
+    key: Any = issued.api_key
+    await admin_context.session.refresh(key)
+
+    assert (key.note, key.name, key.user_id) == (COMPANY, "till", baker.id)
+
+
 async def test_a_relationship_of_the_application(baker: Any, session: KwikAsyncSession) -> None:  # noqa: ANN401 - as above
     """`Account.department` loads when it is asked for with the query."""
     department_model: Any = vars(app_models)["Department"]

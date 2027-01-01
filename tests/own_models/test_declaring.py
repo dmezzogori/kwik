@@ -999,3 +999,38 @@ print(line, refusal(RuntimeError, lambda: crud.use_crud_{table}(crud.{name}())))
 
         assert told.startswith(f"use_crud_{table} comes too late: ")
         assert f"first at <string>:{line}. " in told
+
+
+def test_the_columns_that_issue_takes() -> None:
+    """A synonym, an expression and a hybrid property are none, and a second name for a column of kwik is kwik's."""
+    run_python("""
+from sqlalchemy import func
+from sqlalchemy.ext.hybrid import hybrid_property
+from sqlalchemy.orm import column_property, synonym
+from kwik.crud import crud_api_keys
+from kwik.models.plain import Permission, Role, User
+
+class ApiKey(ApiKeyColumns, Base):
+    __tablename__ = "api_keys"
+    note: Mapped[str] = mapped_column(server_default="")
+    remark = synonym("note")
+    shout = column_property(func.upper("shout"))
+
+    @hybrid_property
+    def memo(self) -> str:
+        return self.note
+
+    @memo.inplace.setter
+    def _set_memo(self, value: str) -> None:
+        self.note = value
+
+ApiKey.digest = column_property(ApiKey.__table__.c.key_hash)
+
+def issue(name):
+    # Without a session, which nothing that is refused comes to use.
+    return asyncio.run(crud_api_keys.issue(name="till", user_id=1, context=None, columns={name: "given"}))
+
+for name in ("remark", "shout", "memo"):
+    assert refusal(TypeError, lambda: issue(name)) == f"ApiKey has no column for: {name}"
+assert refusal(TypeError, lambda: issue("digest")) == "kwik sets these columns itself: digest"
+""")
