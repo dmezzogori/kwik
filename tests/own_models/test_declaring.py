@@ -82,6 +82,16 @@ PERMISSION = """
 class Permission(PermissionColumns, Base):
     __tablename__ = "permissions"
 """
+# For a `__table__` of its own.
+COLUMNS_OF_A_USER = """
+def columns_of_a_user():
+    from sqlalchemy import Boolean, Column, Integer, String
+
+    yield Column("id", Integer, primary_key=True)
+    yield Column("is_active", Boolean)
+    for name in ("name", "surname", "email", "hashed_password"):
+        yield Column(name, String)
+"""
 
 
 def run_python(script: str) -> str:
@@ -209,15 +219,12 @@ assert "company" in User.__table__.c
 
     def test_a_table_in_place_of_the_name_of_one(self) -> None:
         """A `__table__` of the right name does as well as a `__tablename__`."""
-        run_python("""
-from sqlalchemy import Boolean, Column, Integer, String, Table
+        run_python(f"""
+from sqlalchemy import Table
 from kwik.models.plain import Permission, Role
-
+{COLUMNS_OF_A_USER}
 class User(UserColumns, Base):
-    __table__ = Table(
-        "users", Base.metadata, Column("id", Integer, primary_key=True), Column("is_active", Boolean),
-        *(Column(name, String) for name in ("name", "surname", "email", "hashed_password")),
-    )
+    __table__ = Table("users", Base.metadata, *columns_of_a_user())
 
 assert declared.User is User
 configure_mappers()
@@ -247,6 +254,82 @@ configure_mappers()
 assert inspect(ApiKey).relationships["user"].local_columns == {{ApiKey.__table__.c.user_id}}
 joined = "LEFT OUTER JOIN users AS users_1 ON users_1.id = api_keys.user_id"
 assert str(select(ApiKey)).endswith(joined), str(select(ApiKey))
+""")
+
+    @pytest.mark.parametrize(
+        ("mapped_as", "declaration"),
+        [
+            (
+                "relationship",
+                """
+    roles: Mapped[list[Role]] = relationship(
+        secondary=lambda: UserRole.__table__, primaryjoin=lambda: User.id == UserRole.user_id, viewonly=True,
+        lazy="selectin",
+    )
+""",
+            ),
+            (
+                "relationship",
+                """
+    @declared_attr
+    def roles(cls) -> Mapped[list[Role]]:
+        return relationship(
+            lambda: Role, secondary=lambda: UserRole.__table__, primaryjoin=lambda: User.id == UserRole.user_id,
+            viewonly=True,
+        )
+""",
+            ),
+            ("relationship", "    roles: Mapped[list[Role]]"),
+            (
+                "relationship",
+                """
+    permissions = property(lambda self: [])
+    role_names: Mapped[str] = mapped_column("roles")
+    permission_names: Mapped[str] = mapped_column("permissions")
+""",
+            ),
+            ("synonym", '    roles = synonym("name")'),
+            ("relationship", "    permissions: ClassVar[list[str]] = []"),
+            ("relationship", "    permissions: ClassVar[list[str]]"),
+        ],
+        ids=["again", "again, by a function", "its type", "other names", "a synonym", "a list", "no value"],
+    )
+    def test_what_may_have_the_name_of_a_relationship(self, mapped_as: str, declaration: str) -> None:
+        """Whatever is no column: then somebody has meant it, or nothing of kwik is replaced."""
+        run_python(f"""
+from typing import ClassVar
+from sqlalchemy import inspect
+from sqlalchemy.orm import RelationshipProperty, SynonymProperty, declared_attr, synonym
+from kwik.models.plain import Permission, Role
+
+class User(UserColumns, Base):
+    __tablename__ = "users"
+{declaration}
+
+configure_mappers()
+attributes = inspect(User).attrs
+kinds = {{"relationship": RelationshipProperty, "synonym": SynonymProperty}}
+assert isinstance(attributes["roles"], kinds["{mapped_as}"])
+assert "permissions" not in attributes
+""")
+
+    def test_a_column_of_a_table_under_another_name(self) -> None:
+        """The database may have a column `roles` or `permissions`, if the attribute has another name."""
+        run_python(f"""
+from sqlalchemy import Column, String, Table
+from sqlalchemy.orm import column_property
+from kwik.models.plain import Permission, Role
+{COLUMNS_OF_A_USER}
+class User(UserColumns, Base):
+    __table__ = Table(
+        "users", Base.metadata, *columns_of_a_user(), Column("roles", String), Column("permissions", String)
+    )
+    role_names = __table__.c.roles
+    permission_names = column_property(__table__.c.permissions)
+
+configure_mappers()
+assert User.roles.property.mapper.class_ is Role
+assert isinstance(vars(UserColumns)["permissions"], property) and User.permissions is UserColumns.permissions
 """)
 
     def test_the_schema_of_the_metadata(self) -> None:
@@ -463,6 +546,94 @@ class Crew(RoleColumns, Counted, Base):
         ("Crew", "user_count", "another name"),
     ),
     Refused(
+        "a column of the name of a relationship",
+        "",
+        """
+class User(UserColumns, Base):
+    __tablename__ = "users"
+    roles: Mapped[str] = mapped_column(server_default="")
+""",
+        ("User", "'roles'", "UserColumns", 'mapped_column("roles")'),
+    ),
+    Refused(
+        "a deferred column of the name of a relationship",
+        "",
+        """
+class Crew(RoleColumns, Base):
+    __tablename__ = "roles"
+    users = deferred(Column(Integer))
+""",
+        ("Crew", "'users'", "RoleColumns", "another name"),
+    ),
+    Refused(
+        "a column of the name of a relationship, which a mixin makes",
+        """
+class Named:
+    @declared_attr
+    def permissions(cls) -> Mapped[str]:
+        return mapped_column()
+""",
+        """
+class Crew(Named, RoleColumns, Base):
+    __tablename__ = "roles"
+""",
+        ("Crew", "'permissions'", "RoleColumns", "another name"),
+    ),
+    Refused(
+        "a column of the name of a relationship, from a class between",
+        """
+class WithNumber(PermissionColumns):
+    roles: Mapped[int] = mapped_column()
+""",
+        """
+class Right(WithNumber, Base):
+    __tablename__ = "permissions"
+""",
+        ("Right", "'roles'", "PermissionColumns", "another name"),
+    ),
+    Refused(
+        "a column of the name of a relationship, for the keys",
+        "",
+        """
+class ApiKey(ApiKeyColumns, Base):
+    __tablename__ = "api_keys"
+    user = Column(String)
+""",
+        ("ApiKey", "'user'", "ApiKeyColumns", "another name"),
+    ),
+    Refused(
+        "a column of the name of the property",
+        "",
+        """
+class User(UserColumns, Base):
+    __tablename__ = "users"
+    permissions: Mapped[str]
+""",
+        ("User", "'permissions'", "UserColumns", "another name"),
+    ),
+    Refused(
+        "a column of the name of the property, in quotes",
+        "",
+        """
+class User(UserColumns, Base):
+    __tablename__ = "users"
+    permissions: "Mapped[str]"
+""",
+        ("User", "'permissions'", "UserColumns", "another name"),
+    ),
+    *(
+        Refused(
+            f"a table with a column {name}",
+            "",
+            f"""
+class User(UserColumns, Base):
+    __table__ = Table("users", MetaData(), *columns_of_a_user(), Column("{name}", String))
+""",
+            ("User", f"'{name}'", "UserColumns", f"__table__.c.{name}"),
+        )
+        for name in ("roles", "permissions")
+    ),
+    Refused(
         "a base with a metadata of its own",
         """
 class Other(Base):
@@ -485,8 +656,10 @@ class TestWhatIsRefused:
     def test_a_class_that_cannot_be_the_one(self, refused: Refused) -> None:
         """A `TypeError` says what to write, and afterwards the right class can be read."""
         text = run_python(f"""
-from sqlalchemy import UniqueConstraint
+from sqlalchemy import Column, Integer, String, Table, UniqueConstraint
+from sqlalchemy.orm import declared_attr, deferred
 Other = None
+{COLUMNS_OF_A_USER}
 {refused.before}
 def declare():
     {refused.declaration.replace(chr(10), chr(10) + "    ")}

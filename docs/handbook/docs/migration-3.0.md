@@ -76,9 +76,9 @@ class User(UserColumns, Base):
   raises when `User`, `Role` or `Permission` is missing and another one of the four classes is there. It is silent when
   only `ApiKey` is missing, and when all four are, as in an `env.py` that does not import the module with the models. So
   read the first migration that Alembic writes after the change: it should drop none of these tables.
-- **There is one class for each table**, with the name of the table that kwik has, on `kwik.models.Base`, and a role has
-  no `user_count` of its own, since kwik sets that. Anything else
-  is a `TypeError` when Python reads the class, and so is `kwik.models.plain.User` beside a `User` of your own. A class
+- **There is one class for each table**, with the name of the table that kwik has, on `kwik.models.Base`. A role has
+  no `user_count` of its own, since kwik sets that, and no column has the name of a relationship of kwik, as `roles` or
+  `permissions` of a user. Anything else is a `TypeError` when Python reads the class, and so is `kwik.models.plain.User` beside a `User` of your own. A class
   that is derived from yours, as `Reader(User)`, is none for the table.
 - **`UserRole` and `RolePermission`** are still in `kwik.models`. They are mapped when the third of `User`, `Role` and
   `Permission` is there, so import these before you use one of the two in a statement at the top of a module.
