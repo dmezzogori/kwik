@@ -4,6 +4,8 @@ from typing import TYPE_CHECKING, Annotated, Final, TypedDict
 
 from fastapi import Depends, HTTPException, Query, Request, status
 
+from kwik._state import settings_if_any
+
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
@@ -40,7 +42,7 @@ async def _parse_pagination_parameters(
         HTTPException: 422 if ``limit`` is larger than the maximum.
 
     """
-    settings = getattr(request.app.state, "settings", None)
+    settings = settings_if_any(request)
     max_limit = getattr(settings, "PAGINATION_MAX_LIMIT", DEFAULT_PAGINATION_MAX_LIMIT)
     if limit > max_limit:
         raise HTTPException(

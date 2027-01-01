@@ -9,6 +9,8 @@ and leaves the lifespan inside one task that it owns.
 import asyncio
 from typing import TYPE_CHECKING
 
+from kwik._state import serving
+
 if TYPE_CHECKING:
     from fastapi import FastAPI
 
@@ -21,7 +23,7 @@ STARTUP_TIMEOUT = 30.0
 
 class LifespanTask:
     """
-    Run ``app.router.lifespan_context(app)`` in a task of its own.
+    Run ``app.router.lifespan_context(app)`` in a task of its own, where the application serves as it does on a server.
 
     `start` returns once the startup has finished; `stop` runs the shutdown and returns once it has finished.
 
@@ -44,9 +46,10 @@ class LifespanTask:
 
     async def _run(self) -> None:
         """Enter the lifespan, signal that it started, hold it until `stop`, and leave it."""
-        async with self._app.router.lifespan_context(self._app):
-            self._started.set()
-            await self._stopping.wait()
+        with serving(self._app):
+            async with self._app.router.lifespan_context(self._app):
+                self._started.set()
+                await self._stopping.wait()
 
     async def start(self) -> None:
         """

@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any, Final
 
 import anyio
 
+from kwik._state import state_of
 from kwik.auth.limiter import _address_of
 from kwik.database import after_commit, async_session_scope
 from kwik.logging import logger
@@ -60,7 +61,7 @@ class SignInEvent:
 
 def _function_of(request: HTTPConnection | None) -> OnSignInEvent | None:
     """Return the function of the application that serves `request`, or None when there is none."""
-    return None if request is None else getattr(request.app.state, "on_sign_in_event", None)
+    return None if request is None else getattr(state_of(request), "on_sign_in_event", None)
 
 
 async def _tell(event: SignInEvent, request: HTTPConnection) -> None:
@@ -75,7 +76,7 @@ async def _tell(event: SignInEvent, request: HTTPConnection) -> None:
         return
     with anyio.CancelScope(shield=True):
         try:
-            async with async_session_scope(session=request.app.state.SessionLocal(), commit=True) as session:
+            async with async_session_scope(session=state_of(request).SessionLocal(), commit=True) as session:
                 await function(event, session)
         except Exception:  # noqa: BLE001 - whatever it is, the answer does not depend on it
             logger.exception("on_sign_in_event failed, and the event {!r} is lost", event.name)

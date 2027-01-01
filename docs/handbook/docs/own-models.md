@@ -170,6 +170,20 @@ async def create_project(project_in: ProjectDefinition, context: UserContext) ->
 - **This holds for the plain classes too.** `current_user` is not a `User` of `kwik.models.plain` for a type checker. A function of yours that gets `context.user` takes a `UserColumns`, or the endpoint has a `UserContext` as above.
 - **Write a class statement for the class in the brackets**, also for an empty one: `class AppUsers(CRUDUsers[User]): ...`. Python tells `CRUDUsers[Reader]()` what is in the brackets when the object is made already. Such an object raises a `TypeError` as soon as it needs the class, unless that is the one which Kwik has found without the brackets.
 
+## What you give Kwik {#parts}
+
+Your objects and settings take the place of those of Kwik in the same way, each with one call beside your models:
+
+| For | Your application, once | A test, for a block | Without it |
+|---|---|---|---|
+| Users | `crud_users = use_crud_users(AppUsers())` | `using(crud_users=AppUsers())` | `CRUDUsers` |
+| Roles | `crud_roles = use_crud_roles(AppRoles())` | `using(crud_roles=AppRoles())` | `CRUDRoles` |
+| Permissions | `crud_permissions = use_crud_permissions(AppPermissions())` | `using(crud_permissions=AppPermissions())` | `CRUDPermissions` |
+| API keys | `crud_api_keys = use_crud_api_keys(AppApiKeys())` | `using(crud_api_keys=AppApiKeys())` | `CRUDApiKeys` |
+| Settings | `settings = use_settings(Settings)` | `using(settings=Settings(...))` | None: `Kwik` and `AsyncRunner` need an argument |
+
+The functions for the first four are in `kwik.crud`, `use_settings` is in `kwik.settings`, and `using` in `kwik.testing`. Each call returns an object that hands on to what is in use, so what a test replaces is replaced for every module that has imported it. `use_settings` takes the class and not an instance, since settings are made at the first read. [Settings](writing-endpoints.md#use-settings) says which ones a request has.
+
 ## The rules {#rules}
 
 - **Declare the classes beside your models**, in a module that is imported before the application starts and before a task runs. Python reads the class, and Kwik notes it. Kwik looks it up when its own code runs, and never while a module is imported.

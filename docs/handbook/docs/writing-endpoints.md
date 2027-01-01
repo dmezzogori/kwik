@@ -280,21 +280,55 @@ The database needs a row for each of them, so that roles can grant them: `await 
 
 All reusable route dependencies live in `kwik.dependencies`. Use these building blocks to keep handlers small and consistent.
 
-### Settings
+### Settings {#use-settings}
 
-Injects the current `BaseKwikSettings` instance configured for the app (`src/kwik/dependencies/settings.py`). Use it for anything that depends on configuration (e.g., tokens).
+Derive a class from `BaseKwikSettings` for the settings of your application, and give it to Kwik once:
 
-Example:
+```python
+# myapp/settings.py
+from kwik.settings import BaseKwikSettings, use_settings
+
+
+class Settings(BaseKwikSettings):
+    COMPANY: str = "Example"  # from KWIK_COMPANY
+
+
+settings = use_settings(Settings)
+```
+
+`settings` reads as an instance of `Settings`, and a type checker knows its fields. Import it wherever you need a value, in an endpoint, a function or a task. `Kwik(api_router=api_router)`, `AsyncRunner()`, [`SmtpSender()`](mail.md#settings) and the [functions for files](files.md) then take the settings from there.
+
+- **`use_settings` takes the class, or a function that returns the settings**, and no instance. They are made once, at the first read, so an import needs no environment variable. If one is missing, the first read raises the error, and the next read tries again.
+- **Each read has the settings of the application that serves the request.** That matters when a process has several, as in tests: with `Kwik(settings=other)` the object has the values of `other` in every request of that application, also in a sync endpoint, a background task, a WebSocket, the `seed_db` and the lifespan. In a run of an `AsyncRunner` with a factory of its own it has the settings of that factory. Everywhere else it has those of the process, also in a thread that you start yourself. `run_blocking` and `asyncio.to_thread` keep those of the request.
+- **Read a value where you need it.** `LIMIT = settings.LIMIT` at the top of a module makes the settings at the import, and keeps the value of the process for every application.
+- **Call it once, in a module that the others import.** A second call is a `RuntimeError`. So is one after a function for files has read the environment, and the error has the file and the line of that.
+- **An argument wins**: `Kwik(settings=...)`, `AsyncRunner(Settings)` and the others work as they do without `use_settings`. `Kwik` and `AsyncRunner` need the one or the other, and raise a `TypeError` without both. `Kwik` keeps its settings for its life.
+
+The dependency `Settings` gives an endpoint the same settings, those of the application that serves it:
 
 ```python
 from kwik.dependencies import Settings
 
 
-async def handler(settings: Settings) -> None:  # access env‑driven config safely
-    ...
+async def handler(settings: Settings) -> None: ...
 ```
 
-For a settings class of your own, give the type checker that class, with the function behind `Settings`:
+In a test, `using` replaces what the object reads for the length of a block, also in a request:
+
+```python
+from kwik.testing import using
+
+from myapp.settings import Settings
+
+
+def test_the_letterhead():
+    with using(settings=Settings(COMPANY="Bakery")):
+        assert letterhead() == "Bakery"  # yours, which reads settings.COMPANY
+```
+
+An application that was made before the block keeps its settings for what Kwik itself does, such as the tokens, and the dependency `Settings` gives those too. Make the `Kwik` inside of the block, or give it the same settings, if these have to change as well.
+
+For a settings class of your own, give the type checker that class in the dependency, with the function behind `Settings`:
 
 ```python
 from typing import Annotated
@@ -391,7 +425,7 @@ Many security utilities depend on application configuration (e.g., `SECRET_KEY`,
 - Create or validate tokens
 - Access environment‑driven configuration (ports, DB, debug flags, etc.)
 
-You should not instantiate settings manually inside handlers—always inject with the dependency so the same instance is used across the app.
+You should not instantiate settings manually inside handlers. Inject them with the dependency, or read the object of [`use_settings`](#use-settings), so that the same instance is used across the app.
 
 
 ## Annotating Endpoints Cleanly {#annotations}
@@ -662,6 +696,8 @@ app = kwik_app.app
 ```
 
 That’s it — you now have a fully authenticated, permission‑aware, typed endpoint that plays nicely with Kwik’s patterns. `uvicorn myapp.main:app --reload` starts it, and so does `kwik myapp.main:kwik_app`.
+
+With [`use_settings`](#use-settings) in a module that `myapp/main.py` imports, it is `Kwik(api_router=api_router)`.
 
 The tables, the permissions and a first user come from a script like `first_run.py` on the [home page](index.md). It imports `myapp.main`, so that the models are known, and creates the names in `ProjectPermissions`.
 

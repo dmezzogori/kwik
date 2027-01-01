@@ -19,14 +19,15 @@ from sqlalchemy import Engine, text
 
 from kwik._callables import describe_callable
 from kwik._sqlalchemy_private import has_free_connection
+from kwik._state import state_of
 from kwik.database import _PING, _describe_failure
 from kwik.logging import logger
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping
 
-    from fastapi import FastAPI
     from sqlalchemy.ext.asyncio import AsyncSession
+    from starlette.datastructures import State
 
     type Check = Callable[[], Awaitable[object]]
     type Verdicts = dict[str, Literal["ok", "failed"]]
@@ -70,11 +71,11 @@ class _Checks:
         self._failed: set[str] = set()
         self._database_answered_at: float | None = None
 
-    async def run(self, app: FastAPI) -> Verdicts:
-        """Run the checks, or wait for the run that is going on. The application is not kept, which keeps this."""
+    async def run(self, state: State) -> Verdicts:
+        """Run the checks, or wait for the run that is going on. The state is not kept, which keeps this."""
         if self._run is None or self._run.done():
             self._run = asyncio.create_task(
-                self._run_all({_DATABASE: partial(self._check_database, app), **self._checks})
+                self._run_all({_DATABASE: partial(self._check_database, state), **self._checks})
             )
         # A caller who leaves must not take the run from the others.
         return await asyncio.shield(self._run)
@@ -131,14 +132,14 @@ class _Checks:
             self._failed.discard(name)
             logger.info("The check of {} is good again", name)
 
-    async def _check_database(self, app: FastAPI) -> None:
+    async def _check_database(self, state: State) -> None:
         """
         Send a statement, unless no connection is free and the last answer is not long ago.
 
         A busy moment must not take the only server out of its proxy. After that while the check waits for a connection
         as everybody does: a pool that is only busy has one soon, and one whose database hangs has none.
         """
-        async with app.state.SessionLocal() as session:
+        async with state.SessionLocal() as session:
             if self._is_busy(session):
                 return
             await session.execute(text(_PING))
@@ -195,8 +196,8 @@ def build_health_router(
         msg = f"timeout must be a positive number of seconds, not {timeout}"
         raise ValueError(msg)
     router = APIRouter()
-    # For each application, since several may include the router.
-    states: WeakKeyDictionary[FastAPI, _Checks] = WeakKeyDictionary()
+    # For each application, by its state, since several may include the router.
+    states: WeakKeyDictionary[State, _Checks] = WeakKeyDictionary()
 
     async def health() -> JSONResponse:
         """Say that the process answers."""
@@ -204,10 +205,10 @@ def build_health_router(
 
     async def ready(request: Request) -> JSONResponse:
         """Say whether the application can work."""
-        app: FastAPI = request.app
-        if app not in states:
-            states[app] = _Checks(given, timeout)
-        verdicts = await states[app].run(app)
+        state = state_of(request)
+        if state not in states:
+            states[state] = _Checks(given, timeout)
+        verdicts = await states[state].run(state)
         if "failed" in verdicts.values():
             return _answer(Readiness(status="failed", checks=verdicts), HTTPStatus.SERVICE_UNAVAILABLE)
         return _answer(Readiness(status="ok", checks=verdicts), HTTPStatus.OK)

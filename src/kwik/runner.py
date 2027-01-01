@@ -13,7 +13,7 @@ import sys
 import threading
 import weakref
 from contextlib import asynccontextmanager, contextmanager
-from typing import TYPE_CHECKING, Any, NoReturn
+from typing import TYPE_CHECKING, Any, Final, NoReturn
 
 import anyio.from_thread
 from psycopg.errors import DatabaseError, InsufficientPrivilege, InvalidParameterValue
@@ -22,10 +22,13 @@ from sqlalchemy import event
 from sqlalchemy.pool import NullPool
 
 from kwik._callables import describe_callable
+from kwik._parts import hands_on
+from kwik._state import note_running
 from kwik.core.password_policy import configure_password_policy
 from kwik.database import async_session_scope, create_async_engine, create_async_session
 from kwik.logging import logger
 from kwik.models import check_models
+from kwik.settings import _require_settings, _settings_to_keep, _SettingsSource
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Awaitable, Callable, Generator
@@ -58,6 +61,9 @@ _INSTEAD_OF_RUN = (
     "await the coroutine function instead. If it uses transaction(), which works only in a coroutine started with "
     "run(), let it take its session as a parameter; a test that awaits it uses the task_runner fixture"
 )
+
+# For the error of a runner that has no settings: who has none, and how to give them.
+_WITHOUT_SETTINGS: Final = ("AsyncRunner", "AsyncRunner(Settings)")
 
 # When set, `AsyncRunner.transaction` makes its sessions with this factory; see `_override_transactions`.
 _transaction_override: contextvars.ContextVar[Callable[[], KwikAsyncSession] | None] = contextvars.ContextVar(
@@ -185,7 +191,9 @@ class _SignalWrapper:
 class _Run:
     """One call of ``AsyncRunner.run``: its loop, its main task, its engine and the exception that interrupted it."""
 
-    def __init__(self) -> None:
+    def __init__(self, settings: _SettingsSource | None) -> None:
+        # What makes the settings of the run, or None for those of the process.
+        self._settings = settings
         self.interruption: BaseException | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._task: asyncio.Task[Any] | None = None
@@ -354,13 +362,16 @@ class _Run:
     def drive[**P, T](self, coro_fn: Callable[P, Awaitable[T]], /, *args: P.args, **kwargs: P.kwargs) -> T:
         """Run ``coro_fn(*args, **kwargs)`` on a new loop, then close the loop and what the run opened."""
         try:
+            # Also without settings of its own: a request in which this runs has those of its application.
+            context = contextvars.copy_context()
+            context.run(note_running, self._settings)
             with asyncio.Runner() as loop_runner:
                 self._loop = loop_runner.get_loop()
                 self._loop.set_exception_handler(self._on_loop_report)
                 try:
                     return loop_runner.run(
                         self._main(coro_fn, *args, **kwargs),
-                        context=contextvars.copy_context(),
+                        context=context,
                     )
                 except BaseException as error:
                     if not self._is_cut_short and (self._task is None or not self._task.done()):
@@ -422,42 +433,48 @@ class AsyncRunner:
 
     Parameters
     ----------
-    settings_factory : Callable[[], BaseKwikSettings]
+    settings_factory : Callable[[], BaseKwikSettings], optional
         Returns the settings with the database to connect to, for example the settings class itself. The first
         `transaction` that needs them calls it, and its value is kept for the life of the runner. If it raises, the
-        next `transaction` calls it again.
+        next `transaction` calls it again. In a run of this runner the object of `kwik.settings.use_settings` has these
+        settings too. Without a factory the runner has the settings that `use_settings` was given, read by each run, so
+        that `kwik.testing.using` counts for it.
 
     Raises
     ------
     TypeError
-        When ``settings_factory`` is not callable, as an instance of the settings.
+        When ``settings_factory`` is not callable, as an instance of the settings, or when there is none and nobody has
+        called ``use_settings``.
 
     """
 
-    def __init__(self, settings_factory: Callable[[], BaseKwikSettings]) -> None:
+    def __init__(self, settings_factory: Callable[[], BaseKwikSettings] | None = None) -> None:
         """Keep the factory; nothing is called or connected yet."""
-        if not callable(settings_factory):
+        if settings_factory is None or hands_on(settings_factory):
+            _require_settings(*_WITHOUT_SETTINGS)
+            self._source = None
+        elif callable(settings_factory):
+            self._source = _SettingsSource(settings_factory)
+        else:
             msg = (
                 "AsyncRunner needs a callable that returns the settings, such as the settings class, "
                 f"not an instance of {describe_callable(type(settings_factory))}"
             )
             raise TypeError(msg)
-        self._settings_factory = settings_factory
-        self._settings: BaseKwikSettings | None = None
-        self._settings_lock = threading.Lock()
+        # Those whose rule for passwords this runner has let count, so that it does so once.
+        self._configured_for: BaseKwikSettings | None = None
         self._client_check = _ClientCheck()
         # Its attribute `run` is the `_Run` that is active in the thread that reads it, or None after the first one.
         self._active = threading.local()
 
     def _get_settings(self) -> BaseKwikSettings:
-        """Return the settings, made by the first call."""
-        with self._settings_lock:
-            if self._settings is None:
-                settings = self._settings_factory()
-                # As `Kwik` does for a server: a worker or a script may have none.
-                configure_password_policy(min_length=settings.PASSWORD_MIN_LENGTH)
-                self._settings = settings
-            return self._settings
+        """Return the settings of the factory, made by the first call, or else those of the process."""
+        settings = _settings_to_keep(None, *_WITHOUT_SETTINGS) if self._source is None else self._source.get()
+        if settings is not self._configured_for:
+            # As `Kwik` does for a server: a worker or a script may have none.
+            configure_password_policy(min_length=settings.PASSWORD_MIN_LENGTH)
+            self._configured_for = settings
+        return settings
 
     def run[**P, T](self, coro_fn: Callable[P, Awaitable[T]], /, *args: P.args, **kwargs: P.kwargs) -> T:
         """
@@ -512,7 +529,7 @@ class AsyncRunner:
         """
         _refuse_where_a_loop_runs()
         check_models()
-        current = _Run()
+        current = _Run(self._source)
         try:
             with current.signal_handlers():
                 # Not None when a signal handler called `run` during another run of this thread.

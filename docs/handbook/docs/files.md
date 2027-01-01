@@ -7,7 +7,9 @@ Kwik stores the files that clients upload in a directory, and gives you a name f
 | `KWIK_UPLOADS_DIR` | `./uploads` | The directory. In a container it belongs on a volume. |
 | `KWIK_UPLOADS_MAX_BYTES` | 104857600 | The largest file, 100 MiB. A larger one is answered with `413`. `0` accepts any size. |
 
-The functions read the two from the environment and not from the settings of your application. Where those say something else, give each function `settings=`. In a test, `monkeypatch.setenv("KWIK_UPLOADS_DIR", str(tmp_path))` keeps the files out of your directory.
+The functions read the two from the settings that you gave to [`use_settings`](writing-endpoints.md#use-settings), and in a request from those of the application that serves it. In a test, `with using(settings=Settings(UPLOADS_DIR=str(tmp_path))):` keeps the files out of your directory.
+
+Without `use_settings` they read them from the environment, also in an application whose `Kwik` got other settings. Give each function `settings=` then, which wins in any case. In a test, `monkeypatch.setenv("KWIK_UPLOADS_DIR", str(tmp_path))` does what `using` does above.
 
 ## From the upload to the deletion {#files}
 

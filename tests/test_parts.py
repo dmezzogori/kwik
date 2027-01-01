@@ -18,12 +18,12 @@ from unittest import mock
 import pytest
 
 from kwik import crud
-from kwik._parts import PARTS, Part, handle_of
+from kwik._parts import PARTS, Part, _Replacement, handle_of
 from kwik.testing import using
 from tests.testing.inner_run import LIMIT_SECONDS
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import AsyncGenerator, Callable, Generator
 
 THREADS = 2
 WAIT_SECONDS = 10
@@ -331,6 +331,17 @@ class TestWhatIsInUse:
 
         assert handle_of(part).label() == "own"
 
+    def test_what_is_given_while_kwik_makes_its_own_counts(self) -> None:
+        """Making it may import the module of the application that gives one: the first call has that already."""
+
+        def make() -> Shelf:
+            part.use(OwnShelf())
+            return Shelf()
+
+        part = Part("shelf", kind=Shelf, make=make)
+
+        assert [handle_of(part).label() for _ in range(2)] == ["own", "own"]
+
 
 class TestUse:
     """The functions `use_…` take one instance, once, before the first use."""
@@ -576,6 +587,39 @@ class TestReplaced:
         ):
             pytest.fail("the block has begun")
 
+    def test_using_replaces_the_part_for_each_call_of_a_function(self) -> None:
+        """As a decorator it is a block around each call."""
+
+        class AppUsers(crud.CRUDUsers):
+            """What the test gives."""
+
+        @using(crud_users=AppUsers())
+        def read() -> type:
+            return crud.crud_users.__class__
+
+        assert [read(), read()] == [AppUsers, AppUsers]
+        assert read.__name__ == "read"
+        assert crud.crud_users.__class__ is crud.CRUDUsers
+
+    def test_using_refuses_a_function_whose_body_runs_after_the_call(self) -> None:
+        """The block would be over when it runs, and nothing would be replaced."""
+
+        async def test_a_login() -> None: ...
+
+        def users() -> Generator[None]:
+            yield
+
+        async def sessions() -> AsyncGenerator[None]:
+            yield
+
+        for function in (test_a_login, users, sessions):
+            with pytest.raises(TypeError, match=rf"{function.__name__}, .* write `with using\(\.\.\.\):` inside of it"):
+                using(crud_users=crud.CRUDUsers())(function)
+
+    def test_a_replacement_does_not_show_what_it_holds(self) -> None:
+        """It may be settings, which hold secrets."""
+        assert repr(_Replacement("a secret")) == "_Replacement()"
+
     def test_using_without_a_part_changes_nothing(self) -> None:
         """None is a part that is not given."""
         with using(crud_users=None):
@@ -583,5 +627,5 @@ class TestReplaced:
 
 
 def test_every_part_of_kwik_is_here() -> None:
-    """These tests go through all of them."""
-    assert set(PARTS) == {public.name for public in PUBLIC}
+    """These tests go through all of them but the settings, which have `tests/test_use_settings.py`."""
+    assert set(PARTS) == {public.name for public in PUBLIC} | {"settings"}

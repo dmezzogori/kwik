@@ -8,7 +8,7 @@ replaced a part. The state belongs to the process, and not to an application obj
 
 import sys
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from threading import RLock
 from typing import TYPE_CHECKING, Any, ClassVar, Never, cast
 
@@ -50,7 +50,8 @@ def _caller() -> str:
 class _Replacement[T]:
     """What one block has given. A block finds its own by identity: two may give the same object, or equal ones."""
 
-    other: T
+    # Not in the `repr`: it may be settings, which hold secrets.
+    other: T = field(repr=False)
 
 
 class Part[T]:
@@ -75,6 +76,8 @@ class Part[T]:
         self._check_own = check
         self._own: T | None = None
         self._made: T | None = None
+        # What was given, for an error, and the line that has used what kwik has without it.
+        self._given = ""
         self._first_use = ""
         # A tuple, which a thread can read while another one replaces it.
         self._replacements: tuple[_Replacement[T], ...] = ()
@@ -90,22 +93,25 @@ class Part[T]:
             RuntimeError: If something was given already, or if kwik has used its own object
 
         """
-        function = f"use_{self.name}"
-        self._check(own, function, f"{function}({self._example}())")
+        self._check(own, f"use_{self.name}", self.line_to_use(self.example))
         if self._check_own is not None:
             self._check_own(own)
         with self._lock:
-            if self._own is not None:
-                given = self._own.__class__
-                msg = f"{function} was called already, with {given.__module__}.{given.__qualname__}"
-                raise RuntimeError(msg)
-            if self._made is not None:
-                msg = (
-                    f"{function} comes too late: kwik has used its own {self.kind.__name__} already, first at "
-                    f"{self._first_use}. Call it beside your models, before that line runs"
-                )
-                raise RuntimeError(msg)
-            self._own = own
+            self._refuse_a_second_or_late_call()
+            self._own, self._given = own, f"{own.__class__.__module__}.{own.__class__.__qualname__}"
+
+    def _refuse_a_second_or_late_call(self) -> None:
+        """Raise a `RuntimeError` if something was given already, or if kwik has used what it has without it."""
+        function = f"use_{self.name}"
+        if self._given:
+            msg = f"{function} was called already, with {self._given}"
+            raise RuntimeError(msg)
+        if self._first_use:
+            msg = (
+                f"{function} comes too late: kwik has {self._used_without} already, first at {self._first_use}. "
+                "Call it beside your models, before that line runs"
+            )
+            raise RuntimeError(msg)
 
     def current(self) -> T:
         """Return what a test has given last, else what the application has given, else kwik's own object."""
@@ -115,8 +121,12 @@ class Part[T]:
         with self._lock:
             in_use = self.in_use()
             if in_use is None:
-                in_use = self._make()
-                self._made, self._first_use = in_use, _caller()
+                made = self._make()
+                # Once more, since `make` may have imported the module in which the application gives its own.
+                in_use = self.in_use()
+                if in_use is None:
+                    in_use = self._made = made
+                    self._first_use = _caller()
             return in_use
 
     def kind_in_use(self) -> type:
@@ -133,7 +143,7 @@ class Part[T]:
             TypeError: If it is no instance of the class of the part
 
         """
-        self._check(other, f"using({self.name}=...)", f"using({self.name}={self._example}())")
+        self._check(other, f"using({self.name}=...)", f"using({self.name}={self.example}())")
         replacement = _Replacement(other)
         with self._lock:
             self._replacements += (replacement,)
@@ -144,20 +154,34 @@ class Part[T]:
                 self._replacements = tuple(each for each in self._replacements if each is not replacement)
 
     @property
-    def _example(self) -> str:
-        """Return the name of a class of an application, for the line that an error shows."""
+    def example(self) -> str:
+        """The name of a class of an application, for the line that an error shows."""
         return f"App{self.kind.__name__.removeprefix('CRUD')}"
+
+    @property
+    def _used_without(self) -> str:
+        """What kwik has done where nothing was given, for an error."""
+        return f"used its own {self.kind.__name__}"
+
+    def line_to_use(self, name: str) -> str:
+        """Return the line with which an application gives the class of this name, for an error."""
+        return f"use_{self.name}({name}())"
 
     def in_use(self) -> T | None:
         """Return what is in use, or None when nothing was given or made yet."""
-        replacements = self._replacements
-        if replacements:
-            return replacements[-1].other
+        replacement = self._replacement()
+        if replacement is not None:
+            return replacement
         return self._made if self._own is None else self._own
+
+    def _replacement(self) -> T | None:
+        """Return what the last block that is still running has given, or None."""
+        replacements = self._replacements
+        return replacements[-1].other if replacements else None
 
     def _check(self, own: object, call: str, line: str) -> None:
         """Raise a `TypeError` with the line to write, unless `own` is an instance of the class of the part."""
-        if isinstance(type(own), _HandsOnType):
+        if hands_on(own):
             # Its class is the one in use, so `isinstance` would let it pass, and it would ask itself without end.
             got = f"{own._kwik_part.name} itself, which hands on to what is in use"  # type: ignore[attr-defined]  # noqa: SLF001
         elif isinstance(own, self.kind):
@@ -234,8 +258,8 @@ class _HandsOn:
         name = part.name
         # The line is there to be copied, so it only has the class if the part takes an instance of that.
         fits = isinstance(kind, type) and issubclass(kind, part.kind)
-        line = f"{kind.__name__ if fits else part._example}()"  # noqa: SLF001
-        msg = f"call use_{name}({line}) beside your models; in a test, kwik.testing.using({name}={line})"
+        fitting = kind.__name__ if fits else part.example
+        msg = f"call {part.line_to_use(fitting)} beside your models; in a test, kwik.testing.using({name}={fitting}())"
         raise TypeError(msg)
 
     def __getattr__(self, name: str) -> Any:  # noqa: ANN401 - whatever the object in use has
@@ -251,7 +275,7 @@ class _HandsOn:
         in_use = part.in_use()
         if name == "__dict__" and in_use is not None:
             return in_use.__dict__
-        if _is_special(name) or (in_use is None and name.startswith("_") and not hasattr(part.kind, name)):
+        if _is_special(name) or (in_use is None and name.startswith("_") and not hasattr(part.kind_in_use(), name)):
             raise AttributeError(name)
         return getattr(part.current(), name)
 
@@ -280,6 +304,11 @@ class _HandsOn:
         return f"<{self._kwik_part.name} of kwik, now {kind.__module__}.{kind.__qualname__}>"
 
 
-def handle_of[T](part: Part[T]) -> T:
-    """Return an object with the type of the part that hands on to what is in use."""
-    return cast("T", _HandsOnType("_HandsOn", (_HandsOn,), {"__slots__": (), "_kwik_part": part})())
+def handle_of[T](part: Part[T], *, base: type[_HandsOn] = _HandsOn) -> T:
+    """Return an object with the type of the part that hands on to what is in use. `base` says how it does."""
+    return cast("T", _HandsOnType("_HandsOn", (base,), {"__slots__": (), "_kwik_part": part})())
+
+
+def hands_on(own: object) -> bool:
+    """Return whether this is such an object. Its own class says so, where `isinstance` goes by the one in use."""
+    return isinstance(type(own), _HandsOnType)

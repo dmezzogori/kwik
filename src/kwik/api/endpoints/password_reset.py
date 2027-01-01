@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 from fastapi import APIRouter, BackgroundTasks, Request
 
 from kwik._security_core import _make_password_reset_token
+from kwik._state import state_of
 from kwik.auth import LoginAttempt, PasswordReset
 from kwik.auth.limiter import _RESET_REQUEST, _address_of
 from kwik.auth.password_reset import _attempt_to_mail
@@ -31,7 +32,7 @@ async def _send_link(user: UserColumns | None, *, settings: BaseKwikSettings, re
     """Give the application a link for `user` to send, unless there is no such account or it has got enough of them."""
     if user is None or not user.is_active:
         return
-    state, user_id = request.app.state, user.id
+    state, user_id = state_of(request), user.id
     try:
         if await state.password_reset_limiters.account.admit(_attempt_to_mail(user_id, request)) is not None:
             return
@@ -58,7 +59,7 @@ async def request_password_reset(
 
     """
     attempt = LoginAttempt(purpose=_RESET_REQUEST, username="", address=_address_of(request), request=request)
-    seconds = await request.app.state.password_reset_limiters.address.admit(attempt)
+    seconds = await state_of(request).password_reset_limiters.address.admit(attempt)
     if seconds is not None:
         raise TooManyRequestsError(seconds)
     user = await crud_users.get_by_email(email=body.email, context=context)

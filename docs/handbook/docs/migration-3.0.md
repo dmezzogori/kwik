@@ -149,6 +149,41 @@ and `kwik.crud.crud_users` are one object, which hands on to yours, so your impo
     `mock.patch("app.routes.crud_users", spec=True)` makes a mock whose methods cannot be awaited, since `mock` looks at
     `type(crud_users)`. Write `spec=CRUDUsers`, or `spec=crud_users.__class__` for the methods of your own class too.
 
+## Settings {#settings}
+
+An application can give kwik its settings once. Then `Kwik`, `AsyncRunner`, `SmtpSender` and the functions for files
+need no argument for them, and the object works in every function of yours:
+
+```python
+# kwik 2.9
+settings = Settings()
+kwik_app = Kwik(settings=settings, api_router=api_router)
+runner = AsyncRunner(Settings)
+
+# kwik 3.0
+from kwik.settings import use_settings
+
+settings = use_settings(Settings)
+kwik_app = Kwik(api_router=api_router)
+runner = AsyncRunner()
+```
+
+Nothing has to change: the arguments work as before, and win. [Settings][use-settings] says which values the object has
+where. With the call these points are new:
+
+- **`store_file`, `find_file`, `file_response` and `delete_file` read these settings**, and no longer the environment.
+  In a request they are those of the application that serves it, so also the argument of its `Kwik`. Where one of these
+  has another `UPLOADS_DIR` than the environment, the functions look for the files there: compare them before you add
+  the call. A test that sets `KWIK_UPLOADS_DIR` for a while uses `using(settings=...)` in its place, since the settings
+  are made once.
+- **The settings are made at the first read**, and not where the line stands. A variable that is missing is an error
+  there: `Kwik(...)` reads them, so the application does not start without it, as before.
+- **Code that asks for `type(settings)`** gets the class of the object that hands on. `isinstance(settings, Settings)`
+  and `settings.__class__` work.
+
+The application of a `Kwik` is of a class derived from `FastAPI` now, whether you make the call or not. Write
+`isinstance(app, FastAPI)` where your code compares `type(app)` with `FastAPI`.
+
 ## Removed names {#removed-names}
 
 The table has each name that kwik 3.0 removes, with what to use instead. An import of a removed name raises an
@@ -170,5 +205,6 @@ a class of its own, import that one and not the plain one, see [Models](#models)
 
 [own-models]: own-models.md
 [own-types]: own-models.md#types
+[use-settings]: writing-endpoints.md#use-settings
 [using]: autocrud.md#replacing-in-tests
 [changelog]: https://github.com/dmezzogori/kwik/blob/main/CHANGELOG.md

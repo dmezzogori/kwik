@@ -12,6 +12,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Mapped, mapped_column, selectinload
 
+from kwik import Kwik
 from kwik.crud import (
     AutoCRUD,
     Context,
@@ -32,8 +33,11 @@ from kwik.crud import crud_api_keys as kwiks_api_keys
 from kwik.crud import crud_users as kwiks_users
 from kwik.dependencies import UserContext, current_user, get_current_user, get_user_context
 from kwik.models import ApiKeyColumns, Base, PermissionColumns, RecordInfoMixin, RoleColumns, UserColumns
+from kwik.mail import MailSettings, SmtpSender
 from kwik.models.plain import Permission
+from kwik.runner import AsyncRunner
 from kwik.schemas import UserProfileUpdate, UserRegistration
+from kwik.settings import BaseKwikSettings, use_settings
 from kwik.testing import using
 
 
@@ -118,6 +122,27 @@ assert_type(crud_api_keys, AppApiKeys)
 assert_type(use_crud_users(CRUDUsers[User]()), CRUDUsers[User])
 
 
+class Settings(BaseKwikSettings, MailSettings):
+    """The settings of the application, with two fields that have no default: the variables have them."""
+
+    COMPANY: str = "Bakery"
+
+
+def make_settings() -> Settings:
+    """Return the settings, from a function."""
+    return Settings(MAIL_HOST="localhost", MAIL_FROM="mill@example.com", COMPANY="Mill")
+
+
+settings = use_settings(Settings)
+assert_type(settings, Settings)
+assert_type(settings.COMPANY, str)
+assert_type(settings.MAIL_HOST, str)
+assert_type(use_settings(make_settings), Settings)
+sender = SmtpSender()
+runner = AsyncRunner()
+kwik_app = Kwik(api_router=APIRouter())
+
+
 class ProjectCRUD(AutoCRUD[AppUserCtx, Project, UserRegistration, UserProfileUpdate, int]): ...
 
 
@@ -184,7 +209,7 @@ async def with_kwiks_own_names(context: UserContext, mine: AppUserCtx, session: 
     assert_type(email_and_user(context, context), tuple[str, UserColumns | None])
     assert_type(Context(session=session, user=None), Context[None])
     assert_type((await session.scalars(select(User))).all(), Sequence[User])
-    with using(crud_users=AppUsers(), crud_api_keys=AppApiKeys()):
+    with using(crud_users=AppUsers(), crud_api_keys=AppApiKeys(), settings=make_settings()):
         await ProjectCRUD().get(entity_id=1, context=mine)
 
 
@@ -208,6 +233,9 @@ async def what_is_wrong(
     crud_users.get(entity_id=1, context=mine)  # refused
     use_crud_users(AppRoles())  # refused
     use_crud_roles(AppUsers())  # refused
+    use_settings(make_settings())  # refused
+    use_settings(AppUsers)  # refused
+    print(settings.COMPANI)  # refused
 
 
 type ProjectCtx = Context[Project]  # refused

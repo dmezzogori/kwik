@@ -10,6 +10,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.security import OAuth2PasswordRequestForm  # noqa: TC002
 
 from kwik._security_core import _decode_expired_refresh_token
+from kwik._state import state_of
 from kwik.api.endpoints._events import impersonator_of
 from kwik.api.endpoints._password import limited_password
 from kwik.auth import CheckedAccount, IssuedSession, LoginAttempt, refresh_session
@@ -257,7 +258,7 @@ def _settings_of(request: Request | None) -> BaseKwikSettings:
     if request is None:
         msg = "logout needs the settings, or the request, to read a refresh token"
         raise TypeError(msg)
-    return request.app.state.settings
+    return state_of(request).settings
 
 
 async def _sign_out(session_id: str, *, with_impersonator: bool, store: AuthSessionStore) -> dict[str, Any] | None:
@@ -543,7 +544,7 @@ async def _clear_counts(request: Request, *, email: str, user_id: int | None) ->
     """Let somebody whose reset token is right log in at once, and ask for another link, as this one ends the others."""
     if (limiter := _limiter_of(request)) is not None:
         await limiter.succeeded(LoginAttempt(username=email, address=_address_of(request), request=request))
-    limiters = getattr(request.app.state, "password_reset_limiters", None)
+    limiters = getattr(state_of(request), "password_reset_limiters", None)
     if limiters is not None and user_id is not None:
         await limiters.account.succeeded(_attempt_to_mail(user_id, request))
 

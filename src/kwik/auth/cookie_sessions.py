@@ -15,6 +15,7 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from kwik._routes import AccessRule, with_rule
 from kwik._sqlalchemy_private import has_free_connection
+from kwik._state import state_of
 from kwik.database import _commit_own_transaction, _session_itself, async_session_scope
 from kwik.exceptions import NotSignedInError
 from kwik.logging import logger
@@ -165,7 +166,7 @@ class CookieSessions[Row: CookieSessionColumns]:
             TypeError: If `columns` has one that kwik sets.
 
         """
-        settings = request.app.state.settings
+        settings = state_of(request).settings
         _refuse_other_sites(request, settings)
         if taken := _COLUMNS & columns.keys():
             msg = f"kwik sets these columns itself: {', '.join(sorted(taken))}"
@@ -199,7 +200,7 @@ class CookieSessions[Row: CookieSessionColumns]:
             OtherOriginError: If a page of another origin has caused the request.
 
         """
-        settings = request.app.state.settings
+        settings = state_of(request).settings
         _refuse_other_sites(request, settings)
         response.headers.append("Set-Cookie", _deletion(self._cookie, path=self._path, settings=settings))
         token = _read_cookie(request, self._cookie, settings)
@@ -283,7 +284,7 @@ class CookieSessions[Row: CookieSessionColumns]:
 
     async def _find(self, request: Request, session: AsyncSession) -> Row:
         """Return the row of the session of the request, and write the time of its use."""
-        settings = request.app.state.settings
+        settings = state_of(request).settings
         _refuse_other_sites(request, settings)
         token = _read_cookie(request, self._cookie, settings)
         if token is None:
@@ -299,7 +300,7 @@ class CookieSessions[Row: CookieSessionColumns]:
         if self._idle is not None and row.last_seen_at <= now - self._idle / _PART_OF_IDLE:
             write = self._write_of_use(row.key, now, self._idle)
             if has_begun:
-                await self._execute_apart(write, request.app.state.SessionLocal)
+                await self._execute_apart(write, state_of(request).SessionLocal)
             else:
                 await session.execute(write)
                 await _commit_own_transaction(session)

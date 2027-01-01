@@ -4,7 +4,7 @@ E-mail over SMTP, with what Python has for it.
 An `Email` is what to send, a `MailSender` sends it. `SmtpSender` does so through the mail server of the `MailSettings`,
 and `MemorySender` keeps what it is given, for tests:
 
-    sender = SmtpSender(MailSettings())
+    sender = SmtpSender(MailSettings())  # or SmtpSender(), with the fields of these in the settings of the application
     await sender.send(Email(to="ada@example.com", subject="Your loan", text="It ends tomorrow."))
 
 There are no templates, no queue and no second attempts here. What fails raises a `MailError`, which says whether trying
@@ -22,19 +22,23 @@ from email.errors import NonASCIILocalPartDefect, ObsoleteHeaderDefect
 from email.headerregistry import Address
 from email.message import EmailMessage
 from email.utils import format_datetime, make_msgid
-from typing import TYPE_CHECKING, Final, Literal, Protocol, Self
+from typing import TYPE_CHECKING, Final, Literal, Protocol, Self, cast
 
 import idna
 from pydantic import NonNegativeInt, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings
 
+from kwik._callables import describe_callable
+from kwik._parts import hands_on
 from kwik.concurrency import run_blocking
 from kwik.logging import logger
-from kwik.settings import _KWIK_SETTINGS_CONFIG, _derive
+from kwik.settings import _KWIK_SETTINGS_CONFIG, _current_settings, _derive, _known_kind_of_settings, _require_settings
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Sequence
 
+# For the error of a sender that has no settings: who has none, and how to give them.
+_WITHOUT_SETTINGS: Final = ("SmtpSender", "SmtpSender(MailSettings())")
 # Every relay takes a message in ASCII.
 _POLICY: Final = policy.SMTP.clone(cte_type="7bit")
 _PORTS: Final = {"starttls": 587, "tls": 465, "none": 25}
@@ -261,6 +265,24 @@ class MemorySender:
         self.sent.append(email)
 
 
+def _refuse_without_mail_server(kind: type) -> None:
+    """
+    Look whether a class of settings has the fields of `MailSettings`.
+
+    Raises:
+        TypeError: If it lacks some. The error has the line to write, and no value.
+
+    """
+    missing = MailSettings.model_fields.keys() - getattr(kind, "model_fields", {}).keys()
+    if missing:
+        msg = (
+            f"SmtpSender needs the mail server, and {describe_callable(kind)} has no {', '.join(sorted(missing))}: "
+            "derive the settings of your application from both, as class Settings(BaseKwikSettings, MailSettings), or "
+            f"give the sender its own, as {_WITHOUT_SETTINGS[1]}"
+        )
+        raise TypeError(msg)
+
+
 class SmtpSender:
     """
     A `MailSender` that hands each e-mail to the server of its settings, over a connection of its own.
@@ -268,12 +290,35 @@ class SmtpSender:
     It works in a worker thread, one of those that all blocking calls share (`kwik.concurrency.run_blocking`).
     ``timeout`` is in seconds, for the connection to each address of the server and each time that it says nothing, not
     for the whole.
+
+    Without ``settings`` each e-mail goes by the settings that the object of `kwik.settings.use_settings` has at that
+    moment: in a request those of the application that serves it. Their class needs the fields of `MailSettings`.
+
+    Raises:
+        TypeError: When it is made, if there are neither ``settings`` nor those of ``use_settings``, or if the class of
+            these is known and lacks a field of `MailSettings`. What is known only later is refused by `send`.
+
     """
 
-    def __init__(self, settings: MailSettings, *, timeout: float = 10.0) -> None:
+    def __init__(self, settings: MailSettings | None = None, *, timeout: float = 10.0) -> None:
         """Keep the settings; the connection is opened by `send`."""
-        self._settings = settings
+        self._settings = None if hands_on(settings) else settings
         self._timeout = timeout
+        if self._settings is None:
+            _require_settings(*_WITHOUT_SETTINGS)
+            kind = _known_kind_of_settings()
+            if kind is not None:
+                _refuse_without_mail_server(kind)
+
+    def _settings_now(self) -> MailSettings:
+        """Return the settings for one e-mail, and not an object whose values may change while it is sent."""
+        if self._settings is not None:
+            return self._settings
+        settings = _current_settings()
+        if settings is None:
+            _require_settings(*_WITHOUT_SETTINGS)
+        _refuse_without_mail_server(type(settings))
+        return cast("MailSettings", settings)
 
     async def send(self, email: Email) -> None:
         """
@@ -281,15 +326,17 @@ class SmtpSender:
 
         Raises:
             MailError: If the server cannot be reached, or does not take the message for everybody.
+            TypeError: If the settings in use have no mail server.
 
         """
-        message = self._compose(email)
-        await run_blocking(self._deliver, message, email.recipients)
+        settings = self._settings_now()
+        message = self._compose(email, settings)
+        await run_blocking(self._deliver, message, email.recipients, settings)
         logger.info("Sent the e-mail {} to {} recipients", message["Message-ID"], len(email.recipients))
 
-    def _compose(self, email: Email) -> EmailMessage:
+    def _compose(self, email: Email, settings: MailSettings) -> EmailMessage:
         """Return the message as the server gets it."""
-        sender = _address(self._settings.MAIL_FROM, "MAIL_FROM")
+        sender = _address(settings.MAIL_FROM, "MAIL_FROM")
         message = EmailMessage(policy=_POLICY)
         message["From"] = sender
         message["To"] = [_address(each, "to") for each in email.recipients]
@@ -307,7 +354,7 @@ class SmtpSender:
             message.add_attachment(each.content, maintype=maintype, subtype=subtype, filename=_one_line(each.filename))
         return message
 
-    def _deliver(self, message: EmailMessage, recipients: tuple[str, ...]) -> None:
+    def _deliver(self, message: EmailMessage, recipients: tuple[str, ...], settings: MailSettings) -> None:
         """
         Hand the message to the server.
 
@@ -315,7 +362,7 @@ class SmtpSender:
         """
         given = {_address(each, "to").addr_spec: each for each in recipients}
         try:
-            answers = self._transmit(message, list(given))
+            answers = self._transmit(message, list(given), settings)
         except smtplib.SMTPRecipientsRefused as error:
             # Nobody has the message, also when others were not refused: a server that answers 421 to one hangs up.
             answers, refused = error.recipients, tuple(given.values())
@@ -328,9 +375,10 @@ class SmtpSender:
             msg = f"the mail server refused {len(refused)} of {len(given)} recipients ({', '.join(map(str, codes))})"
             raise MailError(msg, is_transient=any(code // 100 != _FOR_GOOD for code in codes), refused=refused)
 
-    def _transmit(self, message: EmailMessage, recipients: list[str]) -> dict[str, tuple[int, bytes]]:
+    def _transmit(
+        self, message: EmailMessage, recipients: list[str], settings: MailSettings
+    ) -> dict[str, tuple[int, bytes]]:
         """Send the message over a new connection, and return the recipients that the server has refused."""
-        settings = self._settings
         context = ssl.create_default_context()
         if settings.MAIL_SECURITY == "tls":
             smtp: smtplib.SMTP = smtplib.SMTP_SSL(

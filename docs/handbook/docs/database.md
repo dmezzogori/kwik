@@ -271,7 +271,7 @@ def rename_project(project_id: int, name: str, user_id: int) -> None:  # registe
     runner.run(_rename_project, project_id, name, user_id)
 ```
 
-- The argument of `AsyncRunner` is a function that returns the settings, such as the settings class. It is called at the first transaction and its result is kept.
+- The argument of `AsyncRunner` is a function that returns the settings, such as the settings class. It is called at the first transaction and its result is kept. Without an argument the runner has the settings that you gave to [`use_settings`](writing-endpoints.md#use-settings).
 - `runner.transaction()` commits when its block completes, unless you pass `commit=False`, and rolls back on an exception. It runs callbacks of `after_commit` too.
 - Each `run` has an event loop, an engine and connections of its own, and closes them at its end. It can be called from several threads at once, but not where an event loop already runs, such as in an endpoint.
 - `runner.transaction()` works only inside `run`, and in tests with `task_runner`. So code that an endpoint needs too takes the session or the context as a parameter.

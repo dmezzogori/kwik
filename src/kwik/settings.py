@@ -8,7 +8,8 @@ import json
 import re
 import secrets
 from http.cookies import CookieError, SimpleCookie
-from typing import TYPE_CHECKING, Annotated, Final, Literal, Self
+from threading import RLock
+from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Final, Literal, Self, cast
 from urllib.parse import quote
 
 from pydantic import (
@@ -28,11 +29,16 @@ from pydantic import (
 from pydantic_core import PydanticUndefined
 from pydantic_settings import BaseSettings, InitSettingsSource, NoDecode, SettingsConfigDict
 
+from kwik._callables import describe_callable
+from kwik._parts import PARTS, Part, _caller, _HandsOn, handle_of, hands_on
+from kwik._state import running, running_now
 from kwik.core import BCRYPT_MAX_PASSWORD_BYTES, DEFAULT_PASSWORD_MIN_LENGTH
 from kwik.logging import LOG_LEVELS, logger
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Callable, Iterator
+
+    from kwik._state import Running
 
 # Used when no SECRET_KEY is configured. It differs in every process, so it only suits a
 # single development process: tokens die on restart and are not shared between workers.
@@ -525,3 +531,309 @@ def redacted_settings_dump(settings: BaseKwikSettings) -> dict[str, object]:
     Subclasses inherit the rule. Declare a secret with another name as a ``SecretStr``.
     """
     return {name: _redact_value(name, value) for name, value in settings.model_dump().items()}
+
+
+class _SettingsSource:
+    """
+    A class or a function of an application that makes its settings. It is called at the first read, and once.
+
+    It is a `kwik._state.Running`, for the runs of an `AsyncRunner` with a factory.
+    """
+
+    def __init__(self, make: Callable[[], object], check: Callable[[object], None] | None = None) -> None:
+        """Keep what makes the settings, and `check`, which raises for a result that is none."""
+        self._make = make
+        self._check = check
+        self._made: BaseKwikSettings | None = None
+        # Whether the function has returned the object of `use_settings`, behind which a test may put other settings.
+        self._is_of_process = False
+        # Not a plain lock: a function that reads these settings itself then ends in an error, and does not wait.
+        self._lock = RLock()
+
+    def made(self) -> BaseKwikSettings | None:
+        """Return the settings, or None when nobody has read them."""
+        return _part.made_of_process() if self._is_of_process else self._made
+
+    def kind(self) -> type | None:
+        """Return the class of the settings, or None for a function that was not called yet."""
+        made = self.made()
+        if made is not None:
+            return type(made)
+        return self._make if isinstance(self._make, type) else None
+
+    def get(self) -> BaseKwikSettings:
+        """Return the settings. An error of what makes them is raised as it is, and the next read tries again."""
+        if self._made is None and not self._is_of_process:
+            with self._lock:
+                if self._made is None and not self._is_of_process:
+                    self._call()
+        return _part.of_process() if self._is_of_process else cast("BaseKwikSettings", self._made)
+
+    def _call(self) -> None:
+        """Make the settings, and keep them."""
+        # Whoever reads first may serve a request, whose settings are not for a function of the process.
+        with running(None):
+            made = self._make()
+        if self._check is not None:
+            self._check(made)
+        if hands_on(made):
+            self._is_of_process = True
+        else:
+            self._made = cast("BaseKwikSettings", made)
+
+
+def _describe_wrong(given: object) -> str:
+    """Return what was given in the place of settings. Not the `repr` of an object, which may show what it holds."""
+    if hands_on(given):
+        return "what use_settings has returned"
+    return repr(given) if isinstance(given, type) else f"an instance of {describe_callable(type(given))}"
+
+
+class _SettingsPart(Part[BaseKwikSettings]):
+    """
+    The settings, as a part of kwik: they are given as what makes them, and a test replaces them with an instance.
+
+    What runs now has its own settings, and these count before those of the process.
+    """
+
+    def __init__(self) -> None:
+        """Begin without settings: kwik has none of its own to use in their place."""
+        super().__init__("settings", kind=BaseKwikSettings, make=self._refuse_to_make)
+        self._source: _SettingsSource | None = None
+
+    def take_from(self, make: Callable[[], BaseKwikSettings]) -> None:
+        """
+        Take the class or the function of the application, once. It is not called here.
+
+        Raises:
+            TypeError: If it is an instance, or nothing that makes settings
+            RuntimeError: If something was given already, or if a function for files has read the environment
+
+        """
+        is_class = isinstance(make, type) and issubclass(make, BaseKwikSettings)
+        is_function = callable(make) and not isinstance(make, (type, BaseKwikSettings))
+        if not is_class and not is_function:
+            msg = (
+                "use_settings takes a class derived from BaseKwikSettings or a function that returns an instance of "
+                f"one, as {self.line_to_use(self.example)}, and got {_describe_wrong(make)}"
+            )
+            raise TypeError(msg)
+        name = describe_callable(make)
+
+        def check(made: object) -> None:
+            if hands_on(made) or not isinstance(made, BaseKwikSettings):
+                msg = (
+                    f"{name}, given to use_settings, has to return an instance of a class derived from "
+                    f"BaseKwikSettings, and returned {_describe_wrong(made)}"
+                )
+                raise TypeError(msg)
+
+        with self._lock:
+            self._refuse_a_second_or_late_call()
+            self._source, self._given = _SettingsSource(make, check), name
+
+    @property
+    def example(self) -> str:
+        """The name of a class of an application, for the line that an error shows."""
+        return "Settings"
+
+    @property
+    def _used_without(self) -> str:
+        """What kwik has done without the settings, for an error."""
+        return "read the environment for a stored file"
+
+    def line_to_use(self, name: str) -> str:
+        """Return the line with which an application gives the class of this name, for an error."""
+        return f"use_settings({name})"
+
+    @property
+    def is_given(self) -> bool:
+        """Whether an application has given settings, or a test has for now."""
+        return self._replacement() is not None or self._source is not None
+
+    def _innermost(self) -> Running | None:
+        """Return what runs now and has settings of its own, else what makes those of the process."""
+        now = running_now()
+        return self._source if now is None else now
+
+    def in_use(self) -> BaseKwikSettings | None:
+        """Return the settings in use, or None when they are not made yet."""
+        replacement, innermost = self._replacement(), self._innermost()
+        return innermost.made() if replacement is None and innermost is not None else replacement
+
+    def current(self) -> BaseKwikSettings:
+        """Return what a test has given last, else the settings of what runs now, else those of the process."""
+        return self._read(self._innermost())
+
+    def of_process(self) -> BaseKwikSettings:
+        """Return what a test has given last, else the settings of the process, whatever runs now."""
+        return self._read(self._source)
+
+    def made_of_process(self) -> BaseKwikSettings | None:
+        """Return what `of_process` does, or None when they are not made yet."""
+        replacement = self._replacement()
+        return self._source.made() if replacement is None and self._source is not None else replacement
+
+    def _read(self, source: Running | None) -> BaseKwikSettings:
+        """Return what a test has given last, else the settings of `source`."""
+        replacement = self._replacement()
+        if replacement is not None:
+            return replacement
+        return self._refuse_to_make() if source is None else source.get()
+
+    def known_kind(self) -> type | None:
+        """Return the class of the settings in use, or None when only making them would tell."""
+        replacement, innermost = self._replacement(), self._innermost()
+        if replacement is not None:
+            return type(replacement)
+        return None if innermost is None else innermost.kind()
+
+    def kind_in_use(self) -> type:
+        """Return the class of what `current` returns as far as it is known, and make nothing for it."""
+        return self.known_kind() or self.kind
+
+    def for_files(self) -> UploadSettings:
+        """
+        Return the settings in use, or those of the environment when nobody has given any.
+
+        The second is a use of the part: what a file was stored with would not hold for the next one.
+        """
+        if not self.is_given:
+            with self._lock:
+                if not self.is_given:
+                    # Only these: the whole `BaseKwikSettings` would need the secret key in production.
+                    settings = UploadSettings()
+                    self._first_use = self._first_use or _caller()
+                    return settings
+        return self.current()
+
+    def require(self, who: str, line: str) -> None:
+        """Raise a `TypeError` that names both ways to give `who` its settings, if an application has given none."""
+        if not self.is_given:
+            msg = (
+                f"{who} has no settings: write `settings = {self.line_to_use(self.example)}` beside your models, in a "
+                f"module that is imported before this line runs, or give them here, as {line}"
+            )
+            raise TypeError(msg)
+
+    def _refuse_to_make(self) -> BaseKwikSettings:
+        """Raise the error for a read where there are no settings."""
+        msg = f"there are no settings: write `settings = {self.line_to_use(self.example)}` beside your models"
+        raise TypeError(msg)
+
+
+# What makes the comparison of pydantic read the values of the settings, and not only their class.
+_READ_BY_COMPARISON: Final = frozenset(
+    {"__pydantic_extra__", "__pydantic_fields_set__", "__pydantic_generic_metadata__", "__pydantic_private__"}
+)
+
+
+class _HandsOnSettings(_HandsOn):
+    """What `use_settings` returns: it also hands on what Python and pydantic do with settings besides their fields."""
+
+    __slots__ = ()
+    _kwik_part: ClassVar[_SettingsPart]
+
+    def __getattr__(self, name: str) -> Any:  # noqa: ANN401 - whatever the settings have
+        """
+        Read an attribute of the settings in use.
+
+        Some versions of pydantic ask for a name of their own in `isinstance`. The class has it, so that makes nothing.
+        """
+        if name in _READ_BY_COMPARISON:
+            return getattr(self._kwik_part.current(), name)
+        if name.startswith("__pydantic_"):
+            return getattr(self._kwik_part.kind_in_use(), name)
+        return super().__getattr__(name)
+
+    def __repr__(self) -> str:
+        """Return the `repr` of the settings, which hides the secrets."""
+        return repr(self._kwik_part.current())
+
+    def __str__(self) -> str:
+        """Return the settings as a text, which hides the secrets."""
+        return str(self._kwik_part.current())
+
+    def __format__(self, spec: str) -> str:
+        """Return the settings as they are in an f-string."""
+        return format(self._kwik_part.current(), spec)
+
+    def __eq__(self, other: object) -> bool:
+        """Compare the settings."""
+        return self is other or self._kwik_part.current() == other
+
+    def __hash__(self) -> int:
+        """Return the hash of the settings. Most have none, which is an error."""
+        return hash(self._kwik_part.current())
+
+    def __iter__(self) -> Iterator[tuple[str, Any]]:
+        """Return the names and the values, as `dict` asks for them."""
+        return iter(self._kwik_part.current())
+
+
+_part = _SettingsPart()
+PARTS[_part.name] = _part
+
+
+def use_settings[S: BaseKwikSettings](make: type[S] | Callable[[], S]) -> S:
+    """
+    Give kwik the settings of the application, and return an object that reads as they do.
+
+    An application calls it once, in a module that the others import: ``settings = use_settings(Settings)``. It takes
+    the class, or a function that returns the settings, which is called at the first read. `Kwik`, `AsyncRunner`,
+    `SmtpSender` and the functions for files then need no settings of their own.
+
+    The object has the settings of the application that serves the request, or of the run of an `AsyncRunner` with a
+    factory of its own, and else those of the process. In a test, `kwik.testing.using` comes before all of them. So read
+    a field where you need it: a value that a module keeps is that of the process.
+
+    Raises:
+        TypeError: If `make` is an instance, or nothing that makes settings. A function that returns something else
+            raises it at the first read.
+        RuntimeError: If it was called already, or if a function for files has read the environment
+
+    """
+    _part.take_from(make)
+    return cast("S", handle_of(_part, base=_HandsOnSettings))
+
+
+def _current_settings() -> BaseKwikSettings | None:
+    """Return the settings that the object of `use_settings` reads, or None where there are none at all."""
+    return _part.current() if _part.is_given or running_now() is not None else None
+
+
+def _known_kind_of_settings() -> type | None:
+    """Return the class of the settings in use, or None when only making them would tell."""
+    return _part.known_kind()
+
+
+def _require_settings(who: str, line: str) -> None:
+    """
+    Look whether an application, or a test for now, has given settings, and make none.
+
+    Raises:
+        TypeError: If not. The error names `who` needs them and both ways to give them, of which `line` is the second.
+
+    """
+    _part.require(who, line)
+
+
+def _upload_settings(given: UploadSettings | None) -> UploadSettings:
+    """Return the settings for one call of a function for files: `given`, else those in use, else the environment."""
+    return _part.for_files() if given is None or hands_on(given) else given
+
+
+def _settings_to_keep(given: BaseKwikSettings | None, who: str, line: str) -> BaseKwikSettings:
+    """
+    Return the settings for something that keeps them for its life: `given`, else those of the process.
+
+    The object of `use_settings` counts as none: what it reads may change, and be that of another application.
+
+    Raises:
+        TypeError: As `_require_settings`
+
+    """
+    if given is not None and not hands_on(given):
+        return given
+    _require_settings(who, line)
+    return _part.of_process()

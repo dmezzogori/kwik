@@ -18,6 +18,7 @@ from fastapi import Depends, WebSocket
 from fastapi.requests import HTTPConnection  # noqa: TC002 - FastAPI resolves annotations at runtime
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
+from kwik._state import state_of
 from kwik.auth import AuthSessionStore, require_active_session
 from kwik.auth.store import _application_store
 from kwik.exceptions.auth import InvalidBearerTokenError, MissingBearerTokenError
@@ -72,7 +73,7 @@ async def _get_auth_session_store(
     database session and the settings, so a store bound to that session needs no
     dependency override.
     """
-    return _application_store(request.app, request=request, session=session, settings=settings)
+    return _application_store(state_of(request), request=request, session=session, settings=settings)
 
 
 AuthSessions = Annotated[AuthSessionStore | None, Depends(_get_auth_session_store)]

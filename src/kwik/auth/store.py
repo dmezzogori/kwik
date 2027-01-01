@@ -22,6 +22,7 @@ if TYPE_CHECKING:
     from fastapi import FastAPI
     from fastapi.requests import HTTPConnection
     from sqlalchemy.ext.asyncio import AsyncSession
+    from starlette.datastructures import State
 
     from kwik.settings import BaseKwikSettings
 
@@ -229,13 +230,13 @@ def _describe_result(result: object, problem: str) -> str:
 
 
 def _application_store(
-    app: FastAPI, *, request: HTTPConnection | None, session: AsyncSession, settings: BaseKwikSettings | None = None
+    state: State, *, request: HTTPConnection | None, session: AsyncSession, settings: BaseKwikSettings | None = None
 ) -> AuthSessionStore | None:
     """
-    Return the store instance of ``app``, else the store its factory builds, else None.
+    Return the store instance of a ``state``, else the store its factory builds, else None.
 
     The factory is called with ``request``, ``session`` and ``settings``. Without ``settings`` it gets
-    ``app.state.settings``, which is read only when there is a factory.
+    ``state.settings``, which is read only when there is a factory.
 
     Only an application that configures neither has no store. Whatever a factory returns that is no store, as
     ``_store_problem`` tells, is refused, None included: taken for the absence of a store, it would let tokens pass
@@ -245,13 +246,13 @@ def _application_store(
         TypeError: If the factory returns anything that is no store.
 
     """
-    store: AuthSessionStore | None = getattr(app.state, "auth_session_store", None)
+    store: AuthSessionStore | None = getattr(state, "auth_session_store", None)
     if store is not None:
         return store
-    factory = getattr(app.state, "auth_session_store_factory", None)
+    factory = getattr(state, "auth_session_store_factory", None)
     if factory is None:
         return None
-    built = factory(request, session, app.state.settings if settings is None else settings)
+    built = factory(request, session, state.settings if settings is None else settings)
     problem = _store_problem(built)
     if problem is not None:
         raise _factory_error(factory, _describe_result(built, problem))
@@ -272,4 +273,4 @@ def store_for(app: FastAPI, session: AsyncSession) -> AuthSessionStore | None:
             returns an instance with every method of ``AuthSessionStore``, all of them coroutine functions.
 
     """
-    return _application_store(app, request=None, session=session)
+    return _application_store(app.state, request=None, session=session)

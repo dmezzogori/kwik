@@ -16,6 +16,7 @@ from fastapi.requests import HTTPConnection  # noqa: TC002 - FastAPI resolves an
 from sqlalchemy.exc import PendingRollbackError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from kwik._state import state_of
 from kwik.auth.sign_in_events import _events_wait, _tell_waiting
 from kwik.database import async_session_scope
 from kwik.exceptions.auth import SessionRevokedError
@@ -50,7 +51,7 @@ async def _get_session(request: HTTPConnection) -> AsyncGenerator[AsyncSession]:
     authenticates by passing the token that the client sends, ``Session``, ``Settings`` and
     ``AuthSessions`` to ``kwik.security.authenticate_from_token``.
     """
-    session: AsyncSession = request.app.state.SessionLocal()
+    session: AsyncSession = state_of(request).SessionLocal()
     is_last_commit = False
     try:
         async with _events_wait(request), async_session_scope(session=session, commit=True) as session:

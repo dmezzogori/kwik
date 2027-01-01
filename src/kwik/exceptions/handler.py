@@ -11,6 +11,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from starlette.responses import JSONResponse
 
 from kwik._callables import is_coroutine_callable
+from kwik._state import settings_if_any
 from kwik.concurrency import run_blocking
 from kwik.logging import logger
 
@@ -44,9 +45,7 @@ def _describe_request(request: Request) -> str:
 def _sends_codes(request: Request | None) -> bool:
     """Return whether the application has asked for the codes of errors. One without the settings of kwik has not."""
     # A test of an application may call a handler without a request.
-    app = request.scope.get("app") if request is not None else None
-    settings = getattr(getattr(app, "state", None), "settings", None)
-    return bool(getattr(settings, "ERROR_CODES", False))
+    return bool(getattr(settings_if_any(request), "ERROR_CODES", False))
 
 
 def _respond(request: Request | None, answer: ErrorAnswer) -> JSONResponse:

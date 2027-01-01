@@ -18,11 +18,13 @@ from kwik.concurrency import run_blocking
 from kwik.database import _kwik_session, after_commit, after_rollback
 from kwik.exceptions.base import BadRequestError, FileTooLargeError, StoredFileNotFoundError
 from kwik.logging import logger
-from kwik.settings import UploadSettings
+from kwik.settings import _upload_settings
 
 if TYPE_CHECKING:
     from fastapi import UploadFile
     from sqlalchemy.ext.asyncio import AsyncSession
+
+    from kwik.settings import UploadSettings
 
 # Large enough for few reads, and small enough to keep many uploads at once out of memory.
 _CHUNK_BYTES = 65536
@@ -82,8 +84,9 @@ async def store_file(
     Args:
         in_file: The uploaded file object from FastAPI
         path: Optional subdirectory path within uploads dir (e.g., "images" creates uploads/images)
-        settings: Optional upload settings; a ``BaseKwikSettings`` is one. Defaults to
-            ``UploadSettings()`` read from the environment, which needs no secret key.
+        settings: Optional upload settings; a ``BaseKwikSettings`` is one. Defaults to those of the application, as
+            `kwik.settings.use_settings` has them. Where nobody has called that, they are ``UploadSettings()`` read
+            from the environment, which needs no secret key.
         max_size: Largest accepted size in bytes; defaults to ``settings.UPLOADS_MAX_BYTES``.
             ``0`` accepts any size.
         session: The session that writes the row of the file. The file is removed again when the transaction of the
@@ -105,10 +108,8 @@ async def store_file(
     """
     if session is not None:
         _kwik_session(session, needed_by="store_file")
-    # Read only the upload settings: the full BaseKwikSettings would require the secret key.
-    if settings is None:
-        settings = UploadSettings()
-
+    # Once, so that the limit and the directory are of the same settings.
+    settings = _upload_settings(settings)
     if max_size is None:
         max_size = settings.UPLOADS_MAX_BYTES
 
@@ -192,7 +193,7 @@ async def find_file(name: str, *, settings: UploadSettings | None = None) -> Pat
         PermissionError: If the process may not read it
 
     """
-    path, _ = await run_blocking(_look_up, settings or UploadSettings(), name)
+    path, _ = await run_blocking(_look_up, _upload_settings(settings), name)
     return path
 
 
@@ -233,7 +234,7 @@ async def file_response(
 
     """
     try:
-        path, status = await run_blocking(_look_up, settings or UploadSettings(), name)
+        path, status = await run_blocking(_look_up, _upload_settings(settings), name)
     except StoredFileNotFoundError:
         logger.warning("The stored file {!r} is missing. Answered with 404", name)
         raise
@@ -275,7 +276,7 @@ async def delete_file(
     """
     if session is not None:
         _kwik_session(session, needed_by="delete_file")
-    path = await run_blocking(_path_of, settings or UploadSettings(), name)
+    path = await run_blocking(_path_of, _upload_settings(settings), name)
     removal = _Removal(path, name)
     if session is None:
         await run_blocking(removal)

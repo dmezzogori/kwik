@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from ipaddress import IPv6Address, IPv6Network, ip_address
 from typing import TYPE_CHECKING, Final, Protocol
 
+from kwik._state import state_of
 from kwik.auth.store import _protocol_problem, _refuse
 from kwik.exceptions import AuthenticationFailedError, TooManyRequestsError
 from kwik.logging import logger
@@ -137,7 +138,7 @@ def _check_limiter(limiter: object, argument: str) -> None:
 
 def _limiter_of(request: HTTPConnection | None) -> LoginLimiter | None:
     """Return the login limiter of the application that serves `request`, or None when there is none."""
-    return None if request is None else getattr(request.app.state, "login_limiter", None)
+    return None if request is None else getattr(state_of(request), "login_limiter", None)
 
 
 def _address_of(request: HTTPConnection) -> str | None:

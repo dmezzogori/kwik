@@ -403,6 +403,19 @@ blocking = false
 note = "An application that declares a class of its own from kwik.models.UserColumns imports that one"
 
 [[symbol]]
+name = "kwik.settings.use_settings"
+kind = "function"
+fate = "new"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Gives kwik the settings of the application: takes the class or a function that returns them, and returns an object that reads as they do"
+
+[[symbol]]
 name = "kwik.testing.fixtures.core_fixtures.admin_user"
 kind = "fixture"
 fate = "retyped"
@@ -478,7 +491,7 @@ added_params = []
 replacement = ""
 context_manager = false
 blocking = false
-note = "A context manager; replaces parts of kwik, as crud_users, for the length of a block"
+note = "A context manager; replaces parts of kwik, as crud_users, or the settings, for the length of a block"
 
 [[fixture]]
 name = "admin_user"

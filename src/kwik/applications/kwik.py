@@ -25,6 +25,7 @@ from kwik._proxy import ProxyCountMiddleware, UnknownProxyMiddleware
 from kwik._removed_names import MIGRATION_GUIDE
 from kwik._request_id import RequestIdentityMiddleware, make_error_handler
 from kwik._routes import _iter_routes, iter_all_routes, with_dependencies
+from kwik._state import ServedFastAPI, serving
 from kwik._streams import StreamHintMiddleware
 from kwik.api.endpoints.password_reset import password_reset_router
 from kwik.applications._time_zone import _check_database
@@ -56,7 +57,7 @@ from kwik.exceptions.handler import _invalid_request_handler
 from kwik.logging import _take_servers_again, logger
 from kwik.models._registry import check_models, close, require
 from kwik.routers import route_access
-from kwik.settings import redacted_settings_dump
+from kwik.settings import _settings_to_keep, redacted_settings_dump
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Awaitable, Callable
@@ -345,8 +346,10 @@ def _make_lifespan(
             await _check_database(engine)
 
             if seed_db is not None:
-                async with async_session_scope(session=app.state.SessionLocal(), commit=True) as session:
-                    await seed_db(session, settings)
+                # Noted here too, for who runs the lifespan without the application around it.
+                with serving(app):
+                    async with async_session_scope(session=app.state.SessionLocal(), commit=True) as session:
+                        await seed_db(session, settings)
 
             _warn_if_overrides_in_production(app, settings)
             _warn_if_session_tokens_live_longer(app, settings)
@@ -409,7 +412,7 @@ class Kwik:
     def __init__(  # noqa: PLR0913
         self,
         *,
-        settings: BaseKwikSettings,
+        settings: BaseKwikSettings | None = None,
         api_router: APIRouter,
         seed_db: SeedDb | None = None,
         auth_session_store: AuthSessionStore | None = None,
@@ -423,6 +426,9 @@ class Kwik:
     ) -> None:
         """
         Initialize Kwik application with API router and an optional auth session store.
+
+        Without `settings` the application has those that `kwik.settings.use_settings` was given. It keeps them for its
+        life, so what it is given later changes nothing. An argument wins, and is for this application alone.
 
         `seed_db` is a coroutine function called with a database session and the settings at every
         start-up; the session is committed when it returns and rolled back when it raises.
@@ -466,12 +472,12 @@ class Kwik:
         Raises
         ------
         TypeError
-            When `seed_db` is neither a coroutine function nor an object with an async `__call__`,
-            `auth_session_store` is a class, lacks a method or has one that is no coroutine function,
-            `auth_session_store_factory` is a coroutine function, a generator function or an async
-            generator function, none of which returns the store, `login_limiter` is a class, lacks a
-            method or has one that is no coroutine function, or `send_password_reset` or
-            `on_sign_in_event` is no coroutine function.
+            When there are neither `settings` nor those of `use_settings`, `seed_db` is neither a coroutine
+            function nor an object with an async `__call__`, `auth_session_store` is a class, lacks a method
+            or has one that is no coroutine function, `auth_session_store_factory` is a coroutine function, a
+            generator function or an async generator function, none of which returns the store,
+            `login_limiter` is a class, lacks a method or has one that is no coroutine function, or
+            `send_password_reset` or `on_sign_in_event` is no coroutine function.
         ValueError
             When both `auth_session_store` and `auth_session_store_factory` are given, or
             `password_reset_limiters` without `send_password_reset`.
@@ -496,6 +502,7 @@ class Kwik:
         if password_reset_limiters is not None and send_password_reset is None:
             msg = "password_reset_limiters needs send_password_reset: without it nobody can ask for a link"
             raise ValueError(msg)
+        settings = _settings_to_keep(settings, "Kwik", "Kwik(settings=Settings(), ...)")
         self.settings = settings
         self._seed_db = seed_db
         self._auth_session_store = auth_session_store
@@ -584,7 +591,7 @@ class Kwik:
         Register the api_router, and the routes for a forgotten password where the application sends a link.
         Register the handlers of `KwikError`, of `ValueError` and of the errors of the database that have an answer.
         """
-        app = FastAPI(
+        app = ServedFastAPI(
             telemetry=self._telemetry,
             title=self.settings.PROJECT_NAME,
             # Without an OpenAPI URL FastAPI serves neither the document nor /docs and /redoc.
@@ -597,6 +604,7 @@ class Kwik:
             # Commit every route's session before its response is sent.
             dependencies=[Depends(_commit_session, scope="function")],
         )
+        app.made_with = self.settings
         # Set here rather than in the lifespan so they are readable before startup.
         app.state.auth_session_store = self._auth_session_store
         app.state.auth_session_store_factory = self._auth_session_store_factory

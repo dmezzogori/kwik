@@ -49,6 +49,8 @@ from kwik.settings import BaseKwikSettings
 class AppSettings(BaseKwikSettings, MailSettings): ...
 ```
 
+If you give this class to [`use_settings`](writing-endpoints.md#use-settings), `SmtpSender()` needs no argument, and can be made once for a module. It reads the settings at each e-mail: in a request those of the application that serves it. A class without the fields of `MailSettings` is a `TypeError` when the sender is made, or at the first e-mail if `use_settings` got a function that has not run yet.
+
 ## In an endpoint {#endpoint}
 
 Let a dependency give the sender, so that a test can replace it. To make one costs nothing: each `send` opens a connection of its own.
@@ -67,6 +69,8 @@ async def get_mail_sender(settings: Annotated[AppSettings, Depends(get_settings)
 
 Mail = Annotated[MailSender, Depends(get_mail_sender)]
 ```
+
+With `use_settings` the function has no parameter and returns `SmtpSender()`.
 
 Send with [`after_commit`](database.md#after-commit), so that no mail tells of what was rolled back:
 
@@ -106,7 +110,7 @@ async def send_or_keep(mail: MailSender, email: Email) -> Email | None:
     return None
 ```
 
-That `send` returns means that the server has the message, and not that it arrives. `SmtpSender(settings, timeout=...)` is how many seconds it waits each time that the server says nothing, 10 unless you say otherwise; there is no limit for the whole.
+That `send` returns means that the server has the message, and not that it arrives. The `timeout` of `SmtpSender` is how many seconds it waits each time that the server says nothing, 10 unless you say otherwise; there is no limit for the whole.
 
 The text of the error has the code of the server, and no address. The log has one line for each message that was sent, with its id and the number of recipients. The texts and the attachments of an `Email` are not in its `repr` either, because a text may have a link that is a secret.
 

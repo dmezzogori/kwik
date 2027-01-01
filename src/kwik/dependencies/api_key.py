@@ -20,6 +20,7 @@ from fastapi import Depends, Header, HTTPException, status
 from sqlalchemy import or_, select, update
 
 from kwik._security_core import hash_api_key
+from kwik._state import settings_if_any
 from kwik.crud import Context, UserCtx
 from kwik.database import _commit_own_transaction, _session_itself, set_audit_user
 from kwik.models._registry import declared
@@ -149,7 +150,7 @@ async def _verify_api_key(
             await _commit_own_transaction(session)
 
     # An application may call this itself, without the settings of kwik.
-    settings = getattr(getattr(request.scope.get("app"), "state", None), "settings", None)
+    settings = settings_if_any(request)
     if getattr(settings, "RECORD_AUDIT_USER", False):
         set_audit_user(session, user.id)
 

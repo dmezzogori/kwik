@@ -31,6 +31,7 @@ from sqlalchemy.orm import Mapped, Mapper, mapped_column
 
 from kwik._security_core import _signing_key
 from kwik._sqlalchemy_private import has_free_connection
+from kwik._state import state_of
 from kwik.auth.limiter import (
     _FORGET_FEW_AFTER,
     _FORGET_MANY_AFTER,
@@ -260,7 +261,7 @@ class SqlLoginLimiter(_CountingLimiter):
         if attempt.request is None:
             msg = "SqlLoginLimiter needs the request of an attempt, whose application has the key and the database"
             raise TypeError(msg)
-        secret = _signing_key(attempt.request.app.state.settings).encode()
+        secret = _signing_key(state_of(attempt.request).settings).encode()
         purpose, network, account = attempt.counted
         return {
             "this_key": _digest(secret, _USE_OF_THE_KEY, purpose, network, account),
@@ -276,7 +277,7 @@ class SqlLoginLimiter(_CountingLimiter):
             sqlalchemy.exc.TimeoutError: If no connection is free within a second.
 
         """
-        factory = self._session_factory or attempt.request.app.state.SessionLocal  # type: ignore[union-attr]
+        factory = self._session_factory or state_of(attempt.request).SessionLocal  # type: ignore[arg-type]
         async with async_session_scope(session=factory(), commit=True) as session:
             bind = session.sync_session.get_bind(**self._bind_arguments)
             # Only the wait for a connection that somebody else has is cut short. One that is being opened is not: cut

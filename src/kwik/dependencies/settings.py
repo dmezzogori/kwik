@@ -11,6 +11,7 @@ from typing import Annotated
 from fastapi import Depends
 from fastapi.requests import HTTPConnection  # noqa: TC002 - FastAPI resolves annotations at runtime
 
+from kwik._state import state_of
 from kwik.settings import BaseKwikSettings
 
 
@@ -22,7 +23,7 @@ async def _get_settings(request: HTTPConnection) -> BaseKwikSettings:
 
         AppSettings = Annotated[MySettings, Depends(get_settings)]
     """
-    return request.app.state.settings
+    return state_of(request).settings
 
 
 # One function under both names: an override of either in `app.dependency_overrides` counts for the other too.
