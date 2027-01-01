@@ -82,12 +82,12 @@ Focus on these specific ruff error codes: **${input:errorCodes:Enter error code(
 - Move type-only imports to `if TYPE_CHECKING:` blocks to avoid circular imports
 - Keep runtime imports outside TYPE_CHECKING when FastAPI needs them for route generation
 - **CRITICAL**: FastAPI requires actual imports for dependency injection, response models, and route parameter types
-- Be cautious with forward references in FastAPI route signatures - use string literals when necessary
+- What a FastAPI route signature names must be defined or imported at run time, before the route is declared
 - Import order: stdlib, third-party (FastAPI, Pydantic), local imports
 
 ### Pydantic Model Patterns
 - Use `BaseModel` from `pydantic` for all data models
-- Prefer `from __future__ import annotations` for cleaner forward references
+- Do not add `from __future__ import annotations`: Python 3.14 needs none for forward references
 - Use `Field(...)` from pydantic for field validation and metadata
 - For model configuration, use `Config` class in Pydantic V1: `class Config: str_strip_whitespace = True`
 - Use proper type hints: `str | None` instead of `Optional[str]` (Python 3.10+)
@@ -99,7 +99,7 @@ Focus on these specific ruff error codes: **${input:errorCodes:Enter error code(
 - Request/response models should inherit from `BaseModel` and be importable
 
 ### Type Annotations and Forward References
-- Use string literals for forward references: `'ModelName'` instead of bare ModelName
+- Write forward references without quotes: `ModelName`, not `'ModelName'`
 - Call `model_rebuild()` after all models are defined if using forward references
 - Add missing return type annotations for all functions and methods
 - Use proper generic types: `list[str]` instead of `List[str]` (Python 3.9+)
@@ -120,8 +120,6 @@ Focus on these specific ruff error codes: **${input:errorCodes:Enter error code(
 
 ### Safe TYPE_CHECKING Patterns
 ```python
-from __future__ import annotations
-
 from typing import TYPE_CHECKING
 from pydantic import BaseModel
 from fastapi import FastAPI, Depends
@@ -151,7 +149,7 @@ app = FastAPI()
 async def endpoint(
     request: RequestModel,  # Needs RequestModel at runtime
     dep: str = Depends(dependency_function),  # Needs dependency_function at runtime
-) -> ResponseModel:  # Can use string literal if needed: -> "ResponseModel"
+) -> ResponseModel:
     return ResponseModel(result="success")
 ```
 

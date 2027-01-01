@@ -52,6 +52,20 @@ blocking = false
 note = "The application's schemas of users, for build_api_router(user_schemas=...)"
 
 [[symbol]]
+name = "kwik.api.api.build_api_router"
+kind = "function"
+fate = "retyped"
+aliases = ["kwik.api.build_api_router"]
+instance_of = ""
+bases = []
+added_params = ["user_schemas", "role_schemas", "permission_schemas"]
+optional_params = ["user_schemas", "role_schemas", "permission_schemas"]
+replacement = ""
+context_manager = false
+blocking = false
+note = "user_schemas, role_schemas and permission_schemas give kwik's routes the application's schemas"
+
+[[symbol]]
 name = "kwik.api.endpoints.users._get_update_schema"
 kind = "function"
 fate = "new"
@@ -63,6 +77,20 @@ replacement = ""
 context_manager = false
 blocking = false
 note = "Gives update_myself the schema for an update that the application has given to build_api_router"
+
+[[symbol]]
+name = "kwik.api.endpoints.users.update_myself"
+kind = "function"
+fate = "coroutine"
+aliases = []
+instance_of = ""
+bases = []
+added_params = ["update_schema"]
+optional_params = ["update_schema"]
+replacement = ""
+context_manager = false
+blocking = false
+note = "Awaited; update_schema is the application's schema for an update, for a self_update with fields of its own"
 
 [[symbol]]
 name = "kwik.auth.LinkedLoginColumns"
