@@ -113,6 +113,8 @@ NO_PASSWORD = None
 HASH = "a hash"
 TWO = 2
 ONE_DAY = timedelta(days=1)
+# How the statement begins that looks at a new link.
+CUT_OR_NOT = "SELECT kwik_link.provider AS provider, kwik_link.subject AS subject"
 CASCADES = {("user_id", "users.id", "CASCADE")}
 
 
@@ -346,11 +348,21 @@ class TestColumns:
             NCHAR(LONGEST),
             String(LONGEST).with_variant(CHAR(LONGEST), "postgresql"),
             Enum("a", "b", name="kwik_test_enum"),
+            Enum("a", "b"),
             Integer(),
             LargeBinary(),
             LowerCase(LONGEST),
         ],
-        ids=["CHAR", "NCHAR", "a variant", "an enum", "a number", "bytes", "a type of the application"],
+        ids=[
+            "CHAR",
+            "NCHAR",
+            "a variant",
+            "an enum",
+            "an enum without a name",
+            "a number",
+            "bytes",
+            "a type of the application",
+        ],
     )
     def test_a_column_that_does_not_keep_a_text(self, kind: TypeEngine[Any], name: str) -> None:
         """PostgreSQL fills a `CHAR` with spaces and passes over them, and a type of one's own may change a text."""
@@ -610,6 +622,33 @@ class TestLinking:
         with pytest.raises(IntegrityError, match="null value"):
             await logins.link(user=user, provider=PROVIDER, subject=SUBJECT, session=session, columns={"note": null()})
         assert await count(session) == 0
+
+    @pytest.mark.parametrize("name", ["provider", "subject"])
+    async def test_a_link_that_the_database_has_cut(self, session: KwikAsyncSession, user: User, name: str) -> None:
+        """A migration made the column shorter than the class says: the link would be that of another person."""
+        await session.execute(text(f"ALTER TABLE {Login.__tablename__} ALTER {name} TYPE varchar({SHORT_SUBJECT})"))
+        given: dict[str, Any] = {"provider": "b", "subject": "1", "session": session} | {name: "abcdefghij"}
+        with pytest.raises(RuntimeError, match=rf"^the {name} of Login is shorter in the database") as refused:
+            await logins.link(user=user, **(given | {name: "abcdefghij  "}))
+
+        assert "abc" not in str(refused.value)
+        assert await count(session) == 0
+        assert not session.new
+        assert await logins.find(**given) is None
+        # What fits is linked, and the transaction has gone on.
+        made = await logins.link(user=user, **given)
+        assert await logins.find(**given) is made
+
+    async def test_what_is_sent_for_a_link(self, session: KwikAsyncSession, user: User) -> None:
+        """A new one is read once after it was written, and one that is there is not looked at for that."""
+        await session.flush()
+        sent = []
+        for _ in range(2):
+            with captured_statements(session) as statements:
+                await link(session, user)
+            sent.append([each for each in statements if each.startswith(("INSERT", CUT_OR_NOT))])
+        (written, read), nothing = sent
+        assert (written.split()[0], read.startswith(CUT_OR_NOT), nothing) == ("INSERT", True, [])
 
     async def test_a_link_that_a_rule_hides(self, session: KwikAsyncSession, user: User) -> None:
         """The person is linked, and the application does not want to see it."""

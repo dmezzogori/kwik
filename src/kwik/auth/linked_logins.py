@@ -97,9 +97,14 @@ def _limit_of(model: type, name: str, column: Column) -> int:
 
     """
     dialect = postgresql.dialect()
-    # What a variant of the type is there, whose name only its text in a `CREATE TABLE` has.
-    kept, written = column.type.dialect_impl(dialect), column.type.compile(dialect=dialect)
-    if not isinstance(kept, String) or isinstance(kept, Enum) or written.startswith(("CHAR", "NCHAR")):
+    # What a variant of the type is there.
+    kept = column.type.dialect_impl(dialect)
+    if (
+        not isinstance(kept, String)
+        or isinstance(kept, Enum)
+        # Only its text in a `CREATE TABLE` has the name of the type, and an `Enum` without a name has no such text.
+        or column.type.compile(dialect=dialect).startswith(("CHAR", "NCHAR"))
+    ):
         msg = (
             f"the {name} of {model.__name__} must keep a text as it is, or a login there could lead to the account of "
             f"somebody else: give the column a String or a Text, and not {column.type!r}"
@@ -228,6 +233,8 @@ class LinkedLogins[L: LinkedLoginColumns]:
             UserNotFoundError: If the user is gone
             TypeError: If ``columns`` has one that kwik sets, or a name that is no column; as `find`
             ValueError: If the user has no id, since nothing has flushed them yet; as `find`
+            RuntimeError: If the database has cut ``provider`` or ``subject``, since its column is shorter than the
+                class says. There is no link then, and the transaction can go on
 
         """
         _check_names(provider, subject, self._limits)
@@ -247,6 +254,8 @@ class LinkedLogins[L: LinkedLoginColumns]:
                 async with refuse_duplicate(session, self.model):  # type: ignore[arg-type]
                     link = self.model(**own)
                     session.add(link)
+                    await session.flush()
+                    await self._refuse_cut(link.id, provider=provider, subject=subject, session=session)
             except IntegrityError:
                 # Another request was first, and the constraint has no name in the model by which it would be known.
                 there = await self._look_up(provider, subject, session)
@@ -354,6 +363,24 @@ class LinkedLogins[L: LinkedLoginColumns]:
         if there is None and rows:
             raise DuplicatedEntityError
         return there
+
+    async def _refuse_cut(self, link_id: int, *, session: AsyncSession, **given: str) -> None:
+        """
+        Raise if a link that was written just now has another ``provider`` or ``subject`` than it was `given`.
+
+        `_limit_of` goes by the class, and a migration may have made the column shorter. PostgreSQL cuts spaces off then
+        without an error, and the link would be that of another person.
+        """
+        statement = select(*(self._written[name].label(name) for name in given)).where(self._written["id"] == link_id)
+        for row in await written_rows(session, self.model, statement):
+            for name, value in given.items():
+                if getattr(row, name) != value:
+                    msg = (
+                        f"the {name} of {self.model.__name__} is shorter in the database than in the class, and the "
+                        "database has cut what it was given: the link would lead somebody else to the account. Make "
+                        "the column as long as the class says, or write its length into the class"
+                    )
+                    raise RuntimeError(msg)
 
     async def _still_leads(self, link: Mapping[str, object], session: AsyncSession, account: Row | None) -> bool:
         """
