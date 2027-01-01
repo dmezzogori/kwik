@@ -233,8 +233,8 @@ class LinkedLogins[L: LinkedLoginColumns = Any]:
             UserNotFoundError: If the user is gone
             TypeError: If ``columns`` has one that kwik sets, or a name that is no column; as `find`
             ValueError: If the user has no id, since nothing has flushed them yet; as `find`
-            RuntimeError: If the database has cut ``provider`` or ``subject``, since its column is shorter than the
-                class says. There is no link then, and the transaction can go on
+            RuntimeError: If the database has another ``provider`` or ``subject`` than it was given, as when it has cut
+                one whose column is shorter than the class says. There is no link then, and the transaction can go on
 
         """
         _check_names(provider, subject, self._limits)
@@ -369,16 +369,17 @@ class LinkedLogins[L: LinkedLoginColumns = Any]:
         Raise if a link that was written just now has another ``provider`` or ``subject`` than it was `given`.
 
         `_limit_of` goes by the class, and a migration may have made the column shorter. PostgreSQL cuts spaces off then
-        without an error, and the link would be that of another person.
+        without an error, and the link would be that of another person. It fills a ``CHAR`` with spaces, and a listener
+        may change the value.
         """
         statement = select(*(self._written[name].label(name) for name in given)).where(self._written["id"] == link_id)
         for row in await written_rows(session, self.model, statement):
             for name, value in given.items():
                 if getattr(row, name) != value:
                     msg = (
-                        f"the {name} of {self.model.__name__} is shorter in the database than in the class, and the "
-                        "database has cut what it was given: the link would lead somebody else to the account. Make "
-                        "the column as long as the class says, or write its length into the class"
+                        f"the database has another {name} of {self.model.__name__} than it was given, and the link "
+                        "could lead somebody else to the account. Usually the column is shorter there than the class "
+                        "says: make it as long, or write its length into the class. Or something has changed the value"
                     )
                     raise RuntimeError(msg)
 

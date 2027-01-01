@@ -257,20 +257,15 @@ assert str(select(ApiKey)).endswith(joined), str(select(ApiKey))
 """)
 
     @pytest.mark.parametrize(
-        ("mapped_as", "declaration"),
+        "declaration",
         [
-            (
-                "relationship",
-                """
+            """
     roles: Mapped[list[Role]] = relationship(
         secondary=lambda: UserRole.__table__, primaryjoin=lambda: User.id == UserRole.user_id, viewonly=True,
         lazy="selectin",
     )
 """,
-            ),
-            (
-                "relationship",
-                """
+            """
     @declared_attr
     def roles(cls) -> Mapped[list[Role]]:
         return relationship(
@@ -278,28 +273,23 @@ assert str(select(ApiKey)).endswith(joined), str(select(ApiKey))
             viewonly=True,
         )
 """,
-            ),
-            ("relationship", "    roles: Mapped[list[Role]]"),
-            (
-                "relationship",
-                """
+            "    roles: Mapped[list[Role]]",
+            """
     permissions = property(lambda self: [])
     role_names: Mapped[str] = mapped_column("roles")
     permission_names: Mapped[str] = mapped_column("permissions")
 """,
-            ),
-            ("synonym", '    roles = synonym("name")'),
-            ("relationship", "    permissions: ClassVar[list[str]] = []"),
-            ("relationship", "    permissions: ClassVar[list[str]]"),
+            "    permissions: ClassVar[list[str]] = []",
+            "    permissions: ClassVar[list[str]]",
         ],
-        ids=["again", "again, by a function", "its type", "other names", "a synonym", "a list", "no value"],
+        ids=["again", "again, by a function", "its type", "other names", "a list", "no value"],
     )
-    def test_what_may_have_the_name_of_a_relationship(self, mapped_as: str, declaration: str) -> None:
-        """Whatever is no column: then somebody has meant it, or nothing of kwik is replaced."""
+    def test_what_may_have_the_name_of_a_relationship(self, declaration: str) -> None:
+        """A relationship, or what SQLAlchemy does not map: somebody has meant it, or nothing of kwik is replaced."""
         run_python(f"""
 from typing import ClassVar
 from sqlalchemy import inspect
-from sqlalchemy.orm import RelationshipProperty, SynonymProperty, declared_attr, synonym
+from sqlalchemy.orm import RelationshipProperty, declared_attr
 from kwik.models.plain import Permission, Role
 
 class User(UserColumns, Base):
@@ -308,24 +298,53 @@ class User(UserColumns, Base):
 
 configure_mappers()
 attributes = inspect(User).attrs
-kinds = {{"relationship": RelationshipProperty, "synonym": SynonymProperty}}
-assert isinstance(attributes["roles"], kinds["{mapped_as}"])
+assert isinstance(attributes["roles"], RelationshipProperty)
 assert "permissions" not in attributes
 """)
 
-    def test_a_column_of_a_table_under_another_name(self) -> None:
-        """The database may have a column `roles` or `permissions`, if the attribute has another name."""
+    @pytest.mark.parametrize(
+        ("base", "declaration"),
+        [
+            (
+                "",
+                """
+    role_names = __table__.c.roles
+    permission_names = column_property(__table__.c.permissions)
+""",
+            ),
+            ("", '    __mapper_args__ = {"exclude_properties": ["roles", __table__.c.permissions]}'),
+            ("", '    __mapper_args__ = {"include_properties": [each.key for each in columns_of_a_user()]}'),
+            ("", '    __mapper_args__ = {"column_prefix": "_"}'),
+            (
+                "",
+                """
+    role_names = __table__.c.roles
+
+    @declared_attr.directive
+    def __mapper_args__(cls) -> dict[str, str]:
+        return {"exclude_properties": "permissions"}
+""",
+            ),
+            ('    __mapper_args__ = {"exclude_properties": {"roles", "permissions"}}', ""),
+        ],
+        ids=["other names", "excluded", "not included", "a prefix", "by a function", "by the base"],
+    )
+    def test_a_column_of_a_table_under_another_name(self, base: str, declaration: str) -> None:
+        """The database may have a column `roles` or `permissions`, if the attribute of that name stays kwik's."""
         run_python(f"""
 from sqlalchemy import Column, String, Table
-from sqlalchemy.orm import column_property
+from sqlalchemy.orm import column_property, declared_attr
 from kwik.models.plain import Permission, Role
 {COLUMNS_OF_A_USER}
-class User(UserColumns, Base):
+class Shared(Base):
+    __abstract__ = True
+{base}
+
+class User(UserColumns, Shared):
     __table__ = Table(
         "users", Base.metadata, *columns_of_a_user(), Column("roles", String), Column("permissions", String)
     )
-    role_names = __table__.c.roles
-    permission_names = column_property(__table__.c.permissions)
+{declaration}
 
 configure_mappers()
 assert User.roles.property.mapper.class_ is Role
@@ -633,6 +652,55 @@ class User(UserColumns, Base):
         )
         for name in ("roles", "permissions")
     ),
+    *(
+        Refused(
+            f"a table with a column of such a name, {name}",
+            "",
+            f"""
+class User(UserColumns, Base):
+    __table__ = Table(
+        "users", MetaData(), *columns_of_a_user(), Column("roles", String), Column("les", String)
+    )
+    __mapper_args__ = {{"exclude_properties": {excluded}, "column_prefix": "{prefix}"}}
+""",
+            ("User", "'roles'", "UserColumns", f"__table__.c.{column}"),
+        )
+        for name, excluded, prefix, column in (
+            ("and another one is left out", '["les"]', "", "roles"),
+            ("which comes from a prefix", '["id"]', "ro", "les"),
+        )
+    ),
+    *(
+        Refused(
+            f"{name} of the name of a relationship",
+            "",
+            f"""
+class User(UserColumns, Base):
+    __tablename__ = "users"
+    {declaration}
+""",
+            ("User", "'roles'", "UserColumns", "another name"),
+        )
+        for name, declaration in (
+            ("an expression", "roles = column_property(literal(1))"),
+            ("an expression of a query", "roles = query_expression()"),
+            ("a synonym", 'roles = synonym("name")'),
+        )
+    ),
+    Refused(
+        "an expression of the name of the property, which a mixin makes",
+        """
+class Counted:
+    @declared_attr
+    def permissions(cls) -> Mapped[int]:
+        return column_property(literal(1))
+""",
+        """
+class User(Counted, UserColumns, Base):
+    __tablename__ = "users"
+""",
+        ("User", "'permissions'", "UserColumns", "another name"),
+    ),
     Refused(
         "a base with a metadata of its own",
         """
@@ -656,8 +724,8 @@ class TestWhatIsRefused:
     def test_a_class_that_cannot_be_the_one(self, refused: Refused) -> None:
         """A `TypeError` says what to write, and afterwards the right class can be read."""
         text = run_python(f"""
-from sqlalchemy import Column, Integer, String, Table, UniqueConstraint
-from sqlalchemy.orm import declared_attr, deferred
+from sqlalchemy import Column, Integer, String, Table, UniqueConstraint, literal
+from sqlalchemy.orm import column_property, declared_attr, deferred, query_expression, synonym
 Other = None
 {COLUMNS_OF_A_USER}
 {refused.before}

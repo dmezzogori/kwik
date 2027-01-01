@@ -10,12 +10,20 @@ from annotationlib import Format, get_annotations
 from typing import TYPE_CHECKING, Any, Final, get_origin
 
 from sqlalchemy import Column, event
-from sqlalchemy.orm import ColumnProperty, Mapped, MappedColumn, Mapper, declared_attr
+from sqlalchemy.orm import (
+    ColumnProperty,
+    Mapped,
+    MappedColumn,
+    Mapper,
+    MapperProperty,
+    RelationshipProperty,
+    declared_attr,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from sqlalchemy import FromClause, MetaData
+    from sqlalchemy import ColumnElement, FromClause, MetaData
 
     from .api_key import ApiKeyColumns
     from .user import PermissionColumns, RoleColumns, UserColumns
@@ -91,42 +99,59 @@ def _says_mapped(annotation: object) -> bool:
     return isinstance(origin, type) and issubclass(origin, Mapped)
 
 
-def _becomes_a_column(cls: type, name: str, table: FromClause | None) -> bool:
-    """Return whether SQLAlchemy would map a column as the attribute `name` of a class, which may have a `__table__`."""
+def _is_mapped_itself(cls: type, name: str, table: FromClause | None) -> bool:
+    """Return whether SQLAlchemy would map something as the attribute `name` by what the class says, no relationship."""
     value = next(vars(each)[name] for each in cls.__mro__ if name in vars(each))
     if isinstance(value, declared_attr):
         # As SQLAlchemy calls it in a moment: nothing else says whether it makes a column or a relationship.
-        return bool(_columns_in(value.fget(cls)))
-    if _columns_in(value):
-        return True
-    if table is None:
+        value = value.fget(cls)
+    elif (
+        table is None
+        and name not in vars(cls)
         # An annotation without a value is a column, unless there is a `declared_attr`, for which it is the type.
-        return name not in vars(cls) and _says_mapped(get_annotations(cls, format=Format.FORWARDREF).get(name))
-    return False
+        and _says_mapped(get_annotations(cls, format=Format.FORWARDREF).get(name))
+    ):
+        return True
+    return isinstance(value, Column | MappedColumn | MapperProperty) and not isinstance(value, RelationshipProperty)
 
 
-def _refuse_columns_for_relationships(cls: type, table: FromClause | None) -> None:
+def _is_among(column: ColumnElement, given: Any) -> bool:  # noqa: ANN401 - as the mapper takes it
+    """Return whether an argument of the mapper names a column: it has names, columns, or only one of these."""
+    several = {given} if isinstance(given, str | Column) else set(given or ())
+    return not several.isdisjoint((column.key, column))
+
+
+def _column_mapped_as(cls: type, name: str, table: FromClause) -> ColumnElement | None:
+    """Return the column of the `__table__` of a class that SQLAlchemy would map as `name`, without being told to."""
+    arguments = getattr(cls, "__mapper_args__", None) or {}
+    prefix, included, excluded = (
+        arguments.get(key) for key in ("column_prefix", "include_properties", "exclude_properties")
+    )
+    for column in table.c:
+        is_left_out = _is_among(column, excluded) or not (included is None or _is_among(column, included))
+        has_an_attribute = any(column is each for value in vars(cls).values() for each in _columns_in(value))
+        if f"{prefix or ''}{column.key}" == name and not is_left_out and not has_an_attribute:
+            return column
+    return None
+
+
+def _refuse_other_attributes(cls: type, table: FromClause | None) -> None:
     """
-    Raise for a column with the name of an attribute of kwik that is none: a relationship, or the rights of a user.
+    Raise for a column, an expression or a synonym in the place of a relationship of kwik, or of the rights of a user.
 
-    SQLAlchemy would put it in the place of that, and kwik would read who may do what from the column.
+    SQLAlchemy would map it with the name of that, and kwik would read who may do what from it.
     """
     kwiks = next(each for each in cls.__mro__ if "__kwik_table__" in vars(each))
     for name in (name for name, value in vars(kwiks).items() if isinstance(value, declared_attr | property)):
-        in_table = table is not None and name in table.c and not _has_another_name(cls, table.c[name])
-        if in_table or _becomes_a_column(cls, name, table):
-            other = f"__table__.c.{name}" if in_table else f'mapped_column("{name}")'
+        column = None if table is None else _column_mapped_as(cls, name, table)
+        if column is not None or _is_mapped_itself(cls, name, table):
+            other = f'mapped_column("{name}")' if column is None else f"__table__.c.{column.key}"
             msg = (
-                f"{_path_of(cls)} has a column {name!r}, which would take the place of {kwiks.__name__}.{name}, and "
-                "kwik needs that: give the attribute another name. The column in the database can keep this one, as "
+                f"{_path_of(cls)} maps {name!r} itself, which would take the place of {kwiks.__name__}.{name}, and "
+                "kwik needs that: give the attribute another name. A column in the database can keep its name, as "
                 f"with other_name = {other}"
             )
             raise TypeError(msg)
-
-
-def _has_another_name(cls: type, column: object) -> bool:
-    """Return whether an attribute of the class is this column of its `__table__`."""
-    return any(column is each for value in vars(cls).values() for each in _columns_in(value))
 
 
 def table_to_note(cls: type) -> str | None:
@@ -158,8 +183,8 @@ def refuse_unfit(cls: type, table: str, metadata: MetaData) -> None:
     Afterwards its table would be in the metadata, and the right class could not come any more.
 
     Raises:
-        TypeError: If it has another metadata, name or schema, if it is a role with a `user_count` of its own, if it has
-            a column with the name of a relationship of kwik, or if the table has a class already
+        TypeError: If it has another metadata, name or schema, if it is a role with a `user_count` of its own, if it
+            maps something else with the name of a relationship of kwik, or if the table has a class already
         RuntimeError: If an application has started without a class for the table
 
     """
@@ -193,7 +218,7 @@ def refuse_unfit(cls: type, table: str, metadata: MetaData) -> None:
             "role: give yours another name"
         )
         raise TypeError(msg)
-    _refuse_columns_for_relationships(cls, own_table)
+    _refuse_other_attributes(cls, own_table)
     if table in _noted.classes:
         msg = (
             f"{path} is a second class for the table {table}, which {_path_of(_noted.classes[table])} has already: "

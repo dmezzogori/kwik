@@ -628,7 +628,7 @@ class TestLinking:
         """A migration made the column shorter than the class says: the link would be that of another person."""
         await session.execute(text(f"ALTER TABLE {Login.__tablename__} ALTER {name} TYPE varchar({SHORT_SUBJECT})"))
         given: dict[str, Any] = {"provider": "b", "subject": "1", "session": session} | {name: "abcdefghij"}
-        with pytest.raises(RuntimeError, match=rf"^the {name} of Login is shorter in the database") as refused:
+        with pytest.raises(RuntimeError, match=rf"^the database has another {name} of Login than it") as refused:
             await logins.link(user=user, **(given | {name: "abcdefghij  "}))
 
         assert "abc" not in str(refused.value)
@@ -638,6 +638,28 @@ class TestLinking:
         # What fits is linked, and the transaction has gone on.
         made = await logins.link(user=user, **given)
         assert await logins.find(**given) is made
+
+    @pytest.mark.parametrize("by", ["a listener", "a CHAR"])
+    async def test_a_link_that_something_else_has_changed(self, session: KwikAsyncSession, user: User, by: str) -> None:
+        """The column need not be shorter for that, so the error does not say that it is."""
+
+        def change(_mapper: object, _connection: object, made: Login) -> None:
+            made.subject = made.subject.lower()
+
+        if by == "a CHAR":
+            await session.execute(text(f"ALTER TABLE {Login.__tablename__} ALTER subject TYPE char({SHORT_SUBJECT})"))
+        else:
+            event.listen(Login, "before_insert", change)
+        try:
+            with pytest.raises(RuntimeError, match=r"^the database has another subject of Login than it") as refused:
+                await link(session, user, "Abc")
+        finally:
+            if by == "a listener":
+                event.remove(Login, "before_insert", change)
+
+        assert "Usually the column is shorter" in str(refused.value)
+        assert "abc" not in str(refused.value).lower()
+        assert await count(session) == 0
 
     async def test_what_is_sent_for_a_link(self, session: KwikAsyncSession, user: User) -> None:
         """A new one is read once after it was written, and one that is there is not looked at for that."""
