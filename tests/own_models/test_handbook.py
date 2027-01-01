@@ -284,6 +284,41 @@ assert runner.run(read) == {{
 """
 
 
+OTHER_NAME_IN_THE_DATABASE = """
+from sqlalchemy.orm import Mapped, mapped_column
+from kwik.crud import Context, crud_users
+from kwik.models import Base, UserColumns
+from kwik.models.plain import Permission, Role
+from kwik.runner import AsyncRunner
+from kwik.security import verify_invitation_token
+from kwik.settings import BaseKwikSettings, use_settings
+
+class User(UserColumns, Base):
+    __tablename__ = "users"
+
+    email: Mapped[str] = mapped_column("mail", unique=True)
+
+settings = use_settings(BaseKwikSettings)
+ADA = {"name": "Ada", "surname": "Lovelace", "email": "ada@example.com"}
+FIRST, SECOND = "the-first-password", "the-second-password"
+
+async def main():
+    async with runner.transaction() as session:
+        await (await session.connection()).run_sync(Base.metadata.create_all)
+        context = Context(session=session, user=None)
+        user = await crud_users.create_from_values(values=ADA, context=context)
+        invitation = await crud_users.invite(user=user)
+        user_id, email = await verify_invitation_token(invitation.token, settings, context)
+        await crud_users.set_first_password(user_id=user_id, email=email, password=FIRST, context=context)
+        await crud_users.authenticate(email=email, password=FIRST, context=context)
+        await crud_users.reset_password(email=email, password=SECOND, context=context)
+        await crud_users.authenticate(email=email, password=SECOND, context=context)
+
+runner = AsyncRunner()
+runner.run(main)
+"""
+
+
 @pytest.fixture
 async def run_python(
     engine: AsyncEngine, settings: BaseKwikSettings, tmp_path: Path
@@ -397,3 +432,8 @@ def test_the_first_administrator_with_a_column(  # noqa: PLR0913, PLR0917 - the 
     (tmp_path / "myapp" / "models.py").write_text(models, "utf-8")
 
     run_python(f"{before}\n{example}\n{after}\n{START_TWICE}\n{check}\n")
+
+
+def test_an_email_whose_column_has_another_name(run_python: Callable[[str], str]) -> None:
+    """Not from a page: a database that is older than the application may have it, and every new password finds it."""
+    run_python(OTHER_NAME_IN_THE_DATABASE)

@@ -418,7 +418,7 @@ What `use_crud_users` returns is the object that `kwik.crud.crud_users` is too. 
 
 `use_crud_roles`, `use_crud_permissions` and `use_crud_api_keys` do the same for `crud_roles`, `crud_permissions` and `crud_api_keys`, with the classes `CRUDRoles[Role]`, `CRUDPermissions[Permission]` and `CRUDApiKeys[ApiKey]`.
 
-Derive the class from `CRUDUsers` so that it keeps every method Kwik calls: besides those above these are `get_by_email`, `authenticate`, `change_password`, `reset_password`, `admin_reset_password`, `permission_names`, `dormant_permission_names`, `has_permissions`, `get_permissions` and `get_roles`. Kwik awaits each and passes `context=`. An override that is a plain function, or that takes no `context`, fails at the first request that needs it.
+Derive the class from `CRUDUsers` so that it keeps every method Kwik calls: besides those above these are `get_by_email`, `authenticate`, `change_password`, `reset_password`, `admin_reset_password`, `set_first_password`, `permission_names`, `dormant_permission_names`, `has_permissions`, `get_permissions` and `get_roles`. Kwik awaits each and passes `context=`. An override that is a plain function, or that takes no `context`, fails at the first request that needs it.
 
 ### What a schema writes {#declared-columns}
 

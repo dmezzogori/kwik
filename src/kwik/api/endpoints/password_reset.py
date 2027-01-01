@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 
 from fastapi import APIRouter, BackgroundTasks, Request
 
+from kwik._links import _check_link
 from kwik._security_core import _make_password_reset_token
 from kwik._state import state_of
 from kwik.auth import LoginAttempt, PasswordReset
@@ -19,7 +20,6 @@ from kwik.dependencies import NoUserContext, Settings  # noqa: TC001 - as above
 from kwik.exceptions import TooManyRequestsError
 from kwik.logging import logger
 from kwik.schemas import PasswordResetRequest, ResetTokenCheck  # noqa: TC001 - as above
-from kwik.security import verify_password_reset_token
 
 if TYPE_CHECKING:
     from kwik.models import UserColumns
@@ -78,8 +78,8 @@ async def check_reset_token(body: ResetTokenCheck, settings: Settings, context: 
 
     It changes nothing: the token works afterwards as before.
     """
-    email = await verify_password_reset_token(token=body.token, settings=settings, context=context)
-    return {"valid": email is not None}
+    # Also for the token of an invitation.
+    return {"valid": await _check_link(body.token, settings, context) is not None}
 
 
 __all__ = ["password_reset_router"]

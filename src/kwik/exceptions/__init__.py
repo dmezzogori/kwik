@@ -35,7 +35,13 @@ from .handler import (
     stale_data_error_handler,
     value_error_handler,
 )
-from .users import AuthenticationFailedError, InactiveUserError, PasswordTooLongError, UserNotFoundError
+from .users import (
+    AuthenticationFailedError,
+    InactiveUserError,
+    PasswordAlreadySetError,
+    PasswordTooLongError,
+    UserNotFoundError,
+)
 
 __all__ = [
     "AccessDeniedError",
@@ -53,6 +59,7 @@ __all__ = [
     "NoAdministratorLeftError",
     "NotSignedInError",
     "OtherOriginError",
+    "PasswordAlreadySetError",
     "PasswordTooLongError",
     "RefreshTokenReusedError",
     "SessionRevokedError",

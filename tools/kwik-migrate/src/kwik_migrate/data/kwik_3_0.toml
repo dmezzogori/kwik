@@ -104,6 +104,19 @@ blocking = false
 note = "The class of crud_roles, to derive from, with the application's own class: CRUDRoles[Role]"
 
 [[symbol]]
+name = "kwik.crud.Invitation"
+kind = "class"
+fate = "new"
+aliases = ["kwik.crud.users.Invitation"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "What crud_users.invite returns: the token of the link for a first password, and when it ends"
+
+[[symbol]]
 name = "kwik.crud.api_keys.CRUDApiKeys.check"
 kind = "method"
 fate = "new"
@@ -274,6 +287,32 @@ blocking = false
 note = "Of AutoCRUD before; raises DuplicatedEntityError when a user with the email exists"
 
 [[symbol]]
+name = "kwik.crud.users.CRUDUsers.invite"
+kind = "method"
+fate = "new"
+aliases = ["kwik.crud.CRUDUsers.invite"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Makes the token of a link with which a user who has no password sets a first one"
+
+[[symbol]]
+name = "kwik.crud.users.CRUDUsers.set_first_password"
+kind = "method"
+fate = "new"
+aliases = ["kwik.crud.CRUDUsers.set_first_password"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Gives a user who was invited a first password; TokenValidationError for whatever reason the link does not work"
+
+[[symbol]]
 name = "kwik.crud.users.CRUDUsers.update_from_values"
 kind = "method"
 fate = "new"
@@ -324,6 +363,19 @@ replacement = ""
 context_manager = false
 blocking = false
 note = "The same function as before, which has a public name now"
+
+[[symbol]]
+name = "kwik.exceptions.PasswordAlreadySetError"
+kind = "class"
+fate = "new"
+aliases = ["kwik.exceptions.users.PasswordAlreadySetError"]
+instance_of = ""
+bases = ["kwik.exceptions.base.KwikError"]
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "409, from crud_users.invite for a user who has a password"
 
 [[symbol]]
 name = "kwik.exceptions.users.AuthenticationFailedError"
@@ -584,6 +636,19 @@ replacement = ""
 context_manager = false
 blocking = false
 note = "Takes None, for an account without a password, and returns none as a string"
+
+[[symbol]]
+name = "kwik.security.verify_invitation_token"
+kind = "function"
+fate = "new"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "The id and the email of the account whose first password a link sets, or None for a link that does not work"
 
 [[symbol]]
 name = "kwik.security.verify_password"

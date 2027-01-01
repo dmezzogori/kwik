@@ -57,7 +57,7 @@ A column of your roles or permissions needs a default in the database (`server_d
 
 It runs at every start of a worker, also of several at the same time. Once there is an administrator, it creates no user and changes none: the administrator can change the password and the email, the role can get another name, and the password is not needed in the settings any more. As the administrator counts a user with that email, one who holds `role_update` and `permission_update`, [the right to administer access control](#escalation-guard), through roles of any name, also inactive ones, or one who has the role `admin`. If nobody is left who counts as one, the next start of a worker creates one again, with the email and the password of the settings. In production the application does not start while it would have to create the user with the default password. A password of more than 72 bytes ends the start too, and not only in production. A settings class of yours can declare the password as a `SecretStr`.
 
-The seed gives no password to a user who is there. If the administrator that it finds [has none](#without-a-password), `PUT /users/{id}/reset-password` of another administrator sets one, or `crud_users.admin_reset_password` in a script.
+The seed gives no password to a user who is there. If the administrator that it finds [has none](#without-a-password), `PUT /users/{id}/reset-password` of another administrator sets one, or [the link of an invitation](#inviting), or `crud_users.admin_reset_password` in a script.
 
 One line in the log says what it did: that it created the administrator, or which user it found and by what. If a role `admin` exists that nobody has and that is inactive, the first administrator gets it and it is activated; the line says so. The line is a warning when the new administrator has the default password: change it if others can reach the application. Production only refuses to create an administrator with that password; one who has it already keeps it. The line is a warning too when no active user holds the two permissions through active roles, for example because an ordinary user has the email: nobody can assign roles or permissions through the routes then. Give a user a role with both.
 
@@ -87,6 +87,8 @@ It takes `columns` too. In production `register_first_administrator` refuses to 
 ### The last administrator {#last-administrator}
 
 Kwik's routes keep somebody who can administer access control: an active user who holds `role_update` and `permission_update` through active roles. They answer `409` and change nothing when a request would leave nobody with both, whether it takes a user or a permission out of a role, deactivates a role, or renames or deletes one of the two permissions. Of two administrators who deactivate each other at the same moment, one is refused, unless your database engine uses `REPEATABLE READ`, with which neither request sees the other. Give the right to somebody else first.
+
+An active administrator [without a password](#without-a-password) counts as one. So where nobody can sign in in another way, the last one who is left may be somebody who cannot sign in, and only a script lets somebody in again, with `crud_users.admin_reset_password`.
 
 Nobody deactivates the account with which they are signed in, not even while another administrator is there: `PUT /users/{id}` answers `403`, also for the account behind an impersonation. A route of yours that calls the endpoint function `update_user` refuses it too, so let one with which people close their own account call `crud_users.update` and `kwik.auth.revoke_user_sessions`.
 
@@ -140,7 +142,7 @@ With sessions the access token is short, and the refresh token carries the long 
 | `KWIK_ACCESS_TOKEN_EXPIRE_MINUTES` | 10080 | Lifetime of an access token without a session, which an application with a store does not issue. |
 | `KWIK_REFRESH_TOKEN_EXPIRE_MINUTES` | 43200 | Refresh expiry, 30 days. It moves forward on every rotation. |
 | `KWIK_REFRESH_REUSE_GRACE_SECONDS` | 30 | How long the previous refresh token still works after a rotation. |
-| `KWIK_PASSWORD_RESET_TOKEN_EXPIRE_MINUTES` | 2880 | Lifetime of the token of `generate_password_reset_token`, 48 hours, with or without a store. |
+| `KWIK_PASSWORD_RESET_TOKEN_EXPIRE_MINUTES` | 2880 | Lifetime of the token of `generate_password_reset_token` and of [an invitation](#inviting), 48 hours, with or without a store. |
 
 With a store, login and refresh return the `Token` body with two extra fields:
 
@@ -413,9 +415,12 @@ except AuthenticationFailedError as error:
 A class that [replaces `authenticate`](autocrud.md#overriding) may write to the user there, for example the time of the login or a new hash of the password. What the method only sets on the user, `POST /login/access-token` commits before it opens the session, and it stays when the login fails afterwards. Once the method has sent a statement of its own, its transaction goes on until the commit of the request, with the settings and locks that it has. The login compares the hash of the user that the method returns with the one in the database, so a hash that is written past the object, as with `update(User.__table__)`, counts as a change. Then the login calls the method once more, which finds the new hash; at a second change it answers `401`. Write a new hash only over the one that was checked, so that it does not replace a password that was changed meanwhile:
 
 ```python
-statement = update(User).where(User.id == user.id, User.hashed_password == user.hashed_password)
-await context.session.execute(statement.values(hashed_password=await hash_password(password)))
+if user.hashed_password is not None:
+    statement = update(User).where(User.id == user.id, User.hashed_password == user.hashed_password)
+    await context.session.execute(statement.values(hashed_password=await hash_password(password)))
 ```
+
+Without the first line a class that asks another service for the password would give one to an account [without a password](#without-a-password), since a comparison with None finds the row that has none.
 
 This locks the row of the user until the commit. If your store locks it too in `create`, on a connection of its own, or if many logins at once need a second connection for the store, let the method end with `await context.session.commit()`.
 
@@ -590,7 +595,7 @@ No field has a password, a token or the email that somebody has typed: people ty
 | `session_stopped` | A refresh was refused and has ended the session, because the account is inactive or gone, or an [impersonation](#impersonation) may not go on. | whose session | the impersonator | the one that has ended | |
 | `impersonation_began` | | who is impersonated | the impersonator | the one of the impersonation | |
 | `impersonation_ended` | Somebody has gone back to their own account. | who is impersonated | the impersonator | the one of the impersonation | |
-| `password_changed` | | whose password | the person, if another | the one of the request, None with a link | `own`, `administrator`, or `link` |
+| `password_changed` | | whose password | the person, if another | the one of the request, None with a link | `own`, `administrator`, `link`, or `invitation` for a first password with the link of [an invitation](#inviting) |
 | `account_deactivated` | `PUT /users/{id}` with an `is_active` that is false, for an active account. | whose account | the person | the one of the request | |
 
 `ended_session_ids` has every session that has ended with it, `session_id` too when it is one of them.
@@ -672,6 +677,7 @@ The text, the language and the address of the page are yours, and so is the way 
 
 - The function runs after the answer has been sent, so that the time does not tell whether there is an account. An error in it is logged with the id of the user, and the client learns nothing. In a test with `client` or `concurrent_client` the function has ended when the request returns.
 - An account that is not active gets no link, and neither does one [without a password](#without-a-password). The email is looked up as it was typed, with its domain in lower case.
+- The page behind the link serves [an invitation](#inviting) too: the last two routes take both tokens.
 - The link works for 48 hours, or for as long as `KWIK_PASSWORD_RESET_TOKEN_EXPIRE_MINUTES` says, and until the password changes.
 - The new password ends the sessions of the account, and not its [API keys](#issuing-api-keys).
 - A route of yours at one of the two new paths stays in the place of Kwik's.
@@ -726,7 +732,8 @@ For such an account every password is a wrong one:
 |---|---|
 | `POST /login/access-token` | `401`, as for a wrong password |
 | `PUT /users/me/password`, `PUT /users/{id}/password`, and a new email in `PUT /users/me` | refused, as with a wrong password |
-| `PUT /users/{id}/reset-password` | sets the first password |
+| `PUT /users/{id}/reset-password`, which needs the permission `password_reset` | sets the first password |
+| `POST /login/reset-password` with the link of [an invitation](#inviting) | sets the first password |
 | `POST /login/request-password-reset` | the usual answer, and your function is not called: there is no password to forget |
 | Impersonation, API keys and sessions | as for every account |
 
@@ -738,6 +745,49 @@ For such an account every password is a wrong one:
 - **`generate_password_reset_token` raises a `ValueError` for None**, and no token resets the password of such an account.
 
 An application that wants a password for every account declares the column again in its class, `hashed_password: Mapped[str] = mapped_column()`. The annotation alone does not change the column.
+
+### Inviting somebody {#inviting}
+
+`crud_users.invite` makes a link with which the user of such an account sets the first password. Who may invite, and the mail, are yours. This route sends it to an account that is there already, with the `Mail` of [Mail](mail.md#endpoint):
+
+```python
+from email.utils import formataddr
+
+from kwik.core.enum import Permissions
+from kwik.crud import crud_users
+from kwik.database import after_commit
+from kwik.dependencies import Settings, UserContext, forbid_privilege_escalation, has_permission
+from kwik.mail import Email
+from kwik.routers import AuthenticatedRouter
+
+from myapp.mail import Mail
+
+invitations_router = AuthenticatedRouter(prefix="/invitations")
+
+
+@invitations_router.post("/{user_id}", status_code=202, dependencies=(has_permission(Permissions.password_reset),))
+async def invite_user(user_id: int, context: UserContext, settings: Settings, mail: Mail) -> dict[str, str]:
+    user = await crud_users.get_if_exist(entity_id=user_id, context=context)
+    await forbid_privilege_escalation(actor=context.user, target=user, settings=settings, context=context)
+    invitation = await crud_users.invite(user=user, settings=settings)
+    link = f"https://app.example.com/reset#token={invitation.token}"
+    text = f"Set your password until {invitation.expires_at:%d.%m. %H:%M} UTC: {link}"
+    to = formataddr((user.name, user.email))
+    after_commit(context.session, mail.send, Email(to=to, subject="Your account", text=text))
+    return {"msg": "The invitation is on its way"}
+```
+
+Whoever has the link gets the account. So the route asks for what `PUT /users/{id}/reset-password` asks for, and refuses an account that has more rights than the caller. The link goes to the email of the account and nowhere else: not into the answer, and not into a log. The token is not in the `repr` of the `Invitation` either. When the mail could not be sent, the answer is the same and the log has the error, so invite again.
+
+- **The page for a [forgotten password](#reset-link) serves this link too.** `POST /login/reset-password` takes the token, and so does `POST /login/check-reset-token`, which is there when you give `Kwik` a `send_password_reset`. A route of yours can ask `verify_invitation_token`, of `kwik.security`.
+- **The link works for 48 hours**, or for as long as `KWIK_PASSWORD_RESET_TOKEN_EXPIRE_MINUTES` says, and until the account has a password, whoever has set it. It does not work for an account that is inactive, or that has another email than at the invitation. The client gets the answer for a dead link, whatever the reason.
+- **You can invite again.** Each of the links works until one of them was used. To end them all before, set a password, or deactivate the account until they have expired.
+- **The first password ends the sessions** of the account, and its tokens without a session. The [event](#sign-in-events) is `password_changed` with the reason `invitation`.
+- **`invite` raises an error** for an account with a password (`PasswordAlreadySetError`, a `409`), for an inactive one (`InactiveUserError`), and a `ValueError` for a new user who was not flushed yet. Without `settings=` it takes those of [`use_settings`](writing-endpoints.md#use-settings), as in a script.
+- **A route of your own for the page** hands the id and the email that `verify_invitation_token` returns to `crud_users.set_first_password`, which looks at all of it again, and then calls `kwik.auth.revoke_user_sessions`.
+
+!!! warning "If you take a password away"
+    A link that has not expired works again when you set `hashed_password` to None, and so does a token without a session from before the first password. So revoke the sessions of the account then, and deactivate it until the older links have expired if that matters.
 
 ## The store contract {#store}
 

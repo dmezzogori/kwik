@@ -9,6 +9,7 @@ from fastapi import APIRouter, Body, Depends, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.security import OAuth2PasswordRequestForm  # noqa: TC002
 
+from kwik._links import _check_link
 from kwik._security_core import _decode_expired_refresh_token
 from kwik._state import state_of
 from kwik.api.endpoints._events import impersonator_of
@@ -24,7 +25,7 @@ from kwik.auth.sign_in_events import _emit_after_commit, emit_sign_in_event
 from kwik.auth.token_cookie import _refresh_cookie_deletion, delete_refresh_cookie, send_refresh_cookie
 from kwik.core.enum import Permissions
 from kwik.crud import crud_users
-from kwik.crud.users import _account_of_reset, _UserRow
+from kwik.crud.users import _UserRow
 from kwik.database import _holds_connection, _session_itself
 from kwik.dependencies import (
     AuthSessions,
@@ -44,7 +45,7 @@ from kwik.exceptions import AuthenticationFailedError, AuthSessionsNotConfigured
 from kwik.exceptions.auth import InvalidBearerTokenError, RefreshTokenReusedError, SessionRevokedError
 from kwik.exceptions.base import AccessDeniedError, TokenValidationError
 from kwik.schemas import NewPassword, RefreshRequest, Token, TokenPayload, UserProfile
-from kwik.security import _assert_acting_account_active, create_token, verify_password_reset_token
+from kwik.security import _assert_acting_account_active, create_token
 
 if TYPE_CHECKING:
     from sqlalchemy import Row
@@ -541,7 +542,7 @@ async def stop_impersonating(  # noqa: PLR0913, PLR0917
 
 
 async def _clear_counts(request: Request, *, email: str, user_id: int | None) -> None:
-    """Let somebody whose reset token is right log in at once, and ask for another link, as this one ends the others."""
+    """Let somebody whose link is right log in at once, and ask for another one, as this one ends the others."""
     if (limiter := _limiter_of(request)) is not None:
         await limiter.succeeded(LoginAttempt(username=email, address=_address_of(request), request=request))
     limiters = getattr(state_of(request), "password_reset_limiters", None)
@@ -564,17 +565,25 @@ async def reset_password(  # noqa: PLR0913, PLR0917
 
     Every session the user was signed in to is revoked.
     """
-    email = await verify_password_reset_token(token=token, settings=settings, context=context)
-    if not email:
+    # It takes the token of an invitation too, with which somebody sets a first password.
+    link = await _check_link(token, settings, context)
+    if link is None:
         raise TokenValidationError
     if request is not None:
         # Before the reset takes a connection, since a limiter may need one too.
-        await _clear_counts(request, email=email, user_id=_account_of_reset(context.session))
+        await _clear_counts(request, email=link.email, user_id=link.user_id)
 
-    user = await crud_users.reset_password(email=email, password=password, context=context)
+    if link.is_invitation:
+        reason = "invitation"
+        user = await crud_users.set_first_password(
+            user_id=link.user_id, email=link.email, password=password, context=context
+        )
+    else:
+        reason = "link"
+        user = await crud_users.reset_password(email=link.email, password=password, context=context)
     ended = await _revoke_user_sessions(user_id=user.id, store=store)
     _emit_after_commit(
-        context.session, request, "password_changed", user_id=user.id, reason="link", ended_session_ids=ended
+        context.session, request, "password_changed", user_id=user.id, reason=reason, ended_session_ids=ended
     )
     return {"msg": "Password updated successfully"}
 

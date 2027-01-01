@@ -35,6 +35,7 @@ SECURITY_COROUTINES = {
     "_assert_acting_account_active",
     "authenticate_from_payload",
     "authenticate_from_token",
+    "verify_invitation_token",
     "verify_password_reset_token",
 }
 CHECK_PERMISSIONS = "has_permission.<locals>.check_permissions"

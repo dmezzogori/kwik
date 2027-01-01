@@ -12,7 +12,7 @@ from .autocrud import ALL_FIELDS, AllFields, AutoCRUD, NoDatabaseConnectionError
 from .context import Context, MaybeUserCtx, NoUserCtx, UserCtx
 from .permissions import CRUDPermissions, crud_permissions, use_crud_permissions
 from .roles import CRUDRoles, crud_roles, use_crud_roles
-from .users import CRUDUsers, crud_users, use_crud_users
+from .users import CRUDUsers, Invitation, crud_users, use_crud_users
 
 __all__ = [
     "ALL_FIELDS",
@@ -23,6 +23,7 @@ __all__ = [
     "CRUDRoles",
     "CRUDUsers",
     "Context",
+    "Invitation",
     "MaybeUserCtx",
     "NewApiKey",
     "NoDatabaseConnectionError",

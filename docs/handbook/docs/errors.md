@@ -66,6 +66,7 @@ The errors of Kwik have the name of their class as the code:
 | `no_administrator_left` | `NoAdministratorLeftError` | 409 |
 | `not_signed_in` | `NotSignedInError` | 401 |
 | `other_origin` | `OtherOriginError` | 403 |
+| `password_already_set` | `PasswordAlreadySetError` | 409 |
 | `password_too_long` | `PasswordTooLongError` | 422 |
 | `refresh_token_reused` | `RefreshTokenReusedError` | 401 |
 | `stored_file_not_found` | `StoredFileNotFoundError` | 404 |

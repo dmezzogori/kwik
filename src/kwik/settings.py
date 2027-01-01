@@ -246,7 +246,8 @@ class BaseKwikSettings(ServerSettings, UploadSettings):
     REFRESH_TOKEN_EXPIRE_MINUTES: PositiveInt = 43_200  # 30 days
     # Seconds during which a just-rotated refresh token is still accepted (lost-response retries).
     REFRESH_REUSE_GRACE_SECONDS: NonNegativeInt = 30
-    # How long the token of `kwik.security.generate_password_reset_token` works: say the same in the mail with the link.
+    # How long the token of `kwik.security.generate_password_reset_token` works, and that of `crud_users.invite`: say
+    # the same in the mail with the link.
     PASSWORD_RESET_TOKEN_EXPIRE_MINUTES: PositiveInt = 2880  # 48 hours
     # The name of a cookie for the refresh token, which is then in no body any more. Without a name it is in the body.
     REFRESH_TOKEN_COOKIE: str | None = None

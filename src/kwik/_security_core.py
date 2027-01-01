@@ -298,3 +298,17 @@ def generate_password_reset_token(*, email: str, settings: BaseKwikSettings, pas
     """
     token, _ = _make_password_reset_token(email=email, settings=settings, password_hash=password_hash)
     return token
+
+
+def _make_invitation_token(*, user_id: int, email: str, settings: BaseKwikSettings) -> tuple[str, datetime]:
+    """
+    Return a token with which somebody sets a first password, and the time until which it works, to the second.
+
+    It names the account by its id and its email, so it is for nobody who gets one of the two later. It says nothing
+    about the password, since it is for an account that has none. Its type ("typ") is "invite", so that no other token
+    passes for one, nor it for another.
+    """
+    now = datetime.now(tz=UTC)
+    expires = (now + timedelta(minutes=settings.PASSWORD_RESET_TOKEN_EXPIRE_MINUTES)).replace(microsecond=0)
+    claims = {"typ": "invite", "exp": expires, "nbf": now, "sub": str(user_id), "email": email}
+    return jwt.encode(claims, _signing_key(settings), algorithm=ALGORITHM), expires

@@ -7,13 +7,11 @@ The functions defined here read users through ``crud_users`` and are coroutines.
 
 from typing import TYPE_CHECKING
 
-import jwt
-
 from kwik._access import impersonation_may_go_on
+from kwik._links import _check_invitation, _check_reset, _claims_of
 from kwik._security_core import (
     ALGORITHM,
     SECONDS_PER_MINUTE,
-    _signing_key,
     burn_password_check,
     burn_password_check_async,
     check_password,
@@ -31,8 +29,8 @@ from kwik._security_core import (
 )
 from kwik.auth import require_active_session
 from kwik.crud import Context, crud_users
-from kwik.crud.users import _expect_reset, _forget_reset_token, _read_again
-from kwik.database import _connection_given_back, set_audit_user
+from kwik.crud.users import _read_again
+from kwik.database import set_audit_user
 from kwik.exceptions import AccessDeniedError
 from kwik.exceptions.auth import InvalidBearerTokenError
 
@@ -63,22 +61,10 @@ __all__ = [
     "hash_password",
     "password_fingerprint",
     "password_min_length",
+    "verify_invitation_token",
     "verify_password",
     "verify_password_reset_token",
 ]
-
-
-def _is_reset_token(claims: dict[str, object]) -> bool:
-    """
-    Return whether the claims of a decoded token are those of a password reset token.
-
-    One without ``typ`` may come from kwik 1.18, whose reset tokens have none and are valid for 48 hours. The only
-    other tokens without it are the access tokens that belong to no session, and each of those carries
-    ``kwik_impersonate``, which a reset token never does.
-    """
-    if "typ" not in claims:
-        return "kwik_impersonate" not in claims
-    return claims["typ"] == "reset"
 
 
 async def verify_password_reset_token(token: str, settings: BaseKwikSettings, context: MaybeUserCtx) -> str | None:
@@ -96,31 +82,23 @@ async def verify_password_reset_token(token: str, settings: BaseKwikSettings, co
     that the token was made for, and raises ``TokenValidationError`` when it was changed meanwhile, until the session
     writes a password for the user or checks another token.
     """
-    _forget_reset_token(context.session)
-    try:
-        decoded_token = jwt.decode(token, _signing_key(settings), algorithms=[ALGORITHM])
-    except jwt.PyJWTError:
-        return None
+    return await _check_reset(_claims_of(token, settings), context)
 
-    if not _is_reset_token(decoded_token):
-        return None
 
-    email = decoded_token.get("sub")
-    fingerprint = decoded_token.get("pwd")
-    if email is None or fingerprint is None:
-        return None
+async def verify_invitation_token(
+    token: str, settings: BaseKwikSettings, context: MaybeUserCtx
+) -> tuple[int, str] | None:
+    """
+    Verify the token of `crud_users.invite` against the account as it is now, and return its id and its email.
 
-    async with _connection_given_back(context.session):
-        user = await crud_users.get_by_email(email=email, context=context)
-    if user is None or not user.is_active:
-        return None
+    They are what ``crud_users.set_first_password`` needs. Returns ``None`` for a link that would not work: on any JWT
+    error, for another kind of token, and when the user is unknown or inactive, has another email than the token says,
+    or has a password already, as after the first use of a link.
 
-    # A token that says "no password" would fit an account without one, and a reset replaces a password.
-    if user.hashed_password is None or password_fingerprint(user.hashed_password) != fingerprint:
-        return None
-
-    _expect_reset(user, context.session)
-    return email
+    The database connection is given back when the session is in no transaction at the call, so none is held while the
+    password is hashed. What changes until it is written, ``crud_users.set_first_password`` finds.
+    """
+    return await _check_invitation(_claims_of(token, settings), context)
 
 
 async def _assert_acting_account_active(

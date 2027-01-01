@@ -39,17 +39,24 @@ from sqlalchemy.orm.util import identity_key
 
 from kwik._parts import PARTS, Part, handle_of
 from kwik._removed_names import removed_names
-from kwik._security_core import burn_password_check_async, check_password, hash_password
+from kwik._security_core import _make_invitation_token, burn_password_check_async, check_password, hash_password
 from kwik._sqlalchemy_private import connection_of_a_flush
 from kwik.core.enum import Permissions
 from kwik.database import _connection_given_back, _session_itself
-from kwik.exceptions import AccessDeniedError, AuthenticationFailedError, InactiveUserError, UserNotFoundError
+from kwik.exceptions import (
+    AccessDeniedError,
+    AuthenticationFailedError,
+    InactiveUserError,
+    KwikError,
+    PasswordAlreadySetError,
+    UserNotFoundError,
+)
 from kwik.exceptions.base import TokenValidationError
 from kwik.logging import logger
 from kwik.models import RolePermission, UserColumns, UserRole
 from kwik.models._registry import declared, refuse_other_model
 from kwik.schemas import UserPasswordChange, UserProfileUpdate, UserRegistration
-from kwik.settings import _current_settings
+from kwik.settings import _current_settings, _require_settings
 
 from ._duplicates import refuse_duplicate, savepoint
 from ._loading import one_or_none, options_of, roles_with_user_count
@@ -61,6 +68,7 @@ from .context import MaybeUserCtx
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Callable, Collection, Generator, Mapping, Sequence
+    from datetime import datetime
 
     from pydantic import BaseModel
     from sqlalchemy import ColumnElement, FromClause, Label, Row, Select
@@ -68,6 +76,7 @@ if TYPE_CHECKING:
     from sqlalchemy.orm import Session, UOWTransaction
 
     from kwik.models import PermissionColumns, RoleColumns
+    from kwik.settings import BaseKwikSettings
 
 # In the `info` of a session: the id of the user whose reset token was checked last, and the hash that it was made for.
 _CHECKED_RESET_KEY = "kwik_checked_reset"
@@ -109,6 +118,7 @@ class _Account(NamedTuple):
     # An account that was inactive before is none: a class that replaces `is_active` may give it a password.
     was_deactivated: bool
     hashed_password: str | None
+    email: str
 
 
 class _RowLocked(BaseException):
@@ -143,7 +153,9 @@ async def _hold_account(user: UserColumns, session: AsyncSession, *, changes_ema
     if held is None:
         raise UserNotFoundError
     users = declared.User.__table__
-    statement = select(users.c.is_active, users.c.hashed_password).where(users.c.id == user.id)
+    # The class of the application may have another name for the column of the email.
+    email = inspect(declared.User).column_attrs["email"].columns[0].label("email")
+    statement = select(users.c.is_active, users.c.hashed_password, email).where(users.c.id == user.id)
     # As the update that follows locks it. For a password, rows that refer to the user can still be added. The email has
     # a unique index, so its update waits for those who have added such rows: better here, before this holds anything.
     statement = statement.with_for_update(key_share=not changes_email)
@@ -165,7 +177,10 @@ async def _hold_account(user: UserColumns, session: AsyncSession, *, changes_ema
         event.remove(session.sync_session, "before_flush", lock)
     if not rows:
         raise UserNotFoundError
-    return _Account(was_deactivated=user.is_active and not rows[0].is_active, hashed_password=rows[0].hashed_password)
+    now = rows[0]
+    return _Account(
+        was_deactivated=user.is_active and not now.is_active, hashed_password=now.hashed_password, email=now.email
+    )
 
 
 class _UserRow:
@@ -254,6 +269,15 @@ def _expect_reset(user: UserColumns, session: AsyncSession) -> None:
 def _account_of_reset(session: AsyncSession) -> int | None:
     """Return the id of the user for whom `_expect_reset` was called last, or None."""
     return _session_itself(session).info.get(_CHECKED_RESET_KEY, (None,))[0]
+
+
+def _passes_as_active[U: UserColumns](user: U, users: CRUDUsers[U]) -> bool:
+    """Return whether `is_active` of `users` lets the user pass, which an application may replace, as may its error."""
+    try:
+        users.is_active(user)
+    except KwikError:
+        return False
+    return True
 
 
 def _forget_reset_token(session: AsyncSession, user: UserColumns | None = None) -> None:
@@ -474,6 +498,19 @@ def _guard_writes(cls: type[CRUDUsers[Any]]) -> None:
             setattr(cls, name, guarded)
 
 
+@dataclass(frozen=True, slots=True)
+class Invitation:
+    """
+    What `CRUDUsers.invite` gives: the token for a link with which somebody sets a first password.
+
+    It works until ``expires_at``, a time in UTC. The token is not in the text of the object, since whoever has it can
+    set the password.
+    """
+
+    token: str = field(repr=False)
+    expires_at: datetime
+
+
 class CRUDUsers[U: UserColumns = UserColumns](AutoCRUD[MaybeUserCtx, U, UserRegistration, UserProfileUpdate, int]):
     """
     CRUD operations for users with authentication and authorization support.
@@ -681,6 +718,75 @@ class CRUDUsers[U: UserColumns = UserColumns](AutoCRUD[MaybeUserCtx, U, UserRegi
             user_db = await self.get(entity_id=user_id, context=context)
 
         return await self._reset(user_db, password, context)
+
+    async def invite(self, *, user: U, settings: BaseKwikSettings | None = None) -> Invitation:
+        """
+        Make the token of a link with which a user who has no password sets a first one.
+
+        ``POST /login/reset-password`` takes it, as it takes that of a forgotten password. It works for
+        ``PASSWORD_RESET_TOKEN_EXPIRE_MINUTES``, as long as the account is active, has no password and has this email.
+        It can be called again: each of the links works until somebody has set a password with one of them.
+
+        Whoever has the token gets the account. So send it to the email of the account and nowhere else, and leave it
+        out of answers and logs. Who may invite is for the caller to say.
+
+        This goes by what `user` has, and sends and writes nothing: what counts is looked at when the link is used.
+        ``settings`` have the key that signs the token. Without them it is that of the settings in use.
+
+        Raises:
+            InactiveUserError: If the user is inactive
+            PasswordAlreadySetError: If the user has a password
+            TypeError: If there are no settings
+            ValueError: If the user has no id, since nothing has flushed them yet
+
+        """
+        if user.id is None:
+            msg = "the user has no id, which the token needs: await session.flush() before the invitation"
+            raise ValueError(msg)
+        self.is_active(user)
+        if user.hashed_password is not None:
+            raise PasswordAlreadySetError
+        in_use = _current_settings() if settings is None else settings
+        if in_use is None:
+            _require_settings("crud_users.invite", "crud_users.invite(user=user, settings=Settings())")
+        token, expires_at = _make_invitation_token(
+            user_id=user.id, email=user.email, settings=cast("BaseKwikSettings", in_use)
+        )
+        return Invitation(token, expires_at)
+
+    async def set_first_password(self, *, user_id: int, email: str, password: str, context: MaybeUserCtx) -> U:
+        """
+        Give a user who was invited a first password, and flush it.
+
+        ``user_id`` and ``email`` are what `kwik.security.verify_invitation_token` has given for the token. They prove
+        nothing by themselves, so never take them from the client.
+
+        The row is locked and looked at after the password was hashed. So of two calls at the same time one sets the
+        password, and the other one is refused, as it is when an administrator has set one meanwhile.
+
+        Raises:
+            TokenValidationError: If there is no such user, if the user is inactive, also when only `is_active` of the
+                application says so, or was deactivated meanwhile, if the user has another email, compared exactly, or
+                has a password. The error does not say which it was, and nothing is changed
+            PasswordTooLongError: If the password is too long for bcrypt
+
+        """
+        # Before anything is read, so that no connection is held, and every reason for a refusal takes as long.
+        hashed_password = await hash_password(password)
+        user_db = await self.get(entity_id=user_id, context=context)
+        if user_db is None or not _passes_as_active(user_db, self):
+            raise TokenValidationError
+        # As in `change_password`.
+        if user_db not in context.session:
+            context.session.add(user_db)
+        try:
+            now = await _hold_account(user_db, context.session)
+        except UserNotFoundError:
+            raise TokenValidationError from None
+        if now.was_deactivated or now.hashed_password is not None or now.email != email:
+            raise TokenValidationError
+
+        return await self._write_password(user_db, hashed_password, context)
 
     async def _reset(self, user_db: U | None, password: str, context: MaybeUserCtx) -> U:
         """Give the user a password without asking for the old one."""
@@ -1015,7 +1121,7 @@ def use_crud_users[C: CRUDUsers[Any]](own: C) -> C:
     return cast("C", crud_users)
 
 
-__all__ = ["CRUDUsers", "crud_users", "use_crud_users"]
+__all__ = ["CRUDUsers", "Invitation", "crud_users", "use_crud_users"]
 
 if not TYPE_CHECKING:
     __getattr__ = removed_names(__name__, in_3_0={"_CRUDUsers": "kwik.crud.CRUDUsers"})

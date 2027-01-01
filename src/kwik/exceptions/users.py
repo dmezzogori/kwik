@@ -62,6 +62,14 @@ class InactiveUserError(KwikError):
     code = "inactive_user"
 
 
+class PasswordAlreadySetError(KwikError):
+    """Exception raised when somebody is invited to set a first password for an account that has one."""
+
+    status_code = status.HTTP_409_CONFLICT
+    detail = "The user has a password already"
+    code = "password_already_set"
+
+
 class PasswordTooLongError(KwikError):
     """Exception raised when a password exceeds the byte length bcrypt accepts."""
 
