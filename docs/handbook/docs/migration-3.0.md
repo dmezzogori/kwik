@@ -44,6 +44,8 @@ from kwik.models import ApiKey, Permission, Role, User
 
 # kwik 3.0
 from kwik.models.plain import ApiKey, Permission, Role, User
+
+__all__ = ["ApiKey", "Permission", "Role", "User"]  # so that a linter leaves the import alone
 ```
 
 With all four imports the tables are the same but for one column, which [may be NULL now](#without-a-password). Import
@@ -58,6 +60,8 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from kwik.models import Base, UserColumns
 from kwik.models.plain import ApiKey, Permission, Role
+
+__all__ = ["ApiKey", "Permission", "Role", "User"]
 
 
 class User(UserColumns, Base):
@@ -74,11 +78,12 @@ class User(UserColumns, Base):
   `User` is needed when a route asks who is calling or is one of kwik's own, as the login, and `ApiKey` when a route
   takes API keys. An application that uses none of the four imports none, and then has
   none of their tables in `Base.metadata`.
-- **The import has to run.** One that stands under `if TYPE_CHECKING:` only declares nothing, and a linter moves an
-  import there when only annotations use it, as ruff for its rule `TC002`. Without `User` an application that needs it
-  does not start. Without `ApiKey` no error comes unless a route takes API keys, and the next migration drops the table.
-  So import the classes in the module with your models, with `# noqa: TC002` on the line for ruff.
-- **In the `env.py` of Alembic** import the module with the models, and call `check_models()` from `kwik.models` after
+- **The import has to stay, and to run.** Ruff takes an import out that nothing uses (`F401`), and moves one that only
+  annotations use under `if TYPE_CHECKING:` (`TC002`), where it declares nothing. Without `User` an application that
+  needs it does not start. Without `ApiKey` no error comes unless a route takes API keys, and the next migration drops
+  the table. So import the classes in the module with your models, and name them in its `__all__`, as above: ruff leaves
+  the import alone then.
+- **In the `env.py` of Alembic** import the module with the models, with `# noqa: F401` for the same reason, and call `check_models()` from `kwik.models` after
   that. Without a class, `alembic revision --autogenerate` writes a migration that drops its table. `check_models()`
   raises when `User`, `Role` or `Permission` is missing and another one of the four classes is there. It is silent when
   only `ApiKey` is missing, and when all four are, as in an `env.py` that does not import the module with the models. So
@@ -87,7 +92,9 @@ class User(UserColumns, Base):
   no `user_count` of its own, since kwik sets that. No column, expression or synonym takes the place of a relationship of
   kwik, as `roles` of a user, or of the property `permissions` of a user. A class that breaks one of these rules is an
   error when Python reads it, and so is `kwik.models.plain.User` beside a `User` of your own. A column in the
-  database can have such a name, if the attribute has another one: `role_names = mapped_column("roles")`. A class that is
+  database can have such a name, if the attribute has another one: `role_names = mapped_column("roles")`, or
+  `role_names = __table__.c.roles` in a class with a `__table__` of its own. For a column `roles` there the error is that
+  of SQLAlchemy, which says that the column conflicts with a property, and not this line. A class that is
   derived from yours, as `Reader(User)`, is none for the table.
 - **`UserRole` and `RolePermission`** are still in `kwik.models`. They are mapped when the third of `User`, `Role` and
   `Permission` is there, so import these before you use one of the two in a statement at the top of a module.
@@ -193,7 +200,8 @@ Each of these sends the statements that the options need. Options that leave row
 
 The user of an API key is the one that `crud_users.get` finds, with options or without. If your class hides somebody in an
 override of it, their key is a 401 now, where it worked before. [Overriding Methods][overriding] says which
-ways to sign in ask `get`.
+ways to sign in ask `get`. It gets a context without a user there, as with a bearer token: a rule in it that reads
+`context.user.id` is a 500, and what it raises is the answer.
 
 ## Accounts without a password {#without-a-password}
 

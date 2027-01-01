@@ -213,6 +213,8 @@ async def main():
 
         settings = BaseKwikSettings()
         headers = await headers_of(client, settings.FIRST_SUPERUSER, settings.FIRST_SUPERUSER_PASSWORD)
+        alone = await client.get("/api/v1/projects/colleagues", headers=headers)
+        assert alone.json() == [], alone.text
         somebody = {{"name": "leo", "surname": "Rossi", "email": "leo@example.com", "password": PASSWORD}}
         refused = await client.post("/api/v1/users/", json=somebody, headers=headers)
         assert refused.status_code == 422, refused.text

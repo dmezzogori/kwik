@@ -14,13 +14,15 @@ Kwik works with users, roles, permissions and API keys, and the classes for thes
 | `permissions` | `PermissionColumns` | `Permission` |
 | `api_keys` | `ApiKeyColumns` | `ApiKey` |
 
-An application that adds nothing has one line, in the module with its models:
+An application that adds nothing has this in the module with its models:
 
 ```python
 from kwik.models.plain import ApiKey, Permission, Role, User
+
+__all__ = ["ApiKey", "Permission", "Role", "User"]
 ```
 
-Leave `ApiKey` out if your application has no API keys, and never had the table: without the class Alembic drops it. An application that uses none of the four tables has none of these imports, and then none of the tables either.
+The `__all__` keeps a linter from [taking the import out](#rules). Leave `ApiKey` out if your application has no API keys, and never had the table: without the class Alembic drops it. An application that uses none of the four tables has none of these imports, and then none of the tables either.
 
 ## An example {#example}
 
@@ -32,6 +34,8 @@ from kwik.models import Base, RecordInfoMixin, UserColumns
 from kwik.models.plain import ApiKey, Permission, Role
 from sqlalchemy import Column, ForeignKey, Table
 from sqlalchemy.orm import Mapped, mapped_column, relationship
+
+__all__ = ["ApiKey", "Department", "Permission", "Project", "Role", "User"]
 
 memberships = Table(
     "memberships",
@@ -51,7 +55,7 @@ class Department(Base):
 class User(UserColumns, Base):
     __tablename__ = "users"
 
-    company: Mapped[str] = mapped_column(server_default="")
+    company: Mapped[str] = mapped_column(server_default="")  # empty for somebody without one
     departments: Mapped[list[Department]] = relationship(secondary=memberships, lazy="raise")
 
 
@@ -80,12 +84,14 @@ class AppUsers(CRUDUsers[User]):
     select_options = (selectinload(User.departments),)
 
     async def of_company(self, company: str, *, context: MaybeUserCtx) -> list[User]:
-        statement = select(User).where(User.company == company).order_by(User.name)
+        statement = select(User).where(User.company == company, User.company != "").order_by(User.name)
         return list(await context.session.scalars(statement))
 
 
 crud_users = use_crud_users(AppUsers())
 ```
+
+People without a company are not colleagues of each other, so `of_company` finds nobody for an empty one.
 
 Kwik reads the user of a request through this object, so with these `select_options` each user has the departments loaded. That is one more statement for each request with a user, and two more for one with an API key, whose user is read again with the options. [The users, roles and permissions of Kwik](autocrud.md#parts) says more about `use_crud_users`, and `CRUDRoles[Role]`, `CRUDPermissions[Permission]` and `CRUDApiKeys[ApiKey]` work in the same way. Without a class in the brackets they work with yours too, and only a type checker does not know it.
 
@@ -216,7 +222,7 @@ class AppProfile(UserProfile):
 
 ```python
 # myapp/api.py
-import myapp.users  # with `use_crud_users`, which comes before the routes are built
+import myapp.users  # noqa: F401 - with `use_crud_users`, which comes before the routes are built
 from fastapi import APIRouter
 from kwik.api import UserSchemas, build_api_router
 
@@ -242,14 +248,14 @@ Now `POST /users/` needs a company, `PUT /users/{user_id}` can change it, and ev
 ## The rules {#rules}
 
 - **Declare the classes beside your models**, in a module that is imported before the application starts and before a task runs. Python reads the class, and Kwik notes it. Kwik looks it up when its own code runs, and never while a module is imported.
-- **An import of a plain class has to run too.** Under `if TYPE_CHECKING:` alone it declares nothing, and a linter moves it there when only annotations use the name. For `ApiKey` no error says so unless a route takes API keys, and the next migration drops the table. Keep the import in the module with your models, with `# noqa: TC002` for ruff.
+- **An import of a plain class has to stay, and to run.** Ruff takes an import out that nothing uses (`F401`), and moves one that only annotations use under `if TYPE_CHECKING:` (`TC002`), where it declares nothing. For `ApiKey` no error says so unless a route takes API keys, and the next migration drops the table. So name the classes in the `__all__` of the module with your models, as above: ruff leaves the import alone then. Where you import that module only for what it declares, as in the `env.py` below, `# noqa: F401` does the same.
 - **The name of the table is fixed**, since foreign keys go by it: `users`, `roles`, `permissions` and `api_keys`. The base is `kwik.models.Base`, or a class that is derived from it with the same metadata. The schema is that of `Base.metadata`.
 - **There is one class for each table.** A second one is a `TypeError` that names both, and so is `kwik.models.plain.User` beside your own. Import the plain classes by name, and only those that you have not declared. A class that is derived from yours, as `Reader(User)`, is none for the table.
 - **`User`, `Role` and `Permission` belong together**, and `ApiKey` needs the three. Some of them alone raise a `ModelNotDeclaredError` that has the lines to write.
 - **An application does not start without a class that its routes need**: `User` for a route that asks who is calling and for the login, the users, the roles and the permissions of Kwik, and `ApiKey` for a route that takes API keys. After the start no class can come for a table that has none.
 - **`use_crud_users` takes an object for your class only.** With `class AppUsers(CRUDUsers[Reader])` it is a `TypeError` that names both classes. The other three functions do the same.
 - **A role has no `user_count` of yours**, since Kwik sets that: the number of users who have the role.
-- **No column takes the place of a relationship of Kwik**, and no expression or synonym: `roles` of a user, `users` and `permissions` of a role, `roles` of a permission, and `user` of an API key; nor that of the property `permissions` of a user. It is an error when Python reads the class. Give the attribute another name; the column in the database can keep this one, as with `role_names = mapped_column("roles")`.
+- **No column takes the place of a relationship of Kwik**, and no expression or synonym: `roles` of a user, `users` and `permissions` of a role, `roles` of a permission, and `user` of an API key; nor that of the property `permissions` of a user. It is an error when Python reads the class. Give the attribute another name; the column in the database can keep this one, as with `role_names = mapped_column("roles")`, or `role_names = __table__.c.roles` in a class with a `__table__` of its own. For a column `roles` there, SQLAlchemy raises the error itself, which says that the column conflicts with a property, and not this line.
 
 `UserRole` and `RolePermission`, the tables between the three, stay in `kwik.models`. They are mapped when the third class is there, so import your models before you use one of the two at the top of a module. A class with [`AuthSessionColumns`](authentication.md#session-table) or [`LinkedLoginColumns`](authentication.md#linked-logins) comes after the `User` as well.
 
@@ -259,7 +265,7 @@ Alembic compares the database with the classes that it finds. A table without a 
 
 ```python
 # migrations/env.py: these lines are for where Alembic asks for the metadata
-import myapp.models
+import myapp.models  # noqa: F401 - for the classes that it declares
 from kwik.models import Base, check_models
 
 check_models()
