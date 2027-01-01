@@ -242,6 +242,7 @@ Now `POST /users/` needs a company, `PUT /users/{user_id}` can change it, and ev
 ## The rules {#rules}
 
 - **Declare the classes beside your models**, in a module that is imported before the application starts and before a task runs. Python reads the class, and Kwik notes it. Kwik looks it up when its own code runs, and never while a module is imported.
+- **An import of a plain class has to run too.** Under `if TYPE_CHECKING:` alone it declares nothing, and a linter moves it there when only annotations use the name. For `ApiKey` no error says so unless a route takes API keys, and the next migration drops the table. Keep the import in the module with your models, with `# noqa: TC002` for ruff.
 - **The name of the table is fixed**, since foreign keys go by it: `users`, `roles`, `permissions` and `api_keys`. The base is `kwik.models.Base`, or a class that is derived from it with the same metadata. The schema is that of `Base.metadata`.
 - **There is one class for each table.** A second one is a `TypeError` that names both, and so is `kwik.models.plain.User` beside your own. Import the plain classes by name, and only those that you have not declared. A class that is derived from yours, as `Reader(User)`, is none for the table.
 - **`User`, `Role` and `Permission` belong together**, and `ApiKey` needs the three. Some of them alone raise a `ModelNotDeclaredError` that has the lines to write.

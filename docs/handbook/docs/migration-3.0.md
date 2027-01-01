@@ -74,6 +74,10 @@ class User(UserColumns, Base):
   `User` is needed when a route asks who is calling or is one of kwik's own, as the login, and `ApiKey` when a route
   takes API keys. An application that uses none of the four imports none, and then has
   none of their tables in `Base.metadata`.
+- **The import has to run.** One that stands under `if TYPE_CHECKING:` only declares nothing, and a linter moves an
+  import there when only annotations use it, as ruff for its rule `TC002`. Without `User` an application that needs it
+  does not start. Without `ApiKey` no error comes unless a route takes API keys, and the next migration drops the table.
+  So import the classes in the module with your models, with `# noqa: TC002` on the line for ruff.
 - **In the `env.py` of Alembic** import the module with the models, and call `check_models()` from `kwik.models` after
   that. Without a class, `alembic revision --autogenerate` writes a migration that drops its table. `check_models()`
   raises when `User`, `Role` or `Permission` is missing and another one of the four classes is there. It is silent when
@@ -88,6 +92,9 @@ class User(UserColumns, Base):
 - **`UserRole` and `RolePermission`** are still in `kwik.models`. They are mapped when the third of `User`, `Role` and
   `Permission` is there, so import these before you use one of the two in a statement at the top of a module.
 - **A model with `AuthSessionColumns`** comes after the `User`.
+- **A pickle of a user that kwik 2.9 has made**, or of a role, a permission or an API key, is an `ImportError` when 3.0
+  reads it, since it looks for the class in `kwik.models`. If a cache or a queue of yours has such objects, empty it with
+  the release.
 - **Your tests** import the module with the models in the `conftest.py`, as the fixtures of `kwik.testing` need them.
   In an application without kwik's tables `session` and `client` work without the seeded users. A test that reads or
   sets an attribute of `admin_user` or `regular_user` gets a `ModelNotDeclaredError` then, and `admin_context`, the
