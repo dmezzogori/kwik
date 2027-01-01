@@ -7,8 +7,7 @@ roles, permissions, and other entities in a declarative, chainable manner.
 ``build`` is a coroutine. The users it returns come loaded with their roles and the roles' permissions, the roles with
 their permissions, so they can be read without another query.
 
-The users take the values that the fixture `kwik_user_columns` has for columns of the application, in a test for which
-it was set up. Not in a fixture of a wider scope: give them there with ``with_user(columns=...)``.
+The users take the values that the fixture `kwik_user_columns` has for columns of the application; `Scenario` says when.
 
 Example usage:
     from kwik.testing.scenario import Scenario
@@ -98,6 +97,13 @@ class Scenario:
 
     Provides a chainable API for declaratively defining users, roles, and permissions
     with automatic relationship management and sensible defaults.
+
+    The users have the values of the fixture `kwik_user_columns` when pytest has set that up for the test before the
+    test begins, as it does for kwik's `session`, `concurrent_client`, `admin_user`, `regular_user` and factories. An
+    override of `session` names it among its arguments, and a test with a session of its own asks for it with
+    ``@pytest.mark.usefixtures("kwik_user_columns")``. A scenario has none in a fixture of a wider scope than a
+    function, in an autouse fixture of a plugin that pytest loads before kwik's, and in a test that requests these
+    fixtures only with ``request.getfixturevalue``: give them there with ``with_user(columns=...)``.
     """
 
     def __init__(self) -> None:

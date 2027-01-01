@@ -530,6 +530,7 @@ def test_the_old_import_paths_give_the_same_function() -> None:
     assert fixtures.seed_admin_user is seed_admin_user
     assert fixtures.core_fixtures.seed_admin_user is seed_admin_user
     assert seed.seed_admin_user is seed_admin_user
+    assert fixtures.seed_regular_user is seed.seed_regular_user
     code = "import sys, kwik.seed; print([name for name in sys.modules if name.startswith('kwik.testing')])"
     done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)  # noqa: S603
     assert done.stdout.strip() == "[]"

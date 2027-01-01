@@ -77,6 +77,7 @@ class User(UserColumns, Base):
     company: Mapped[str]
     badge: Mapped[Badge | None] = mapped_column(BadgeType)
     works_in_id: Mapped[int | None] = mapped_column(ForeignKey(Department.id))
+    staff_number: Mapped[str | None] = mapped_column(unique=True)
 
 
 class Role(RoleColumns, Base):
@@ -199,6 +200,34 @@ async def test_with_a_concurrent_client(concurrent_client):
         assert await company_of_a_scenario(session) == "Example"
 """
 
+SESSIONS_OF_ITS_OWN = """
+import pytest
+
+from kwik.testing import Scenario
+from kwik.testing.fixtures import rolled_back_session
+
+
+@pytest.fixture
+async def session(engine, kwik_schema, kwik_user_columns):
+    async with rolled_back_session(engine) as session:
+        yield session
+
+
+async def company_of_a_scenario(session):
+    scenario = await Scenario().with_user(name="solo").build(session=session)
+    return scenario.users["solo"].company
+
+
+async def test_with_an_override_of_session(session):
+    assert await company_of_a_scenario(session) == "Example"
+
+
+@pytest.mark.usefixtures("kwik_user_columns")
+async def test_with_a_session_of_its_own(engine, kwik_schema):
+    async with rolled_back_session(engine) as session:
+        assert await company_of_a_scenario(session) == "Example"
+"""
+
 A_DIRECTORY = """
 import pytest
 
@@ -278,6 +307,27 @@ async def test_everybody_works_there(session, admin_user, regular_user, user_fac
 
     works_in_id = (await session.scalars(select(Department.id))).one()
     assert {user.works_in_id for user in (admin_user, regular_user, made)} == {works_in_id}
+"""
+
+# The fixture that an application with a column of unique values has beside the override of the page.
+FIRST_NUMBER = """
+
+@pytest.fixture(scope="session")
+def kwik_user_columns():
+    return {"company": "Example", "staff_number": "1"}
+"""
+
+EACH_HAS_A_NUMBER = """
+from kwik.testing import Scenario
+
+
+async def test_everybody_has_a_number_of_their_own(session, admin_user, regular_user, user_factory):
+    anna = await user_factory(name="anna", staff_number="3")
+    scenario = await Scenario().with_user(name="ben", columns={"staff_number": "4"}).build(session=session)
+
+    users = (admin_user, regular_user, anna, scenario.users["ben"])
+    assert [user.staff_number for user in users] == ["1", "2", "3", "4"]
+    assert regular_user.company == "Example"
 """
 
 SEEDS = """
@@ -442,8 +492,13 @@ def test_the_users_of_the_tests(application: Application) -> None:
     )
 
 
+def test_a_scenario_with_a_session_that_does_not_ask_for_the_users(application: Application) -> None:
+    """An override of `session` names `kwik_user_columns`, and a test with its own session asks for it by a mark."""
+    application.test(2, {"conftest.py": CONFTEST, "test_sessions.py": SESSIONS_OF_ITS_OWN})
+
+
 def test_a_scenario_has_the_values_of_its_directory(application: Application) -> None:
-    """Two directories may each have a `kwik_user_columns`."""
+    """An override for some of the tests reaches their scenarios."""
     files = {"conftest.py": PLUGIN}
     for directory, company in (("one", "Bakery"), ("two", "Mill")):
         files[f"{directory}/conftest.py"] = A_DIRECTORY.format(company=company)
@@ -469,14 +524,18 @@ def test_a_test_without_a_database_asks_for_no_container(application: Applicatio
 
 
 @pytest.mark.skipif(not FIXTURES_PAGE.is_file(), reason="the handbook is not part of this distribution")
-@pytest.mark.parametrize("example", [0, 1], ids=["values", "a row that is made first"])
-def test_the_fixtures_of_the_handbook(application: Application, example: int) -> None:
-    """The examples of the page run as they are, the second one with a row in another table."""
-    block = PYTHON_BLOCK.findall(FIXTURES_PAGE.read_text("utf-8").partition(EXAMPLES_HEADING)[2])[example]
-    files = {"conftest.py": f"{PLUGIN}\n{block}"}
-    if example:
-        files["test_department.py"] = THE_DEPARTMENT
-    else:
-        files["test_company.py"] = IN_A_DIRECTORY.format(company="Example")
+@pytest.mark.parametrize(
+    ("example", "beside", "test_file"),
+    [
+        (0, "", IN_A_DIRECTORY.format(company="Example")),
+        (1, "", THE_DEPARTMENT),
+        (2, FIRST_NUMBER, EACH_HAS_A_NUMBER),
+    ],
+    ids=["values", "a row that is made first", "unique values"],
+)
+def test_the_fixtures_of_the_handbook(application: Application, example: int, beside: str, test_file: str) -> None:
+    """The examples of the page run as they are."""
+    section = FIXTURES_PAGE.read_text("utf-8").partition(EXAMPLES_HEADING)[2].partition("\n### ")[0]
+    block = PYTHON_BLOCK.findall(section)[example]
 
-    application.test(1, files)
+    application.test(1, {"conftest.py": f"{PLUGIN}{beside}\n{block}", "test_example.py": test_file})

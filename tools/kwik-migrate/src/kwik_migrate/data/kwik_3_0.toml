@@ -670,6 +670,19 @@ blocking = false
 note = "Gives objects of the application's own class; other keyword arguments are columns of its user"
 
 [[symbol]]
+name = "kwik.testing.fixtures.seed_regular_user"
+kind = "function"
+fate = "new"
+aliases = []
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Awaited; creates the regular user of the tests where it is missing, with columns as seed_admin_user takes them"
+
+[[symbol]]
 name = "kwik.testing.scenario.Scenario.with_user"
 kind = "method"
 fate = "retyped"

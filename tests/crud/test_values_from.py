@@ -168,6 +168,11 @@ class Kitchen(_Base):
     password: Mapped[str]
     model_config: Mapped[str] = mapped_column("config")
     model_dump: Mapped[str] = mapped_column("dumped")
+    model_extra: Mapped[str] = mapped_column("extra_of_model")
+    model_fields_set: Mapped[str] = mapped_column("fields_of_model")
+    # Pydantic has nothing of this name.
+    model_number: Mapped[str]
+    cls: Mapped[str] = mapped_column("kind")
     _private: Mapped[str] = mapped_column("private")
 
 
@@ -626,9 +631,15 @@ class TestColumnsThatAreGivenByName:
         assert "extras" not in derived.model_dump(exclude={"extras"})
         assert derived.model_dump(mode="json")["extras"] == {"degrees": LEVEL}
 
+    def test_the_repr_has_none_of_the_values(self) -> None:
+        """A value of the application may be a secret, which no log and no error is to show."""
+        derived = with_columns(registration(), Kitchen, {"company": HASH, "copy": HASH})
+
+        assert HASH not in f"{derived!r} {derived}"
+
     def test_a_column_may_be_called_as_a_method_of_a_schema(self) -> None:
         """Pydantic warns of such a field, and a test suite that turns warnings into errors has to pass."""
-        columns: dict[str, object] = dict.fromkeys(("copy", "json", "schema", "register"), COMPANY)
+        columns: dict[str, object] = dict.fromkeys(("copy", "json", "schema", "register", "model_number"), COMPANY)
 
         with warnings.catch_warnings():
             warnings.simplefilter("error")
@@ -650,7 +661,9 @@ class TestColumnsThatAreGivenByName:
 
         assert str(caught.value) == said
 
-    @pytest.mark.parametrize("name", ["_private", "model_config", "model_dump", "password"])
+    @pytest.mark.parametrize(
+        "name", ["_private", "cls", "model_config", "model_dump", "model_extra", "model_fields_set", "password"]
+    )
     def test_a_name_that_no_schema_can_carry(self, name: str) -> None:
         """It is refused, where the value would be lost or would take the place of the password."""
         with pytest.raises(TypeError) as caught:

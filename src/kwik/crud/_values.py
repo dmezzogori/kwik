@@ -10,7 +10,7 @@ import warnings
 from copy import copy
 from typing import TYPE_CHECKING, Any, Final, NamedTuple, cast
 
-from pydantic import BaseModel, RootModel, create_model
+from pydantic import BaseModel, Field, RootModel, create_model
 from sqlalchemy import Column, inspect
 from sqlalchemy.ext.hybrid import hybrid_property
 
@@ -159,9 +159,13 @@ def refuse_columns(columns: Mapping[str, object], model: type[Base], said_of_kwi
 
 
 def _is_no_field(name: str) -> bool:
-    """Return whether no schema can declare a field of this name: Pydantic drops one, or refuses it."""
-    method = name.startswith(("model_dump", "model_validate")) and hasattr(BaseModel, name)
-    return name.startswith("_") or name == "model_config" or method
+    """
+    Return whether no schema can carry a value under this name.
+
+    Pydantic keeps no field that begins with an underscore, `model_construct` has `cls` for its class, and what
+    `BaseModel` has of ``model_`` is refused as a field or read as its own.
+    """
+    return name.startswith("_") or name == "cls" or (name.startswith("model_") and hasattr(BaseModel, name))
 
 
 def refuse_columns_for(columns: Mapping[str, object], model: type[Base], schema: type[BaseModel]) -> None:
@@ -184,8 +188,12 @@ def refuse_columns_for(columns: Mapping[str, object], model: type[Base], schema:
 
 
 def _with_fields(schema: type[BaseModel], names: tuple[str, ...]) -> type[BaseModel]:
-    """Return a class derived from `schema` with a field of any type for each name, whose dump keeps the value."""
-    fields: dict[str, Any] = dict.fromkeys(names, (Any, ...))
+    """
+    Return a class derived from `schema` with a field of any type for each name.
+
+    Its dump keeps the value of such a field as it is, and its ``repr`` leaves it out, since it may be a secret.
+    """
+    fields: dict[str, Any] = {name: (Any, Field(repr=False)) for name in names}
     with warnings.catch_warnings():
         # Pydantic warns of a field that is called as a method of a schema, as `copy`.
         warnings.simplefilter("ignore", UserWarning)

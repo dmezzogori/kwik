@@ -31,6 +31,101 @@ if not HANDBOOK.is_dir():
 
 # An example that is a whole file has its path in the first line.
 FILE = re.compile(r"^```python\n(# (?P<path>[\w/]+\.py)\b.*?)^```", re.MULTILINE | re.DOTALL)
+# An example that is a part of a file, and takes the rest from the text around it.
+BLOCK = re.compile(r"^```python\n(.*?)^```", re.MULTILINE | re.DOTALL)
+
+# What the two examples of a first administrator with a column need: models, and what the text around them has.
+USER_WITH_A_COMPANY = """
+from sqlalchemy.orm import Mapped
+
+from kwik.models import Base, UserColumns
+from kwik.models.plain import Permission, Role
+
+
+class User(UserColumns, Base):
+    __tablename__ = "users"
+
+    company: Mapped[str]
+"""
+
+USER_OF_A_COMPANY_IN_A_TABLE = """
+from sqlalchemy import ForeignKey
+from sqlalchemy.orm import Mapped, mapped_column
+
+from kwik.models import Base, UserColumns
+from kwik.models.plain import Permission, Role
+
+
+class Company(Base):
+    __tablename__ = "companies"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(unique=True)
+
+
+class User(UserColumns, Base):
+    __tablename__ = "users"
+
+    company_id: Mapped[int] = mapped_column(ForeignKey(Company.id))
+"""
+
+COMPANY_OF_THE_ROW = "SELECT c.name FROM users JOIN companies c ON c.id = company_id"
+
+BEFORE_THE_PARTIAL = """
+from fastapi import APIRouter
+from kwik import Kwik
+from kwik.seed import seed_admin_user
+from kwik.settings import BaseKwikSettings
+import myapp.models
+
+settings = BaseKwikSettings()
+api_router = APIRouter()
+"""
+
+BEFORE_THE_SEED = """
+from fastapi import APIRouter
+from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.ext.asyncio import AsyncSession
+from kwik import Kwik
+from kwik.seed import seed_admin_user
+from kwik.settings import BaseKwikSettings
+from myapp.models import Company
+
+async def find_or_add_company(session, name):
+    await session.execute(insert(Company).values(name=name).on_conflict_do_nothing(index_elements=["name"]))
+    return (await session.scalars(select(Company).where(Company.name == name))).one()
+"""
+
+AFTER_THE_SEED = """
+kwik_app = Kwik(settings=BaseKwikSettings(), api_router=APIRouter(), seed_db=seed)
+"""
+
+START_TWICE = """
+import asyncio
+
+from sqlalchemy import text
+from kwik.models import Base
+from kwik.runner import AsyncRunner
+
+runner = AsyncRunner(BaseKwikSettings)
+
+async def create():
+    async with runner.transaction() as session:
+        await (await session.connection()).run_sync(Base.metadata.create_all)
+
+async def start():
+    async with kwik_app.app.router.lifespan_context(kwik_app.app):
+        pass
+
+async def read(statement):
+    async with runner.transaction() as session:
+        return (await session.execute(text(statement))).all()
+
+runner.run(create)
+for _ in range(2):
+    asyncio.run(start())
+"""
 
 SERVE = """
 import asyncio
@@ -264,3 +359,41 @@ def test_the_api_keys_with_scopes(tmp_path: Path, run_python: Callable[[str], st
     assert write_files_of("authentication.md", tmp_path) == {"myapp/api_keys.py"}
 
     run_python(TRY_SCOPES)
+
+
+@pytest.mark.parametrize(
+    ("models", "words", "before", "after", "check"),
+    [
+        (
+            USER_WITH_A_COMPANY,
+            "partial(",
+            BEFORE_THE_PARTIAL,
+            "",
+            'assert runner.run(read, "SELECT company FROM users") == [("Example",)]',
+        ),
+        (
+            USER_OF_A_COMPANY_IN_A_TABLE,
+            "find_or_add_company",
+            BEFORE_THE_SEED,
+            AFTER_THE_SEED,
+            f'assert runner.run(read, "{COMPANY_OF_THE_ROW}") == [("Example",)]',
+        ),
+    ],
+    ids=["a value", "a row that is made first"],
+)
+def test_the_first_administrator_with_a_column(  # noqa: PLR0913, PLR0917 - the parts of the script
+    tmp_path: Path,
+    run_python: Callable[[str], str],
+    models: str,
+    words: str,
+    before: str,
+    after: str,
+    check: str,
+) -> None:
+    """The examples of the page run as they are, at two starts, and the administrator has the value."""
+    section = (HANDBOOK / "authentication.md").read_text("utf-8").partition("{#first-administrator}")[2]
+    (example,) = [block for block in BLOCK.findall(section) if words in block]
+    (tmp_path / "myapp").mkdir()
+    (tmp_path / "myapp" / "models.py").write_text(models, "utf-8")
+
+    run_python(f"{before}\n{example}\n{after}\n{START_TWICE}\n{check}\n")

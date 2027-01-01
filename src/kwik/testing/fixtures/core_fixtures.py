@@ -229,7 +229,8 @@ def kwik_user_columns() -> Mapping[str, object]:
     """
     Return the values for the columns that the application has added to its users, for those of the tests: none.
 
-    Override it where a column needs a value. `admin_user`, `regular_user`, `user_factory` and `Scenario` take them.
+    Override it, in the root conftest, where a column needs a value. `admin_user`, `regular_user`, `user_factory` and
+    `Scenario` take them.
     """
     return {}
 

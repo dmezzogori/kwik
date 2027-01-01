@@ -7,9 +7,11 @@ Load the package as a plugin, `pytest_plugins = ("kwik.testing.fixtures",)`, and
 registry and the registry of lifespans are part of the plugin but not of the public names.
 
 An application overrides a fixture by defining one with the same name, in a conftest or in a test module. `postgres`,
-`settings`, `engine` and `kwik_schema` are overridden in the root conftest only: a worker has one database, and with an
-override for some of the tests it would depend on their order which one they get. What an override has to keep, and what
-it can rely on:
+`settings`, `engine`, `kwik_schema` and `kwik_user_columns` are overridden in the root conftest only: a worker has one
+database, with one `admin_user` and one `regular_user`, and with an override for some of the tests it would depend on
+their order which one they get. An override of `kwik_user_columns` for some of the tests still reaches their `Scenario`
+and `user_factory`, while each of the two users has the values of the test that needed it first. What an override has to
+keep, and what it can rely on:
 
 | Fixture | Scope | Contract |
 |---|---|---|
@@ -30,7 +32,8 @@ An override may return any committed user. `session`, `sync_session` and `concur
 both. Without a class for kwik's tables nothing is seeded: each of the two is an object that raises \
 `ModelNotDeclaredError` when a test reads or sets an attribute of it, and `admin_context` and the factories raise at \
 once. |
-| `session` | function | Rolled back after the test; an override makes it with `rolled_back_session(engine)`. The \
+| `session` | function | Rolled back after the test; an override makes it with `rolled_back_session(engine)`, and \
+names `kwik_user_columns` among its arguments, so that a `Scenario` has its values. The \
 application gets sessions of its own on the same connection, from which the six rules below follow. A statement of \
 either fails when it waits more than five seconds for a lock. The test fails if it leaves asyncio tasks \
 running, which are cancelled; an override does not check that. A fixture that stops such a task requests `session` \
@@ -121,7 +124,7 @@ from kwik.testing.fixtures.factories import permission_factory, role_factory, us
 from kwik.testing.fixtures.runner_fixture import task_runner
 from kwik.testing.fixtures.transactions import bind_app_sessions, rolled_back_session
 from kwik.testing.plugin import pytest_collection_modifyitems, pytest_configure  # noqa: F401
-from kwik.testing.seed import seed_admin_user
+from kwik.testing.seed import seed_admin_user, seed_regular_user
 from kwik.testing.shared_server import (  # noqa: F401
     pytest_addoption,
     pytest_configure_node,
@@ -150,6 +153,7 @@ __all__ = [
     "role_factory",
     "rolled_back_session",
     "seed_admin_user",
+    "seed_regular_user",
     "session",
     "settings",
     "sibling_session",

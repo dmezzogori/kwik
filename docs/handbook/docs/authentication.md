@@ -45,7 +45,7 @@ seed_db = partial(seed_admin_user, columns={"company": "Example"})
 kwik_app = Kwik(settings=settings, api_router=api_router, seed_db=seed_db)
 ```
 
-The values are for the user that is created: an administrator who is there keeps what they have. They are written as they are, and a name that is none of your columns is a `TypeError` at each start. For a column with a foreign key a seed of yours makes the row first, and hands on its id:
+The values are for the user that is created: an administrator who is there keeps what they have. They are written as they are, and a name that is none of your columns is a `TypeError` at each start. For a column with a foreign key a seed of yours makes the row first, and hands on its id. In a new database there is no user at that time, so the table that a user refers to does without a required creator: a table whose `creator_user_id` may not be NULL, as with `RecordInfoMixin`, cannot have a row before there is a user.
 
 ```python
 async def seed(session: AsyncSession, settings: BaseKwikSettings) -> None:

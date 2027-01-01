@@ -22,7 +22,7 @@ asyncio_default_fixture_loop_scope = "session"
 
 `kwik.testing.fixtures` is the single plugin entry: it registers the core fixtures, the factories, the HTTP clients and the bcrypt memo, and the `real_bcrypt` marker. Load this name, not one of its submodules. Nothing starts until a test requests it: the PostgreSQL container, the schema and the seeded users are created by the first test that asks for `session`, `client`, a factory or a context, so a run of tests that do not use the database never starts Docker. Only with [`kwik_shared_postgres`](#shared-server) the container starts before the first test.
 
-Fixtures are designed to be safe defaults you can override locally. Use your own `conftest.py` to replace or tweak any fixture documented here. Override `postgres`, `settings`, `engine` and `kwik_schema` in the root `conftest.py` only: a pytest worker has one database, and with several versions it would depend on the order of the tests which one they get.
+Fixtures are designed to be safe defaults you can override locally. Use your own `conftest.py` to replace or tweak any fixture documented here. Override `postgres`, `settings`, `engine`, `kwik_schema` and [`kwik_user_columns`](#user-columns) in the root `conftest.py` only: a pytest worker has one database, with one `admin_user` and one `regular_user`, and with several versions it would depend on the order of the tests which one they get.
 
 ## Core fixtures (core_fixtures)
 
@@ -94,13 +94,14 @@ def kwik_user_columns() -> dict[str, object]:
 ```
 
 - `admin_user`, `regular_user`, `user_factory` and the users of a `Scenario` get them. `user_factory(company="Mill")` and `with_user(columns={"company": "Mill"})` give a value of their own, which counts over that of the fixture, name by name.
+- A column of yours that is called `admin` cannot be given to `user_factory` as an argument, since its own argument of that name wins: give it by `kwik_user_columns` or `with_user(columns=...)`.
 - The values are written as they are. A name that is none of your columns is a `TypeError`.
-- `admin_user` and `regular_user` are made once in a run: a directory with a `kwik_user_columns` of its own does not change theirs.
+- Override the fixture in the `conftest.py` at the root. An override for some of the tests reaches their `Scenario` and `user_factory`, but `admin_user` and `regular_user` are made once in a worker, each with the value of the test that needs it first.
 - Roles and permissions have no such fixture: give a column of theirs a default in the database (`server_default`), or let it be NULL. The seeds of Kwik fail otherwise, with an error of the database that names the column. `role_factory` and `permission_factory` take values as keyword arguments.
-- A `Scenario` that is built in a fixture of module or session scope does not get the values: give them with `with_user(columns=...)`.
-- A column with unique values cannot come from one fixture for several users: override `regular_user` or `admin_user` with the seed and its `columns` (`seed_regular_user` of `kwik.testing.seed`, `seed_admin_user` of `kwik.seed`), and give the value to `user_factory`.
+- A `Scenario` is no fixture: it has the values when pytest has set `kwik_user_columns` up for the test before the test begins. Kwik's `session`, `concurrent_client`, `admin_user`, `regular_user` and factories ask for it, directly or through one another. An override of `session` names it among its arguments, and a test with a session of its own, of `rolled_back_session(engine)`, asks for it with `@pytest.mark.usefixtures("kwik_user_columns")`.
+- A `Scenario` does not have the values where it is built before Kwik hands them on: in a fixture of a wider scope than a function, and in an autouse fixture of a plugin that pytest loads before Kwik's, such as an installed one. Nor does it have them in a test that requests these fixtures only with `request.getfixturevalue`. Give them there with `with_user(columns=...)`.
 
-A column with a foreign key needs a row first. The fixture can make it: it may request `engine` and `kwik_schema`, and has to commit, so that the users can refer to the row:
+A column with a foreign key needs a row first. The fixture can make it: it may request `engine` and `kwik_schema`, and has to commit, so that the users can refer to the row. There is no user yet then, so the table that a user refers to does without a required creator: a table whose `creator_user_id` may not be NULL, as with `RecordInfoMixin`, cannot have a row before there is a user.
 
 ```python
 # conftest.py
@@ -117,6 +118,26 @@ async def kwik_user_columns(engine: AsyncEngine, kwik_schema: None) -> dict[str,
         ovens = insert(Department).values(name="ovens").returning(Department.id)
         works_in_id = await session.scalar(ovens)
     return {"company": "Example", "works_in_id": works_in_id}
+```
+
+A column with unique values cannot come from one fixture for several users. Let `kwik_user_columns` have the value of one user, which `admin_user` takes, override `regular_user` with another value, and give each further user its own, with `user_factory` or `with_user(columns=...)`. The override gives all columns that need a value:
+
+```python
+# conftest.py
+import pytest
+from kwik.database import async_session_scope, create_async_session
+from myapp.models import User
+from sqlalchemy.ext.asyncio import AsyncEngine
+
+
+@pytest.fixture(scope="session")
+async def regular_user(engine: AsyncEngine, kwik_schema: None, kwik_user_columns: dict[str, object]) -> User:
+    # Not at the top of the conftest.py with pytest_plugins: pytest warns there that it cannot rewrite the package.
+    from kwik.testing.fixtures import seed_regular_user
+
+    columns = {**kwik_user_columns, "staff_number": "2"}
+    async with async_session_scope(session=create_async_session(engine), commit=True) as session:
+        return await seed_regular_user(session=session, email="regular@example.com", columns=columns)
 ```
 
 ### admin_user (session)
@@ -159,7 +180,7 @@ Provides a `KwikAsyncSession` per test whose work is always rolled back. It is `
 
 A test that touches the database without requesting `session`, a client or a factory must request `session` itself, or the seeded users and the schema may not exist.
 
-Use `async with rolled_back_session(engine) as session:` directly when you need the same behavior outside a fixture. An override of `session` makes it that way too.
+Use `async with rolled_back_session(engine) as session:` directly when you need the same behavior outside a fixture. An override of `session` makes it that way too, and names `kwik_user_columns` among its arguments, so that a `Scenario` has [its values](#user-columns).
 
 ### admin_context (function)
 
