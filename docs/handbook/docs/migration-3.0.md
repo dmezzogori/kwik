@@ -152,7 +152,8 @@ a route of your own that calls one of their functions with a schema of yours:
   a word. So is a field `is_active`, which 2.9 wrote. The values are not validated a second time. The password is asked
   for when the email that would be written is another one, also if a serializer or an alias puts it there.
 - **`create_role`, `update_role`, `create_permission` and `update_permission`** answer with a 403 when the client sends a
-  column of yours and the caller does not have both `role_update` and `permission_update`.
+  column of yours and the caller does not have both `role_update` and `permission_update`. In an update the value that
+  is stored already passes, and is not written.
 - **`update_user`, `update_role` and `update_permission` go by what would be written.** A default of your schema that
   the client has not sent, as `is_active: bool = False`, no longer counts as a deactivation. A null counts as one, where
   your column takes it.

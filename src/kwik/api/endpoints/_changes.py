@@ -8,12 +8,14 @@ an application may take a field under another name, or write it in another way t
 from copy import copy
 from typing import TYPE_CHECKING, Final
 
+from sqlalchemy import inspect
+
 from kwik._access import administers_access
 from kwik.crud._values import names_of, values_from
 from kwik.exceptions import AccessDeniedError
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Collection, Mapping
 
     from pydantic import BaseModel
 
@@ -21,10 +23,30 @@ if TYPE_CHECKING:
     from kwik.models import Base
     from kwik.schemas import UserProfileUpdate, UserSelfUpdate
 
-__all__ = ["changes_of_oneself", "refuse_own_columns", "switched_to", "without_name"]
+__all__ = [
+    "changes_of_oneself",
+    "is_stored",
+    "refuse_own_columns",
+    "switched_to",
+    "without_name",
+    "without_unchanged_columns",
+]
 
 # The field of a self update that `update_myself` reads, and nobody writes.
 _PASSWORD: Final = "current_password"  # noqa: S105 - the name of a field
+
+
+def _without[Update: BaseModel](update: Update, names: Collection[str]) -> Update:
+    """Return `update` as if nobody had set the fields `names`, without a validation."""
+    kept = copy(update)
+    for name in names:
+        kept.model_fields_set.discard(name)
+        field = type(update).model_fields[name]
+        if field.is_required():
+            del vars(kept)[name]
+        else:
+            vars(kept)[name] = field.get_default(call_default_factory=True, validated_data=vars(kept))
+    return kept
 
 
 def without_name[Update: BaseModel](update: Update) -> Update:
@@ -35,14 +57,7 @@ def without_name[Update: BaseModel](update: Update) -> Update:
     while a row may have been written with another spelling. An update that sends back the name that it was shown does
     not change it.
     """
-    kept = copy(update)
-    kept.model_fields_set.discard("name")
-    field = type(update).model_fields["name"]
-    if field.is_required():
-        del vars(kept)["name"]
-    else:
-        vars(kept)["name"] = field.get_default(call_default_factory=True, validated_data=vars(kept))
-    return kept
+    return _without(update, ("name",))
 
 
 def _refuse_lost_fields(user_in: UserSelfUpdate, update_schema: type[UserProfileUpdate]) -> None:
@@ -136,4 +151,46 @@ async def refuse_own_columns(sent: Mapping[str, object], *, model: type[Base], c
     """
     given = sent.keys() & names_of(model).added
     if given and not await administers_access(context.user, context):
-        raise AccessDeniedError(detail=f"{', '.join(sorted(given))}: this needs role_update and permission_update")
+        raise _needs_both(given)
+
+
+def _needs_both(names: Collection[str]) -> AccessDeniedError:
+    """Return the error for columns of the application that the caller may not set."""
+    return AccessDeniedError(detail=f"{', '.join(sorted(names))}: this needs role_update and permission_update")
+
+
+def is_stored(row: Base, name: str, value: object) -> bool:
+    """
+    Return whether the column `name` of `row` has this value already.
+
+    Only if it is loaded and Python says so: an error of the comparison, or another answer than a `bool`, is no yes.
+    """
+    try:
+        # A column that is not loaded is not in there, which is an error too. The attribute would try to load it.
+        return (inspect(row).dict[name] == value) is True
+    except Exception:  # noqa: BLE001 - a type of the application may raise anything
+        return False
+
+
+async def without_unchanged_columns[Update: BaseModel](
+    update: Update, row: Base, *, model: type[Base], context: UserCtx
+) -> Update:
+    """
+    Return `update` of a role or a permission as the caller may make it, for what `refuse_own_columns` is about.
+
+    A form sends back all that it was shown. So a column of the application that has the value of `row` needs nothing
+    more, and is taken out: written, it would put the old value back after somebody else has changed it meanwhile. For
+    a caller who administers access the update stays as it is.
+
+    Raises:
+        AccessDeniedError: If the update changes such a column, and the caller lacks `role_update` or
+            `permission_update`
+
+    """
+    sent = values_from(update, model, exclude_unset=True)
+    given = sent.keys() & names_of(model).added
+    if not given or await administers_access(context.user, context):
+        return update
+    if changed := {name for name in given if not is_stored(row, name, sent[name])}:
+        raise _needs_both(changed)
+    return _without(update, given)

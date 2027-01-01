@@ -1114,7 +1114,7 @@ The check is around the whole call, so it sees what an override of yours writes 
 
 `POST /roles/{id}/users` and `DELETE /roles/{id}/users/{user_id}` look at the user and at the caller in the same way. `PUT /roles/{id}`, with a new name or a switch, and `DELETE /roles/{id}/users` look at the caller alone.
 
-**A column of a role that your `permission_names` reads is a right**, like a permission of the role. To set one in Kwik's routes takes `role_update` and `permission_update` together. So do activating a role and assigning an inactive one, when your class of `crud_users` replaces one of the three methods and your class for roles has columns of yours: Kwik does not look up what the role would give to whom.
+**A column of a role that your `permission_names` reads is a right**, like a permission of the role. To set one in Kwik's routes takes `role_update` and `permission_update` together; an update that [sends it back unchanged](writing-endpoints.md#own-schemas) needs no more than `role_update`. So do activating a role and assigning an inactive one, when your class of `crud_users` replaces one of the three methods and your class for roles has columns of yours: Kwik does not look up what the role would give to whom.
 
 `PRIVILEGE_ESCALATION_GUARD=False` switches this off as well. For the four methods, and where a route compares before and after, that is the setting of the application that serves the request, or of the run of an `AsyncRunner`, and not one that a test puts into `app.dependency_overrides`. A script that has given Kwik no settings has the guard.
 

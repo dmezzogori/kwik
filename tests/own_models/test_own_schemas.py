@@ -9,12 +9,13 @@ from typing import TYPE_CHECKING, Any, ClassVar
 
 import pytest
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy import insert
+from sqlalchemy import insert, select, update
 from sqlalchemy.orm import selectinload
 
 from kwik.api import PermissionSchemas, RoleSchemas, UserSchemas, build_api_router
+from kwik.api.endpoints.roles import update_role
 from kwik.core.enum import Permissions
-from kwik.crud import CRUDPermissions, CRUDRoles, CRUDUsers, crud_roles
+from kwik.crud import Context, CRUDPermissions, CRUDRoles, CRUDUsers, crud_roles
 from kwik.crud._values import names_of
 from kwik.schemas import (
     Given,
@@ -40,7 +41,7 @@ if TYPE_CHECKING:
     from kwik.crud import UserCtx
     from kwik.database import KwikAsyncSession
     from kwik.settings import BaseKwikSettings
-    from kwik.testing import IdentityAwareTestClient
+    from kwik.testing import IdentityAwareTestClient, KwikClient
     from kwik.testing.fixtures.factories import PermissionFactory, RoleFactory, UserFactory
 
 pytestmark = pytest.mark.skipif(not OWN_MODELS, reason="needs KWIK_TEST_MODELS=own")
@@ -460,3 +461,66 @@ class TestAColumnOfARoleOrAPermission:
         changed = await app_client.put_as(admin_user, path, json={"label": LABEL})
         assert changed.status_code == HTTPStatus.OK, changed.text
         assert (changed.json()["name"], changed.json()["label"]) == ("bread:bake", LABEL)
+
+    async def test_what_is_sent_back_unchanged(  # noqa: PLR0913, PLR0917
+        self,
+        app_client: IdentityAwareTestClient,
+        helper: User,
+        keeper: User,
+        role_factory: RoleFactory,
+        permission_factory: PermissionFactory,
+        session: KwikAsyncSession,
+    ) -> None:
+        """A form that sends all of what it was shown needs no more than the permission of the route."""
+        role, permission = await role_factory(name="bakers"), await permission_factory(name="bread:bake")
+        for user, path, body in (
+            (helper, f"{API}/roles/{role.id}", {"name": "bakers", "is_active": True}),
+            (keeper, f"{API}/permissions/{permission.id}", {"name": "bread:bake"}),
+        ):
+            sent = await app_client.put_as(user, path, json=body | {"label": DEFAULT})
+            assert (sent.status_code, sent.json().get("label")) == (HTTPStatus.OK, DEFAULT), sent.text
+            refused = await app_client.put_as(user, path, json=body | {"label": LABEL})
+            assert (refused.status_code, refused.json()) == (HTTPStatus.FORBIDDEN, self.NEEDED)
+
+        changed = {"name": "millers", "is_active": False, "label": DEFAULT}
+        path = f"{API}/roles/{role.id}"
+        assert (await app_client.put_as(helper, path, json=changed)).status_code == HTTPStatus.OK
+        await session.refresh(role)
+        assert (role.name, role.is_active) == ("millers", False)
+
+    @pytest.mark.parametrize(("by", "stays"), [("helper", LABEL), ("admin", DEFAULT)])
+    async def test_what_somebody_else_changes_meanwhile(
+        self, concurrent_client: KwikClient, admin_user: User, settings: BaseKwikSettings, by: str, stays: str
+    ) -> None:
+        """The old value is not put back by somebody who may not set it; whoever may has sent it to be written."""
+        sessions = concurrent_client.app.state.SessionLocal
+        group: Any = Role
+
+        class LocksTheRow(CRUDRoles):
+            """Its `update` waits for whoever has the row, and reads it again then."""
+
+            async def update(self, *, entity_id: int, obj_in: RoleUpdate, context: UserCtx) -> Role:
+                async with sessions.begin() as other:
+                    await other.execute(update(Role).where(Role.id == entity_id).values(label=LABEL))
+                await context.session.get(Role, entity_id, populate_existing=True, with_for_update=True)
+                return await super().update(entity_id=entity_id, obj_in=obj_in, context=context)
+
+        async with sessions.begin() as session:
+            scenario = Scenario().with_role("bakers").with_role("helpers", permissions=[Permissions.role_update])
+            built = await scenario.with_user(name="helper", roles=["helpers"]).build(
+                session=session, admin_user=admin_user
+            )
+            role_id, user = built.roles["bakers"].id, built.users["helper"] if by == "helper" else admin_user
+
+        with using(crud_roles=LocksTheRow()):
+            async with sessions.begin() as session:
+                await update_role(
+                    role_id=role_id,
+                    role_in=AppRoleUpdate(name="millers", label=DEFAULT),
+                    context=Context(session=session, user=user),
+                    settings=settings,
+                )
+
+        async with sessions() as session:
+            row = (await session.execute(select(group.name, group.label).where(group.id == role_id))).one()
+        assert tuple(row) == ("millers", stays)

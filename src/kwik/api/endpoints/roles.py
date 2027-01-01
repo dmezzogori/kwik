@@ -23,7 +23,7 @@ from kwik.schemas import (
     UserProfile,
 )
 
-from ._changes import refuse_own_columns, switched_to, without_name
+from ._changes import refuse_own_columns, switched_to, without_name, without_unchanged_columns
 
 if TYPE_CHECKING:
     from kwik.models import PermissionColumns, RoleColumns, UserColumns
@@ -125,8 +125,8 @@ async def update_role(role_id: int, role_in: RoleUpdate, context: UserContext, s
     role = await crud_roles.get_if_exist(entity_id=role_id, context=context)
     if values_from(role_in, crud_roles.model, exclude_unset=True).get("name") == schema_spelling(role.name):
         role_in = without_name(role_in)
+    role_in = await without_unchanged_columns(role_in, role, model=crud_roles.model, context=context)
     written = values_from(role_in, crud_roles.model, exclude_unset=True)
-    await refuse_own_columns(written, model=crud_roles.model, context=context)
     is_active = switched_to(role_in, written)
     if is_active and not role.is_active:
         await _forbid_granting(role, context, settings)

@@ -12,7 +12,7 @@ from pydantic import field_serializer
 from sqlalchemy import select, text
 
 from kwik.api import RoleSchemas, UserSchemas, build_api_router
-from kwik.api.endpoints._changes import without_name
+from kwik.api.endpoints._changes import is_stored, without_name
 from kwik.core.enum import Permissions
 from kwik.schemas import Given, PermissionUpdate, RoleUpdate, UserProfileUpdate
 from kwik.seed import ADMIN_ROLE
@@ -263,3 +263,33 @@ class TestWithoutName:
 
         assert not hasattr(kept, "name")
         assert kept.model_fields_set == set()
+
+
+class TestWhatIsStored:
+    """Which values an update sends back as the row has them."""
+
+    class Broken:
+        """It cannot be compared."""
+
+        __hash__ = None  # type: ignore[assignment]
+
+        def __eq__(self, other: object) -> bool:
+            """Raise an error."""
+            raise LookupError
+
+    class Vague:
+        """It answers with something else, as an array does."""
+
+        __hash__ = None  # type: ignore[assignment]
+
+        def __eq__(self, other: object) -> list[str]:  # type: ignore[override]
+            """Return what is true, and no `bool`."""
+            return ["yes"]
+
+    def test_what_python_says_to_be_equal(self) -> None:
+        """An error, another answer and a column that is not loaded count as a change."""
+        role = Role(name=NAME)
+
+        assert is_stored(role, "name", NAME)
+        for name, value in (("name", "other"), ("name", self.Broken()), ("name", self.Vague()), ("is_active", None)):
+            assert not is_stored(role, name, value)

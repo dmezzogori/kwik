@@ -67,7 +67,7 @@ class RoleSchemas:
     """
     The schemas of roles in kwik's routes, for `build_api_router`. Each is derived from kwik's of its place, or is it.
 
-    Whoever sends a column of yours needs `role_update` together with `permission_update`.
+    Whoever sets or changes a column of yours needs `role_update` together with `permission_update`.
     """
 
     definition: type[RoleDefinition] = RoleDefinition
@@ -80,7 +80,7 @@ class PermissionSchemas:
     """
     The schemas of permissions in kwik's routes, for `build_api_router`, as `RoleSchemas` has those of roles.
 
-    Whoever sends a column of yours needs `role_update` together with `permission_update` here too.
+    Whoever sets or changes a column of yours needs `role_update` together with `permission_update` here too.
     """
 
     definition: type[PermissionDefinition] = PermissionDefinition

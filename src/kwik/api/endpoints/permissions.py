@@ -13,7 +13,7 @@ from kwik.exceptions import AccessDeniedError, DuplicatedEntityError
 from kwik.routers import AuthenticatedRouter
 from kwik.schemas import Page, Paginated, PermissionDefinition, PermissionProfile, PermissionUpdate, RoleProfile
 
-from ._changes import refuse_own_columns, without_name
+from ._changes import refuse_own_columns, without_name, without_unchanged_columns
 
 if TYPE_CHECKING:
     from kwik.models import PermissionColumns, RoleColumns
@@ -124,9 +124,10 @@ async def update_permission(
     named = values_from(permission_in, crud_permissions.model, exclude_unset=True).get("name")
     if named == schema_spelling(permission.name):
         permission_in = without_name(permission_in)
-    written = values_from(permission_in, crud_permissions.model, exclude_unset=True)
-    await refuse_own_columns(written, model=crud_permissions.model, context=context)
-    gets_new_name = "name" in written
+    permission_in = await without_unchanged_columns(
+        permission_in, permission, model=crud_permissions.model, context=context
+    )
+    gets_new_name = "name" in values_from(permission_in, crud_permissions.model, exclude_unset=True)
     if gets_new_name and not await administers_access(context.user, context):
         raise AccessDeniedError(detail="A new name for a permission needs role_update as well as permission_update")
     async with administrator_kept(permission=permission if gets_new_name else None, settings=settings, context=context):
