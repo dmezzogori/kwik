@@ -45,6 +45,10 @@ jobs:
       - name: Run tests
         run: uv run pytest
         
+      # The same tests with the classes of an application for kwik's tables, see tests/app_models.py.
+      - name: Run tests with models of an application
+        run: KWIK_TEST_MODELS=own uv run pytest
+
       - name: Run linting
         run: uv run ruff check
         
