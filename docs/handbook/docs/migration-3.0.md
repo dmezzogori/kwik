@@ -85,8 +85,8 @@ class User(UserColumns, Base):
   read the first migration that Alembic writes after the change: it should drop none of these tables.
 - **There is one class for each table**, with the name of the table that kwik has, on `kwik.models.Base`. A role has
   no `user_count` of its own, since kwik sets that. No column, expression or synonym takes the place of a relationship of
-  kwik, as `roles` of a user, or of the property `permissions` of a user. A class that breaks one of these rules is a
-  `TypeError` when Python reads it, and so is `kwik.models.plain.User` beside a `User` of your own. A column in the
+  kwik, as `roles` of a user, or of the property `permissions` of a user. A class that breaks one of these rules is an
+  error when Python reads it, and so is `kwik.models.plain.User` beside a `User` of your own. A column in the
   database can have such a name, if the attribute has another one: `role_names = mapped_column("roles")`. A class that is
   derived from yours, as `Reader(User)`, is none for the table.
 - **`UserRole` and `RolePermission`** are still in `kwik.models`. They are mapped when the third of `User`, `Role` and

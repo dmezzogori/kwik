@@ -7,25 +7,15 @@ noted belongs to the process, as the classes and their mappers do.
 """
 
 from annotationlib import Format, get_annotations
-from collections.abc import Collection
-from typing import TYPE_CHECKING, Any, Final, get_origin
+from typing import TYPE_CHECKING, Any, Final
 
-from sqlalchemy import Column, ColumnElement, event
-from sqlalchemy.orm import (
-    ColumnProperty,
-    Mapped,
-    MappedColumn,
-    Mapper,
-    MapperProperty,
-    RelationshipProperty,
-    SynonymProperty,
-    declared_attr,
-)
+from sqlalchemy import Column, event
+from sqlalchemy.orm import ColumnProperty, Mapper, RelationshipProperty, SynonymProperty, declared_attr
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping
+    from collections.abc import Callable
 
-    from sqlalchemy import FromClause, MetaData
+    from sqlalchemy import MetaData
 
     from .api_key import ApiKeyColumns
     from .user import PermissionColumns, RoleColumns, UserColumns
@@ -86,109 +76,6 @@ def _has_a_user_count(cls: type) -> bool:
     )
 
 
-def _columns_in(value: object) -> list[object]:
-    """Return the columns that SQLAlchemy finds in the value of an attribute, be it deferred; an expression is none."""
-    if isinstance(value, Column | MappedColumn):
-        return [value]
-    return [each for each in value.columns if isinstance(each, Column)] if isinstance(value, ColumnProperty) else []
-
-
-def _says_mapped(annotation: object) -> bool:
-    """Return whether an annotation is a `Mapped[...]`, which may be a text."""
-    if isinstance(annotation, str):
-        return "Mapped[" in annotation
-    origin = get_origin(annotation)
-    return isinstance(origin, type) and issubclass(origin, Mapped)
-
-
-def _value_of(cls: type, name: str) -> object:
-    """Return what a class has as the attribute `name`, and for a `declared_attr` what it makes, as SQLAlchemy does."""
-    value = next(vars(each)[name] for each in cls.__mro__ if name in vars(each))
-    return value.fget(cls) if isinstance(value, declared_attr) else value
-
-
-def _is_among(column: ColumnElement, given: Collection[Any] | Column) -> bool:
-    """Return whether an argument of the mapper names a column: it has names, columns, or only one of these."""
-    several = {given} if isinstance(given, str | Column) else set(given)
-    return not several.isdisjoint((column.key, column))
-
-
-def _is_left_out(column: ColumnElement, arguments: Mapping[str, Any]) -> bool:
-    """
-    Return whether the arguments of the mapper leave a column of the table out.
-
-    An iterator is not read, since SQLAlchemy would find it empty afterwards. It counts as if it left nothing out.
-    """
-    included, excluded = (
-        given if isinstance(given, Collection | Column) else None
-        for given in (arguments.get("include_properties"), arguments.get("exclude_properties"))
-    )
-    return (included is not None and not _is_among(column, included)) or (
-        excluded is not None and _is_among(column, excluded)
-    )
-
-
-def _keeps_a_column_out(cls: type, name: str, value: object) -> bool:
-    """
-    Return whether SQLAlchemy leaves a column of the table out for the `value` that the class has under its name.
-
-    It does so for whatever it does not map itself, as a property. That has to be in the class: one of a base counts
-    only where a `declared_attr` has the name too, whose value SQLAlchemy puts into the class.
-    """
-    is_in_the_class = name in vars(cls) or any(isinstance(vars(each).get(name), declared_attr) for each in cls.__mro__)
-    return (
-        is_in_the_class and value is not None and not isinstance(value, MappedColumn | MapperProperty | ColumnElement)
-    )
-
-
-def _column_mapped_as(cls: type, name: str, table: FromClause, arguments: Mapping[str, Any]) -> ColumnElement | None:
-    """Return the column of the `__table__` of a class that SQLAlchemy would map as `name`, without being told to."""
-    prefix = arguments.get("column_prefix") or ""
-    for column in table.c:
-        if f"{prefix}{column.key}" == name and not _is_left_out(column, arguments):
-            others = {each for base in cls.__mro__ for each in vars(base)} - {name}
-            values = [_value_of(cls, other) for other in others]
-            values += [value for key, value in (arguments.get("properties") or {}).items() if key != name]
-            if not any(column is each for value in values for each in _columns_in(value)):
-                return column
-    return None
-
-
-def _refuse_other_attributes(cls: type, table: FromClause | None) -> None:
-    """
-    Raise for a column, an expression or a synonym in the place of a relationship of kwik, or of the rights of a user.
-
-    SQLAlchemy would map it with the name of that, and kwik would read who may do what from it.
-    """
-    kwiks = next(each for each in cls.__mro__ if "__kwik_table__" in vars(each))
-    arguments = (None if table is None else getattr(cls, "__mapper_args__", None)) or {}
-    annotations = get_annotations(cls, format=Format.FORWARDREF)
-    for name, own in vars(kwiks).items():
-        if not isinstance(own, declared_attr | property):
-            continue
-        value = _value_of(cls, name)
-        column = None
-        if table is not None and not _keeps_a_column_out(cls, name, value):
-            column = _column_mapped_as(cls, name, table, arguments)
-        # An annotation without a value is a column, unless there is a `declared_attr`, for which it is the type.
-        is_annotated = table is None and name not in vars(cls) and _says_mapped(annotations.get(name))
-        is_column = (
-            column is not None or bool(_columns_in(value)) or (is_annotated and not isinstance(value, MapperProperty))
-        )
-        if not is_column and (not isinstance(value, MapperProperty) or isinstance(value, RelationshipProperty)):
-            continue
-        msg = (
-            f"{_path_of(cls)} maps {name!r} itself, which would take the place of {kwiks.__name__}.{name}, and kwik "
-            "needs that: give the attribute another name"
-        )
-        if is_column:
-            other = f'mapped_column("{name}")' if column is None else f"__table__.c.{column.key}"
-            msg = f"{msg}. The column in the database can keep its name, as with other_name = {other}"
-        elif isinstance(value, SynonymProperty) and isinstance(own, declared_attr):
-            msg = f'{msg}. Declare {name!r} as a relationship again, and make the other one its synonym("{name}")'
-        raise TypeError(msg)
-
-
 def table_to_note(cls: type) -> str | None:
     """
     Return the name of kwik's table that `cls` is about to declare, or None.
@@ -218,8 +105,8 @@ def refuse_unfit(cls: type, table: str, metadata: MetaData) -> None:
     Afterwards its table would be in the metadata, and the right class could not come any more.
 
     Raises:
-        TypeError: If it has another metadata, name or schema, if it is a role with a `user_count` of its own, if it
-            maps something else with the name of a relationship of kwik, or if the table has a class already
+        TypeError: If it has another metadata, name or schema, if it is a role with a `user_count` of its own, or if
+            the table has a class already
         RuntimeError: If an application has started without a class for the table
 
     """
@@ -253,7 +140,6 @@ def refuse_unfit(cls: type, table: str, metadata: MetaData) -> None:
             "role: give yours another name"
         )
         raise TypeError(msg)
-    _refuse_other_attributes(cls, own_table)
     if table in _noted.classes:
         msg = (
             f"{path} is a second class for the table {table}, which {_path_of(_noted.classes[table])} has already: "
@@ -386,6 +272,46 @@ def require(table: str, why: str) -> None:
 def close() -> None:
     """Refuse from now on a class for a table that has none: an application has started without it."""
     _noted.has_started = True
+
+
+@event.listens_for(Mapper, "after_mapper_constructed")
+def _refuse_other_attributes(mapper: Mapper[Any], cls: type) -> None:
+    """
+    Raise for a column, an expression or a synonym in the place of a relationship of kwik, or of the rights of a user.
+
+    kwik would read who may do what from it. SQLAlchemy calls this when it has mapped a class, and only then it is known
+    what it has made of it. So the class that is refused is not noted, but its table stays in the metadata, and the
+    right class cannot come any more in this process. An application ends at this error.
+
+    Raises:
+        TypeError: If the class for one of kwik's tables has something else than a relationship with such a name
+
+    """
+    table = getattr(cls, "__kwik_table__", None)
+    # One that is derived from the noted class may have what it likes.
+    if table is None or _noted.classes.get(table, cls) is not cls:
+        return
+    kwiks = next(each for each in cls.__mro__ if "__kwik_table__" in vars(each))
+    for name, own in vars(kwiks).items():
+        # A property or another descriptor is not mapped. Neither of these two methods sets up the mappers, for which
+        # the other classes would have to be there.
+        if not isinstance(own, declared_attr | property) or not mapper.has_property(name):
+            continue
+        mapped = mapper.get_property(name)
+        if isinstance(mapped, RelationshipProperty):
+            continue
+        msg = (
+            f"{_path_of(cls)} maps {name!r} itself, which would take the place of {kwiks.__name__}.{name}, and kwik "
+            "needs that: give the attribute another name"
+        )
+        column = mapped.columns[0] if isinstance(mapped, ColumnProperty) else None
+        if isinstance(column, Column):
+            is_declared = getattr(cls, "__tablename__", None) is not None
+            other = f'mapped_column("{column.name}")' if is_declared else f"__table__.c.{column.key}"
+            msg = f"{msg}. The column in the database can keep its name, as with other_name = {other}"
+        elif isinstance(mapped, SynonymProperty) and isinstance(own, declared_attr):
+            msg = f'{msg}. Declare {name!r} as a relationship again, and make the other one its synonym("{name}")'
+        raise TypeError(msg)
 
 
 @event.listens_for(Mapper, "before_configured")

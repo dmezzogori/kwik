@@ -185,13 +185,14 @@ assert Permission.roles.property.mapper.class_ is Role
 """)
 
     def test_a_class_derived_from_the_noted_one_is_none_for_the_table(self) -> None:
-        """`Reader(User)` with a table of its own leaves `User` what it was."""
+        """`Reader(User)` with a table of its own leaves `User` what it was, and may have a column of any name."""
         run_python(f"""
 {USER}
 class Reader(User):
     __tablename__ = "readers"
     id: Mapped[int] = mapped_column(ForeignKey("users.id"), primary_key=True)
     card: Mapped[str]
+    permissions: Mapped[str]
 {ROLE}{PERMISSION}
 assert declared.User is User
 configure_mappers()
@@ -313,6 +314,7 @@ assert "permissions" not in attributes
 """,
             ),
             ("", '    __mapper_args__ = {"exclude_properties": ["roles", __table__.c.permissions]}'),
+            ("", '    __mapper_args__ = {"exclude_properties": iter(["roles", "permissions"])}'),
             ("", '    __mapper_args__ = {"include_properties": [each.key for each in columns_of_a_user()]}'),
             ("", '    __mapper_args__ = {"column_prefix": "_"}'),
             (
@@ -340,6 +342,7 @@ assert "permissions" not in attributes
         ids=[
             "other names",
             "excluded",
+            "excluded by an iterator",
             "not included",
             "a prefix",
             "by a function",
@@ -402,45 +405,29 @@ configure_mappers()
 assert "roles" not in inspect(User).attrs
 """)
 
-    @pytest.mark.parametrize(
-        "argument",
-        [
-            '"exclude_properties": (name for name in ["secret"])',
-            '"include_properties": iter([each.key for each in columns_of_a_user()])',
-        ],
-    )
-    def test_looking_at_a_class_uses_nothing_of_it_up(self, argument: str) -> None:
-        """An iterator is there for SQLAlchemy, which would else map the columns that the application leaves out."""
+    @pytest.mark.parametrize("name", ["company", "permissions"])
+    def test_a_table_that_is_read_from_the_database(self, name: str) -> None:
+        """The class is mapped when SQLAlchemy has read the table, and is looked at then."""
         run_python(f"""
-from sqlalchemy import Column, String, Table, inspect
+from sqlalchemy import Column, String, Table, create_engine, inspect
+from sqlalchemy.ext.declarative import DeferredReflection
+from sqlalchemy.pool import StaticPool
 from kwik.models.plain import Permission, Role
 {COLUMNS_OF_A_USER}
-class User(UserColumns, Base):
-    __table__ = Table("users", Base.metadata, *columns_of_a_user(), Column("secret", String))
-    __mapper_args__ = {{{argument}}}
+engine = create_engine("sqlite://", poolclass=StaticPool)
+there = MetaData()
+Table("users", there, *columns_of_a_user(), Column("{name}", String))
+there.create_all(engine)
 
-configure_mappers()
-assert "secret" not in inspect(User).attrs and "email" in inspect(User).attrs
-""")
+class User(UserColumns, DeferredReflection, Base):
+    __tablename__ = "users"
 
-    def test_the_arguments_of_the_mapper_are_asked_for_once(self) -> None:
-        """By kwik, and then by SQLAlchemy."""
-        run_python(f"""
-from sqlalchemy import Table
-from sqlalchemy.orm import declared_attr
-from kwik.models.plain import Permission, Role
-{COLUMNS_OF_A_USER}
-calls = []
-
-class User(UserColumns, Base):
-    __table__ = Table("users", Base.metadata, *columns_of_a_user())
-
-    @declared_attr.directive
-    def __mapper_args__(cls) -> dict[str, str]:
-        calls.append(cls)
-        return {{}}
-
-assert calls == [User, User]
+if "{name}" == "permissions":
+    assert "User maps 'permissions' itself" in refusal(TypeError, lambda: DeferredReflection.prepare(engine))
+else:
+    DeferredReflection.prepare(engine)
+    configure_mappers()
+    assert declared.User is User and "{name}" in inspect(User).attrs
 """)
 
     def test_the_schema_of_the_metadata(self) -> None:
@@ -627,7 +614,7 @@ class User(Other, UserColumns):
     ),
     Refused(
         "a table of another name",
-        "from sqlalchemy import Column, Integer, Table",
+        "",
         """
 class Customer(UserColumns, Base):
     __table__ = Table("customers", MetaData(), Column("id", Integer, primary_key=True))
@@ -665,6 +652,23 @@ class Crew(RoleColumns, Counted, Base):
 """,
         ("Crew", "user_count", "another name"),
     ),
+    Refused(
+        "a base with a metadata of its own",
+        """
+class Other(Base):
+    __abstract__ = True
+    metadata = MetaData()
+""",
+        """
+class User(UserColumns, Other):
+    __tablename__ = "users"
+""",
+        ("User", "kwik.models.Base", "metadata"),
+    ),
+]
+
+# What only SQLAlchemy knows when it has mapped the class.
+IN_THE_PLACE_OF_KWIKS = [
     Refused(
         "a column of the name of a relationship",
         "",
@@ -741,35 +745,34 @@ class User(UserColumns, Base):
 """,
         ("User", "'permissions'", "UserColumns", "another name"),
     ),
-    *(
-        Refused(
-            f"a table with a column {name}",
-            "",
-            f"""
+    Refused(
+        "a table with a column permissions",
+        "",
+        """
 class User(UserColumns, Base):
-    __table__ = Table("users", MetaData(), *columns_of_a_user(), Column("{name}", String))
+    __table__ = Table("users", MetaData(), *columns_of_a_user(), Column("permissions", String))
 """,
-            ("User", f"'{name}'", "UserColumns", f"__table__.c.{name}"),
-        )
-        for name in ("roles", "permissions")
+        ("User", "'permissions'", "UserColumns", "__table__.c.permissions"),
     ),
-    *(
-        Refused(
-            f"a table with a column of such a name, {name}",
-            "",
-            f"""
+    Refused(
+        "a table with a column of such a name, which comes from a prefix",
+        "",
+        """
 class User(UserColumns, Base):
-    __table__ = Table(
-        "users", MetaData(), *columns_of_a_user(), Column("roles", String), Column("les", String)
-    )
-    __mapper_args__ = {{"exclude_properties": {excluded}, "column_prefix": "{prefix}"}}
+    __table__ = Table("users", MetaData(), *columns_of_a_user(), Column("missions", String))
+    __mapper_args__ = {"column_prefix": "per"}
 """,
-            ("User", "'roles'", "UserColumns", f"__table__.c.{column}"),
-        )
-        for name, excluded, prefix, column in (
-            ("and another one is left out", '["les"]', "", "roles"),
-            ("which comes from a prefix", '["id"]', "ro", "les"),
-        )
+        ("User", "'permissions'", "UserColumns", "__table__.c.missions"),
+    ),
+    Refused(
+        "an expression of the name of the property, told to the mapper",
+        "",
+        """
+class User(UserColumns, Base):
+    __tablename__ = "users"
+    __mapper_args__ = {"properties": {"permissions": column_property(literal(1))}}
+""",
+        ("User", "'permissions'", "UserColumns", "another name"),
     ),
     *(
         Refused(
@@ -787,16 +790,6 @@ class User(UserColumns, Base):
             ("an expression of a query", "roles = query_expression()"),
             ("a synonym", 'roles = synonym("name")'),
         )
-    ),
-    Refused(
-        "a table with a column of such a name, which an iterator leaves out",
-        "",
-        """
-class User(UserColumns, Base):
-    __table__ = Table("users", MetaData(), *columns_of_a_user(), Column("roles", String))
-    __mapper_args__ = {"exclude_properties": iter(["roles"])}
-""",
-        ("User", "'roles'", "UserColumns", "__table__.c.roles"),
     ),
     Refused(
         "a table with a column permissions, beside a property of a mixin",
@@ -824,33 +817,18 @@ class User(Counted, UserColumns, Base):
 """,
         ("User", "'permissions'", "UserColumns", "another name"),
     ),
-    Refused(
-        "a base with a metadata of its own",
-        """
-class Other(Base):
-    __abstract__ = True
-    metadata = MetaData()
-""",
-        """
-class User(UserColumns, Other):
-    __tablename__ = "users"
-""",
-        ("User", "kwik.models.Base", "metadata"),
-    ),
 ]
 
 
 class TestWhatIsRefused:
-    """The errors when Python reads a class, which leave nothing behind."""
+    """The errors when Python reads a class."""
 
     @pytest.mark.parametrize("refused", REFUSED, ids=lambda refused: refused.name)
     def test_a_class_that_cannot_be_the_one(self, refused: Refused) -> None:
         """A `TypeError` says what to write, and afterwards the right class can be read."""
         text = run_python(f"""
-from sqlalchemy import Column, Integer, String, Table, UniqueConstraint, literal
-from sqlalchemy.orm import column_property, declared_attr, deferred, query_expression, synonym
+from sqlalchemy import Column, Integer, Table, UniqueConstraint
 Other = None
-{COLUMNS_OF_A_USER}
 {refused.before}
 def declare():
     {refused.declaration.replace(chr(10), chr(10) + "    ")}
@@ -867,6 +845,42 @@ configure_mappers()
 """)
 
         for part in refused.texts:
+            assert part in text
+
+    @pytest.mark.parametrize("refused", IN_THE_PLACE_OF_KWIKS, ids=lambda refused: refused.name)
+    def test_what_takes_the_place_of_a_relationship(self, refused: Refused) -> None:
+        """A `TypeError` says what to write, and kwik has no class then."""
+        text = run_python(f"""
+from sqlalchemy import Column, Integer, String, Table, literal
+from sqlalchemy.orm import column_property, declared_attr, deferred, query_expression, synonym
+{COLUMNS_OF_A_USER}
+{refused.before}
+def declare():
+    {refused.declaration.replace(chr(10), chr(10) + "    ")}
+
+print(refusal(TypeError, declare))
+for table in ("users", "roles", "permissions", "api_keys"):
+    refusal(ModelNotDeclaredError, lambda: noted(table))
+""")
+
+        for part in refused.texts:
+            assert part in text
+
+    def test_a_table_with_a_column_of_the_name_of_a_relationship(self) -> None:
+        """SQLAlchemy refuses that itself, and says what to do."""
+        text = run_python(f"""
+from sqlalchemy import Column, String, Table
+from sqlalchemy.exc import ArgumentError
+{COLUMNS_OF_A_USER}
+def declare():
+    class User(UserColumns, Base):
+        __table__ = Table("users", MetaData(), *columns_of_a_user(), Column("roles", String))
+
+print(refusal(ArgumentError, declare))
+refusal(ModelNotDeclaredError, lambda: noted("users"))
+""")
+
+        for part in ("User", "'roles'", "under a different name", "exclude_properties"):
             assert part in text
 
     @pytest.mark.parametrize(
