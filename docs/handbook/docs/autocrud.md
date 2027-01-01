@@ -434,14 +434,16 @@ from myapp.models import User
 from myapp.users import crud_users
 
 
-class CompanyRegistration(UserRegistration):
-    company: str  # a column of your `User`
+class SignUp(UserRegistration):
+    language: str  # a column of your `User`, for the mails that it gets
 
 
 @router.post("/sign-up", response_model=UserProfile)
-async def sign_up(user_in: CompanyRegistration, context: NoUserContext) -> User:
+async def sign_up(user_in: SignUp, context: NoUserContext) -> User:
     return await crud_users.create(obj_in=user_in, context=context)
 ```
+
+Anybody can send this request, so the schema has nothing that gives its sender something: no column that says what somebody may do, and none that says which rows they see, as the [company](own-models.md#example) of the people who see each other. Where a new account needs such a value, the server decides it, with [`create_from_values()`](#server-values).
 
 - **The values are those of `model_dump()`**, and `create()` also writes the defaults of the schema. `crud_users.create()` writes the hash in place of the `password`, and none when the schema lets that be None, for an account [without a password](authentication.md#without-a-password).
 - **Anything else in the dump is passed over**: what a client has added to a schema with `extra="allow"`, a computed field, an alias, and a name that a serializer adds.
