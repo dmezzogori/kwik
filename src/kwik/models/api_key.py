@@ -64,7 +64,8 @@ class ApiKeyColumns(KwikTable):
     @declared_attr
     def user(cls) -> Mapped[UserColumns]:  # noqa: N805 - as SQLAlchemy calls it
         """Return the relationship to the user whose permissions the key has."""
-        return relationship(lambda: noted("users"), lazy="joined")
+        # The class of an application may have more keys to `users`, as those of `RecordInfoMixin`.
+        return relationship(lambda: noted("users"), foreign_keys=lambda: noted("api_keys").user_id, lazy="joined")
 
 
 __all__ = ["ApiKeyColumns"]

@@ -223,6 +223,32 @@ assert declared.User is User
 configure_mappers()
 """)
 
+    @pytest.mark.parametrize(
+        ("bases", "user_column", "key_column"),
+        [
+            ("ApiKeyColumns, Base", "", 'approved_by_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"))'),
+            ("ApiKeyColumns, RecordInfoMixin, Base", "", ""),
+            ("ApiKeyColumns, Base", 'main_key_id: Mapped[int | None] = mapped_column(ForeignKey("api_keys.id"))', ""),
+        ],
+        ids=["a column", "the audit columns of kwik", "one from the user to a key"],
+    )
+    def test_a_second_foreign_key_between_keys_and_users(self, bases: str, user_column: str, key_column: str) -> None:
+        """The user of a key is the one whose permissions it has, whichever other keys lead to the users."""
+        run_python(f"""
+from sqlalchemy import inspect
+from kwik.models import RecordInfoMixin
+{USER}    {user_column}
+{ROLE}{PERMISSION}
+class ApiKey({bases}):
+    __tablename__ = "api_keys"
+    {key_column}
+
+configure_mappers()
+assert inspect(ApiKey).relationships["user"].local_columns == {{ApiKey.__table__.c.user_id}}
+joined = "LEFT OUTER JOIN users AS users_1 ON users_1.id = api_keys.user_id"
+assert str(select(ApiKey)).endswith(joined), str(select(ApiKey))
+""")
+
     def test_the_schema_of_the_metadata(self) -> None:
         """An application may give all tables a schema, in `Base.metadata` and in the class."""
         run_python(f"""
@@ -1031,14 +1057,12 @@ from sqlalchemy import func
 from sqlalchemy.ext.hybrid import hybrid_property
 from sqlalchemy.orm import column_property, synonym
 from kwik.crud import crud_api_keys
-from kwik.models import TimeStampsMixin
+from kwik.models import RecordInfoMixin
 from kwik.models.plain import Permission, Role, User
 
-class ApiKey(ApiKeyColumns, TimeStampsMixin, Base):
+class ApiKey(ApiKeyColumns, RecordInfoMixin, Base):
     __tablename__ = "api_keys"
     note: Mapped[str] = mapped_column(server_default="")
-    # Without a foreign key, which would leave `user` of kwik two ways to the users.
-    creator_user_id: Mapped[int | None]
     remark = synonym("note")
     shout = column_property(func.upper("shout"))
 
