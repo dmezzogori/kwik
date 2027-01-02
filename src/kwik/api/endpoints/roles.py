@@ -37,7 +37,9 @@ def _options_to_ask() -> tuple[()] | None:
 
     The columns alone, unless an application has replaced the method. It may add a permission by something that the
     `select_options` load, and without them it would add nothing, without an error: then they count. The routes ask it
-    themselves, or through `_forbid_granting`, `_forbid_changing` and `administrator_kept`.
+    themselves, or through `_forbid_granting`, `_forbid_changing` and `administrator_kept`. The removal of a user from
+    a role looks the user up with them too, since the `select_options` of `crud_users` may load into the role what the
+    method reads.
     """
     return None if crud_roles._has_a_rule_of_its_own() else ()  # noqa: SLF001
 
@@ -360,7 +362,7 @@ async def remove_user_from_role(role_id: int, user_id: int, context: UserContext
 
     """
     role = await crud_roles.get_if_exist(entity_id=role_id, context=context, options=_options_to_ask())
-    user = await crud_users.get_if_exist(entity_id=user_id, context=context, options=())
+    user = await crud_users.get_if_exist(entity_id=user_id, context=context, options=_options_to_ask())
     if user.id != context.user.id:
         await _forbid_changing(role, context, settings)
     async with (
