@@ -194,6 +194,15 @@ class CRUDRoles[R: RoleColumns = RoleColumns](AutoCRUD[UserCtx, R, RoleDefinitio
         stmt = self._permissions_of(role).options(*options_of("crud_permissions"))
         return list((await context.session.scalars(stmt)).unique().all())
 
+    def _has_a_rule_of_its_own(self) -> bool:
+        """
+        Return whether an application has replaced `get_permissions_assigned_to`.
+
+        Such a method may give a permission that no row says, by something of the role. So the routes that ask it look
+        the role up with the `select_options`.
+        """
+        return getattr(self.get_permissions_assigned_to, "__func__", None) is not _KWIKS_OWN
+
     async def _names_granted_by(self, *, role: R, context: UserCtx) -> set[str]:
         """
         Return the names of the permissions that the role grants, for what kwik decides by them.
@@ -204,8 +213,7 @@ class CRUDRoles[R: RoleColumns = RoleColumns](AutoCRUD[UserCtx, R, RoleDefinitio
         these all the same.
         """
         granted = list(await self.get_permissions_assigned_to(role=role, context=context))
-        replaced = getattr(self.get_permissions_assigned_to, "__func__", None) is not _KWIKS_OWN
-        if replaced or options_of("crud_permissions"):
+        if self._has_a_rule_of_its_own() or options_of("crud_permissions"):
             granted.extend((await context.session.scalars(self._permissions_of(role))).unique().all())
         return {permission.name for permission in granted}
 

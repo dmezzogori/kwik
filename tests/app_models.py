@@ -2,9 +2,9 @@
 The classes for kwik's tables that the suite runs with, from which every test imports them.
 
 They are kwik's plain ones, or with `KWIK_TEST_MODELS=own` those of an application: under names of their own, each with
-a column more, the user with a relationship, and the user, the role and the permission with a `query_expression`. So
-whatever holds for the one has to hold for the other. A test run that a test starts in a process of its own has
-`kwik.models.plain`, unless it imports this module.
+a column more, the user with a relationship, and the user, the role and the permission with a `query_expression`, the
+role with a second one that has a default. So whatever holds for the one has to hold for the other. A test run that a
+test starts in a process of its own has `kwik.models.plain`, unless it imports this module.
 """
 
 import os
@@ -16,7 +16,7 @@ OWN_MODELS: Final = os.environ.get("KWIK_TEST_MODELS") == "own"
 if TYPE_CHECKING or not OWN_MODELS:
     from kwik.models.plain import ApiKey, Permission, Role, User
 else:
-    from sqlalchemy import ForeignKey
+    from sqlalchemy import ForeignKey, false
     from sqlalchemy.orm import Mapped, mapped_column, query_expression, relationship
 
     from kwik.models import ApiKeyColumns, Base, PermissionColumns, RoleColumns, UserColumns
@@ -46,6 +46,7 @@ else:
 
         label: Mapped[str] = mapped_column(server_default="none")
         suspended: Mapped[bool | None] = query_expression()
+        flagged: Mapped[bool | None] = query_expression(default_expr=false())
 
     class Right(PermissionColumns, Base):
         """The application's permission."""

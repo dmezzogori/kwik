@@ -52,6 +52,7 @@ MEMBER = "baker"
 # One more for the rows of the answer, and one for the user who asks, whom kwik reads through `crud_users` and with its
 # `select_options`.
 ONE_MORE, TWO_MORE = 1, 2
+OWN_ALONE = pytest.mark.skipif(not OWN_MODELS, reason="needs KWIK_TEST_MODELS=own")
 
 
 def _with_options(*options: ExecutableOption) -> dict[type, Any]:
@@ -342,8 +343,12 @@ async def _roles_if_loaded(*, permission: Any, context: UserCtx) -> list[Any]:  
     return [] if "roles" in inspect(permission).unloaded else list(permission.roles)
 
 
-def _replacing(kind: type, name: str, method: Callable[..., Any], way: str) -> Any:  # noqa: ANN401
-    """Return an object of a class of `kind` whose method `name` is replaced by `method`, which takes no object."""
+def _replacing(kind: type, name: str, method: Callable[..., Any], way: str, monkeypatch: pytest.MonkeyPatch) -> Any:  # noqa: ANN401
+    """
+    Return an object of a class of `kind` whose method `name` is replaced by `method`, which takes no object.
+
+    One way is to assign another function to `kind` itself, which `monkeypatch` takes back after the test.
+    """
     if way in {"instance", "partial"}:
         own = kind()
         setattr(own, name, method if way == "instance" else partial(method))
@@ -352,17 +357,56 @@ def _replacing(kind: type, name: str, method: Callable[..., Any], way: str) -> A
     async def in_the_class(self: object, **given: Any) -> Any:  # noqa: ANN401, ARG001
         return await method(**given)
 
+    if way == "assigned later":
+        monkeypatch.setattr(kind, name, in_the_class)
+        return kind()
     return type("Own", (kind,), {name: staticmethod(method) if way == "staticmethod" else in_the_class})()
 
 
-class _RolesWithPermissions(CRUDRoles):
-    """The roles of an application that loads their permissions, which the routes do not when they look one up."""
-
-    select_options = (selectinload(Role.permissions),)
-
-
 # The ways in which an application replaces a method.
-WAYS = ["class", "instance", "staticmethod", "partial"]
+WAYS = ["class", "instance", "staticmethod", "partial", "assigned later"]
+
+
+class _Adding(CRUDRoles):
+    """
+    The roles of an application in which `ROLE` grants `implied` too, which no row says.
+
+    The override knows the role by `sign`, which it reads in what the `select_options` load.
+    """
+
+    def __init__(self, implied: Any, options: tuple[ExecutableOption, ...], sign: Callable[[Any], bool]) -> None:  # noqa: ANN401
+        """Take the permission that is added, the `select_options` and how to tell the role."""
+        self.select_options = options
+        super().__init__()
+        self.implied, self.sign = implied, sign
+
+    async def get_permissions_assigned_to(self, *, role: Any, context: UserCtx) -> list[Any]:  # noqa: ANN401
+        """Add the permission to what is stored, for a role with the sign."""
+        granted = await super().get_permissions_assigned_to(role=role, context=context)
+        return [*granted, self.implied] if self.sign(role) else granted
+
+
+def _has_the_permission(role: Any) -> bool:  # noqa: ANN401
+    """Tell by the permissions of the role, when they are loaded, and pass over a role that has them not."""
+    return "permissions" not in inspect(role).unloaded and any(each.name == PERMISSION for each in role.permissions)
+
+
+# What an override reads of a role, each with the `select_options` that load it.
+SIGNS = [
+    pytest.param(lambda: (selectinload(Role.permissions),), _has_the_permission, id="relationship"),
+    pytest.param(
+        lambda: (with_expression(Role.suspended, Role.name == ROLE),),
+        lambda role: role.suspended,
+        id="expression",
+        marks=OWN_ALONE,
+    ),
+    pytest.param(
+        lambda: (with_expression(Role.flagged, Role.name == ROLE),),
+        lambda role: role.flagged,
+        id="expression with a default",
+        marks=OWN_ALONE,
+    ),
+]
 
 
 class TestWhatOptionsLeaveOut:
@@ -453,16 +497,17 @@ class TestWhatOptionsLeaveOut:
         assert response.status_code == HTTPStatus.FORBIDDEN
 
     @pytest.mark.parametrize("way", WAYS)
-    async def test_a_role_grants_what_an_override_passes_over(
+    async def test_a_role_grants_what_an_override_passes_over(  # noqa: PLR0913, PLR0917
         self,
         identity_aware_client: IdentityAwareTestClient,
         session: KwikAsyncSession,
         helper: User,
         ids: dict[str, int],
+        monkeypatch: pytest.MonkeyPatch,
         way: str,
     ) -> None:
         """Also one that gives nothing for a role whose relationship the route has not loaded."""
-        own = _replacing(_RolesWithPermissions, "get_permissions_assigned_to", _permissions_if_loaded, way)
+        own = _replacing(CRUDRoles, "get_permissions_assigned_to", _permissions_if_loaded, way, monkeypatch)
         path, body = f"{API}/roles/{ids['role']}/users", {"user_id": helper.id}
 
         with using(crud_roles=own):
@@ -474,16 +519,17 @@ class TestWhatOptionsLeaveOut:
         assert await session.scalar(assigned) is None
 
     @pytest.mark.parametrize("way", WAYS)
-    async def test_a_permission_is_in_a_role_that_an_override_passes_over(
+    async def test_a_permission_is_in_a_role_that_an_override_passes_over(  # noqa: PLR0913, PLR0917
         self,
         identity_aware_client: IdentityAwareTestClient,
         session: KwikAsyncSession,
         helper: User,
         ids: dict[str, int],
+        monkeypatch: pytest.MonkeyPatch,
         way: str,
     ) -> None:
         """Also one that gives nothing, as here for a permission whose roles are not loaded."""
-        own = _replacing(CRUDPermissions, "get_roles_assigned_to", _roles_if_loaded, way)
+        own = _replacing(CRUDPermissions, "get_roles_assigned_to", _roles_if_loaded, way, monkeypatch)
 
         with using(crud_permissions=own):
             response = await identity_aware_client.delete_as(helper, f"{API}/permissions/{ids['permission']}")
@@ -557,6 +603,32 @@ class TestWhatOptionsLeaveOut:
 
         assert (deleted.status_code, also_deleted.status_code) == (HTTPStatus.OK, HTTPStatus.OK)
         assert len(overridden) - len(plain) == ONE_MORE
+
+    @pytest.mark.parametrize(("options", "sign"), SIGNS)
+    async def test_a_role_grants_what_an_override_adds(  # noqa: PLR0913, PLR0917
+        self,
+        identity_aware_client: IdentityAwareTestClient,
+        session: KwikAsyncSession,
+        admin_user: User,
+        ids: dict[str, int],
+        permission_factory: PermissionFactory,
+        options: Callable[[], tuple[ExecutableOption, ...]],
+        sign: Callable[[Any], bool],
+    ) -> None:
+        """Also when the override tells the role by something that only the `select_options` load."""
+        implied = await permission_factory(name=OTHER_PERMISSION)
+        rights = [Permissions.role_update, Permissions.user_update, PERMISSION]
+        scenario = Scenario().with_role("helpers", permissions=rights).with_user(name="helper", roles=["helpers"])
+        helper = (await scenario.build(session=session, admin_user=admin_user)).users["helper"]
+        path, body = f"{API}/roles/{ids['role']}/users", {"user_id": helper.id}
+
+        with using(crud_roles=_Adding(implied, options(), sign)):
+            response = await identity_aware_client.post_as(helper, path, json=body)
+
+        assert response.status_code == HTTPStatus.FORBIDDEN, response.text
+        assert response.json() == {"detail": "The role grants permissions that you lack"}
+        assigned = select(UserRole.id).where(UserRole.role_id == ids["role"], UserRole.user_id == helper.id)
+        assert await session.scalar(assigned) is None
 
 
 OTHER_PERMISSION = "corn:mill"
@@ -639,6 +711,53 @@ async def test_what_a_route_sends(  # noqa: PLR0913, PLR0917
         response = await _send(identity_aware_client, admin_user, more_ids, method, path, body)
 
     assert response.status_code == HTTPStatus.OK, response.text
+    assert len(sent) == statements
+
+
+# The routes that ask `get_permissions_assigned_to`, themselves or through the guard, when an administrator sends the
+# request, and the statements with an override of it. Otherwise the application is the one of `LOOKUPS`.
+ASKING = [
+    ("GET", "/roles/{role}/permissions", None, 7),
+    ("PUT", "/roles/{role}", {"is_active": False}, 13),
+    ("POST", "/roles/{role}/users", {"user_id": "second_user"}, 16),
+    ("DELETE", "/roles/{role}/users/{user}", None, 16),
+    ("DELETE", "/roles/{role}/permissions", None, 17),
+    ("DELETE", "/roles/{role}/users", None, 15),
+]
+
+
+@pytest.mark.parametrize(("method", "path", "body", "statements"), ASKING)
+async def test_an_override_gets_the_role_with_what_the_options_load(  # noqa: PLR0913, PLR0917
+    identity_aware_client: IdentityAwareTestClient,
+    admin_user: User,
+    session: KwikAsyncSession,
+    more_ids: dict[str, int],
+    method: str,
+    path: str,
+    body: dict[str, Any] | None,
+    statements: int,
+) -> None:
+    """Each route that asks a replaced `get_permissions_assigned_to` reads the role once, with the `select_options`."""
+    was_loaded = []
+
+    class Roles(CRUDRoles):
+        select_options = (selectinload(Role.permissions),)
+
+        async def get_permissions_assigned_to(self, *, role: Any, context: UserCtx) -> list[Any]:  # noqa: ANN401
+            was_loaded.append("permissions" not in inspect(role).unloaded)
+            return await super().get_permissions_assigned_to(role=role, context=context)
+
+    own = {
+        "crud_users": _with_options(selectinload(User.roles))[CRUDUsers],
+        "crud_roles": Roles(),
+        "crud_permissions": _with_options(selectinload(Permission.roles))[CRUDPermissions],
+    }
+
+    with using(**own), captured_statements(session) as sent:
+        response = await _send(identity_aware_client, admin_user, more_ids, method, path, body)
+
+    assert response.status_code == HTTPStatus.OK, response.text
+    assert was_loaded == [True]
     assert len(sent) == statements
 
 
@@ -805,9 +924,6 @@ HIDDEN = {
     "permission": ("crud_permissions", CRUDPermissions, Permission, PERMISSION),
     "user": ("crud_users", CRUDUsers, User, MEMBER),
 }
-
-
-OWN_ALONE = pytest.mark.skipif(not OWN_MODELS, reason="needs KWIK_TEST_MODELS=own")
 
 
 @pytest.mark.parametrize("way", ["criteria", "override", pytest.param("expression", marks=OWN_ALONE)])

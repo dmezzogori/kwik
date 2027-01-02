@@ -284,24 +284,29 @@ need a change of your classes:
 **kwik looks some rows up with `options=()`.** `GET /roles/{id}/permissions`, `/available-permissions` and `/users`,
 `GET /permissions/{id}/roles` and `/available-roles`, the `POST` and `DELETE` routes under `/roles/{id}/permissions` and
 `/roles/{id}/users`, `DELETE /roles/{id}`, `PUT /roles/{id}` and `PUT /permissions/{id}` read so the role, the permission
-or the user that a request names. Only the two `PUT` routes read with the `select_options`, when the client sends a column
-of yours. Such a lookup loads the columns of the row, but for those that the mapping defers, and of its relationships only
+or the user that a request names. The two `PUT` routes read with the `select_options` when the client sends a column of
+yours. Such a lookup loads the columns of the row, but for those that the mapping defers, and of its relationships only
 those that the mapping loads itself. A row that the session holds already keeps what it has, and a `with_loader_criteria`
 counts as before. This saves statements, and may need a change of your classes:
 
 - **An override of `get_if_exist` or `get` gets `options=()` there.** One that reads a relationship of the row adds it to
   the options that it hands on, [as before a write][overriding]. An attribute that a `with_expression` fills is None
   there, or its `default_expr`, without an error: an override that goes by it adds the `with_expression` too.
-- **Some methods of yours get such a row**: `get_permissions_assigned_to`, `get_permissions_assignable_to`,
-  `get_users_with`, `assign_permission`, `remove_permission`, `assign_user`, `remove_user`, `remove_all_permissions` and
-  `remove_all_users` of `crud_roles`, and `get_roles_assigned_to` and `get_roles_assignable_to` of `crud_permissions`.
+- **Some methods of yours get such a row**: `get_permissions_assignable_to`, `get_users_with`, `assign_permission`,
+  `remove_permission`, `assign_user`, `remove_user`, `remove_all_permissions` and `remove_all_users` of `crud_roles`, and
+  `get_roles_assigned_to` and `get_roles_assignable_to` of `crud_permissions`.
   So does an override of `crud_roles.delete` that reads the role with `session.get`, which gives the row of the route's
   lookup: a relationship that it had there from `select_options` is an `InvalidRequestError` now.
   Load there what they read, as with `await context.session.refresh(role, ["permissions"])`, or `["level"]` for a
-  deferred column of yours. The [escalation guard][escalation] asks `get_permissions_assigned_to` and
-  `get_roles_assigned_to` too, and counts the stored assignments as well: an override can add to what the guard sees, and
-  not take from it. So where one leaves a permission or a role out on purpose, a caller who lacks the permission gets a
-  `403` where they got a `200`, since the role grants it all the same.
+  deferred column of yours. `get_permissions_assigned_to` is not among them: where you have replaced it, the routes that
+  ask it, themselves or through the [escalation guard][escalation], look the role up with the `select_options` as before.
+  When the guard asks `get_roles_assigned_to`, the permission has what the `select_options` load, too.
+- **The [escalation guard][escalation] counts the stored assignments besides what an override of
+  `get_permissions_assigned_to` or `get_roles_assigned_to` gives.** You have to change something only if yours leaves a
+  permission or a role out on purpose: a caller who lacks the permission can get a `403` now where they got a `200`. One
+  who holds `role_update` and `permission_update` gets it only when they put a user into the role or activate it. If yours
+  left out one of these two, a request that would leave nobody who can administer access control is a `409`. No setting
+  makes the guard pass over a stored assignment: remove the assignment.
 - **In a class that [leaves rows out][criteria]**, a `refresh` shows the hidden ones of a row that the session held
   before: read the row with `get` and the options, as shown there. A role that the session holds with the relationship
   loaded, as the caller's own roles may be, keeps what it has loaded, hidden rows too, also with `get` and the options:
