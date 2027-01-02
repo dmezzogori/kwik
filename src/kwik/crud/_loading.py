@@ -37,7 +37,7 @@ from sqlalchemy.orm.collections import collection_adapter
 from sqlalchemy.sql.selectable import FromGrouping, Join
 
 from kwik._parts import PARTS
-from kwik._sqlalchemy_private import is_flushing, limited_class, note_unsaved, unsaved_changes
+from kwik._sqlalchemy_private import is_flushing, limited_class
 from kwik.database import _session_itself
 from kwik.models._registry import declared
 
@@ -415,8 +415,6 @@ class _Forgotten(NamedTuple):
     """What an object had when `_forget` took it away."""
 
     loaded: dict[str, Any]
-    # The value of before for each attribute that was changed and not flushed yet.
-    unsaved: dict[str, Any]
     transaction: SessionTransaction | None
 
 
@@ -426,23 +424,19 @@ def _forget(held: object, session: Session) -> _Forgotten:
 
     By name: an expiry of the whole object goes on to those behind a relationship with ``cascade="all"``.
     """
-    forgotten = _Forgotten(loaded_of(held), unsaved_changes(held), session.get_transaction())
-    # Without a name everything would expire, and with it what was added to a write-only relationship.
-    if forgotten.loaded:
-        session.expire(held, list(forgotten.loaded))
+    forgotten = _Forgotten(loaded_of(held), session.get_transaction())
+    session.expire(held, list(forgotten.loaded))
     return forgotten
 
 
 def _give_back(held: object, session: Session, forgotten: _Forgotten) -> None:
-    """Let `held` have again what `_forget` took away, also what was not saved, which the next flush writes."""
+    """Let `held` have again what `_forget` took away."""
     if forgotten.transaction not in {None, session.get_transaction()}:
         # The transaction is over. A rollback has expired every object, and what this one had may never have
         # been committed.
         return
     for name, value in forgotten.loaded.items():
         set_committed_value(held, name, value)
-        if name in forgotten.unsaved:
-            note_unsaved(held, name, forgotten.unsaved[name])
 
 
 async def read_again[M: Base](
@@ -452,8 +446,12 @@ async def read_again[M: Base](
     Return the one object that `read` gets with `statement`, or None, and read no other object of `session` again.
 
     `held` is the object that the session has for the row. It gets every value from the database, and a relationship or
-    a deferred column that the statement does not load is unloaded. With autoflush on, what was not saved is flushed
-    first; with autoflush off it is lost. When no row comes, or `read` raises, `held` has again what it had.
+    a deferred column that the statement does not load is unloaded. When no row comes, or `read` raises, `held` has
+    again what it had.
+
+    With autoflush on, what was not saved is flushed first. Where the session will not flush, as with autoflush off or
+    inside of a flush, an object with such a change forgets nothing, so that the change is not lost: the statement says
+    whether the row is there, and loads what the object does not have.
 
     It forgets what it has in the moment in which the session runs the statement, and not before: an override of `_all`
     may read the user of the context to make the statement, and that user can be `held`.
@@ -475,7 +473,7 @@ async def read_again[M: Base](
         # The session itself flushes only after this, and not at all in a handler of a flush.
         if sync_session.autoflush and not is_flushing(sync_session):
             sync_session.flush()
-        if held in sync_session:
+        if held in sync_session and held not in sync_session.dirty:
             forgotten.append(_forget(held, sync_session))
 
     found: M | None = None

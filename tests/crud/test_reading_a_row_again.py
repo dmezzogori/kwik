@@ -12,6 +12,7 @@ from uuid import UUID, uuid4
 import pytest
 from pydantic import BaseModel
 from sqlalchemy import (
+    JSON,
     ForeignKey,
     LargeBinary,
     String,
@@ -25,6 +26,7 @@ from sqlalchemy import (
     update,
 )
 from sqlalchemy.exc import NoResultFound, StatementError
+from sqlalchemy.ext.mutable import MutableDict
 from sqlalchemy.orm import (
     DynamicMapped,
     Mapped,
@@ -70,7 +72,7 @@ BOTH = pytest.mark.parametrize("operation", [GET, UPDATE])
 
 
 class Case(Base):
-    """A bookcase: two columns of its own, one of them deferred, one that the database fills, and relationships."""
+    """A bookcase: columns of its own, one of them deferred, one that the database fills, and relationships."""
 
     __tablename__ = "kwik_test_again_case"
 
@@ -80,6 +82,7 @@ class Case(Base):
     label: Mapped[str | None] = mapped_column(String(100), deferred=True)
     state: Mapped[str] = mapped_column(String(100), server_default=NEW)
     code: Mapped[str | None] = mapped_column(String(100))
+    papers: Mapped[dict[str, str]] = mapped_column(MutableDict.as_mutable(JSON), default=dict)
     boards: Mapped[list[Board]] = relationship(back_populates="case", lazy="raise", order_by="Board.id")
     stickers: Mapped[list[Sticker]] = relationship(cascade="all, delete-orphan", lazy="raise", order_by="Sticker.id")
     hooks: Mapped[dict[str, Hook]] = relationship(collection_class=attribute_keyed_dict("name"), lazy="raise")
@@ -456,8 +459,9 @@ class TestARowThatIsNotFound:
             assert inspect(case).attrs.name.history.deleted == ["A"]
             session.expunge(case)
 
-    async def test_every_kind_of_unsaved_change_is_given_back(
-        self, session: KwikAsyncSession, context: NoUserCtx, case: Case, other_case: Case
+    @pytest.mark.parametrize("state", [HIDDEN, PAST], ids=["not found", "found"])
+    async def test_every_kind_of_unsaved_change_stays(
+        self, session: KwikAsyncSession, context: NoUserCtx, case: Case, other_case: Case, state: str
     ) -> None:
         """Each one as it was made: nothing is there twice, no validator runs again, and the flush writes it."""
         top, bottom = case.boards
@@ -466,26 +470,31 @@ class TestARowThatIsNotFound:
         await session.flush()
         crud = crud_of(Case, selectinload(Case.boards), with_loader_criteria(Case, Case.state != HIDDEN))
         boards = crud_of(Board, joinedload(Board.case), with_loader_criteria(Board, Board.name != HIDDEN))
-        await write_past(session, case, state=HIDDEN)
-        await write_past(session, bottom, name=HIDDEN)
+        await write_past(session, case, state=state)
+        await write_past(session, bottom, name=state)
+        found = (None, None) if state == HIDDEN else (case, bottom)
 
         with session.no_autoflush:
             case.code = "7"
+            case.papers["left"] = NEW
             case.boards.remove(top)
             case.boards.append(spare)
             del case.hooks["left"]
             case.hooks["right"] = Hook(name="right")
             case.visits.add(Visit())
             bottom.case = other_case
-            assert await crud.get(entity_id=case.id, context=context) is None
-            assert await boards.get(entity_id=bottom.id, context=context) is None
+            assert await crud.get(entity_id=case.id, context=context) is found[0]
+            assert await boards.get(entity_id=bottom.id, context=context) is found[1]
 
+        # The object is not read again, so it also has the other values that it had.
+        assert (case.state, bottom.name) == (NEW, "bottom")
         assert case.code == f"{PREFIX}7"
         assert case.boards == [spare]
         assert other_case.boards == [bottom]
         assert list(case.hooks) == ["right"]
         await session.flush()
         assert await in_the_database(session, case, "code") == f"{PREFIX}7"
+        assert await in_the_database(session, case, "papers") == {"left": NEW}
         stored = {each: await in_the_database(session, each, "case_id") for each in (top, bottom, spare)}
         assert stored == {top: None, bottom: other_case.id, spare: case.id}
         hooks = select(Hook.__table__.c.name).where(Hook.__table__.c.case_id == case.id)
@@ -585,6 +594,23 @@ class TestARowThatIsNotFound:
         assert found == [case]
         assert await in_the_database(session, other_case, "name") == "C"
 
+    async def test_an_unsaved_change_in_a_handler_of_a_flush(
+        self, session: KwikAsyncSession, context: NoUserCtx, case: Case
+    ) -> None:
+        """It is written by that flush, also when the handler reads the row with options, which load what is missing."""
+        crud, (board, *_) = crud_of(Case, undefer(Case.label), selectinload(Case.boards)), case.boards
+        session.expire(case, ["label"])
+
+        def handler(*_: object) -> None:
+            await_(crud.get(entity_id=case.id, context=context))
+
+        event.listen(session.sync_session, "before_flush", handler, once=True)
+        case.name = UNSAVED
+        await session.flush()
+
+        assert (case.name, case.label, case.boards[0]) == (UNSAVED, LABEL, board)
+        assert await in_the_database(session, case, "name") == UNSAVED
+
     async def test_a_read_inside_of_a_read(self, context: NoUserCtx, case: Case) -> None:
         """An override may read the same row again, before or after the statement, also one that it does not find."""
         boards = list(case.boards)
@@ -635,6 +661,18 @@ class TestTheRowItself:
         assert (case.name, case.label) == (PAST, PAST)
         assert top not in case.boards
         assert top.case is other_case
+
+    async def test_an_unsaved_change_is_saved_first(
+        self, session: KwikAsyncSession, context: NoUserCtx, case: Case
+    ) -> None:
+        """Where the session flushes by itself, the change does not keep the other values from being read again."""
+        await write_past(session, case, state=PAST)
+        case.name = UNSAVED
+
+        assert await crud_of(Case, selectinload(Case.boards)).get(entity_id=case.id, context=context) is case
+
+        assert (case.name, case.state) == (UNSAVED, PAST)
+        assert await in_the_database(session, case, "name") == UNSAVED
 
     async def test_what_the_options_do_not_name_is_unloaded(self, context: NoUserCtx, case: Case) -> None:
         """A relationship and a deferred column that were loaded are not left as they were."""

@@ -226,7 +226,7 @@ class _UserRow(WrittenRow):
         )
 
 
-async def _read_again(session: AsyncSession, *user_ids: int) -> None:
+async def _refresh_accounts(session: AsyncSession, *user_ids: int) -> None:
     """
     Read again what the check of an account goes by, for each of the users, unless `session` holds nothing at all.
 

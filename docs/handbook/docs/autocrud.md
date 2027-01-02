@@ -421,7 +421,7 @@ In a deletion SQLAlchemy takes two things as the session has them, whatever the 
 What `get()` does with an object that the session already holds depends on the options:
 
 - Without any, of the class or of the call, it returns the held object and sends no query.
-- With some it reads the row again. The object then has the current values of the row and the relationships that the options name; others that it had loaded are unloaded. Changes that you made to it are flushed first, so they stay, except with autoflush off or inside of a flush, as in a `before_flush` handler: there they are lost. If the row is gone, or the options leave it out, the answer is `None`, and the object keeps what it had.
+- With some it reads the row again. The object then has the current values of the row and the relationships that the options name; others that it had loaded are unloaded. Changes that you made to it are flushed first. Where the session does not flush, with autoflush off or inside of a flush, as in a `before_flush` handler, an object with such a change is not read again: it keeps the change and its other values, and only what it had not loaded is loaded. If the row is gone, or the options leave it out, the answer is `None`, and the object keeps what it had.
 - With `options=()` and a [`with_loader_criteria`](#criteria) in `select_options` it asks the database whether the row is there, and returns the held object as it is.
 
 A role is different: `crud_roles.get()` always selects it, for the current `user_count`, but leaves a role that the session holds as it is. Its values and what it has loaded stay, also when somebody else has changed the row since, and only what the options name and it had not loaded is loaded.

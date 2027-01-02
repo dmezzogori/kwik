@@ -29,7 +29,7 @@ from kwik._security_core import (
 )
 from kwik.auth import require_active_session
 from kwik.crud import Context, crud_users
-from kwik.crud.users import _read_again
+from kwik.crud.users import _refresh_accounts
 from kwik.database import set_audit_user
 from kwik.exceptions import AccessDeniedError
 from kwik.exceptions.auth import InvalidBearerTokenError
@@ -206,7 +206,9 @@ async def authenticate_from_payload(
     await require_active_session(payload=payload, store=store)
     if payload.sub is None:
         raise AccessDeniedError
-    await _read_again(session, int(payload.sub), *([int(payload.kwik_impersonate)] if payload.kwik_impersonate else []))
+    await _refresh_accounts(
+        session, int(payload.sub), *([int(payload.kwik_impersonate)] if payload.kwik_impersonate else [])
+    )
     # With the `select_options`: the caller gets this user, and asks for their rights.
     user = await crud_users.get(entity_id=int(payload.sub), context=Context(session=session, user=None))
     if user is None:

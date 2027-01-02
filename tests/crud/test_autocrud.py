@@ -246,8 +246,8 @@ async def test_get_with_options_keeps_a_pending_change_under_autoflush(context: 
     assert loaded.name == PENDING_NAME
 
 
-async def test_get_with_options_discards_a_pending_change_without_autoflush(context: NoUserCtx) -> None:
-    """Inside `no_autoflush`, the reload overwrites a pending change on a held object with the row's value."""
+async def test_get_with_options_keeps_a_pending_change_without_autoflush(context: NoUserCtx) -> None:
+    """Inside `no_autoflush`, a held object with a pending change is not read again, and the next flush writes it."""
     parent = await _flushed_parent(context.session)
     parent.name = PENDING_NAME
 
@@ -255,7 +255,10 @@ async def test_get_with_options_discards_a_pending_change_without_autoflush(cont
         loaded = await LoadedParentCRUD().get(entity_id=parent.id, context=context)
 
     assert loaded is parent
-    assert loaded.name == PARENT_NAME
+    assert loaded.name == PENDING_NAME
+    await context.session.flush()
+    await context.session.refresh(parent)
+    assert parent.name == PENDING_NAME
 
 
 async def test_get_accepts_the_id_as_a_string_like_session_get(context: NoUserCtx) -> None:

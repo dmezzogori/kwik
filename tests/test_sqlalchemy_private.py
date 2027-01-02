@@ -507,52 +507,6 @@ class TestFreeConnection:
             private.has_free_connection(pool)
 
 
-def held_item(session: Session) -> Item:
-    """Return an item that the session holds, with its note loaded."""
-    item = Item(note="before")
-    session.add(item)
-    session.flush()
-    return item
-
-
-def test_an_unsaved_change_has_the_value_of_before(session: Session) -> None:
-    """A change of an attribute is in it until the flush, whatever the attribute has now."""
-    item = held_item(session)
-    assert private.unsaved_changes(item) == {}
-
-    item.note = "after"
-
-    assert private.unsaved_changes(item) == {"note": "before"}
-    session.flush()
-    assert private.unsaved_changes(item) == {}
-
-
-def test_what_is_noted_as_unsaved_is_written(session: Session) -> None:
-    """The attribute counts as changed from the value that is given, and the next flush writes it."""
-    item = held_item(session)
-    attributes.set_committed_value(item, "note", "after")
-    assert not session.is_modified(item)
-
-    private.note_unsaved(item, "note", "before")
-
-    assert private.unsaved_changes(item) == {"note": "before"}
-    assert session.is_modified(item)
-    session.flush()
-    assert session.scalar(select(Item.__table__.c.note)) == "after"
-
-
-@pytest.mark.parametrize("use", [private.unsaved_changes, lambda item: private.note_unsaved(item, "note", "before")])
-def test_changes_of_another_shape_are_refused(
-    session: Session, monkeypatch: pytest.MonkeyPatch, use: Callable[[Item], object]
-) -> None:
-    """Neither reading nor noting them goes on with a guess."""
-    item = held_item(session)
-    monkeypatch.setattr(private, "inspect", lambda _: SimpleNamespace(committed_state=None))
-
-    with pytest.raises(RuntimeError, match=has_changed("InstanceState.committed_state")):
-        use(item)
-
-
 def test_a_criteria_says_whose_rows_it_limits() -> None:
     """Those of a mapped class or of a mixin, and of no class when it is for an alias."""
     other = aliased(Item)

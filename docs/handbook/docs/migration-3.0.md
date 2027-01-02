@@ -212,6 +212,10 @@ for a related row that the session holds already:
   [`authenticate_from_payload`][open-connections], which reads them all again, or take a new session for each check.
   As in kwik 2.9, that check unloads from these rows the relationships that the options do not name.
 
+A change of the row itself that is not saved yet stays too where the session does not flush it first, with autoflush off
+or in a `before_flush` handler. kwik 2.9 dropped it there. An object with such a change is [not read again][held], so its
+other values are those that it had.
+
 A CRUD class has [options for each purpose][options] now, and `select_options` no longer load before a write. This may
 need a change of your classes:
 
@@ -237,10 +241,10 @@ need a change of your classes:
 - **`update` and `update_from_values` load the `update_options` before they write**, where they loaded the
   `select_options`. A class that has replaced `get`, `get_if_exist` or `_get` still loads the latter, and has nothing to
   change here. In another one, name there a relationship that is read while the update sets the values, as by a
-  `@validates`, and a many-to-one with `delete-orphan` that it sets. Without them an update takes an object that the session holds as it is,
-  where kwik 2.9 read it again first if the class had `select_options`. `delete` does the same in a call without `options`;
-  with `options` that load something it reads the row again first, as kwik 2.9 did. This matters if somebody else has
-  written the row since, and is what a class without options has always done:
+  `@validates`, and a many-to-one with `delete-orphan` that it sets. Without them an update takes an object that the
+  session holds as it is, where kwik 2.9 read it again first if the class had `select_options`. `delete` does the same
+  in a call without `options`; with `options` that load something it reads the row again first, as kwik 2.9 did. This
+  matters if somebody else has written the row since, and is what a class without options has always done:
     - If the update sets the value that the object still has, nothing is written, and for a row that is gone it raises
       the `NoResultFound` of SQLAlchemy, or `EntityNotFoundError` with a `with_loader_criteria` in the `select_options`.
     - Otherwise, if the version of a model with a `version_id_col` has risen, both raise the `StaleDataError` of
