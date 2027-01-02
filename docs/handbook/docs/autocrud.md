@@ -459,7 +459,7 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 from kwik.crud import AutoCRUD
 from kwik.crud.context import UserCtx
 from kwik.models import Base, RecordInfoMixin
-from kwik.models.plain import Permission, Role, User  # or your own
+from kwik.models.plain import Permission, Role, User  # noqa: F401 - Kwik's tables, or your own
 
 
 # Model with audit fields (from RecordInfoMixin)
@@ -549,7 +549,7 @@ Kwik’s endpoints and dependencies use the object `crud_users`. To change what 
 
 ```python
 from kwik.crud import CRUDUsers, MaybeUserCtx, use_crud_users
-from kwik.models.plain import Permission, Role, User  # or your own
+from kwik.models.plain import Permission, Role, User  # noqa: F401 - Kwik's tables, or your own
 
 
 class AppUsers(CRUDUsers[User]):

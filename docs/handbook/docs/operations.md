@@ -19,7 +19,7 @@ from kwik import Kwik, api_router
 from kwik.api import build_health_router
 from kwik.logging import capture_stdlib
 
-import myapp.models  # with the classes for the tables of Kwik, too
+import myapp.models  # noqa: F401 - with the classes for the tables of Kwik, too
 from myapp.settings import settings
 
 capture_stdlib()

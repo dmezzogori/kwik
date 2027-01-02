@@ -619,6 +619,8 @@ What you’d have around it, besides the [permissions](#defining-new-permissions
   from kwik.models.plain import Permission, Role, User  # the tables of Kwik, or your own
   from sqlalchemy.orm import Mapped, mapped_column, relationship
 
+  __all__ = ["Permission", "Project", "Role", "User"]
+
 
   class Project(Base, RecordInfoMixin):
       __tablename__ = "projects"
@@ -829,7 +831,7 @@ re-declares the route on its own router and builds kwik's routes without it:
 from fastapi import APIRouter
 from kwik.api import build_api_router
 
-import myapp.models  # with the classes for the tables of Kwik, too
+import myapp.models  # noqa: F401 - with the classes for the tables of Kwik, too
 from myapp.user_overrides import user_overrides_router
 
 api_router = APIRouter()

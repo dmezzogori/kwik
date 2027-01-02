@@ -111,7 +111,7 @@ from fastapi.requests import HTTPConnection
 from kwik import Kwik
 from kwik.auth import AuthSessionColumns, SqlAuthSessionStore
 from kwik.models import Base
-from kwik.models.plain import Permission, Role, User  # or your own
+from kwik.models.plain import Permission, Role, User  # noqa: F401 - Kwik's tables, or your own
 from kwik.settings import BaseKwikSettings
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -344,7 +344,7 @@ from fastapi.security import OAuth2PasswordRequestForm
 from kwik.api import build_api_router
 from kwik.api.endpoints.login import login_access_token
 from kwik.dependencies import AuthSessions, NoUserContext, Settings
-from kwik.models.plain import Permission, Role, User  # or your own
+from kwik.models.plain import Permission, Role, User  # noqa: F401 - Kwik's tables, or your own
 from kwik.schemas import Token
 
 api_router = APIRouter()
@@ -1149,7 +1149,7 @@ from kwik.crud import NewApiKey, crud_api_keys
 from kwik.dependencies import UserContext, current_token
 from kwik.exceptions import AccessDeniedError
 from kwik.models import ApiKeyColumns
-from kwik.models.plain import ApiKey, Permission, Role, User  # or your own
+from kwik.models.plain import ApiKey, Permission, Role, User  # noqa: F401 - Kwik's tables, or your own
 from kwik.routers import AuthenticatedRouter
 from kwik.schemas import ApiKeyDefinition, ApiKeyIssued, ApiKeyProfile
 
@@ -1210,7 +1210,7 @@ from kwik.crud import Context, CRUDApiKeys, NewApiKey, use_crud_api_keys
 from kwik.dependencies import ApiKeyContext
 from kwik.exceptions import AccessDeniedError
 from kwik.models import ApiKeyColumns, Base
-from kwik.models.plain import Permission, Role, User  # or your own
+from kwik.models.plain import Permission, Role, User  # noqa: F401 - Kwik's tables, or your own
 from kwik.routers import ApiKeyRouter
 
 

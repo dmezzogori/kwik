@@ -260,6 +260,7 @@ async def test_a_crud_class_goes_by_its_context(
 
 
 @pytest.mark.parametrize("end", ["close", "reset", "invalidate"])
+@pytest.mark.usefixtures("kwik_schema")
 async def test_a_session_that_is_used_again_has_nobody(settings: BaseKwikSettings, end: str) -> None:
     """Whoever gets it next is not the one before."""
     engine = create_async_engine(settings, poolclass=NullPool)

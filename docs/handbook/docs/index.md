@@ -40,7 +40,7 @@ from sqlalchemy.orm import Mapped, mapped_column
 from kwik import Kwik, api_router
 from kwik.core.enum import PermissionNamesBase
 from kwik.models import Base, RecordInfoMixin
-from kwik.models.plain import Permission, Role, User  # the tables of Kwik, see below
+from kwik.models.plain import Permission, Role, User  # noqa: F401 - the tables of Kwik, see below
 from kwik.crud import AutoCRUD
 from kwik.crud.context import UserCtx
 from kwik.dependencies import UserContext, ListQuery, has_permission

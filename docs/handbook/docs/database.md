@@ -254,7 +254,7 @@ The tasks of most task queues and the code of a script are not async. An `AsyncR
 
 ```python
 from kwik.crud import Context
-from kwik.models.plain import Permission, Role, User  # or your own
+from kwik.models.plain import Permission, Role, User  # noqa: F401 - Kwik's tables, or your own
 from kwik.runner import AsyncRunner
 from kwik.settings import BaseKwikSettings
 
