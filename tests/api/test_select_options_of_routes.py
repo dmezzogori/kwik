@@ -6,6 +6,7 @@ relationship there as in the other routes, so they apply the `list_options` of `
 `crud_permissions`, whichever is in use when the request comes, or else its `select_options`.
 """
 
+import json
 from annotationlib import Format
 from functools import partial
 from http import HTTPStatus
@@ -942,6 +943,21 @@ class _UserShown(UserProfile):
     roles: list[RoleProfile]
 
 
+def _in_any_nested_order(answer: Any, *, is_nested: bool = False) -> Any:  # noqa: ANN401
+    """
+    Return the answer with every list below its top in one order.
+
+    A relationship without an `order_by` comes as PostgreSQL likes. A list that is the answer itself keeps its order,
+    which kwik gives to some of them.
+    """
+    if isinstance(answer, dict):
+        return {name: _in_any_nested_order(value, is_nested=True) for name, value in answer.items()}
+    if isinstance(answer, list):
+        rows = [_in_any_nested_order(row, is_nested=True) for row in answer]
+        return sorted(rows, key=partial(json.dumps, sort_keys=True)) if is_nested else rows
+    return answer
+
+
 @pytest.mark.parametrize(("method", "path", "body", "plain", "with_an_override"), LOOKUPS)
 async def test_the_answers_are_the_same(  # noqa: PLR0913, PLR0917
     settings: BaseKwikSettings,
@@ -980,7 +996,7 @@ async def test_the_answers_are_the_same(  # noqa: PLR0913, PLR0917
         answers.append(response.json())
 
     assert answers[0]
-    assert answers[0] == answers[1]
+    assert _in_any_nested_order(answers[0]) == _in_any_nested_order(answers[1])
     # The two requests did not go the same way.
     assert numbers[0] < numbers[1]
 
