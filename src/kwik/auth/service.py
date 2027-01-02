@@ -157,6 +157,7 @@ async def _may_not_go_on(
     """
     if not await _parent_goes_on(record, store=store, now=now):
         return True
+    # With the `select_options`, both accounts: the rights of an impersonation are asked again.
     user = await crud_users.get(entity_id=record.user_id, context=context)
     if user is None:
         return True

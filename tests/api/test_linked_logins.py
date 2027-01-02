@@ -41,7 +41,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import async_sessionmaker
-from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, with_loader_criteria
+from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, selectinload, with_loader_criteria
 
 import kwik.auth.checked as checked_module
 from kwik.api.api import build_api_router
@@ -58,7 +58,7 @@ from kwik.auth import (
 from kwik.crud import Context, CRUDUsers, crud_api_keys, crud_users
 from kwik.database import KwikAsyncSession, set_audit_user
 from kwik.exceptions import AuthenticationFailedError, DuplicatedEntityError, LastLoginError, UserNotFoundError
-from kwik.models import Base
+from kwik.models import Base, UserRole
 from kwik.testing import IdentityAwareTestClient, KwikClient
 from kwik.testing.fixtures import bind_app_sessions
 from kwik.testing.query_counting import captured_statements
@@ -1260,6 +1260,21 @@ class TestOpeningWithOneStore:
         await write(sessions, update(User).where(User.id == linked.id).values(surname="Suspended"))
         replace_crud_users(StrictUsers)
         assert (await sign_in()).record.user_id == linked.id
+
+    async def test_the_look_whether_the_account_is_there_loads_nothing(
+        self, sessions: Sessions, linked: User, sign_in: SignIn, replace_crud_users: ReplaceCRUDUsers
+    ) -> None:
+        """`crud_users.get` is asked for the row alone, whatever the `select_options` name."""
+
+        class LoadingUsers(CRUDUsers):
+            select_options = (selectinload(User.roles),)
+
+        replace_crud_users(LoadingUsers)
+        with captured_statements(sessions.kw["bind"].sync_engine) as statements:
+            assert (await sign_in()).record.user_id == linked.id
+
+        assert statements
+        assert not [statement for statement in statements if UserRole.__tablename__ in statement]
 
 
 class TestLinkOfTheReplica:

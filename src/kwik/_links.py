@@ -78,6 +78,7 @@ async def _check_invitation(claims: dict[str, Any], context: MaybeUserCtx) -> tu
         return None
 
     async with _connection_given_back(context.session):
+        # With the `select_options`: `is_active` of an application may read them.
         user = await crud_users.get(entity_id=user_id, context=context)
     if user is None or not _passes_as_active(user, crud_users):
         return None

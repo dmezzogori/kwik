@@ -15,21 +15,28 @@ from sqlalchemy import inspect, select
 from sqlalchemy.orm import joinedload, selectinload, undefer, with_loader_criteria
 
 from kwik._access import ACCESS_ADMINISTRATION
-from kwik.api import PermissionSchemas, RoleSchemas, build_api_router
+from kwik.api import PermissionSchemas, RoleSchemas, UserSchemas, build_api_router
+from kwik.applications import Kwik
+from kwik.auth import InMemoryAuthSessionStore, issue_session, refresh_session
 from kwik.core.enum import Permissions
-from kwik.crud import CRUDPermissions, CRUDRoles, CRUDUsers, crud_permissions, crud_roles, crud_users
-from kwik.schemas import PermissionProfile, RoleProfile, UserProfile
+from kwik.crud import CRUDPermissions, CRUDRoles, CRUDUsers, crud_api_keys, crud_permissions, crud_roles, crud_users
+from kwik.dependencies import ApiKeyContext  # noqa: TC001 - FastAPI resolves annotations at runtime
+from kwik.routers import ApiKeyRouter
+from kwik.schemas import PermissionProfile, RoleProfile, TokenPayload, UserProfile
+from kwik.security import authenticate_from_payload, verify_invitation_token
 from kwik.seed import ADMIN_ROLE
-from kwik.testing import Scenario, captured_statements, using
+from kwik.testing import KwikClient, Scenario, captured_statements, using
+from kwik.testing.fixtures import bind_app_sessions
 from tests.app_models import Permission, Role, User
 from tests.support import serving
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from httpx2 import Response
     from sqlalchemy.sql.base import ExecutableOption
 
-    from kwik.crud import UserCtx
+    from kwik.crud import NoUserCtx, UserCtx
     from kwik.database import KwikAsyncSession
     from kwik.settings import BaseKwikSettings
     from kwik.testing import IdentityAwareTestClient
@@ -409,3 +416,377 @@ class TestWhatOptionsLeaveOut:
             )
 
         assert response.status_code == HTTPStatus.FORBIDDEN
+
+
+OTHER_PERMISSION = "corn:mill"
+NEW_NAME = "renamed"
+
+
+@pytest.fixture
+async def more_ids(  # noqa: PLR0913, PLR0917
+    ids: dict[str, int],
+    role_factory: RoleFactory,
+    user_factory: UserFactory,
+    admin_user: User,
+    admin_context: UserCtx,
+    session: KwikAsyncSession,
+) -> dict[str, int]:
+    """Add a second user and a second permission; the caller holds both permissions, and so may give them to others."""
+    held_by_caller = await role_factory(name="full", permissions=[PERMISSION, OTHER_PERMISSION])
+    await crud_roles.assign_user(role=held_by_caller, user=admin_user, context=admin_context)
+    other = await user_factory(name="miller")
+    permission_id = await session.scalar(select(Permission.id).where(Permission.name == OTHER_PERMISSION))
+    found = ids | {"second_user": other.id, "second_permission": permission_id}
+    session.expunge_all()
+    return found
+
+
+# The routes that look a row up and answer with something else: the method, the path, what is sent, where a text names
+# an id, and the statements in an application whose three classes each have one `selectinload`.
+LOOKUPS = [
+    ("PUT", "/roles/{role}", {"name": NEW_NAME}, 9),
+    ("PUT", "/permissions/{permission}", {"name": NEW_NAME}, 8),
+    ("POST", "/roles/{role}/permissions", {"permission_id": "second_permission"}, 9),
+    ("DELETE", "/roles/{role}/permissions/{permission}", None, 9),
+    ("POST", "/roles/{role}/users", {"user_id": "second_user"}, 13),
+    ("DELETE", "/roles/{role}/users/{user}", None, 13),
+    ("DELETE", "/roles/{role}/permissions", None, 12),
+    ("DELETE", "/roles/{role}/users", None, 12),
+    ("GET", "/roles/{role}/permissions", None, 6),
+    ("GET", "/roles/{role}/available-permissions", None, 6),
+    ("GET", "/roles/{role}/users", None, 6),
+    ("GET", "/permissions/{permission}/roles", None, 6),
+    ("GET", "/permissions/{permission}/available-roles", None, 6),
+]
+
+
+async def _send(  # noqa: PLR0913, PLR0917
+    client: IdentityAwareTestClient,
+    caller: User,
+    ids: dict[str, int],
+    method: str,
+    path: str,
+    body: dict[str, str] | None,
+) -> Response:
+    """Send a request as `caller`, with the ids in the path and in the body."""
+    send = getattr(client, f"{method.lower()}_as")
+    sent = {} if body is None else {"json": {name: ids.get(value, value) for name, value in body.items()}}
+    return await send(caller, API + path.format(**ids), **sent)
+
+
+@pytest.mark.parametrize(("method", "path", "body", "statements"), LOOKUPS)
+async def test_what_a_route_sends(  # noqa: PLR0913, PLR0917
+    identity_aware_client: IdentityAwareTestClient,
+    admin_user: User,
+    session: KwikAsyncSession,
+    more_ids: dict[str, int],
+    method: str,
+    path: str,
+    body: dict[str, str] | None,
+    statements: int,
+) -> None:
+    """The row that a route looks up on its way is read without the relationships of the `select_options`."""
+    own = {
+        "crud_users": _with_options(selectinload(User.roles))[CRUDUsers],
+        "crud_roles": _with_options(selectinload(Role.permissions))[CRUDRoles],
+        "crud_permissions": _with_options(selectinload(Permission.roles))[CRUDPermissions],
+    }
+
+    with using(**own), captured_statements(session) as sent:
+        response = await _send(identity_aware_client, admin_user, more_ids, method, path, body)
+
+    assert response.status_code == HTTPStatus.OK, response.text
+    assert len(sent) == statements
+
+
+class _UserShown(UserProfile):
+    """A user with their roles."""
+
+    roles: list[RoleProfile]
+
+
+def _showing(kind: type, option: ExecutableOption, *, looks_up_with_options: bool) -> Any:  # noqa: ANN401
+    """Return an object of a class of `kind` whose rows the routes can show with their relationship."""
+
+    class Own(kind):
+        select_options = (option,)
+
+        async def get_if_exist(self, *, entity_id: int, context: UserCtx, options: Any = None) -> Any:  # noqa: ANN401
+            """Look up as the routes did before, with the `select_options`, where they ask for the columns alone."""
+            if looks_up_with_options and options == ():
+                options = None
+            return await super().get_if_exist(entity_id=entity_id, context=context, options=options)
+
+    return Own()
+
+
+@pytest.mark.parametrize(("method", "path", "body", "statements"), LOOKUPS)
+async def test_the_answers_are_the_same(  # noqa: PLR0913, PLR0917
+    settings: BaseKwikSettings,
+    session: KwikAsyncSession,
+    admin_user: User,
+    more_ids: dict[str, int],
+    method: str,
+    path: str,
+    body: dict[str, str] | None,
+    statements: int,  # noqa: ARG001 - of the table
+) -> None:
+    """Also in the profiles that show a relationship, as when the row was looked up with all that the class names."""
+    router = build_api_router(
+        user_schemas=UserSchemas(profile=_UserShown),
+        role_schemas=RoleSchemas(profile=_RoleShown),
+        permission_schemas=PermissionSchemas(profile=_PermissionShown),
+    )
+    admin_id, answers = admin_user.id, []
+
+    for looks_up_with_options in (True, False):
+        own = {
+            "crud_users": _showing(
+                CRUDUsers,
+                selectinload(User.roles).undefer(Role.user_count),
+                looks_up_with_options=looks_up_with_options,
+            ),
+            "crud_roles": _showing(
+                CRUDRoles, selectinload(Role.permissions), looks_up_with_options=looks_up_with_options
+            ),
+            "crud_permissions": _showing(
+                CRUDPermissions,
+                selectinload(Permission.roles).undefer(Role.user_count),
+                looks_up_with_options=looks_up_with_options,
+            ),
+        }
+        # Each time from the same rows.
+        changes = await session.begin_nested()
+        with using(**own):
+            async with serving(router, settings, session) as client:
+                caller = await session.get_one(User, admin_id)
+                response = await _send(client, caller, more_ids, method, path, body)
+        await changes.rollback()
+        session.expunge_all()
+        assert response.status_code == HTTPStatus.OK, response.text
+        answers.append(response.json())
+
+    before, now = answers
+    assert now
+    assert now == before
+
+
+# Each route that looks a role, a permission or a user up by an id that the request names, by the row that is hidden.
+FINDS = {
+    "role": [
+        ("GET", "/roles/{role}", None),
+        ("PUT", "/roles/{role}", {"name": NEW_NAME}),
+        ("DELETE", "/roles/{role}", None),
+        ("GET", "/roles/{role}/permissions", None),
+        ("GET", "/roles/{role}/available-permissions", None),
+        ("GET", "/roles/{role}/users", None),
+        ("POST", "/roles/{role}/permissions", {"permission_id": "second_permission"}),
+        ("DELETE", "/roles/{role}/permissions/{permission}", None),
+        ("POST", "/roles/{role}/users", {"user_id": "second_user"}),
+        ("DELETE", "/roles/{role}/users/{user}", None),
+        ("DELETE", "/roles/{role}/permissions", None),
+        ("DELETE", "/roles/{role}/users", None),
+    ],
+    "permission": [
+        ("GET", "/permissions/{permission}", None),
+        ("PUT", "/permissions/{permission}", {"name": NEW_NAME}),
+        ("DELETE", "/permissions/{permission}", None),
+        ("GET", "/permissions/{permission}/roles", None),
+        ("GET", "/permissions/{permission}/available-roles", None),
+        ("DELETE", "/permissions/{permission}/roles", None),
+        ("POST", "/roles/{role}/permissions", {"permission_id": "permission"}),
+        ("DELETE", "/roles/{role}/permissions/{permission}", None),
+    ],
+    "user": [
+        ("GET", "/users/{user}", None),
+        ("PUT", "/users/{user}", {"name": NEW_NAME}),
+        ("GET", "/users/{user}/permissions", None),
+        ("GET", "/users/{user}/roles", None),
+        ("PUT", "/users/{user}/reset-password", {"new_password": "anotherpassword1"}),
+        ("POST", "/roles/{role}/users", {"user_id": "user"}),
+        ("DELETE", "/roles/{role}/users/{user}", None),
+    ],
+}
+
+
+def _hiding_by_criteria(kind: type, model: type, name: str) -> Any:  # noqa: ANN401
+    """Return an object of a class of `kind` that a criteria keeps from the row of this name."""
+
+    class Own(kind):
+        select_options = (with_loader_criteria(model, model.name != name),)
+
+    return Own()
+
+
+def _hiding_in_an_override(kind: type, hidden_id: int) -> Any:  # noqa: ANN401
+    """Return an object of a class of `kind` whose `get_if_exist` does not find the row with this id."""
+
+    class Own(kind):
+        async def get_if_exist(self, *, entity_id: int, context: UserCtx, options: Any = None) -> Any:  # noqa: ANN401
+            if entity_id == hidden_id:
+                raise self.not_found_error(entity_id)
+            return await super().get_if_exist(entity_id=entity_id, context=context, options=options)
+
+    return Own()
+
+
+HIDDEN = {
+    "role": ("crud_roles", CRUDRoles, Role, ROLE),
+    "permission": ("crud_permissions", CRUDPermissions, Permission, PERMISSION),
+    "user": ("crud_users", CRUDUsers, User, MEMBER),
+}
+
+
+@pytest.mark.parametrize("way", ["criteria", "override"])
+@pytest.mark.parametrize("row", FINDS)
+async def test_a_hidden_row_is_not_found_by_any_route(
+    identity_aware_client: IdentityAwareTestClient,
+    admin_user: User,
+    more_ids: dict[str, int],
+    row: str,
+    way: str,
+) -> None:
+    """
+    Whether a criteria hides it or an override of `get_if_exist`.
+
+    One route is the exception: `GET /roles/{id}/available-users` looks up no role, and lists everybody who is not in
+    the role with the id. So for a hidden role it shows who is in it.
+    """
+    part, kind, model, name = HIDDEN[row]
+    own = _hiding_by_criteria(kind, model, name) if way == "criteria" else _hiding_in_an_override(kind, more_ids[row])
+
+    with using(**{part: own}):
+        answered = {
+            (method, path): (await _send(identity_aware_client, admin_user, more_ids, method, path, body)).status_code
+            for method, path, body in FINDS[row]
+        }
+        if row == "role":
+            available = await identity_aware_client.get_as(
+                admin_user, f"{API}/roles/{more_ids['role']}/available-users"
+            )
+
+    assert answered == dict.fromkeys(answered, HTTPStatus.NOT_FOUND)
+    if row == "role":
+        assert available.status_code == HTTPStatus.OK
+        names = {each["name"] for each in available.json()}
+        assert admin_user.name in names
+        assert MEMBER not in names
+
+
+NEW_PASSWORD, NEXT_PASSWORD = "anotherpassword1", "yetanotherpassword1"
+
+
+class _ReadingUsers(CRUDUsers):
+    """The users of an application whose `get` reads the roles of whomever it finds, as a rule about them may."""
+
+    select_options = (selectinload(User.roles),)
+
+    async def get(self, *, entity_id: int, context: UserCtx, options: Any = None) -> Any:  # noqa: ANN401
+        user = await super().get(entity_id=entity_id, context=context, options=options)
+        # Raises if they are not loaded.
+        assert user is None or user.roles is not None
+        return user
+
+
+async def test_an_account_that_is_not_just_looked_up_is_read_with_its_relationships(  # noqa: PLR0913, PLR0917
+    client: KwikClient,
+    identity_aware_client: IdentityAwareTestClient,
+    admin_user: User,
+    session: KwikAsyncSession,
+    settings: BaseKwikSettings,
+    no_user_context: NoUserCtx,
+    more_ids: dict[str, int],
+) -> None:
+    """
+    Where its rights are asked, or it is what the caller gets, the `select_options` count.
+
+    A rule of the application reads them, so each of these reads fails if it loads the columns alone. Nothing is held
+    before a request, and before each call here.
+    """
+    user_id, admin_id = more_ids["user"], admin_user.id
+    path = f"{API}/users/{user_id}"
+
+    with using(crud_users=_ReadingUsers()):
+        for method, url, body in (
+            ("put", path, {"name": NEW_NAME}),
+            ("get", f"{path}/permissions", None),
+            ("get", f"{path}/roles", None),
+            ("put", f"{path}/reset-password", {"new_password": NEW_PASSWORD}),
+            ("put", f"{path}/password", {"old_password": NEW_PASSWORD, "new_password": NEXT_PASSWORD}),
+        ):
+            send = getattr(identity_aware_client, f"{method}_as")
+            response = await send(admin_user, url, **({} if body is None else {"json": body}))
+            assert response.status_code == HTTPStatus.OK, (url, response.text)
+
+        impersonated = await identity_aware_client.post_as(admin_user, f"{API}/login/impersonate?user_id={user_id}")
+        bearer = {"Authorization": f"Bearer {impersonated.json()['access_token']}"}
+        assert (await client.get(f"{API}/users/me", headers=bearer)).status_code == HTTPStatus.OK
+        assert (await client.post(f"{API}/login/stop_impersonating", headers=bearer)).status_code == HTTPStatus.OK
+
+        session.expunge_all()
+        await crud_users.admin_reset_password(user_id=user_id, password=NEW_PASSWORD, context=no_user_context)
+        session.expunge_all()
+        await authenticate_from_payload(
+            payload=TokenPayload(sub=str(user_id), kwik_impersonate=""), settings=settings, session=session, store=None
+        )
+
+        store = InMemoryAuthSessionStore()
+        own = await issue_session(user_id=admin_id, settings=settings, store=store)
+        child = await issue_session(
+            user_id=user_id,
+            impersonator_user_id=admin_id,
+            parent_session_id=own.record.id,
+            settings=settings,
+            store=store,
+        )
+        session.expunge_all()
+        await refresh_session(
+            refresh_token=child.token.refresh_token, settings=settings, store=store, context=no_user_context
+        )
+
+        invited = await crud_users.create_from_values(
+            values={"name": "new", "surname": "comer", "email": "newcomer@example.com"}, context=no_user_context
+        )
+        invitation = await crud_users.invite(user=invited, settings=settings)
+        session.expunge_all()
+        assert await verify_invitation_token(invitation.token, settings, no_user_context) is not None
+
+        key = await crud_api_keys.issue(name="till", user_id=user_id, context=no_user_context)
+        router = ApiKeyRouter(prefix="/tills")
+
+        @router.get("/owner")
+        async def owner(context: ApiKeyContext) -> int:
+            return context.user.id
+
+        app = Kwik(settings=settings, api_router=router).app
+        async with bind_app_sessions(app, session), KwikClient(app) as api_client:
+            answer = await api_client.get(f"{API}/tills/owner", headers={"X-API-Key": key.key})
+        assert answer.json() == user_id, answer.text
+
+
+async def test_the_guard_gets_a_permission_with_what_the_options_load(
+    identity_aware_client: IdentityAwareTestClient,
+    admin_user: User,
+    session: KwikAsyncSession,
+    more_ids: dict[str, int],
+) -> None:
+    """`get_roles_assigned_to` of an application, which the guard asks, may read what the `select_options` load."""
+    scenario = (
+        Scenario()
+        .with_role("purgers", permissions=[Permissions.permission_delete])
+        .with_user(name="purger", roles=["purgers"])
+    )
+    purger = (await scenario.build(session=session, admin_user=admin_user)).users["purger"]
+
+    class Reading(CRUDPermissions):
+        select_options = (selectinload(Permission.roles),)
+
+        async def get_roles_assigned_to(self, *, permission: Any, context: UserCtx) -> list[Any]:  # noqa: ANN401
+            # Raises if they are not loaded.
+            assert permission.roles is not None
+            return await super().get_roles_assigned_to(permission=permission, context=context)
+
+    with using(crud_permissions=Reading()):
+        response = await identity_aware_client.delete_as(purger, f"{API}/permissions/{more_ids['permission']}")
+
+    assert response.status_code == HTTPStatus.FORBIDDEN, response.text

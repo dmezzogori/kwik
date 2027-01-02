@@ -39,6 +39,7 @@ async def _bearer_user(payload: _BearerPayload, session: Session, settings: Sett
         return payload
     if payload.sub is None:
         return AccessDeniedError()
+    # With the `select_options`: this is the user of the request, whose rights are asked and whom endpoints get.
     user = await crud_users.get(entity_id=payload.sub, context=Context(session=session, user=None))
     if user is None:
         return AccessDeniedError()

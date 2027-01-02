@@ -448,7 +448,7 @@ async def open_linked_session(  # noqa: PLR0913
     user_id = link.user_id
     found = {"id": link.id, "user_id": user_id, "provider": provider, "subject": subject}
     # As everywhere else: whom the application does not find does not sign in.
-    if await crud_users.get(entity_id=user_id, context=Context(session=session, user=None)) is None:
+    if await crud_users.get(entity_id=user_id, context=Context(session=session, user=None), options=()) is None:
         await session.rollback()
         raise AuthenticationFailedError(reason="inactive", user_id=user_id)
     row = _UserRow(user_id, session, risk="a session that is opened while the link is removed can stay open after that")

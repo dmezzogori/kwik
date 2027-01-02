@@ -280,6 +280,29 @@ need a change of your classes:
   for something else, give it another one. In a mixin that stands behind `AutoCRUD` among the base classes it is hidden
   by that of kwik: put the mixin first.
 
+**kwik looks some rows up without loading anything related.** `GET /roles/{id}/permissions`, `/available-permissions` and
+`/users`, `GET /permissions/{id}/roles` and `/available-roles`, the `POST` and `DELETE` routes under
+`/roles/{id}/permissions` and `/roles/{id}/users`, `PUT /roles/{id}` and `PUT /permissions/{id}` read the role, the
+permission or the user that a request names with `options=()`, and so does [`open_linked_session`][linked-logins] with its
+user. Only the two `PUT` routes read with the `select_options`, when the client sends a column of yours. Such a lookup
+loads the columns of the row, but for those that the mapping defers, and no relationship. A row that the session holds
+already keeps what it has, and a `with_loader_criteria` counts as before. This saves statements, and may need a change of
+your classes:
+
+- **An override of `get_if_exist` or `get` gets `options=()` there.** One that reads a relationship of the row adds it to
+  the options that it hands on, [as before a write][overriding].
+- **Some methods of yours get such a row**: `get_permissions_assigned_to`, `get_permissions_assignable_to`,
+  `get_users_with`, `assign_permission`, `remove_permission`, `assign_user`, `remove_user`, `remove_all_permissions` and
+  `remove_all_users` of `crud_roles`, and `get_roles_assigned_to` and `get_roles_assignable_to` of `crud_permissions`.
+  Load there what they read, as with `await context.session.refresh(role, ["permissions"])`, or `["level"]` for a
+  deferred column of yours. In a class that [leaves rows out][criteria], such a refresh shows the hidden ones of a row
+  that the session held before: read the row with `get` and the options, as shown there.
+- **The rows of an answer no longer get what the options of another class load.** With
+  `selectinload(Role.permissions).selectinload(Permission.roles)` in `crud_roles`, the lookup of
+  `GET /roles/{id}/permissions` loaded the roles of each permission on its way, and a profile of yours for permissions
+  could show them without an option of `crud_permissions`. Name them in the `list_options` or `select_options` of that
+  class, the one for the rows that are returned.
+
 The user of an API key is the one that `crud_users.get` finds, with options or without. If your class hides somebody in an
 override of it, their key is a 401 now, where it worked before. [Overriding Methods][overriding] says which
 ways to sign in ask `get`. It gets a context without a user there, as with a bearer token: a rule in it that reads
@@ -454,4 +477,6 @@ a class of its own, import that one and not the plain one, see [Models](#models)
 [use-settings]: writing-endpoints.md#use-settings
 [using]: autocrud.md#replacing-in-tests
 [without-a-password]: authentication.md#without-a-password
+[criteria]: autocrud.md#criteria
+[linked-logins]: authentication.md#linked-logins
 [changelog]: https://github.com/dmezzogori/kwik/blob/main/CHANGELOG.md

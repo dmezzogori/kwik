@@ -13,7 +13,7 @@ from kwik.exceptions import AccessDeniedError, DuplicatedEntityError
 from kwik.routers import AuthenticatedRouter
 from kwik.schemas import Page, Paginated, PermissionDefinition, PermissionProfile, PermissionUpdate, RoleProfile
 
-from ._changes import refuse_own_columns, without_name, without_unchanged_columns
+from ._changes import options_to_compare, refuse_own_columns, without_name, without_unchanged_columns
 
 if TYPE_CHECKING:
     from kwik.models import PermissionColumns, RoleColumns
@@ -33,6 +33,7 @@ async def _forbid_taking(permission_id: int, context: UserContext, settings: Set
         AccessDeniedError: If a role has the permission and the caller lacks it
 
     """
+    # With the `select_options`: the guard decides by this row, and `get_roles_assigned_to` of an application gets it.
     permission = await crud_permissions.get_if_exist(entity_id=permission_id, context=context)
     if await administers_access(context.user, context):
         return permission
@@ -120,7 +121,8 @@ async def update_permission(
         * `role_update`, to change the name
 
     """
-    permission = await crud_permissions.get_if_exist(entity_id=permission_id, context=context)
+    options = options_to_compare(permission_in, crud_permissions.model)
+    permission = await crud_permissions.get_if_exist(entity_id=permission_id, context=context, options=options)
     named = values_from(permission_in, crud_permissions.model, exclude_unset=True).get("name")
     if named == schema_spelling(permission.name):
         permission_in = without_name(permission_in)
@@ -146,7 +148,7 @@ async def update_permission(
 )
 async def read_roles_by_permission(permission_id: int, context: UserContext) -> list[RoleColumns]:
     """Get roles associated to a permission."""
-    permission = await crud_permissions.get_if_exist(entity_id=permission_id, context=context)
+    permission = await crud_permissions.get_if_exist(entity_id=permission_id, context=context, options=())
     return await crud_permissions.get_roles_assigned_to(permission=permission, context=context)
 
 
@@ -162,7 +164,7 @@ async def read_roles_by_permission(permission_id: int, context: UserContext) -> 
 )
 async def read_available_roles_for_permission(permission_id: int, context: UserContext) -> list[RoleColumns]:
     """Get all roles available to assign to the given permission."""
-    permission = await crud_permissions.get_if_exist(entity_id=permission_id, context=context)
+    permission = await crud_permissions.get_if_exist(entity_id=permission_id, context=context, options=())
     return await crud_permissions.get_roles_assignable_to(permission=permission, context=context)
 
 

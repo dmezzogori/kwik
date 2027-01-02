@@ -652,6 +652,7 @@ class CRUDUsers[U: UserColumns = UserColumns](AutoCRUD[MaybeUserCtx, U, UserRegi
 
         """
         async with _connection_given_back(context.session):
+            # With the `select_options`: this object is what the method returns.
             user_db = await self.get(entity_id=user_id, context=context)
 
         if not user_db:
@@ -705,6 +706,7 @@ class CRUDUsers[U: UserColumns = UserColumns](AutoCRUD[MaybeUserCtx, U, UserRegi
 
         """
         async with _connection_given_back(context.session):
+            # With the `select_options`: `_reset` returns this object.
             user_db = await self.get(entity_id=user_id, context=context)
 
         return await self._reset(user_db, password, context)

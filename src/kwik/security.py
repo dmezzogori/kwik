@@ -124,6 +124,7 @@ async def _assert_acting_account_active(
     """
     context = Context(session=session, user=None)
     impersonating = bool(payload.kwik_impersonate)
+    # With the `select_options`: the rights of an impersonation are asked for both accounts.
     acting = await crud_users.get(entity_id=int(payload.kwik_impersonate), context=context) if impersonating else user
     if acting is None or not acting.is_active:
         raise InvalidBearerTokenError(detail="Inactive user")
@@ -206,6 +207,7 @@ async def authenticate_from_payload(
     if payload.sub is None:
         raise AccessDeniedError
     await _read_again(session, int(payload.sub), *([int(payload.kwik_impersonate)] if payload.kwik_impersonate else []))
+    # With the `select_options`: the caller gets this user, and asks for their rights.
     user = await crud_users.get(entity_id=int(payload.sub), context=Context(session=session, user=None))
     if user is None:
         raise AccessDeniedError

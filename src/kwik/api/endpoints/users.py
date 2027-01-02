@@ -238,6 +238,7 @@ async def update_user(  # noqa: PLR0913, PLR0917
         NoAdministratorLeftError: If the update deactivates the last user who can administer access control.
 
     """
+    # With the `select_options`: the rights of this account are asked, and a rule of the application may read them.
     target = await crud_users.get_if_exist(entity_id=user_id, context=context)
     deactivates = switched_to(user_in, values_from(user_in, crud_users.model, exclude_unset=True)) is False
     was_active = target.is_active
@@ -266,6 +267,8 @@ async def update_user(  # noqa: PLR0913, PLR0917
 )
 async def read_user_permissions(user_id: int, context: UserContext) -> list[PermissionColumns]:
     """Get all effective permissions for a specific user."""
+    # With the `select_options`, here and in the route below: an application may replace `get_permissions` and
+    # `get_roles` with a rule that reads the user.
     user = await crud_users.get_if_exist(entity_id=user_id, context=context)
     return await crud_users.get_permissions(user=user, context=context)
 
@@ -338,6 +341,7 @@ async def admin_reset_password(  # noqa: PLR0913, PLR0917
         AccessDeniedError: If the user holds permissions the caller lacks.
 
     """
+    # With the `select_options`: the guard asks for the rights of this account.
     target = await crud_users.get_if_exist(entity_id=user_id, context=context)
     await forbid_privilege_escalation(actor=context.user, target=target, settings=settings, context=context)
     updated = await crud_users.admin_reset_password(user_id=user_id, password=obj_in.new_password, context=context)

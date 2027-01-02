@@ -423,6 +423,7 @@ async def impersonate(  # noqa: PLR0913, PLR0917
     cookie = _cookie_of(request, response, settings)
     if token.kwik_impersonate != "":
         raise AccessDeniedError(detail="Already impersonating")
+    # With the `select_options`: the guard asks for the rights of this account.
     user_to_impersonate = await crud_users.get_if_exist(entity_id=user_id, context=context)
     await forbid_privilege_escalation(actor=user, target=user_to_impersonate, settings=settings, context=context)
     if store is None:
@@ -493,6 +494,7 @@ async def stop_impersonating(  # noqa: PLR0913, PLR0917
     if token.kwik_impersonate == "":
         raise TokenValidationError(detail="Not impersonating")
     impersonator_user_id = int(token.kwik_impersonate)
+    # With the `select_options`: this account is signed in again, and a rule of the application may read them.
     impersonator = await crud_users.get(entity_id=impersonator_user_id, context=context)
     if impersonator is None:
         raise InvalidBearerTokenError
