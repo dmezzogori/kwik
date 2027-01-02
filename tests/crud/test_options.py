@@ -281,6 +281,44 @@ class Desk(Base):
     shown: Mapped[list[Ticket]] = relationship(viewonly=True, lazy="joined")
 
 
+class Photo(Marked, Base):
+    """A photo on a leaf."""
+
+    __tablename__ = "kwik_test_options_photo"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    leaf_id: Mapped[int] = mapped_column(ForeignKey("kwik_test_options_leaf.id"))
+
+
+class Mount(Marked, Base):
+    """A mount on a leaf."""
+
+    __tablename__ = "kwik_test_options_mount"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    leaf_id: Mapped[int] = mapped_column(ForeignKey("kwik_test_options_leaf.id"))
+
+
+class Leaf(Base):
+    """A leaf of an album, whose photos the mapping loads by a select and whose mounts by a join."""
+
+    __tablename__ = "kwik_test_options_leaf"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    album_id: Mapped[int] = mapped_column(ForeignKey("kwik_test_options_album.id"))
+    photos: Mapped[list[Photo]] = relationship(cascade="all, delete-orphan", lazy="selectin")
+    mounts: Mapped[list[Mount]] = relationship(cascade="all, delete-orphan", lazy="joined")
+
+
+class Album(Base):
+    """An album of leaves."""
+
+    __tablename__ = "kwik_test_options_album"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    leaves: Mapped[list[Leaf]] = relationship(cascade="all, delete-orphan", lazy="raise")
+
+
 class NewBox(BaseModel):
     """What is needed for a box."""
 
@@ -1425,6 +1463,10 @@ class Desks(AutoCRUD[NoUserCtx, Desk, NewBox, BoxChange, int]):
     refuse_duplicates = True
 
 
+class Albums(AutoCRUD[NoUserCtx, Album, NewBox, BoxChange, int]):
+    """The albums."""
+
+
 class BoxesByAnOverride(Boxes):
     """The boxes, read with a statement of the application's own, which hands no options on."""
 
@@ -1689,6 +1731,37 @@ class TestAReplacedCollection:
 
         assert held is None or held in session
         assert sorted(await session.scalars(select(Stub.mark))) == [HIDDEN, SHOWN]
+        assert not session.sync_session.dispatch.do_orm_execute
+
+    @pytest.mark.parametrize("options", [None, []], ids=["not held", "bare"])
+    @pytest.mark.parametrize("hidden", [Photo, Mount], ids=["by selectin", "joined"])
+    @pytest.mark.parametrize("attribute", ["select_options", "update_options"])
+    async def test_a_hidden_row_that_the_mapping_loads_behind_the_old_ones_stops_the_update(
+        self,
+        session: KwikAsyncSession,
+        context: NoUserCtx,
+        options: list[ExecutableOption] | None,
+        hidden: type[Photo | Mount],
+        attribute: str,
+    ) -> None:
+        """The old rows are read without the hidden ones that come with them, which are not deleted unseen."""
+        crud = type("SomeAlbums", (Albums,), {attribute: (with_loader_criteria(hidden, hidden.mark != HIDDEN),)})()
+        leaf = Leaf(photos=[Photo(mark=SHOWN), Photo(mark=HIDDEN)], mounts=[Mount(mark=SHOWN), Mount(mark=HIDDEN)])
+        album = Album(leaves=[leaf])
+        session.add(album)
+        await session.flush()
+        album_id = album.id
+        session.expunge_all()
+        _held = None if options is None else await session.get_one(Album, album_id, options=options)
+
+        savepoint = await session.begin_nested()
+        with pytest.raises(IntegrityError):
+            await crud.update_from_values(entity_id=album_id, values={"leaves": []}, context=context)
+        await savepoint.rollback()
+
+        assert await _count(session, Leaf) == 1
+        for model in (Photo, Mount):
+            assert sorted(await session.scalars(select(model.mark))) == [HIDDEN, SHOWN]
         assert not session.sync_session.dispatch.do_orm_execute
 
     async def test_a_criteria_that_sqlalchemy_would_not_apply_there(

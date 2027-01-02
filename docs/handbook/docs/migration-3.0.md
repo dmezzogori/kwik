@@ -256,8 +256,8 @@ need a change of your classes:
       left out stayed behind before. Write the rows one by one, with the class for them, or replace them through a class
       whose options do not leave any out.
     - A row **behind** the old ones that a `with_loader_criteria` of these options hides, as a comment of a review, is not
-      deleted unseen with it. PostgreSQL then refuses the update, with an `IntegrityError`, if the database does not
-      delete such rows itself by an `ON DELETE`.
+      deleted unseen with it. If such a row refers to the old one, PostgreSQL then refuses the update, with an
+      `IntegrityError`, unless the database deletes such rows itself by an `ON DELETE`.
     - What waits in the session is flushed first, also with autoflush off. If your code adds the new rows to the session
       itself, and their foreign key cannot be null, it is an `IntegrityError`, as it was before with autoflush on in a
       class with `select_options`: leave it to the update to add them.

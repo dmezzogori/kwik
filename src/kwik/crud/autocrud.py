@@ -851,7 +851,9 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
                     f"{target.__name__}, which would be deleted unseen"
                 )
                 raise TypeError(msg)
-        await read_whole(context.session, db_obj, replaced.values())
+        # The mapping may load rows behind them with the same read, and the criteria count for those too.
+        with criteria_count_in_relationships(context.session, criteria):
+            await read_whole(context.session, db_obj, replaced.values())
         return criteria
 
     async def _change_row(self, db_obj: ModelType, values: Mapping[str, object], context: Ctx) -> ModelType:
