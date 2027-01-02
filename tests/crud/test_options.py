@@ -2,6 +2,7 @@
 What each call of a CRUD class loads: `select_options`, `list_options`, `update_options` and the `options` of one call.
 
 A `with_loader_criteria` of `select_options` says which rows there are, so it counts in every call, whatever it loads.
+Also in the statement that `filtered` gives back, which an application may run inside of another one.
 """
 
 import re
@@ -13,9 +14,18 @@ from unittest.mock import AsyncMock
 
 import pytest
 from pydantic import BaseModel
-from sqlalchemy import Column, ForeignKey, String, Table, event, func, inspect, select, update
+from sqlalchemy import Column, ForeignKey, String, Table, event, false, func, inspect, literal, select, union, update
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Mapped, mapped_column, relationship, selectinload, with_loader_criteria
+from sqlalchemy.orm import (
+    Mapped,
+    aliased,
+    joinedload,
+    mapped_column,
+    relationship,
+    selectinload,
+    with_loader_criteria,
+    with_polymorphic,
+)
 
 from kwik.core.enum import Permissions
 from kwik.crud import (
@@ -45,7 +55,8 @@ from tests.app_models import Permission, Role, User
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
-    from sqlalchemy.orm import Session
+    from sqlalchemy import Select
+    from sqlalchemy.orm import InstrumentedAttribute, Session
     from sqlalchemy.sql.base import ExecutableOption
 
     from kwik.database import KwikAsyncSession
@@ -53,6 +64,7 @@ if TYPE_CHECKING:
     from kwik.testing import IdentityAwareTestClient
     from kwik.testing.fixtures.factories import RoleFactory, UserFactory
 
+MANY = 100
 HIDDEN = "hidden"
 SHOWN = "shown"
 NEW = "new"
@@ -162,6 +174,44 @@ class Stamp(Base):
     box_id: Mapped[int] = mapped_column(ForeignKey(Box.id, ondelete="CASCADE"))
 
 
+class Marked:
+    """What has a mark, by which a criteria may go."""
+
+    mark: Mapped[str] = mapped_column(String(100), default=SHOWN)
+
+
+class Parcel(Marked, Base):
+    """A parcel, of one of several kinds."""
+
+    __tablename__ = "kwik_test_options_parcel"
+    __mapper_args__: ClassVar = {"polymorphic_on": "kind", "polymorphic_identity": "parcel"}
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    kind: Mapped[str] = mapped_column(String(100))
+
+
+class Crate(Parcel):
+    """A crate, which has a table of its own beside that of the parcels."""
+
+    __tablename__ = "kwik_test_options_crate"
+    __mapper_args__: ClassVar = {"polymorphic_identity": "crate"}
+
+    id: Mapped[int] = mapped_column(ForeignKey(Parcel.id), primary_key=True)
+    lining: Mapped[str] = mapped_column(String(100))
+
+
+class Sack(Parcel):
+    """A sack, which is in the table of the parcels."""
+
+    __mapper_args__: ClassVar = {"polymorphic_identity": "sack"}
+
+
+class NamedParcel(Base):
+    """A parcel as a subquery gives it, and no table."""
+
+    __table__ = select(Parcel.__table__).where(Parcel.__table__.c.kind != NEW).subquery("kwik_test_options_named")
+
+
 class NewBox(BaseModel):
     """What is needed for a box."""
 
@@ -199,6 +249,82 @@ class ShownBoxes(Boxes):
     list_options = ()
 
 
+class Items(AutoCRUD[NoUserCtx, Item, NewBox, BoxChange, int]):
+    """The items, without the hidden ones."""
+
+    select_options = (with_loader_criteria(Item, Item.name != HIDDEN),)
+
+
+class BoxesWithShownItems(Boxes):
+    """The boxes, where only a criteria for their items is."""
+
+    select_options = (with_loader_criteria(Item, Item.name != HIDDEN),)
+
+
+class Parcels(AutoCRUD[NoUserCtx, Parcel, NewBox, BoxChange, int]):
+    """The parcels, where only a criteria for the crates is, which are some of them."""
+
+    select_options = (with_loader_criteria(Crate, Crate.lining != HIDDEN),)
+
+
+class Sacks(AutoCRUD[NoUserCtx, Sack, NewBox, BoxChange, int]):
+    """The sacks, without the hidden ones, by a criteria for all parcels."""
+
+    select_options = (with_loader_criteria(Parcel, Parcel.mark != HIDDEN),)
+
+
+class NamedParcels(AutoCRUD[NoUserCtx, NamedParcel, NewBox, BoxChange, int]):
+    """The parcels of a subquery, without the hidden ones."""
+
+    select_options = (with_loader_criteria(NamedParcel, NamedParcel.mark != HIDDEN),)
+
+
+class Crates(AutoCRUD[NoUserCtx, Crate, NewBox, BoxChange, int]):
+    """The crates, without options."""
+
+
+class CratesByClass(Crates):
+    """Leaves out the hidden crates by a criteria for their class."""
+
+    select_options = (with_loader_criteria(Crate, Crate.lining != HIDDEN),)
+
+
+class CratesByMixin(Crates):
+    """Leaves them out by a criteria for a mixin of the class."""
+
+    select_options = (with_loader_criteria(Marked, lambda cls: cls.mark != HIDDEN),)
+
+
+class CratesByBase(Crates):
+    """Leaves them out by a criteria for the base class, which has a table of its own."""
+
+    select_options = (with_loader_criteria(Parcel, Parcel.mark != HIDDEN),)
+
+
+class CratesInLists(Crates):
+    """Leaves them out of the lists alone."""
+
+    list_options = (with_loader_criteria(Crate, Crate.lining != HIDDEN),)
+
+
+class NoCrates(Crates):
+    """Leaves out every crate, by a criteria that names no table."""
+
+    select_options = (with_loader_criteria(Crate, false()),)
+
+
+class CratesByVariable(Crates):
+    """Leaves out the crates that have the mark that the object names at the moment."""
+
+    left_out = HIDDEN
+
+    @property
+    def select_options(self) -> tuple[ExecutableOption, ...]:
+        """Return the criteria with the mark of this moment, in a variable of the lambda."""
+        mark = self.left_out
+        return (with_loader_criteria(Crate, lambda cls: cls.mark != mark),)
+
+
 def _statements(sent: Sequence[str]) -> list[str]:
     """Return the table of each statement that reads, and the verb and the table of each that writes."""
     found = []
@@ -223,6 +349,21 @@ async def _count(session: KwikAsyncSession, model: type[Base]) -> int:
 def context(session: KwikAsyncSession) -> NoUserCtx:
     """Return a context over the test's session, without a user."""
     return Context(session=session, user=None)
+
+
+@pytest.fixture
+async def crate_ids(session: KwikAsyncSession) -> dict[str, int]:
+    """
+    Return the ids of a shown and of a hidden crate, by their mark, which is their lining too.
+
+    A hidden parcel of no kind and a hidden sack are there too; the session holds none of the four.
+    """
+    crates = {mark: Crate(mark=mark, lining=mark) for mark in (SHOWN, HIDDEN)}
+    session.add_all([*crates.values(), Parcel(mark=HIDDEN), Sack(mark=HIDDEN)])
+    await session.flush()
+    found = {mark: crate.id for mark, crate in crates.items()}
+    session.expunge_all()
+    return found
 
 
 @pytest.fixture
@@ -579,6 +720,269 @@ class TestACriteria:
             HTTPStatus.FORBIDDEN,
             "Roles have the permission, and you lack it",
         )
+
+
+async def _within(session: KwikAsyncSession, statement: Select[Any]) -> int:
+    """Return how many rows `statement` gives inside of another one, which takes its options away."""
+    return await session.scalar(select(func.count()).select_from(statement.subquery())) or 0
+
+
+def _ids_within(session: KwikAsyncSession, crud: Crates) -> Any:  # noqa: ANN401 - what the session gives
+    """Read the ids of the crates that `crud` lets pass inside of an ``in_()``."""
+    return session.scalars(select(Crate.id).where(Crate.id.in_(crud.filtered(select(Crate.id)))))
+
+
+def _a_union(filtered: Callable[..., Any]) -> Any:  # noqa: ANN401 - a compound select
+    """Return a union of the filtered ids with themselves."""
+    return union(filtered(select(Crate.id)), filtered(select(Crate.id)))
+
+
+# The statements with which an application may take the ids or the number of the crates that a list has.
+TAKE_THE_IDS = {
+    "the rows": lambda filtered: filtered(select(Crate)),
+    "a column": lambda filtered: filtered(select(Crate.id)),
+    "in_": lambda filtered: select(Crate.id).where(Crate.id.in_(filtered(select(Crate.id)))),
+    "a subquery": lambda filtered: select(filtered(select(Crate.id)).subquery()),
+    "a CTE": lambda filtered: select(filtered(select(Crate.id)).cte()),
+    "a union": _a_union,
+}
+TAKE_THE_NUMBER = {
+    "a count of the ids": lambda filtered: filtered(select(func.count(Crate.id))),
+    "a count with a condition": lambda filtered: filtered(select(func.count()).select_from(Crate).where(Crate.id > 0)),
+    "a count inside of another": lambda filtered: select(filtered(select(func.count(Crate.id))).scalar_subquery()),
+}
+CRITERIA = [CratesByClass, CratesByMixin, CratesByBase, CratesByVariable, CratesInLists]
+
+
+class TestFiltered:
+    """A criteria goes with the statement of `filtered`, also into another one, which takes its options away."""
+
+    @pytest.mark.parametrize("crud", CRITERIA)
+    @pytest.mark.parametrize("take", TAKE_THE_IDS)
+    async def test_filtered_keeps_hidden_rows_out(
+        self, session: KwikAsyncSession, crate_ids: dict[str, int], crud: type[Crates], take: str
+    ) -> None:
+        """Whatever the statement takes of the model, and wherever it is."""
+        statement = TAKE_THE_IDS[take](crud().filtered)
+
+        found = (await session.scalars(statement)).all()
+
+        assert [getattr(each, "id", each) for each in found] == [crate_ids[SHOWN]]
+
+    @pytest.mark.parametrize("crud", CRITERIA)
+    @pytest.mark.parametrize("take", TAKE_THE_NUMBER)
+    async def test_filtered_counts_no_hidden_row(
+        self, session: KwikAsyncSession, crate_ids: dict[str, int], crud: type[Crates], take: str
+    ) -> None:
+        """Also inside of another statement."""
+        assert await session.scalar(TAKE_THE_NUMBER[take](crud().filtered)) == 1
+        assert await _count(session, Crate) == len(crate_ids)
+
+    async def test_a_lambda_has_the_variable_of_the_call(
+        self, session: KwikAsyncSession, crate_ids: dict[str, int]
+    ) -> None:
+        """Not the one of an earlier call, although SQLAlchemy keeps what it has made of the lambda."""
+        crud = CratesByVariable()
+
+        assert (await _ids_within(session, crud)).all() == [crate_ids[SHOWN]]
+        crud.left_out = SHOWN
+        assert (await _ids_within(session, crud)).all() == [crate_ids[HIDDEN]]
+
+    @pytest.mark.parametrize("include_aliases", [True, False])
+    @pytest.mark.parametrize("propagate_to_loaders", [True, False])
+    async def test_filtered_keeps_hidden_rows_out_whatever_the_criteria_is_for(
+        self, session: KwikAsyncSession, crate_ids: dict[str, int], *, include_aliases: bool, propagate_to_loaders: bool
+    ) -> None:
+        """Also for aliases or not, and for the loads that follow or not."""
+
+        class Configured(Crates):
+            select_options = (
+                with_loader_criteria(
+                    Crate,
+                    Crate.lining != HIDDEN,
+                    include_aliases=include_aliases,
+                    propagate_to_loaders=propagate_to_loaders,
+                ),
+            )
+
+        assert (await _ids_within(session, Configured())).all() == [crate_ids[SHOWN]]
+
+    async def test_a_criteria_with_a_subquery_of_the_class_itself(
+        self, session: KwikAsyncSession, crate_ids: dict[str, int]
+    ) -> None:
+        """The criteria select from the class themselves, and hold all the same."""
+
+        class Listed(Crates):
+            select_options = (
+                with_loader_criteria(Crate, lambda cls: cls.id.in_(select(Crate.id).where(Crate.lining != HIDDEN))),
+            )
+
+        assert (await session.scalars(Listed().filtered(select(Crate.id)))).all() == [crate_ids[SHOWN]]
+        assert (await _ids_within(session, Listed())).all() == [crate_ids[SHOWN]]
+
+    async def test_filtered_keeps_hidden_rows_out_of_a_join(self, session: KwikAsyncSession) -> None:
+        """A model that the statement only reaches by a join is limited too."""
+        await _a_box(session, SHOWN, items=[SHOWN])
+        await _a_box(session, HIDDEN, items=[NEW])
+        matching = ShownBoxes().filtered(select(Item.name).join(Box, Box.id == Item.box_id))
+
+        assert (await session.scalars(select(Item.name).where(Item.name.in_(matching)))).all() == [SHOWN]
+
+    async def test_an_outer_join_loses_the_rows_without_a_row_of_the_model(
+        self, session: KwikAsyncSession, box_id: int
+    ) -> None:
+        """The condition is in ``WHERE``."""
+        session.add(Slip(name=NEW))
+        await session.flush()
+        statement = select(Slip.box_id).outerjoin(Box, Box.id == Slip.box_id)
+
+        found = (await session.scalars(select(ShownBoxes().filtered(statement).subquery()))).all()
+
+        assert set(found) == {box_id}
+
+    @pytest.mark.parametrize(
+        ("crud", "statement", "rows"),
+        [
+            pytest.param(
+                ShownBoxes, select(Box).options(joinedload(Box.items)).limit(MANY), 1, id="joined collection and limit"
+            ),
+            pytest.param(
+                ShownBoxes, select(Box).options(joinedload(Box.items)).distinct(), 1, id="joined collection, distinct"
+            ),
+            pytest.param(
+                Items,
+                select(Box).join(Item, Item.box_id == Box.id).options(joinedload(Box.items)).limit(MANY),
+                1,
+                id="the model only joined, joined collection and limit",
+            ),
+            pytest.param(
+                ShownBoxes, select(func.max(Item.id)).join(Box, Box.id == Item.box_id), 1, id="the model joined"
+            ),
+            pytest.param(ShownBoxes, select(Box.__table__.c.id), 1, id="the table"),
+            pytest.param(CratesByClass, select(with_polymorphic(Parcel, [Crate]).id), 1, id="with_polymorphic"),
+            pytest.param(Sacks, select(Sack.id), 1, id="a class in the table of its base"),
+            pytest.param(NamedParcels, select(NamedParcel.id), len(("crate", "sack")), id="a class of a subquery"),
+        ],
+    )
+    async def test_filtered_takes_a_statement_that_selects_from_the_model(
+        self, session: KwikAsyncSession, crud: type[AutoCRUD], statement: Select[Any], rows: int
+    ) -> None:
+        """Whatever else it has, and however the class is mapped."""
+        for name in (SHOWN, HIDDEN):
+            await _a_box(session, name, items=[name])
+        session.add_all([Crate(mark=HIDDEN, lining=HIDDEN), Crate(mark=SHOWN, lining=SHOWN), Sack(mark=SHOWN)])
+        await session.flush()
+
+        assert await _within(session, crud().filtered(statement)) == rows
+
+    async def test_filtered_takes_a_count_that_names_the_model_in_where_alone(
+        self, session: KwikAsyncSession, box_id: int
+    ) -> None:
+        """It selects from the model all the same."""
+        await _a_box(session, HIDDEN)
+        statement = ShownBoxes().filtered(select(func.count()).where(Box.id >= box_id))
+
+        assert await session.scalar(select(statement.scalar_subquery())) == 1
+
+    @pytest.mark.parametrize(
+        ("crud", "statement"),
+        [
+            pytest.param(CratesByClass, select(aliased(Crate).id), id="an alias"),
+            pytest.param(NoCrates, select(aliased(Crate).id), id="an alias, with a condition that names no table"),
+            pytest.param(CratesByClass, select(aliased(Crate, flat=True).id), id="an alias of each table"),
+            pytest.param(
+                CratesByClass, select(with_polymorphic(Parcel, [Crate], aliased=True).id), id="an alias of the kinds"
+            ),
+            pytest.param(
+                CratesByClass, select(literal(1)).where(select(Crate.id).exists()), id="the model in a subquery alone"
+            ),
+            pytest.param(CratesByClass, select(Parcel.id), id="its base class"),
+            pytest.param(CratesByClass, union(select(Crate.id), select(Crate.id)), id="a union"),
+            pytest.param(CratesByBase, select(Crate.__table__.c.id), id="one table of two"),
+            pytest.param(CratesByBase, select(func.count()).where(Crate.id > 0), id="a count of one table of two"),
+        ],
+    )
+    def test_filtered_refuses_an_alias(self, crud: type[Crates], statement: Select[Any]) -> None:
+        """And whatever else does not select from the model itself: its criteria would not count there."""
+        message = (
+            f"{crud.__name__}.filtered needs a statement that selects from Crate itself, and not from an alias of it: "
+            "its with_loader_criteria would not count there"
+        )
+
+        with pytest.raises(TypeError, match=f"^{re.escape(message)}$"):
+            crud().filtered(statement)
+
+    @pytest.mark.parametrize("crud", CRITERIA)
+    @pytest.mark.parametrize("column", [Crate.mark, Crate.lining], ids=["of the base class", "of the class"])
+    async def test_filtered_takes_a_column_inside_of_a_statement_on_the_class(
+        self,
+        session: KwikAsyncSession,
+        crate_ids: dict[str, int],
+        crud: type[Crates],
+        column: InstrumentedAttribute[str],
+    ) -> None:
+        """Whichever of the two tables has the column, and whichever the condition names."""
+        statement = select(Crate.id).where(column.in_(crud().filtered(select(column))))
+
+        assert (await session.scalars(statement)).all() == [crate_ids[SHOWN]]
+
+    def test_filtered_leaves_the_correlation_of_a_class_with_one_table_alone(self) -> None:
+        """Whoever has said that the statement takes nothing from the one around it is still heard."""
+        matching = Items().filtered(select(Item.name).where(Item.box_id == Box.id).correlate(None))
+
+        sent = str(select(Box.id).where(matching.exists()))
+
+        assert f"FROM {Item.__tablename__}, {Box.__tablename__} \nWHERE" in sent
+
+    def test_filtered_keeps_the_correlations_of_the_statement(self) -> None:
+        """A statement that takes the model from the one around it still does."""
+        matching = CratesByClass().filtered(select(Item.name).where(Item.id == Crate.id))
+
+        sent = str(select(Crate.id).where(matching.exists()))
+
+        assert f"FROM {Item.__tablename__} \nWHERE" in sent
+
+    async def test_filtered_lets_an_alias_pass_beside_the_model(
+        self, session: KwikAsyncSession, crate_ids: dict[str, int]
+    ) -> None:
+        """The rows that are selected from the model itself are limited."""
+        other = aliased(Crate)
+        statement = select(Crate.id.label("own"), other.id.label("other")).where(other.id == Crate.id)
+
+        assert await _within(session, CratesByClass().filtered(statement)) == 1
+        assert await _within(session, statement) == len(crate_ids)
+
+    @pytest.mark.parametrize("crud", [Boxes, BoxesWithOptions])
+    def test_a_class_without_a_criteria_takes_every_statement(self, crud: type[Boxes]) -> None:
+        """It gives back the very statement when there is nothing to search or filter."""
+        for statement in (select(aliased(Box).id), union(select(Box.id), select(Box.id))):
+            assert crud().filtered(statement) is statement
+
+    def test_a_criteria_on_another_class_refuses_no_statement(self) -> None:
+        """Nor does it here: the crates are only some of the parcels."""
+        for statement in (select(aliased(Parcel).id), union(select(Parcel.id), select(Parcel.id))):
+            Parcels().filtered(statement)
+
+    async def test_a_criteria_on_a_subclass_does_not_join_its_table(
+        self, session: KwikAsyncSession, crate_ids: dict[str, int]
+    ) -> None:
+        """It would join the two tables crosswise: it stays an option, for the rows of the subclass."""
+        matching = Parcels().filtered(select(Parcel.id))
+
+        assert Crate.__tablename__ not in str(select(matching.subquery()))
+        assert await _within(session, matching) == await _count(session, Parcel)
+        assert await _count(session, Parcel) > len(crate_ids)
+
+    @pytest.mark.parametrize("crud", [ShownBoxes, BoxesWithShownItems])
+    async def test_a_criteria_on_another_class_counts_at_the_top_only(
+        self, session: KwikAsyncSession, crud: type[Boxes]
+    ) -> None:
+        """There SQLAlchemy applies it, and inside of another statement nothing does."""
+        await _a_box(session, SHOWN, items=[SHOWN, HIDDEN])
+        matching = crud().filtered(select(Item.name).join(Box, Box.id == Item.box_id))
+
+        assert (await session.scalars(matching)).all() == [SHOWN]
+        assert await _within(session, matching) == len((SHOWN, HIDDEN))
 
 
 WHOLE = [selectinload(getattr(Box, name)) for name in RELATIONSHIPS]

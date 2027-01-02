@@ -149,6 +149,25 @@ async def read_product_ids(filters: Filters, search: Search, context: UserContex
     return list(await context.session.scalars(matching))
 ```
 
+`filtered()` also applies the [criteria](#criteria) of the class for lists, and you may run its statement inside of another one. SQLAlchemy drops the options of a statement there, a `with_loader_criteria` among them, so a criteria that limits `Product`, also one for a base class or a mixin of it, is a condition in the `WHERE` of the statement:
+
+```python
+from sqlalchemy.orm import with_loader_criteria
+
+
+class ProductCRUD(AutoCRUD[UserCtx, Product, ProductCreate, ProductUpdate, int]):
+    select_options = (with_loader_criteria(Product, Product.status != "withdrawn"),)
+
+
+crud_products = ProductCRUD()
+
+stock_on_sale = select(Stock).where(Stock.product_id.in_(crud_products.filtered(select(Product.id))))
+```
+
+- **The statement has to select from `Product` itself.** With an alias of it alone, or with `Product` in a subquery alone, `filtered()` raises `TypeError`: the condition would say nothing about the rows that are selected, and only join the table of `Product` to them. An alias beside `Product` is fine.
+- **The condition is in `WHERE`**, also when `Product` is outer-joined: a row that has no product goes then.
+- **A criteria on another class** stays an option. It counts where SQLAlchemy puts it, as in a join or a subquery of a statement that you run as it is, and not inside of another statement. Write the condition there yourself: `Product.reviews.any(Review.status != "withdrawn")` instead of `Product.reviews.any()`. For an alias of `Product` write it yourself too, and for a subquery of your own on `Product`.
+
 ### Fields that are no column {#expressions}
 
 A table on a screen often shows more than the columns of the model, such as the name of the brand of a product. To sort and filter by such a value, give it a name in `list_expressions`:

@@ -20,11 +20,13 @@ from sqlalchemy.orm import (
     Mapped,
     Session,
     SessionTransaction,
+    aliased,
     attributes,
     column_property,
     declared_attr,
     mapped_column,
     query_expression,
+    with_loader_criteria,
 )
 from sqlalchemy.pool import AsyncAdaptedQueuePool, NullPool, QueuePool, StaticPool
 
@@ -34,6 +36,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Generator
 
     from sqlalchemy import Engine, Select
+    from sqlalchemy.orm import LoaderCriteriaOption
 
 USE = "use"
 END = "end"
@@ -44,6 +47,12 @@ FLUSH_EVENTS = ("before_flush", "after_flush", "after_flush_postexec")
 
 class Base(DeclarativeBase):
     """The base of the model of this module, whose table is in a database in memory."""
+
+
+class Numbered:
+    """A mixin that no class is mapped with, for a criteria to name."""
+
+    number: Mapped[int] = mapped_column()
 
 
 class Item(Base):
@@ -504,3 +513,51 @@ def test_changes_of_another_shape_are_refused(
 
     with pytest.raises(RuntimeError, match=has_changed("InstanceState.committed_state")):
         use(item)
+
+
+def test_a_criteria_says_whose_rows_it_limits() -> None:
+    """Those of a mapped class or of a mixin, and of no class when it is for an alias."""
+    other = aliased(Item)
+
+    assert private.limited_class(with_loader_criteria(Item, Item.id > 0)) is Item
+    assert private.limited_class(with_loader_criteria(Numbered, lambda cls: cls.number > 0)) is Numbered
+    assert private.limited_class(with_loader_criteria(other, other.id > 0)) is None
+
+
+@pytest.mark.parametrize(
+    "changed",
+    [
+        SimpleNamespace(),
+        SimpleNamespace(entity=None, root_entity=None),
+        SimpleNamespace(entity=Item, root_entity=None),
+        SimpleNamespace(entity=None, root_entity="Item"),
+    ],
+    ids=["gone", "neither", "a class as entity", "a name as class"],
+)
+def test_a_criteria_of_another_shape_is_refused(changed: SimpleNamespace) -> None:
+    """No class is a guess: kwik would leave the rows of a class unlimited."""
+    with pytest.raises(RuntimeError, match=has_changed("LoaderCriteriaOption.entity")):
+        private.limited_class(changed)
+
+
+@pytest.mark.parametrize(
+    "criteria",
+    [with_loader_criteria(Item, Item.id > 0), with_loader_criteria(Item, lambda cls: cls.id > 0)],
+    ids=["an expression", "a lambda"],
+)
+def test_the_condition_of_a_criteria_for_a_class(criteria: LoaderCriteriaOption) -> None:
+    """It is what SQLAlchemy would put into a statement that selects from the class."""
+    condition = private.condition_of(criteria, Item)
+
+    assert str(condition).startswith(f"{Item.__tablename__}.id > :")
+
+
+@pytest.mark.parametrize(
+    "changed",
+    [SimpleNamespace(), SimpleNamespace(_resolve_where_criteria=lambda _mapper: None)],
+    ids=["gone", "another answer"],
+)
+def test_condition_of_names_the_version_when_sqlalchemy_has_changed(changed: SimpleNamespace) -> None:
+    """A criteria without its condition would limit nothing."""
+    with pytest.raises(RuntimeError, match=has_changed("LoaderCriteriaOption._resolve_where_criteria")):
+        private.condition_of(changed, Item)

@@ -37,7 +37,7 @@ from sqlalchemy.orm import RelationshipProperty
 from sqlalchemy.types import NULLTYPE, NullType
 
 from kwik._removed_names import removed_names
-from kwik._sqlalchemy_private import cuts_or_merges_rows, locks_rows
+from kwik._sqlalchemy_private import condition_of, cuts_or_merges_rows, locks_rows
 
 # The query helpers live in a module of their own; they stay importable from here.
 from kwik.crud._query import (  # noqa: F401
@@ -68,9 +68,11 @@ from ._loading import (
     criteria_of,
     forget_collections,
     held_object,
+    limits,
     one_or_none,
     read_again,
     tuple_of_options,
+    with_conditions,
 )
 from ._values import who_writes
 from .context import Context
@@ -560,11 +562,35 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
 
             ids = await context.session.scalars(crud.filtered(select(Product.id), search=search, status="active"))
 
+        The ``with_loader_criteria`` of the class for lists go with the statement, also into another one, which takes
+        the options of a statement inside of it away: what those for the model say is a condition in ``WHERE`` too. A
+        criteria on another class is an option alone.
+
         Raises:
             BadRequestError: As `paginate`, for the search and the filters
+            TypeError: If a criteria limits the model, and the statement does not select from the model itself, as
+                with an alias of it
 
         """
-        return self._list_narrow(statement, filters, search)
+        return self._list_narrow(self._with_limits(statement), filters, search)
+
+    def _with_limits[*Selected](self, statement: Select[*Selected]) -> Select[*Selected]:
+        """Return `statement` with the criteria of the lists, and what those for the model say as conditions."""
+        criteria = criteria_of(self._options_of_lists())
+        if not criteria:
+            return statement
+        conditions = [condition_of(each, self.model) for each in criteria if limits(each, self.model)]
+        # The options are for the other classes of the statement, which a condition would join to it crosswise.
+        if not conditions:
+            return statement.options(*criteria)
+        limited = with_conditions(statement, self.model, conditions)
+        if limited is None:
+            msg = (
+                f"{type(self).__name__}.filtered needs a statement that selects from {self.model.__name__} itself, and "
+                "not from an alias of it: its with_loader_criteria would not count there"
+            )
+            raise TypeError(msg)
+        return limited.options(*criteria)
 
     async def _list_page(  # noqa: PLR0913
         self,

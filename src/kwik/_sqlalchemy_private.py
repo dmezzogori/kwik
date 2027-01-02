@@ -6,8 +6,9 @@ what it knows raises `RuntimeError`, which names the versions and says what to d
 
 `is_flushing` is for `kwik.bridge`, `where_a_flush_writes` and `connection_of_a_flush` for the login and the links to
 external logins, `has_free_connection` for the login limiter and the cookie sessions, `has_begun_to_map` for the columns
-of kwik's tables, `cuts_or_merges_rows` and `locks_rows` for the lists of the CRUD classes, `unsaved_changes` and
-`note_unsaved` for the reads of a row that the session holds, and the others are for the testing plugin.
+of kwik's tables, `cuts_or_merges_rows` and `locks_rows` for the lists of the CRUD classes, `limited_class` and
+`condition_of` for the criteria of their `filtered`, `unsaved_changes` and `note_unsaved` for the reads of a row that
+the session holds, and the others are for the testing plugin.
 """
 
 from contextlib import contextmanager
@@ -15,8 +16,8 @@ from functools import cache, wraps
 from typing import TYPE_CHECKING, Any, NoReturn
 
 import sqlalchemy
-from sqlalchemy import Transaction, event, inspect, null
-from sqlalchemy.orm import ClassManager, SessionTransaction, attributes, column_property, query_expression
+from sqlalchemy import ColumnElement, Transaction, event, inspect, null
+from sqlalchemy.orm import ClassManager, Mapper, SessionTransaction, attributes, column_property, query_expression
 from sqlalchemy.pool import QueuePool
 from sqlalchemy.sql.selectable import ForUpdateArg
 
@@ -25,7 +26,7 @@ if TYPE_CHECKING:
 
     from sqlalchemy import Select
     from sqlalchemy.engine import Connection
-    from sqlalchemy.orm import ColumnProperty, Session
+    from sqlalchemy.orm import ColumnProperty, LoaderCriteriaOption, Session
     from sqlalchemy.pool import Pool
 
 # As `pyproject.toml` has it, which a test compares.
@@ -150,6 +151,42 @@ def locks_rows(statement: Select[Any]) -> bool:
     if lock is not None and not isinstance(lock, ForUpdateArg):
         _fail_changed(f"Select.{name}")
     return lock is not None
+
+
+def limited_class(criteria: LoaderCriteriaOption) -> type | None:
+    """
+    Return the class whose rows `criteria`, a ``with_loader_criteria``, limit, or None if they are for an alias.
+
+    Reads `LoaderCriteriaOption.entity`, which has the mapper of a mapped class or what an alias stands for, and
+    `root_entity`, which has a class that is not mapped, as a mixin. SQLAlchemy documents neither.
+    """
+    entity, root = getattr(criteria, "entity", False), getattr(criteria, "root_entity", False)
+    if entity is None and isinstance(root, type):
+        return root
+    if root is None:
+        if isinstance(entity, Mapper):
+            return entity.class_
+        if getattr(entity, "is_aliased_class", False) is True:
+            return None
+    _fail_changed("LoaderCriteriaOption.entity")
+
+
+def condition_of(criteria: LoaderCriteriaOption, model: type) -> ColumnElement[bool]:
+    """
+    Return the condition that `criteria` set on the rows of `model`, a class that they limit.
+
+    Calls `LoaderCriteriaOption._resolve_where_criteria`, as SQLAlchemy does for a statement that selects from the
+    class. It gives a lambda the class, and marks the condition as one of these criteria, which are then not applied to
+    a subquery in it once more. Public is only the option, which a statement loses inside of another one.
+    """
+    name = "LoaderCriteriaOption._resolve_where_criteria"
+    resolve = getattr(criteria, "_resolve_where_criteria", None)
+    if resolve is None:
+        _fail_changed(name)
+    condition = resolve(inspect(model))
+    if not isinstance(condition, ColumnElement):
+        _fail_changed(name)
+    return condition
 
 
 class _GuardedCalls:

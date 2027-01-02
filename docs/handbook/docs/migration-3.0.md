@@ -249,6 +249,10 @@ need a change of your classes:
   the user with the email `FIRST_SUPERUSER`, and nobody else administers access control, `seed_admin_user` raises a
   `DuplicatedEntityError`, and an application that has it as its `seed_db` does not start: let the criteria show that
   user.
+- **`filtered` applies the `with_loader_criteria` of the class** for lists, where it showed every row that the search and
+  the filters let pass. What a criteria says about the model is a condition in `WHERE`, so it holds inside of another
+  statement too, and with an outer join to the model the rows without a partner go. A statement that does not select from
+  the model itself, as one with an alias of it alone, is a `TypeError` then: [select from the model][own-statement].
 - **`list_options` and `update_options` have a meaning for kwik.** If a class of yours has an attribute of such a name
   for something else, give it another one. In a mixin that stands behind `AutoCRUD` among the base classes it is hidden
   by that of kwik: put the mixin first.
@@ -416,6 +420,7 @@ a class of its own, import that one and not the plain one, see [Models](#models)
 [inviting]: authentication.md#inviting
 [open-connections]: authentication.md#open-connections
 [overriding]: autocrud.md#overriding
+[own-statement]: autocrud.md#own-statement
 [options]: autocrud.md#options
 [own-models]: own-models.md
 [own-schemas]: writing-endpoints.md#own-schemas

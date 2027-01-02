@@ -16,6 +16,8 @@ it like any other attribute that is missing.
 `options_of` gives the options for lists of the class for the rows that another one reads: `crud_roles` lists users, and
 `crud_users` roles. They are asked for at each read, since a test may replace the object.
 
+`limits` and `with_conditions` are for `filtered`, whose statement says in ``WHERE`` what the criteria say.
+
 `tuple_of_options` and `criteria_of` are for options that somebody has given, `forget_collections` and
 `criteria_count_in_relationships` for a deletion, which goes by the rows behind the relationships of its row. The latter
 is for each refresh of a relationship too.
@@ -23,23 +25,24 @@ is for each refresh of a relationship too.
 
 from collections.abc import Collection, Iterable
 from contextlib import contextmanager, suppress
-from typing import TYPE_CHECKING, Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
-from sqlalchemy import event, inspect
+from sqlalchemy import Select, event, inspect, literal, select
 from sqlalchemy.exc import MultipleResultsFound
 from sqlalchemy.orm import LoaderCriteriaOption, RelationshipDirection
 from sqlalchemy.orm.attributes import set_committed_value
 from sqlalchemy.orm.collections import collection_adapter
+from sqlalchemy.sql.selectable import Join
 
 from kwik._parts import PARTS
-from kwik._sqlalchemy_private import is_flushing, note_unsaved, unsaved_changes
+from kwik._sqlalchemy_private import is_flushing, limited_class, note_unsaved, unsaved_changes
 from kwik.database import _session_itself
 from kwik.models._registry import declared
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Generator, Sequence
 
-    from sqlalchemy import Select
+    from sqlalchemy import ColumnElement, FromClause
     from sqlalchemy.ext.asyncio import AsyncSession
     from sqlalchemy.orm import ORMExecuteState, Session, SessionTransaction
     from sqlalchemy.sql.base import ExecutableOption
@@ -53,13 +56,16 @@ __all__ = [
     "criteria_of",
     "forget_collections",
     "held_object",
+    "limits",
     "loaded_of",
     "one_or_none",
     "options_of",
     "read_again",
     "reload_loaded",
     "roles_with_user_count",
+    "tables_of",
     "tuple_of_options",
+    "with_conditions",
 ]
 
 _USER_COUNT = "user_count"
@@ -99,6 +105,73 @@ def tuple_of_options(options: Iterable[ExecutableOption]) -> tuple[ExecutableOpt
 def criteria_of(options: Sequence[ExecutableOption]) -> tuple[LoaderCriteriaOption, ...]:
     """Return those of `options` that say which rows there are, as ``with_loader_criteria`` does, and load nothing."""
     return tuple(option for option in options if isinstance(option, LoaderCriteriaOption))
+
+
+def limits(criteria: LoaderCriteriaOption, model: type) -> bool:
+    """
+    Return whether `criteria` limit the rows of `model`: whether it is their class or is derived from it.
+
+    Not the other way round: a condition on a subclass would join its table to that of `model` crosswise.
+    """
+    limited = limited_class(criteria)
+    return limited is not None and issubclass(model, limited)
+
+
+def _sides_of(from_clauses: Iterable[FromClause]) -> set[FromClause]:
+    """Return what `from_clauses` are, with the two sides of each join in place of the join."""
+    found: set[FromClause] = set()
+    waiting = list(from_clauses)
+    while waiting:
+        each = waiting.pop()
+        if isinstance(each, Join):
+            waiting += [each.left, each.right]
+        else:
+            found.add(each)
+    return found
+
+
+def tables_of(statement: Select[*tuple[Any, ...]]) -> set[FromClause]:
+    """
+    Return the tables from which `statement` itself selects, also within its joins.
+
+    What is behind an alias or a subquery is not among them. A class may be mapped to a subquery, which is then one of
+    them as a table would be.
+
+    With a collection that is loaded by a join, SQLAlchemy puts a statement with a ``LIMIT`` or an ``OFFSET`` into a
+    subquery of itself, so these are taken off for the look. It does the same for a ``DISTINCT`` and a ``GROUP BY``,
+    where only the columns of the statement still say what it selects from.
+    """
+    unlimited = statement.limit(None).offset(None)
+    return _sides_of([*unlimited.get_final_froms(), *statement.columns_clause_froms])
+
+
+def with_conditions[*Selected](
+    statement: Select[*Selected], model: type[Base], conditions: Sequence[ColumnElement[bool]]
+) -> Select[*Selected] | None:
+    """
+    Return `statement` with `conditions`, on the rows of `model`, in ``WHERE``, or None if it cannot have them.
+
+    It has to select from `model` itself. With an alias of it alone, or with the model in a subquery alone, a condition
+    would join the table of the model crosswise, and every row of what is selected would pass or none. The same holds
+    for a condition on a table of a base class that the statement does not select from.
+    """
+    # Not, for example, a union of two of them, which has no ``WHERE``. As an object, or mypy forgets what is selected.
+    if not isinstance(cast("object", statement), Select):
+        return None
+    mapper = inspect(model)
+    tables = tables_of(statement)
+    # What the conditions alone would select from, and so join to a statement that does not have it.
+    named = tables_of(select(literal(1)).where(*conditions))
+    if not _sides_of([mapper.local_table]) | named <= tables:
+        return None
+    limited = statement.where(*conditions)
+    # A class with a table of its own and a base class with one has two. Inside of a statement on the same class,
+    # SQLAlchemy raises when what is selected is in one of them and a condition names the other: it takes both for those
+    # of the outer statement. A statement that selects from the model alone does not mean that.
+    selected = _sides_of(statement.columns_clause_froms)
+    if selected and selected <= _sides_of([mapper.persist_selectable]) and len(selected | named) > 1:
+        return limited.correlate_except(model)
+    return limited
 
 
 def options_of(part: str) -> tuple[ExecutableOption, ...]:
