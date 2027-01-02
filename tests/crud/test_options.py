@@ -547,6 +547,14 @@ class TraysByAll(ShownInAll, Trays):
     """The statement of every read leaves them out."""
 
 
+class TraysByAllAfterwards(Trays):
+    """An override of `_all` leaves them out after its statement."""
+
+    async def _all(self, statement: Select[Tray], context: NoUserCtx) -> list[Tray]:
+        """Pass over what is withdrawn."""
+        return [tray for tray in await super()._all(statement, context) if not tray.withdrawn]
+
+
 class BareTraysByAll(ShownInAll, AutoCRUD[NoUserCtx, Tray, NewBox, BoxChange, int]):
     """The same in a class without options."""
 
@@ -827,7 +835,9 @@ class TestWhatHidesARowFromAWrite:
 
     @pytest.mark.parametrize("is_held", [False, True], ids=["not held", "held"])
     @EACH_WRITE
-    @pytest.mark.parametrize("crud", [TraysByAll, BareTraysByAll, TraysByIfExist, TraysByGet, TraysByRead])
+    @pytest.mark.parametrize(
+        "crud", [TraysByAll, BareTraysByAll, TraysByAllAfterwards, TraysByIfExist, TraysByGet, TraysByRead]
+    )
     async def test_a_row_that_a_method_hides(  # noqa: PLR0913
         self,
         session: KwikAsyncSession,

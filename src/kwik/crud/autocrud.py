@@ -481,8 +481,11 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
         Every select of whole rows the class runs goes through it, so a subclass can override it to load what the
         objects need with the same statement, or to narrow it. Then each call that reads a row goes through it, also
         one that wants the object as the session has it, and a row that it leaves out is not found. Not the one that
-        reads what an update replaces: none of these rows may be missing. Before a write the statement has the
-        ``update_options`` or none, so an override that looks at what the ``select_options`` load adds these.
+        reads what an update replaces: none of these rows may be missing.
+
+        Before a write the statement has the ``select_options``, as in `get`. A second one, if the write needs something
+        else, does not have them, and neither has a call with ``options`` of its own: an override that looks at what
+        they load adds them to the statement.
 
         An override may read ``context.user`` before its statement, to narrow it. When `get` or `update` reads the row
         of that very user, its object has nothing loaded from the statement on, until the row has come. So an override
@@ -857,7 +860,7 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
             KwikError: That of `not_found_error`, if there is no such row
 
         """
-        if self._is_kwiks_own("get", "get_if_exist", "_get"):
+        if self._is_kwiks_own("get", "get_if_exist", "_get", "_all"):
             return await self.get_if_exist(entity_id=entity_id, context=context, options=needed)
         found = await self.get_if_exist(entity_id=entity_id, context=context)
         # Such a method may also return a new object, which has no row to read.
@@ -1034,8 +1037,8 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
 
         The record is fetched through ``get_if_exist``, so a subclass that overrides it (to scope the rows, for
         example) scopes ``update`` too. That fetch loads the ``update_options``, and without any it takes an object
-        that the session holds as it is. Where a subclass has replaced `get`, `get_if_exist` or `_get`, it loads the
-        ``select_options``, as `get` does, and a second one the ``update_options``.
+        that the session holds as it is. Where a subclass has replaced `get`, `get_if_exist`, `_get` or `_all`, it loads
+        the ``select_options``, as `get` does, and a second one the ``update_options``.
 
         When the update sets a collection, or the object of a one-to-one, every old row behind it is read first and
         then goes or loses its foreign key, as the mapping says, also when the session holds only some. What waits in
