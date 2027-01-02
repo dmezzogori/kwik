@@ -283,42 +283,46 @@ need a change of your classes:
 
 **kwik looks some rows up with `options=()`.** `GET /roles/{id}/permissions`, `/available-permissions` and `/users`,
 `GET /permissions/{id}/roles` and `/available-roles`, the `POST` and `DELETE` routes under `/roles/{id}/permissions` and
-`/roles/{id}/users`, `DELETE /roles/{id}`, `PUT /roles/{id}` and `PUT /permissions/{id}` read so the role, the permission
-or the user that a request names. The two `PUT` routes read with the `select_options` when the client sends a column of
-yours. Such a lookup loads the columns of the row, but for those that the mapping defers, and of its relationships only
-those that the mapping loads itself. A row that the session holds already keeps what it has, and a `with_loader_criteria`
-counts as before. This saves statements, and may need a change of your classes:
+`/roles/{id}/users`, `DELETE /roles/{id}`, `PUT /roles/{id}` and `PUT /permissions/{id}` read so the role, the
+permission or the user that a request names. Such a lookup loads only what the mapping itself loads: no deferred column,
+and no relationship that only options load. An attribute that a `with_expression` fills is None there, or its
+`default_expr`, without an error. A row that the session holds already keeps what it has, and a `with_loader_criteria`
+counts as before.
 
-- **An override of `get_if_exist` or `get` gets `options=()` there.** One that reads a relationship of the row adds it to
-  the options that it hands on, [as before a write][overriding]. An attribute that a `with_expression` fills is None
-  there, or its `default_expr`, without an error: an override that goes by it adds the `with_expression` too.
+The two `PUT` routes read with the `select_options` as before when the client sends a column of yours. Where you have
+replaced `get_permissions_assigned_to`, the routes that ask it, themselves or through the
+[escalation guard][escalation], read the role with them too, and `DELETE /roles/{id}/users/{id}` reads the user with
+them. The shorter lookups save statements, and may need a change of your classes:
+
+- **An override of `get_if_exist` or `get` gets `options=()` from them.** One that reads a relationship of the row, or
+  goes by a `with_expression`, adds it to the options that it hands on, [as before a write][overriding].
 - **Some methods of yours get such a row**: `get_permissions_assignable_to`, `get_users_with`, `assign_permission`,
-  `remove_permission`, `assign_user`, `remove_user`, `remove_all_permissions` and `remove_all_users` of `crud_roles`, and
-  `get_roles_assigned_to` and `get_roles_assignable_to` of `crud_permissions`.
-  So does an override of `crud_roles.delete` that reads the role with `session.get`, which gives the row of the route's
-  lookup: a relationship that it had there from `select_options` is an `InvalidRequestError` now.
-  Load there what they read, as with `await context.session.refresh(role, ["permissions"])`, or `["level"]` for a
-  deferred column of yours. `get_permissions_assigned_to` is not among them: where you have replaced it, the routes that
-  ask it, themselves or through the [escalation guard][escalation], look the role up with the `select_options` as before.
-  When the guard asks `get_roles_assigned_to`, the permission has what the `select_options` load, too.
+  `remove_permission`, `assign_user`, `remove_user`, `remove_all_permissions` and `remove_all_users` of `crud_roles`,
+  and `get_roles_assignable_to` and `get_roles_assigned_to` of `crud_permissions`, the latter not when the guard asks
+  it. So does an override of `crud_roles.delete` that reads the role with `session.get`, which gives the row of the
+  route's lookup: a relationship that it had there from `select_options` is an `InvalidRequestError` now. Load there
+  what they read, as with `await context.session.refresh(role, ["permissions"])`, or `["level"]` for a deferred column
+  of yours.
+- **In a class that [leaves rows out][criteria]**, a `refresh` shows the hidden ones of a row that the session held
+  before: read the row with `get` and the options, as shown there. A role that the session holds with the relationship
+  loaded, as the caller's own roles may be, keeps what it has loaded, hidden rows too, even with `get`: your method then
+  selects the rows itself, with the `with_loader_criteria` in its statement.
 - **The [escalation guard][escalation] counts the stored assignments besides what an override of
   `get_permissions_assigned_to` or `get_roles_assigned_to` gives.** You have to change something only if yours leaves a
   permission or a role out on purpose: a caller who lacks the permission can get a `403` now where they got a `200`. One
-  who holds `role_update` and `permission_update` gets it only when they put a user into the role or activate it. If yours
-  left out one of these two, a request that would leave nobody who can administer access control is a `409`. No setting
-  makes the guard pass over a stored assignment: remove the assignment.
-- **In a class that [leaves rows out][criteria]**, a `refresh` shows the hidden ones of a row that the session held
-  before: read the row with `get` and the options, as shown there. A role that the session holds with the relationship
-  loaded, as the caller's own roles may be, keeps what it has loaded, hidden rows too, also with `get` and the options:
-  there the method selects the rows itself, with the `with_loader_criteria` among the options of its statement.
-- **The rows of an answer no longer get what the options of another class load.** With
+  who holds `role_update` and `permission_update` gets it only when they put a user into the role or activate it. If
+  your `get_permissions_assigned_to` left out `role_update` or `permission_update`, a request that would leave nobody
+  who can administer access control can be a `409` now. Short of `PRIVILEGE_ESCALATION_GUARD=False`, which switches the
+  whole guard off, nothing makes it pass over a stored assignment: remove the assignment.
+- **An answer can lack what one of these lookups used to load.** With
   `selectinload(Role.permissions).selectinload(Permission.roles)` in `crud_roles`, the lookup of
-  `GET /roles/{id}/permissions` loaded the roles of each permission on its way, and a profile of yours for permissions
-  could show them without an option of `crud_permissions`. Now that is a `500`, a `ResponseValidationError` whose text
-  names `Permission.roles`. A deferred column that only that lookup had loaded is a `500` too. Name them in the
-  `list_options` or `select_options` of that class, the one for the rows that are returned. An attribute that a
-  `with_expression` fills is no error: the answer has `null`, or its `default_expr`. An override of `get_if_exist` that
-  adds the `with_expression` to the options, as above, fills it for the row that is looked up.
+  `GET /roles/{id}/permissions` loaded the roles of each permission on its way, so your profile of a permission could
+  show them without an option of `crud_permissions`. Now that is a `500`, a `ResponseValidationError` whose text names
+  `Permission.roles`. A deferred column that only that lookup had loaded is a `500` too. A `with_expression` of that
+  lookup raises nothing: its attribute is just not filled. Name them in the `list_options` or `select_options` of the
+  class whose rows are returned. The row that the request names can keep its `default_expr` whatever these name, as in
+  the answer of `DELETE /roles/{id}`: for that row, add the `with_expression` in an override of `get_if_exist`, as
+  above.
 
 The user of an API key is the one that `crud_users.get` finds, with options or without. If your class hides somebody in an
 override of it, their key is a 401 now, where it worked before. [Overriding Methods][overriding] says which

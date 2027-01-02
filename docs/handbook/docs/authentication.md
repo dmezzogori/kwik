@@ -627,7 +627,6 @@ A later Kwik can have more names, so save an event whose name you do not know. T
 
 ```python
 from kwik.auth import emit_sign_in_event
-from kwik.database import after_commit
 
 await emit_sign_in_event(request, "myapp.second_factor_refused", user_id=account.user_id)
 ```
@@ -635,6 +634,8 @@ await emit_sign_in_event(request, "myapp.second_factor_refused", user_id=account
 In a route it goes out when the route has ended, also when you refuse the request after it. For something that counts only when the request succeeds, wait for the commit:
 
 ```python
+from kwik.database import after_commit
+
 after_commit(
     session, emit_sign_in_event, request, "myapp.second_factor_added", user_id=user.id, details={"method": "totp"}
 )
