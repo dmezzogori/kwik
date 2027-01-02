@@ -251,10 +251,10 @@ need a change of your classes:
 - **An update that [replaces a collection][replace], or the object of a one-to-one, reads the old rows itself**, all of
   them. kwik 2.9 went by what the object had loaded, so a collection had to be in the `select_options`, and rows that the
   object did not have stayed behind. Look at each `update` and `update_from_values` that sets one:
-    - Rows that the options leave out with an `and_()`, as `selectinload(Product.reviews.and_(...))`, stayed, and are
-      deleted now or lose their foreign key, as the mapping says.
-    - With a `with_loader_criteria` for the class of these rows in the `select_options` or `update_options` it is a
-      `TypeError`. The hidden rows stayed behind before. Write the rows one by one, with the class for them.
+    - If the `select_options` or `update_options` leave some of these rows out, with a `with_loader_criteria` for their
+      class or with an `and_()`, as `selectinload(Product.reviews.and_(...))`, it is a `TypeError`. The rows that were
+      left out stayed behind before. Write the rows one by one, with the class for them, or replace them through a class
+      whose options do not leave any out.
     - What waits in the session is flushed first, also with autoflush off. If your code adds the new rows to the session
       itself, and their foreign key cannot be null, it is an `IntegrityError`, as it was before with autoflush on in a
       class with `select_options`: leave it to the update to add them.

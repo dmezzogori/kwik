@@ -7,8 +7,8 @@ what it knows raises `RuntimeError`, which names the versions and says what to d
 `is_flushing` is for `kwik.bridge`, `where_a_flush_writes` and `connection_of_a_flush` for the login and the links to
 external logins, `has_free_connection` for the login limiter and the cookie sessions, `has_begun_to_map` for the columns
 of kwik's tables, `cuts_or_merges_rows` and `locks_rows` for the lists of the CRUD classes, `limited_class`,
-`applies_to_select_of` and `condition_of` for their criteria, `unsaved_changes` and `note_unsaved` for the reads of a
-row that the session holds, and the others are for the testing plugin.
+`applies_to_select_of` and `condition_of` for their criteria, `narrowed_by` for their options, `unsaved_changes` and
+`note_unsaved` for the reads of a row that the session holds, and the others are for the testing plugin.
 """
 
 from contextlib import contextmanager
@@ -18,7 +18,16 @@ from typing import TYPE_CHECKING, Any, NoReturn
 
 import sqlalchemy
 from sqlalchemy import ColumnElement, Transaction, event, inspect, null
-from sqlalchemy.orm import ClassManager, Mapper, SessionTransaction, attributes, column_property, query_expression
+from sqlalchemy.orm import (
+    ClassManager,
+    Load,
+    Mapper,
+    RelationshipProperty,
+    SessionTransaction,
+    attributes,
+    column_property,
+    query_expression,
+)
 from sqlalchemy.pool import QueuePool
 from sqlalchemy.sql.selectable import ForUpdateArg
 
@@ -29,6 +38,7 @@ if TYPE_CHECKING:
     from sqlalchemy.engine import Connection
     from sqlalchemy.orm import ColumnProperty, LoaderCriteriaOption, Session
     from sqlalchemy.pool import Pool
+    from sqlalchemy.sql.base import ExecutableOption
 
 # As `pyproject.toml` has it, which a test compares.
 SUPPORTED_VERSIONS = ">=2.1.7,<2.2"
@@ -207,6 +217,38 @@ def condition_of(criteria: LoaderCriteriaOption, model: type) -> ColumnElement[b
     if not isinstance(condition, ColumnElement):
         _fail_changed(name)
     return condition
+
+
+def narrowed_by(option: ExecutableOption) -> set[RelationshipProperty[Any]]:
+    """
+    Return the relationship of which `option`, a loader option, leaves rows out with an ``and_()``, or an empty set.
+
+    Only one of the class at which the option begins: one further on in the chain is about rows behind those.
+
+    Reads `Load.context`, whose elements stand for the calls of the chain, or for the options in one ``options()``, and
+    of each element `_extra_criteria`, which has the conditions of an ``and_()``, and `path`, which has the
+    relationships that lead to it. SQLAlchemy documents none of them, and has nothing public that tells what an option
+    loads.
+    """
+    if not isinstance(option, Load):  # a criteria, or what is for every relationship, as ``raiseload("*")``
+        return set()
+    elements = getattr(option, "context", None)
+    if not isinstance(elements, tuple):
+        _fail_changed("Load.context")
+    narrowed = set()
+    for element in elements:
+        conditions = getattr(element, "_extra_criteria", None)
+        if not isinstance(conditions, tuple):
+            _fail_changed("_LoadElement._extra_criteria")
+        if not conditions:
+            continue
+        path = getattr(getattr(element, "path", None), "path", ())
+        relationships = [each for each in path if isinstance(each, RelationshipProperty)]
+        if not relationships:
+            _fail_changed("_LoadElement.path")
+        if len(relationships) == 1:
+            narrowed.add(relationships[0])
+    return narrowed
 
 
 class _GuardedCalls:

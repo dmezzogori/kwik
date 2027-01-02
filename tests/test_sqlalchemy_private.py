@@ -13,10 +13,11 @@ from typing import TYPE_CHECKING, ClassVar
 
 import pytest
 import sqlalchemy
-from sqlalchemy import create_engine, event, literal, select
+from sqlalchemy import ForeignKey, create_engine, event, inspect, literal, select
 from sqlalchemy.dialects.postgresql import distinct_on
 from sqlalchemy.orm import (
     DeclarativeBase,
+    Load,
     Mapped,
     Session,
     SessionTransaction,
@@ -24,8 +25,15 @@ from sqlalchemy.orm import (
     attributes,
     column_property,
     declared_attr,
+    defaultload,
+    defer,
+    joinedload,
     mapped_column,
     query_expression,
+    raiseload,
+    relationship,
+    selectinload,
+    subqueryload,
     with_loader_criteria,
 )
 from sqlalchemy.pool import AsyncAdaptedQueuePool, NullPool, QueuePool, StaticPool
@@ -37,6 +45,7 @@ if TYPE_CHECKING:
 
     from sqlalchemy import Engine, Select
     from sqlalchemy.orm import LoaderCriteriaOption
+    from sqlalchemy.sql.base import ExecutableOption
 
 USE = "use"
 END = "end"
@@ -63,6 +72,17 @@ class Thing(Numbered, Base):
 
     id: Mapped[int] = mapped_column(primary_key=True)
     kind: Mapped[str] = mapped_column()
+    parts: Mapped[list[Part]] = relationship(back_populates="thing")
+
+
+class Part(Base):
+    """A part of a thing."""
+
+    __tablename__ = "kwik_test_private_part"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    thing_id: Mapped[int] = mapped_column(ForeignKey(Thing.id))
+    thing: Mapped[Thing] = relationship(back_populates="parts")
 
 
 class Gadget(Thing):
@@ -614,3 +634,65 @@ def test_applies_to_select_of_names_the_version_when_sqlalchemy_has_changed(chan
     """A criteria that is taken for applied would leave the rows of a class unlimited."""
     with pytest.raises(RuntimeError, match=has_changed("LoaderCriteriaOption.include_aliases")):
         private.applies_to_select_of(changed, Item)
+
+
+SOME_PARTS = Thing.parts.and_(Part.id > 0)
+
+
+@pytest.mark.parametrize(
+    "option",
+    [
+        selectinload(SOME_PARTS),
+        joinedload(SOME_PARTS),
+        subqueryload(SOME_PARTS),
+        defaultload(SOME_PARTS).selectinload(Part.thing),
+        Load(Thing).options(defer(Thing.kind), selectinload(SOME_PARTS)),
+        selectinload(Gadget.parts.and_(Part.id > 0)),
+        selectinload(SOME_PARTS).joinedload(Part.thing.and_(Thing.id > 0)),
+    ],
+    ids=["selectinload", "joinedload", "subqueryload", "a chain", "Load", "by a subclass", "with one behind it"],
+)
+def test_a_relationship_that_an_option_narrows(option: ExecutableOption) -> None:
+    """The one at which the option begins, as a class and those derived from it have it."""
+    assert private.narrowed_by(option) == {Thing.parts.property} == {Gadget.parts.property}
+
+
+@pytest.mark.parametrize(
+    "option",
+    [
+        selectinload(Thing.parts),
+        selectinload(Thing.parts).joinedload(Part.thing.and_(Thing.id > 0)),
+        defer(Thing.kind),
+        raiseload("*"),
+        with_loader_criteria(Part, Part.id > 0),
+    ],
+    ids=["whole", "behind it", "a column", "all", "a criteria"],
+)
+def test_an_option_that_narrows_no_relationship_of_the_class(option: ExecutableOption) -> None:
+    """One that narrows what is behind the rows says nothing about which rows these are."""
+    assert private.narrowed_by(option) == set()
+
+
+def _with_element(**given: object) -> Load:
+    """Return an option of one element that has only what is given."""
+    option = Load(Thing)
+    option.context = (SimpleNamespace(**given),)  # type: ignore[assignment]
+    return option
+
+
+def test_an_option_of_another_shape_is_refused() -> None:
+    """The rows that the option leaves out would be deleted."""
+    without_context = Load(Thing)
+    without_context.context = None  # type: ignore[assignment]
+    path = SimpleNamespace(path=(inspect(Thing), Thing.parts.property, inspect(Part)))
+    condition = (Part.id > 0,)
+
+    for name, changed in (
+        ("Load.context", without_context),
+        ("_LoadElement._extra_criteria", _with_element(path=path)),
+        ("_LoadElement._extra_criteria", _with_element(path=path, _extra_criteria=None)),
+        ("_LoadElement.path", _with_element(_extra_criteria=condition)),
+        ("_LoadElement.path", _with_element(path=SimpleNamespace(path=(inspect(Thing),)), _extra_criteria=condition)),
+    ):
+        with pytest.raises(RuntimeError, match=has_changed(name)):
+            private.narrowed_by(changed)

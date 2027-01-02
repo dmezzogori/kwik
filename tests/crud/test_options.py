@@ -1615,6 +1615,44 @@ class TestAReplacedCollection:
         assert await session.scalar(select(Box.name)) == SHOWN
         assert await _items(session) == ["a", HIDDEN]
 
+    @pytest.mark.parametrize("attribute", ["select_options", "update_options"])
+    async def test_a_collection_that_the_options_narrow_is_not_replaced(
+        self, session: KwikAsyncSession, context: NoUserCtx, attribute: str
+    ) -> None:
+        """The class leaves rows out with an `and_()`, which would be deleted unseen. Nothing is flushed for that."""
+        option = selectinload(Box.items.and_(Item.name != HIDDEN))
+        crud = type("SomeBoxes", (Boxes,), {attribute: (selectinload(Box.slips), option)})()
+        box_id, waiting = await _a_box(session, SHOWN, items=["a", HIDDEN]), Room()
+        refusal = (
+            r"^SomeBoxes cannot replace 'things': an and_\(\) in its options leaves out rows of Item, which would be "
+            "deleted unseen$"
+        )
+
+        with session.no_autoflush:
+            session.add(waiting)
+            with pytest.raises(TypeError, match=refusal):
+                await crud.update_from_values(entity_id=box_id, values={"things": []}, context=context)
+
+        assert waiting in session.new
+        assert await _items(session) == ["a", HIDDEN]
+        await crud.update_from_values(entity_id=box_id, values={"slips": []}, context=context)
+        assert (await session.scalars(select(Slip.box_id))).all() == [None, None]
+
+    async def test_what_the_options_narrow_behind_the_old_rows(
+        self, session: KwikAsyncSession, context: NoUserCtx, box_id: int
+    ) -> None:
+        """They say nothing about which rows are replaced, and neither do the options for lists."""
+
+        class Rooms(AutoCRUD[NoUserCtx, Room, NewBox, BoxChange, int]):
+            select_options = (selectinload(Room.boxes).selectinload(Box.items.and_(Item.name != "a")),)
+            list_options = (selectinload(Room.boxes.and_(Box.name != SHOWN)),)
+
+        room_id = await session.scalar(select(Room.id))
+
+        await Rooms().update_from_values(entity_id=room_id, values={"boxes": []}, context=context)
+
+        assert await session.scalar(select(Box.room_id).where(Box.id == box_id)) is None
+
     async def test_a_criteria_that_sqlalchemy_would_not_apply_there(
         self, session: KwikAsyncSession, context: NoUserCtx
     ) -> None:

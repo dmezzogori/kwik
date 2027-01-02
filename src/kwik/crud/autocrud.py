@@ -44,6 +44,7 @@ from kwik._sqlalchemy_private import (
     cuts_or_merges_rows,
     limited_class,
     locks_rows,
+    narrowed_by,
 )
 
 # The query helpers live in a module of their own; they stay importable from here.
@@ -818,13 +819,16 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
         Read the rows of `db_obj` that setting `names` replaces, all of them, as `read_whole` does.
 
         Raises:
-            TypeError: If a criteria of the class hides some of them. Nothing is flushed then, and none of them is read
+            TypeError: If the options of the class hide some of them or leave them out. Nothing is flushed then, and
+                none of them is read
 
         """
         replaced = replaced_by(type(db_obj), names)
         if not replaced:
             return
-        criteria = criteria_of(self._with_criteria(self.update_options))
+        options = (*self._with_criteria(None), *tuple_of_options(self.update_options))
+        criteria = criteria_of(options)
+        narrowed = {relationship for option in options for relationship in narrowed_by(option)}
         for name, relationship in replaced.items():
             target = relationship.property.mapper.class_
             # Also one that SQLAlchemy would not apply there: what the class means to hide is not deleted unseen.
@@ -832,6 +836,12 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
                 msg = (
                     f"{type(self).__name__} cannot replace '{name}': a with_loader_criteria of its options hides rows "
                     f"of {target.__name__}, which would stay behind or be deleted"
+                )
+                raise TypeError(msg)
+            if relationship.property in narrowed:
+                msg = (
+                    f"{type(self).__name__} cannot replace '{name}': an and_() in its options leaves out rows of "
+                    f"{target.__name__}, which would be deleted unseen"
                 )
                 raise TypeError(msg)
         await read_whole(context.session, db_obj, replaced.values())
@@ -959,8 +969,8 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
             DuplicatedEntityError: As `create`
             NoResultFound: If the options leave the row out after the update, as a ``with_loader_criteria`` may for the
                 new values. The update is flushed then. Also if the update sets a collection and the row is gone
-            TypeError: If the update sets a collection of which a ``with_loader_criteria`` of ``select_options`` or
-                ``update_options`` hides rows; nothing is changed then
+            TypeError: If the update sets a collection of which a ``with_loader_criteria`` or an ``and_()`` in
+                ``select_options`` or ``update_options`` leaves rows out; nothing is changed then
 
         """
         db_obj = await self.get_if_exist(entity_id=entity_id, context=context, options=self.update_options)
