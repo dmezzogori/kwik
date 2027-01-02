@@ -235,13 +235,15 @@ that of kwik: put the mixin first.
   leave them out there too.
 - **`get`, `create` and `update` read [only their own row][held] again.** kwik 2.9 read every row again that the options
   reach, and unloaded the relationships of these rows that the options do not name. Now a related row that the session
-  holds keeps three things:
+  holds keeps two things:
     - What it has loaded, and a change that is not saved yet, also with autoflush off.
     - The values of its columns, when somebody else has written them since. Where your code calls `get` to see the
       current values of a related row, write `await session.refresh(row)` for that row, which unloads its relationships.
-    - What a rule about rights reads, as a `permission_names` that goes by `user.roles`. This matters where a session
-      stays open for long, as in a stream: ask again through [`authenticate_from_payload`][open-connections], which
-      reads them all again, or take a new session for each check.
+
+    So a rule about rights that reads related rows, as a `permission_names` that goes by `user.roles`, sees them as the
+    session holds them. This matters where a session stays open for long, as in a stream: ask again through
+    [`authenticate_from_payload`][open-connections], which reads them all again, or take a new session for each check.
+
 - **A change of the row itself that is not saved yet stays too** where the session does not flush it first, with
   autoflush off or in a `before_flush` handler. kwik 2.9 dropped it there. An object with such a change is
   [not read again][held], so its other values are those that it had.
@@ -253,12 +255,12 @@ that of kwik: put the mixin first.
   class that has replaced `get`, `get_if_exist`, `_get` or `_all` the join still counts, since its writes ask for the
   row with the `select_options`.
 - **`update` and `update_from_values` load the `update_options` before they write**, where they loaded the
-  `select_options`. A class that has replaced one of these four methods still loads the latter, and has nothing to
-  change here. In another one, name in the `update_options` a relationship that is read while the update sets the
-  values, as by a `@validates`, and a many-to-one with `delete-orphan` that it sets.
+  `select_options`. A class that has replaced `get`, `get_if_exist`, `_get` or `_all` still loads the latter, and has
+  nothing to change here. In another one, name in the `update_options` a relationship that is read while the update sets
+  the values, as by a `@validates`, and a many-to-one with `delete-orphan` that it sets.
 - **A write takes an object that the session holds as it is**, where kwik 2.9 read the row again first. It still reads
-  it if the class has replaced one of the four methods, or if the `update_options`, or the `options` of `delete`, load
-  something. This matters if somebody else has written the row since:
+  it if the class has replaced `get`, `get_if_exist`, `_get` or `_all`, or if the `update_options`, or the `options` of
+  `delete`, load something. This matters if somebody else has written the row since:
     - An update that sets the value that the object still has writes nothing. For a row that is gone it raises the
       `NoResultFound` of SQLAlchemy, or `EntityNotFoundError` with a `with_loader_criteria` in the `select_options`.
     - Otherwise, if the version of a model with a `version_id_col` has risen, update and deletion raise the
@@ -276,6 +278,10 @@ that of kwik: put the mixin first.
   `crud_roles` and `crud_permissions`: `GET /permissions/{id}/roles` and `/available-roles`, those below `/roles/{id}`,
   as `GET /roles/{id}/users`, and `PUT /roles/{id}` and `PUT /permissions/{id}`, unless the client sends a column of
   yours. With an override, whichever it is, they read the rows as before.
+
+    Only methods count. A handler of a flush, a `@validates` or a property of your model finds the role, the permission
+    or the user that such a request names without what the `select_options` load. If you have one that goes by it, write
+    the override of `get_if_exist` that is described below.
 
     An answer can lack what only such a lookup had loaded. With
     `selectinload(Role.permissions).selectinload(Permission.roles)` in `crud_roles`, the lookup of
