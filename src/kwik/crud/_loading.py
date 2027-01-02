@@ -26,7 +26,7 @@ from sqlalchemy.orm.attributes import set_committed_value
 from sqlalchemy.orm.collections import collection_adapter
 
 from kwik._parts import PARTS
-from kwik._sqlalchemy_private import note_unsaved, unsaved_changes
+from kwik._sqlalchemy_private import is_flushing, note_unsaved, unsaved_changes
 from kwik.database import _session_itself
 from kwik.models._registry import declared
 
@@ -127,16 +127,18 @@ def held_object[M: Base](session: AsyncSession, model: type[M], key: Sequence[ob
     """
     Return the object of `model` that `session` holds for the primary key `key`, or None.
 
-    The statement for the row converts each value as its column needs it, and so does this: ``"7"`` finds the object
-    with 7. What cannot be converted finds nothing, and the statement says what is wrong with it.
+    The key is looked up as it is first, as an object has it. The statement for the row converts each value as its
+    column needs it, and so does this then: ``"7"`` finds the object with 7. What cannot be converted finds nothing, and
+    the statement says what is wrong with it.
     """
-    mapper = inspect(model)
-    values = tuple(_as_in_a_key(value, column.type) for column, value in zip(mapper.primary_key, key, strict=True))
-    try:
-        held = _session_itself(session).identity_map.get(mapper.identity_key_from_primary_key(values))
-    except TypeError:  # a value that is not hashable
-        return None
-    return held if isinstance(held, model) else None
+    mapper, held_by_key = inspect(model), _session_itself(session).identity_map
+    converted = (_as_in_a_key(value, column.type) for column, value in zip(mapper.primary_key, key, strict=True))
+    for values in (tuple(key), tuple(converted)):
+        with suppress(TypeError):  # a value that is not hashable
+            held = held_by_key.get(mapper.identity_key_from_primary_key(values))
+            if isinstance(held, model):
+                return held
+    return None
 
 
 class _Forgotten(NamedTuple):
@@ -154,11 +156,11 @@ def _forget(held: object, session: Session) -> _Forgotten:
 
     By name: an expiry of the whole object goes on to those behind a relationship with ``cascade="all"``.
     """
-    loaded = loaded_of(held)
-    # What was added to a write-only relationship is not loaded, and stays where it is.
-    unsaved = {name: was for name, was in unsaved_changes(held).items() if name in loaded}
-    session.expire(held, list(loaded))
-    return _Forgotten(loaded, unsaved, session.get_transaction())
+    forgotten = _Forgotten(loaded_of(held), unsaved_changes(held), session.get_transaction())
+    # Without a name everything would expire, and with it what was added to a write-only relationship.
+    if forgotten.loaded:
+        session.expire(held, list(forgotten.loaded))
+    return forgotten
 
 
 def _give_back(held: object, session: Session, forgotten: _Forgotten) -> None:
@@ -200,8 +202,8 @@ async def read_again[M: Base](
         """Let `held` forget, once: the statements that load relationships have the option too."""
         if forgotten or state.is_relationship_load or state.execution_options.get(_READ_AGAIN) is not mark:
             return
-        # The session itself flushes only after this.
-        if sync_session.autoflush:
+        # The session itself flushes only after this, and not at all in a handler of a flush.
+        if sync_session.autoflush and not is_flushing(sync_session):
             sync_session.flush()
         if held in sync_session:
             forgotten.append(_forget(held, sync_session))

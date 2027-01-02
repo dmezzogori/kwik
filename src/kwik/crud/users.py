@@ -238,12 +238,15 @@ async def _read_again(session: AsyncSession, *user_ids: int) -> None:
     related rows that the session holds as they are. So these are read again too, also for a user whom the session does
     not hold: it may have read the role through somebody else. Without options, and with an empty session, as at the
     start of a request, nothing more is sent.
+
+    This unloads from each of these rows what the options do not name, and it stays unloaded: the rule is asked after
+    the check, and one that loads what is missing would otherwise find what was there before.
     """
     holder = _session_itself(session)
     users, context = _part.current(), Context(session=session, user=None)
     # A mock has another mock there, which is true and says nothing.
     has_options = isinstance(users.select_options, Collection) and len(users.select_options) > 0
-    reads_related = has_options and bool(list(holder.identity_map.keys()))
+    reads_related = has_options and len(holder.identity_map) > 0
     for user_id in user_ids:
         held = holder.identity_map.get(identity_key(declared.User, user_id))
         if held is not None:
@@ -255,8 +258,7 @@ async def _read_again(session: AsyncSession, *user_ids: int) -> None:
                 holder.expunge(held)
                 continue
         if reads_related and not is_out_of_range(user_id, declared.User.id.type):
-            with _nothing_unloaded(holder):
-                await users._all(users._reload_statement((user_id,)), context)  # noqa: SLF001
+            await users._all(users._reload_statement((user_id,)), context)  # noqa: SLF001
 
 
 def _expect_reset(user: UserColumns, session: AsyncSession) -> None:
@@ -320,10 +322,11 @@ def _nothing_unloaded(session: AsyncSession) -> Generator[None]:
     """
     Give the objects of `session` back what they had loaded before the block and have no longer after it.
 
-    For the reads that decide about rights. A rule of the application may go by any row that the options reach, and a
-    statement may have written one past the session, so these reads get each of them again on purpose, where `get` and
+    For the privilege escalation guard. A rule of the application may go by any row that the options reach, and a
+    statement may have written one past the session, so the guard reads each of them again on purpose, where `get` and
     `update` read only their own row. That unloads the relationships that the options do not name, also of the objects
-    in those that they name, and whoever has called a write or a check goes on with these objects.
+    in those that they name, and whoever has called the write goes on with these objects. The rule is asked inside of
+    the block, where they are unloaded.
     """
     loaded = [(held, loaded_of(held)) for held in session.identity_map.values()]
     try:

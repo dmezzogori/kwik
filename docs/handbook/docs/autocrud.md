@@ -307,7 +307,7 @@ What `get()` does with an object that the session already holds depends on the o
 
 `get()` and `update()` read only that one row again. The options may reach other rows that the session holds, such as the user in `product.creator`. These keep the relationships that they have loaded and the changes that are not saved yet. They also keep the values of their columns, when somebody else has changed the row since: `await context.session.refresh(product.creator)` reads one again, and unloads its relationships.
 
-A rule about rights may go by such rows, as a `permission_names` that reads `user.roles`. In a session that stays open for long it sees them as they were. Before you ask it again there, call [`authenticate_from_payload`](authentication.md#open-connections), which reads everything again that the options of `crud_users` reach, or take a new session.
+A rule about rights may go by such rows, as a `permission_names` that reads `user.roles`. In a session that stays open for long it sees them as they were. Before you ask it again there, call [`authenticate_from_payload`](authentication.md#open-connections), which reads everything again that the options of `crud_users` reach, or take a new session. That check does not leave the other rows alone: it unloads from each row that it reads again the relationships that the options do not name, so that a rule which loads them itself finds the current ones.
 
 ## Allowed Fields for List Queries {#allowed-fields}
 

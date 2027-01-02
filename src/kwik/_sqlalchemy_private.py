@@ -213,7 +213,7 @@ def note_unsaved(held: object, name: str, before: object) -> None:
 
     Writes `InstanceState.committed_state`. Setting the attribute would do it too, and run the validators and the
     listeners of the application once more: a prefix is written twice then, and an object is in the collection on the
-    other side of a relationship twice.
+    other side of a relationship twice. Only the listeners for the event ``modified`` of the attribute are called.
     """
     attributes.flag_modified(held, name)
     committed = getattr(inspect(held), "committed_state", None)

@@ -11,13 +11,27 @@ from uuid import UUID, uuid4
 
 import pytest
 from pydantic import BaseModel
-from sqlalchemy import ForeignKey, LargeBinary, String, Uuid, delete, func, inspect, select, update
+from sqlalchemy import (
+    ForeignKey,
+    LargeBinary,
+    String,
+    TypeDecorator,
+    Uuid,
+    delete,
+    event,
+    func,
+    inspect,
+    select,
+    update,
+)
 from sqlalchemy.exc import NoResultFound, StatementError
 from sqlalchemy.orm import (
     DynamicMapped,
     Mapped,
+    WriteOnlyMapped,
     attribute_keyed_dict,
     joinedload,
+    load_only,
     mapped_column,
     relationship,
     selectinload,
@@ -25,6 +39,7 @@ from sqlalchemy.orm import (
     validates,
     with_loader_criteria,
 )
+from sqlalchemy.util import await_
 
 from kwik.crud import AutoCRUD, Context, CRUDUsers, NoUserCtx, crud_roles
 from kwik.crud._loading import held_object
@@ -69,6 +84,7 @@ class Case(Base):
     stickers: Mapped[list[Sticker]] = relationship(cascade="all, delete-orphan", lazy="raise", order_by="Sticker.id")
     hooks: Mapped[dict[str, Hook]] = relationship(collection_class=attribute_keyed_dict("name"), lazy="raise")
     visits: DynamicMapped[Visit] = relationship()
+    letters: WriteOnlyMapped[Letter] = relationship(passive_deletes=True)
 
     __mapper_args__: ClassVar = {"polymorphic_on": "kind", "polymorphic_identity": "case"}
 
@@ -129,6 +145,15 @@ class Visit(Base):
     case_id: Mapped[int | None] = mapped_column(ForeignKey(Case.id))
 
 
+class Letter(Base):
+    """A letter about a bookcase, of which there are too many too."""
+
+    __tablename__ = "kwik_test_again_letter"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    case_id: Mapped[int | None] = mapped_column(ForeignKey(Case.id))
+
+
 class Place(Base):
     """A place for a board, with a key of two columns."""
 
@@ -158,6 +183,56 @@ class Digest(Base):
     __tablename__ = "kwik_test_again_digest"
 
     id: Mapped[bytes] = mapped_column(LargeBinary, primary_key=True)
+
+
+class Shelfmark:
+    """The mark of a volume, which is no text and is stored as one."""
+
+    def __init__(self, text: str) -> None:
+        """Keep the text."""
+        self.text = text
+
+    def __eq__(self, other: object) -> bool:
+        """Compare the texts."""
+        return isinstance(other, Shelfmark) and self.text == other.text
+
+    def __hash__(self) -> int:
+        """Return the hash of the text."""
+        return hash(self.text)
+
+
+class ShelfmarkType(TypeDecorator[Shelfmark]):
+    """A column of shelfmarks, whose type names that of the column."""
+
+    impl = String
+    cache_ok = True
+    python_type = str
+
+    def process_bind_param(self, value: Shelfmark | None, dialect: object) -> str | None:  # noqa: ARG002
+        """Return the text."""
+        return value and value.text
+
+    def process_result_value(self, value: str | None, dialect: object) -> Shelfmark | None:  # noqa: ARG002
+        """Return the mark."""
+        return value and Shelfmark(value)
+
+
+class Volume(Base):
+    """A volume, with its shelfmark as its key."""
+
+    __tablename__ = "kwik_test_again_volume"
+
+    id: Mapped[Shelfmark] = mapped_column(ShelfmarkType, primary_key=True)
+    name: Mapped[str] = mapped_column(String(100))
+
+
+class Word(Base):
+    """A word, with a text as its key."""
+
+    __tablename__ = "kwik_test_again_word"
+
+    id: Mapped[str] = mapped_column(String(100), primary_key=True)
+    name: Mapped[str] = mapped_column(String(100))
 
 
 class New(BaseModel):
@@ -350,8 +425,8 @@ class After(AutoCRUD[NoUserCtx, Case, New, Change, int]):
 class TestARowThatIsNotFound:
     """Its object has what it had, and the next flush writes what was not saved."""
 
-    @pytest.mark.parametrize("why", ["gone", HIDDEN])
-    @pytest.mark.parametrize("autoflush", [True, False])
+    # With autoflush a change of a row that is gone is an error of the flush.
+    @pytest.mark.parametrize(("why", "autoflush"), [("gone", False), (HIDDEN, False), (HIDDEN, True)])
     async def test_a_row_that_is_not_found_leaves_the_object_as_it_was(
         self, session: KwikAsyncSession, context: NoUserCtx, case: Case, why: str, *, autoflush: bool
     ) -> None:
@@ -364,7 +439,7 @@ class TestARowThatIsNotFound:
                 await session.execute(delete(model.__table__).where(model.__table__.c.case_id == case.id))
             await session.execute(delete(Case.__table__).where(Case.__table__.c.id == case.id))
         crud = crud_of(Case, selectinload(Case.boards), with_loader_criteria(Case, Case.state != HIDDEN))
-        session.sync_session.autoflush = autoflush and why == HIDDEN
+        session.sync_session.autoflush = autoflush
         try:
             case.name = UNSAVED
             assert await crud.get(entity_id=case.id, context=context) is None
@@ -476,6 +551,40 @@ class TestARowThatIsNotFound:
         assert await crud_of(Case, selectinload(Case.boards)).get(entity_id=other_case.id, context=context) is None
         assert other_case.name == "B"
 
+    @pytest.mark.parametrize("relationship", ["visits", "letters"])
+    async def test_an_object_with_nothing_loaded(
+        self, session: KwikAsyncSession, context: NoUserCtx, case: Case, relationship: str
+    ) -> None:
+        """What was added to a relationship that is never loaded is not taken from it, and is written with its key."""
+        case_id = case.id
+        await write_past(session, case, state=HIDDEN)
+        crud = crud_of(Case, selectinload(Case.boards), with_loader_criteria(Case, Case.state != HIDDEN))
+        session.expire(case)
+        added = Visit() if relationship == "visits" else Letter()
+
+        with session.no_autoflush:
+            getattr(case, relationship).add(added)
+            assert await crud.get(entity_id=case_id, context=context) is None
+
+        await session.flush()
+        assert await in_the_database(session, added, "case_id") == case_id
+
+    async def test_a_read_in_a_handler_of_a_flush(
+        self, session: KwikAsyncSession, context: NoUserCtx, case: Case, other_case: Case
+    ) -> None:
+        """The session flushes nothing there by itself, and the read does not ask it to."""
+        crud, found = crud_of(Case, selectinload(Case.boards)), []
+
+        def handler(*_: object) -> None:
+            found.append(await_(crud.get(entity_id=case.id, context=context)))
+
+        event.listen(session.sync_session, "before_flush", handler, once=True)
+        other_case.name = "C"
+        await session.flush()
+
+        assert found == [case]
+        assert await in_the_database(session, other_case, "name") == "C"
+
     async def test_a_read_inside_of_a_read(self, context: NoUserCtx, case: Case) -> None:
         """An override may read the same row again, before or after the statement, also one that it does not find."""
         boards = list(case.boards)
@@ -569,6 +678,22 @@ class TestTheRowItself:
         assert (case.name, tag.name) == (PAST, PAST)
 
     @BOTH
+    async def test_a_key_whose_type_says_it_is_a_text(
+        self, session: KwikAsyncSession, context: NoUserCtx, operation: str
+    ) -> None:
+        """The type of a column may name another class than that of its values: the key counts as the object has it."""
+        mark = Shelfmark("A 7")
+        volume = Volume(id=mark, name="A")
+        session.add(volume)
+        await session.flush()
+        await session.execute(update(Volume.__table__).values(name=PAST))
+        # An update without options reads the row once, after it has written.
+        options = (load_only(Volume.name),) if operation == GET else ()
+
+        assert await read(operation, crud_of(Volume, *options), mark, context) is volume
+        assert volume.name == PAST
+
+    @BOTH
     async def test_a_subclass_with_a_table_of_its_own(
         self, session: KwikAsyncSession, context: NoUserCtx, operation: str
     ) -> None:
@@ -604,19 +729,25 @@ class TestTheObjectForAKey:
     """`held_object` finds what the session holds, and has no error for what is no key."""
 
     async def test_a_value_of_another_type(self, session: KwikAsyncSession, case: Case) -> None:
-        """A text is read as the type of the column."""
-        tag = Tag(id=uuid4(), name="A")
-        session.add(tag)
+        """A text is read as the type of the column, and a number as a text where the column has texts."""
+        tag, word = Tag(id=uuid4(), name="A"), Word(id="7", name="seven")
+        session.add_all([tag, word])
         await session.flush()
 
         assert held_object(session, Case, (case.id,)) is case
         assert held_object(session, Case, (str(case.id),)) is case
         assert held_object(session, Tag, (str(tag.id),)) is tag
+        assert held_object(session, Word, (7,)) is word
 
     @pytest.mark.parametrize("model", [Case, Tag, Digest])
     @pytest.mark.parametrize("key", ["", "seven", "inf", "\0", "9" * 5_000, None, 2**70, 7.5, float("inf"), [7], {}])
     async def test_what_is_no_key(self, session: KwikAsyncSession, model: type[Base], key: object) -> None:
-        """The session holds nothing for it."""
+        """It gives no error, and not the row of the class that the session holds."""
+        held = [Case(id=7, name="A"), Tag(id=UUID(int=7), name="A"), Digest(id=b"7")]
+        session.add_all(held)
+        await session.flush()
+
+        assert any(isinstance(each, model) and each in session for each in held)
         assert held_object(session, model, (key,)) is None
 
     async def test_an_object_of_another_class(self, session: KwikAsyncSession, case: Case) -> None:

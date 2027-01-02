@@ -11,7 +11,7 @@ from unittest.mock import MagicMock, Mock
 import jwt
 import pytest
 from fastapi import APIRouter, Depends
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, inspect, select, update
 from sqlalchemy.orm import selectinload
 
 from kwik.applications import Kwik
@@ -729,6 +729,63 @@ async def test_a_first_check_sees_what_was_taken_from_a_role_that_the_session_ho
         user = await authenticate_from_payload(payload=payload, settings=settings, session=session, store=None)
         assert role in user.roles
         assert not await crud_users.has_permissions(user=user, permissions=[READ], context=context)
+
+
+class UsersWhoseRolesLoadTheirRights(CRUDUsers[User]):
+    """A rule whose options name the roles alone, and which loads the permissions of a role that has none loaded."""
+
+    select_options = (selectinload(User.roles),)
+
+    async def permission_names(self, *, user: User, context: MaybeUserCtx) -> frozenset[str]:
+        """Return what the roles grant."""
+        for role in user.roles:
+            if "permissions" in inspect(role).unloaded:
+                await context.session.refresh(role, ["permissions"])
+        return frozenset(each.name for role in user.roles for each in role.permissions)
+
+
+@pytest.mark.parametrize("check", ["first", "second"])
+async def test_a_rule_that_loads_what_the_options_do_not_name_sees_what_was_taken(  # noqa: PLR0913, PLR0917 - fixtures
+    settings: BaseKwikSettings,
+    sessions: Sessions,
+    readers: int,
+    regular_user: User,
+    replace_crud_users: ReplaceCRUDUsers,
+    check: str,
+) -> None:
+    """The check unloads it from the roles that it reads again, so the rule does not find the permissions of before."""
+    replace_crud_users(UsersWhoseRolesLoadTheirRights)
+    payload = _payload_of(create_token(user_id=regular_user.id, settings=settings), settings)
+
+    async with sessions() as session:
+        context = Context(session=session, user=None)
+        if check == "first":
+            role = await session.get_one(Role, readers, options=[selectinload(Role.permissions)])
+        else:
+            user = await authenticate_from_payload(payload=payload, settings=settings, session=session, store=None)
+            assert await crud_users.has_permissions(user=user, permissions=[READ], context=context)
+            (role,) = user.roles
+        assert [each.name for each in role.permissions] == [READ]
+
+        async with sessions.begin() as other:
+            await other.execute(delete(RolePermission).where(RolePermission.role_id == readers))
+
+        user = await authenticate_from_payload(payload=payload, settings=settings, session=session, store=None)
+        assert user.roles == [role]
+        assert not await crud_users.has_permissions(user=user, permissions=[READ], context=context)
+
+
+async def test_an_id_that_no_account_can_have_is_refused(
+    settings: BaseKwikSettings, session: KwikAsyncSession, regular_user: User, replace_crud_users: ReplaceCRUDUsers
+) -> None:
+    """The column cannot hold it, and the database has an error for it: nobody is asked, also with options."""
+    replace_crud_users(UsersByTheirRoles)
+    held = await session.get_one(User, regular_user.id)
+    payload = _payload_of(create_token(user_id=2**70, settings=settings), settings)
+
+    with pytest.raises(AccessDeniedError):
+        await authenticate_from_payload(payload=payload, settings=settings, session=session, store=None)
+    assert held in session
 
 
 @pytest.mark.parametrize(("users", "first", "second"), [(CRUDUsers, 1, 1), (UsersByTheirRoles, 2, 5)])

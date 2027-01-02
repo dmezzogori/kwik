@@ -209,6 +209,7 @@ for a related row that the session holds already:
 - **A rule about rights that reads related rows**, as a `permission_names` that goes by `user.roles`, sees them as the
   session holds them. This matters where a session stays open for long, as in a stream: ask again through
   [`authenticate_from_payload`][open-connections], which reads them all again, or take a new session for each check.
+  As in kwik 2.9, that check unloads from these rows the relationships that the options do not name.
 
 The user of an API key is the one that `crud_users.get` finds, with options or without. If your class hides somebody in an
 override of it, their key is a 401 now, where it worked before. [Overriding Methods][overriding] says which
