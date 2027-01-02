@@ -1710,18 +1710,41 @@ class TestADeletion:
         assert "stamps" in _loaded(held)
         assert await _count(session, Stamp) == 0
 
-    async def test_what_the_options_of_the_call_have_loaded_is_not_read_twice(
-        self, session: KwikAsyncSession, context: NoUserCtx, box_id: int
+    @pytest.mark.parametrize("is_held", [False, True], ids=["not held", "held in part"])
+    @pytest.mark.parametrize("part", [_SOME_ITEMS, selectinload(Box.items)], ids=["narrowed", "whole"])
+    async def test_what_goes_along_does_not_hang_on_the_options(
+        self, session: KwikAsyncSession, context: NoUserCtx, box_id: int, part: ExecutableOption, *, is_held: bool
     ) -> None:
-        """The row was read again with them just before, also when the session held it with a part of its items."""
-        held = await session.get_one(Box, box_id, options=IN_PART)
+        """The deletion reads the items itself, and the object has those that the options have loaded, for an answer."""
+        held = await session.get_one(Box, box_id, options=IN_PART) if is_held else None
+        options = (part, selectinload(Box.slips.and_(Slip.name == "b")), selectinload(Box.lid.and_(Lid.id < 0)))
 
         with captured_statements(session) as sent:
-            gone = await Boxes().delete(entity_id=box_id, context=context, options=(selectinload(Box.items),))
+            gone = await Boxes().delete(entity_id=box_id, context=context, options=options)
 
-        assert gone is held
-        assert _statements(sent).count("item") == 1
-        assert await _count(session, Item) == 0
+        assert held in {None, gone}
+        assert [item.name for item in gone.items] == (["a"] if part is _SOME_ITEMS else ["a", "b"])
+        assert ([slip.name for slip in gone.slips], gone.lid) == (["b"], None)
+        reads = [table for table in _statements(sent) if table in {"item", "lid", "slip"}]
+        assert sorted(reads) == ["item", "item", "lid", "lid", "slip", "slip"]
+        assert [await _count(session, model) for model in (Box, Item, Lid)] == [0, 0, 0]
+        assert (await session.scalars(select(Slip.box_id))).all() == [None, None]
+
+    async def test_the_old_rows_are_let_go_when_nobody_asks_for_them(
+        self, session: KwikAsyncSession, context: NoUserCtx
+    ) -> None:
+        """They are read again then, with a photo that somebody else has added to one of them."""
+        album = Album(leaves=[Leaf(photos=[Photo(mark="a")])])
+        session.add(album)
+        await session.flush()
+        album_id, leaf_id = album.id, album.leaves[0].id
+        session.expunge_all()
+        held = await session.get_one(Album, album_id, options=[selectinload(Album.leaves)])
+        await session.execute(Photo.__table__.insert().values(leaf_id=leaf_id, mark="b"))
+
+        assert await Albums().delete(entity_id=album_id, context=context) is held
+
+        assert await _count(session, Photo) == 0
 
     async def test_a_statement_of_the_application_sees_every_row(
         self, session: KwikAsyncSession, context: NoUserCtx, box_id: int

@@ -35,6 +35,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.exc import DataError, NoResultFound
 from sqlalchemy.orm import RelationshipProperty
+from sqlalchemy.orm.attributes import set_committed_value
 from sqlalchemy.types import NULLTYPE, NullType
 
 from kwik._removed_names import removed_names
@@ -1084,8 +1085,9 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
         an answer that shows one needs ``options=self.select_options``. The row is found as `update` finds it.
 
         The mapping says which rows go along. Behind the relationships of the row itself all of them do, also when the
-        session holds only some: without ``options`` a collection that the object has loaded is read again, and so is a
-        many-to-one that goes along. What one of these rows has loaded itself is taken as the session has it.
+        session holds only some, or the ``options`` load only some: a collection that the object has loaded is read
+        again, and so is a many-to-one that goes along. What one of these rows has loaded itself is taken as the
+        session has it.
 
         A row behind the relationships of the row itself that a criteria of ``select_options`` hides is not deleted
         unseen, unless it is one to which the row refers and something else still holds its object. If it refers to the
@@ -1094,12 +1096,17 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
         """
         given = tuple_of_options(options)
         obj = await self._row_to_write(entity_id, context, given)
-        # With options the row was read again just now, and what it has loaded is current.
+        # The options may load a part, and a class may leave a held object as it is, as that for roles does. So the
+        # deletion never goes by what is loaded.
+        shown = await forget_collections(context.session, obj)
         if not given:
-            await forget_collections(context.session, obj)
+            # Nobody has asked for these rows. Kept, they would keep what each of them has loaded, perhaps a part.
+            shown.clear()
         with criteria_count_in_relationships(context.session, criteria_of(self.select_options)):
             await context.session.delete(obj)
             await context.session.flush()
+        for name, value in shown.items():
+            set_committed_value(obj, name, value)
         return obj
 
 

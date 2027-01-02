@@ -317,9 +317,11 @@ async def read_whole(
     del kept
 
 
-async def forget_collections(session: AsyncSession, instance: Base) -> None:
+async def forget_collections(session: AsyncSession, instance: Base) -> dict[str, Any]:
     """
     Expire what `instance` has loaded of the rows that go with it when it is deleted, or that refer to it.
+
+    Return what it had loaded of them, by the names of the relationships, for `set_committed_value`.
 
     SQLAlchemy reads what is not loaded when it deletes a row, and goes by what is there otherwise. The session may hold
     only some of these rows, and the others would stay, so that the database refuses the deletion. Or it holds one that
@@ -333,21 +335,22 @@ async def forget_collections(session: AsyncSession, instance: Base) -> None:
     """
     # An override may return an object of no session, which has nothing to expire.
     if instance not in session:
-        return
+        return {}
     state = inspect(instance)
     relationships = state.mapper.relationships
-    names = [
-        name
-        for name in loaded_of(instance)
+    forgotten = {
+        name: value
+        for name, value in loaded_of(instance).items()
         if name in relationships
         and (relationships[name].direction is not RelationshipDirection.MANYTOONE or relationships[name].cascade.delete)
         and not relationships[name].viewonly
         and not relationships[name].passive_deletes
-    ]
-    if any(state.attrs[name].history.has_changes() for name in names):
+    }
+    if any(state.attrs[name].history.has_changes() for name in forgotten):
         await session.flush()
-    if names:
-        session.expire(instance, names)
+    if forgotten:
+        session.expire(instance, list(forgotten))
+    return forgotten
 
 
 @contextmanager

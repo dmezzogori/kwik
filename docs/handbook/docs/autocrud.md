@@ -349,7 +349,7 @@ product = await crud_products.get_if_exist(entity_id=1, context=context, options
 - **`options` take the place of those of the class**, and do not add to them. `options=()` loads nothing, and so does `list_options = ()` in every list.
 - **The lists that Kwik makes itself** are those of users, roles or permissions by what they have to do with each other. They apply the options of the class for the rows that they return: `crud_roles.get_users_with()` and `get_users_without()` those of `crud_users`, `crud_users.get_roles()` those of `crud_roles`, and so on. So do the routes that answer with them, as `GET /roles/{id}/users`.
 - **Name in `update_options`** a relationship that is read while the update sets the values, as by a `@validates` of the model, and a many-to-one with `delete-orphan` that it sets. A [collection that it replaces](#replace) needs no option. Without any, an update takes an object that the session holds as it is, and does not read it again before it writes, unless the class replaces `get()`.
-- **An answer with the deleted row** that shows a relationship needs `options=crud_products.select_options` in the call of `delete()`. The deletion itself loads the collections whose rows go along or lose their foreign key, and the object of a many-to-one that goes along, so these would be there without it. For any other many-to-one, a `viewonly` relationship and one with `passive_deletes` the request ends with a [500](writing-endpoints.md#relationships), and the row stays.
+- **An answer with the deleted row** that shows a relationship needs `options=crud_products.select_options` in the call of `delete()`. The deletion itself loads the collections whose rows go along or lose their foreign key, and the object of a many-to-one that goes along, so these would be there without it. It goes by no option there: what `options` load of them is for the answer, and costs a statement more. For any other many-to-one, a `viewonly` relationship and one with `passive_deletes` the request ends with a [500](writing-endpoints.md#relationships), and the row stays.
 
 ### An update that replaces a collection {#replace}
 
@@ -399,7 +399,7 @@ product = await crud_products.get(
 )
 ```
 
-`delete()` takes along the rows behind the relationships of the product that the mapping says, all of them, also when the session holds only some. But it deletes none of these unseen that a criteria hides, as a review that is withdrawn. PostgreSQL then refuses to delete the product, with an `IntegrityError`. If such rows should go too, let the database delete them: that takes an `ON DELETE` in the foreign key, and with `passive_deletes=True` SQLAlchemy leaves them to it and does not read them first:
+`delete()` takes along the rows behind the relationships of the product that the mapping says, all of them, also when the session holds only some, or the `options` of the call load only some. But it deletes none of these unseen that a criteria hides, as a review that is withdrawn. PostgreSQL then refuses to delete the product, with an `IntegrityError`. If such rows should go too, let the database delete them: that takes an `ON DELETE` in the foreign key, and with `passive_deletes=True` SQLAlchemy leaves them to it and does not read them first:
 
 ```python
 class Product(Base, RecordInfoMixin):
