@@ -296,7 +296,7 @@ class ProductCRUD(AutoCRUD[UserCtx, Product, ProductCreate, ProductUpdate, int])
 
 `get()`, `get_if_exist()`, `get_multi()` and `create_if_not_exist()` read with the options, and `create()` and `update()` return the object with them loaded. The options also load deferred columns (`undefer`).
 
-`update()` reads the row again after the write and unloads every relationship of its object that `select_options` does not name, also one that a query of your own had loaded before. If a response contains it, name it in `select_options`, or load it again after the update with `await context.session.refresh(product, ["creator"])`. In a class that [leaves rows out](#criteria) use `get()` for that, as shown there.
+`update()` reads the row again after the write and unloads every relationship of its object that `select_options` does not name, also one that a query of your own had loaded before. If a response contains it, name it in `select_options`, or load it again after the update with `await context.session.refresh(product, ["creator"])`. In a class that [leaves rows out](#criteria) use `get()` for that, with the options that are shown there.
 
 ### Options for each purpose {#options}
 
@@ -328,7 +328,7 @@ product = await crud_products.get_if_exist(entity_id=1, context=context, options
 - **`options` take the place of those of the class**, and do not add to them. `options=()` loads nothing, and so does `list_options = ()` in every list.
 - **The lists that Kwik makes itself** are those of users, roles or permissions by what they have to do with each other. They apply the options of the class for the rows that they return: `crud_roles.get_users_with()` and `get_users_without()` those of `crud_users`, `crud_users.get_roles()` those of `crud_roles`, and so on. So do the routes that answer with them, as `GET /roles/{id}/users`.
 - **Name in `update_options`** a relationship that is read while the update sets the values, as by a `@validates` of the model, and a collection that it replaces as a whole. Without any, an update takes an object that the session holds as it is, and does not read it again before it writes.
-- **An answer with the deleted row** that shows a relationship needs `options=crud_products.select_options` in the call of `delete()`. The deletion itself loads the collections whose rows go along or lose their foreign key, so these would be there without it. For the object of a many-to-one, a `viewonly` relationship and one with `passive_deletes` the request ends with a [500](writing-endpoints.md#relationships), and the row stays.
+- **An answer with the deleted row** that shows a relationship needs `options=crud_products.select_options` in the call of `delete()`. The deletion itself loads the collections whose rows go along or lose their foreign key, and the object of a many-to-one that goes along, so these would be there without it. For any other many-to-one, a `viewonly` relationship and one with `passive_deletes` the request ends with a [500](writing-endpoints.md#relationships), and the row stays.
 
 ### Rows that the options leave out {#criteria}
 
@@ -346,10 +346,14 @@ class ProductCRUD(AutoCRUD[UserCtx, Product, ProductCreate, ProductUpdate, int])
 
 It does not change what somebody may do: `has_permissions()`, `has_roles()` and the [escalation guard](authentication.md#escalation-guard) count every row.
 
-A refresh of your own, `await context.session.refresh(product, ["reviews"])`, does not go by it when the session held the product before the class has read it. This does:
+A refresh of your own, `await context.session.refresh(product, ["reviews"])`, does not go by it when the session held the product before the class has read it. This does, and keeps what `select_options` load:
 
 ```python
-product = await crud_products.get(entity_id=product.id, context=context, options=(selectinload(Product.reviews),))
+product = await crud_products.get(
+    entity_id=product.id,
+    context=context,
+    options=(*crud_products.select_options, selectinload(Product.reviews)),
+)
 ```
 
 `delete()` takes along the rows behind the relationships of the product that the mapping says, all of them, also when the session holds only some. But it deletes none of these unseen that a criteria hides, as a review that is withdrawn. PostgreSQL then refuses to delete the product, with an `IntegrityError`. If such rows should go too, let the database delete them: that takes an `ON DELETE` in the foreign key, and with `passive_deletes=True` SQLAlchemy leaves them to it and does not read them first:

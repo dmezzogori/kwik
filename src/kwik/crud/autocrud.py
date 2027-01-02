@@ -890,10 +890,14 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
         The object has its columns, and what ``options`` load. Without any, no relationship is loaded for the caller:
         an answer that shows one needs ``options=self.select_options``.
 
-        The mapping says which rows go along. All of them do, also when the session holds only some: without
-        ``options`` a collection that it has loaded is read again. But a row that a criteria of ``select_options``
-        hides is not deleted unseen. Unless the database deletes it itself, by its ``ON DELETE``, it refuses the
-        deletion then, with an ``IntegrityError``.
+        The mapping says which rows go along. Behind the relationships of the row itself all of them do, also when the
+        session holds only some: without ``options`` a collection that the object has loaded is read again, and so is a
+        many-to-one that goes along. What one of these rows has loaded itself is taken as the session has it.
+
+        A row behind the relationships of the row itself that a criteria of ``select_options`` hides is not deleted
+        unseen, unless it is one to which the row refers and something else still holds its object. If it refers to the
+        row, and the database does not delete it by an ``ON DELETE``, the database refuses the deletion, with an
+        ``IntegrityError``.
         """
         given = tuple_of_options(options)
         obj = await self.get_if_exist(entity_id=entity_id, context=context, options=given)
