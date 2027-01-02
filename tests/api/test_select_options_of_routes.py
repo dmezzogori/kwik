@@ -232,6 +232,33 @@ async def test_a_deleted_role_or_permission_is_shown_with_what_the_profile_names
     assert permission.json() == held | {"roles": []}
 
 
+class _RoleFlagged(RoleProfile):
+    """A role with a value that a `with_expression` of the application fills."""
+
+    flagged: bool
+
+
+@OWN_ALONE
+async def test_a_deleted_role_is_shown_with_what_a_with_expression_fills(
+    settings: BaseKwikSettings, session: KwikAsyncSession, admin_user: User, role_factory: RoleFactory
+) -> None:
+    """Also on an attribute with a `default_expr`, which a second read of the role would leave at the default."""
+    admin_id, empty_id = admin_user.id, (await role_factory(name="empty")).id
+    session.expunge_all()
+
+    class Roles(CRUDRoles):
+        select_options = (with_expression(Role.flagged, Role.name == "empty"),)
+
+    router = build_api_router(role_schemas=RoleSchemas(profile=_RoleFlagged))
+    with using(crud_roles=Roles()):
+        async with serving(router, settings, session) as client:
+            caller = await session.get_one(User, admin_id)
+            response = await client.delete_as(caller, f"{API}/roles/{empty_id}")
+
+    assert response.status_code == HTTPStatus.OK, response.text
+    assert response.json()["flagged"] is True
+
+
 class _RoleWithUsers(RoleProfile):
     """A role with the users who have it."""
 
@@ -699,7 +726,6 @@ async def more_ids(  # noqa: PLR0913, PLR0917
 LOOKUPS = [
     ("PUT", "/roles/{role}", {"name": NEW_NAME}, 9),
     ("PUT", "/permissions/{permission}", {"name": NEW_NAME}, 8),
-    ("DELETE", "/roles/{empty_role}", None, 7),
     ("POST", "/roles/{role}/permissions", {"permission_id": "second_permission"}, 9),
     ("DELETE", "/roles/{role}/permissions/{permission}", None, 9),
     ("POST", "/roles/{role}/users", {"user_id": "second_user"}, 13),
@@ -728,6 +754,33 @@ async def _send(  # noqa: PLR0913, PLR0917
     return await send(caller, API + path.format(**ids), **sent)
 
 
+def _loading_one_relationship_each() -> dict[str, Any]:
+    """Return the application of `LOOKUPS`, whose three classes each have one `selectinload`."""
+    return {
+        "crud_users": _with_options(selectinload(User.roles))[CRUDUsers],
+        "crud_roles": _with_options(selectinload(Role.permissions))[CRUDRoles],
+        "crud_permissions": _with_options(selectinload(Permission.roles))[CRUDPermissions],
+    }
+
+
+# The statements of `DELETE /roles/{id}` in that application.
+DELETING_A_ROLE = 8
+
+
+async def test_the_deletion_of_a_role_reads_it_with_the_select_options(
+    identity_aware_client: IdentityAwareTestClient,
+    admin_user: User,
+    session: KwikAsyncSession,
+    more_ids: dict[str, int],
+) -> None:
+    """It is the row of the answer, unlike those of `LOOKUPS`."""
+    with using(**_loading_one_relationship_each()), captured_statements(session) as sent:
+        response = await _send(identity_aware_client, admin_user, more_ids, "DELETE", "/roles/{empty_role}", None)
+
+    assert response.status_code == HTTPStatus.OK, response.text
+    assert len(sent) == DELETING_A_ROLE
+
+
 @pytest.mark.parametrize(("method", "path", "body", "statements"), LOOKUPS)
 async def test_what_a_route_sends(  # noqa: PLR0913, PLR0917
     identity_aware_client: IdentityAwareTestClient,
@@ -740,13 +793,7 @@ async def test_what_a_route_sends(  # noqa: PLR0913, PLR0917
     statements: int,
 ) -> None:
     """The row that a route looks up on its way is read without the relationships of the `select_options`."""
-    own = {
-        "crud_users": _with_options(selectinload(User.roles))[CRUDUsers],
-        "crud_roles": _with_options(selectinload(Role.permissions))[CRUDRoles],
-        "crud_permissions": _with_options(selectinload(Permission.roles))[CRUDPermissions],
-    }
-
-    with using(**own), captured_statements(session) as sent:
+    with using(**_loading_one_relationship_each()), captured_statements(session) as sent:
         response = await _send(identity_aware_client, admin_user, more_ids, method, path, body)
 
     assert response.status_code == HTTPStatus.OK, response.text

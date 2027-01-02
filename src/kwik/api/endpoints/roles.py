@@ -166,7 +166,9 @@ async def update_role(role_id: int, role_in: RoleUpdate, context: UserContext, s
 )
 async def delete_role(role_id: int, context: UserContext) -> RoleColumns:
     """Delete a role."""
-    role = await crud_roles.get_if_exist(entity_id=role_id, context=context, options=())
+    # With the `select_options`: this is the row of the answer. `delete` reads it again, but leaves what the session has
+    # of a role as it is, so a `with_expression` with a `default_expr` would stay at its default.
+    role = await crud_roles.get_if_exist(entity_id=role_id, context=context)
     return await crud_roles.delete(entity_id=role.id, context=context, options=crud_roles.select_options)
 
 

@@ -283,11 +283,10 @@ need a change of your classes:
 
 **kwik looks some rows up with `options=()`.** `GET /roles/{id}/permissions`, `/available-permissions` and `/users`,
 `GET /permissions/{id}/roles` and `/available-roles`, the `POST` and `DELETE` routes under `/roles/{id}/permissions` and
-`/roles/{id}/users`, `DELETE /roles/{id}`, `PUT /roles/{id}` and `PUT /permissions/{id}` read so the role, the
-permission or the user that a request names. Such a lookup loads only what the mapping itself loads: no deferred column,
-and no relationship that only options load. An attribute that a `with_expression` fills is None there, or its
-`default_expr`, without an error. A row that the session holds already keeps what it has, and a `with_loader_criteria`
-counts as before.
+`/roles/{id}/users`, `PUT /roles/{id}` and `PUT /permissions/{id}` read so the role, the permission or the user that a
+request names. Such a lookup loads only what the mapping itself loads: no deferred column, and no relationship that only
+options load. An attribute that a `with_expression` fills is None there, or its `default_expr`, without an error. A row
+that the session holds already keeps what it has, and a `with_loader_criteria` counts as before.
 
 The two `PUT` routes read with the `select_options` as before when the client sends a column of yours. Where you have
 replaced `get_permissions_assigned_to`, the routes that ask it, themselves or through the
@@ -299,10 +298,9 @@ them. The shorter lookups save statements, and may need a change of your classes
 - **Some methods of yours get such a row**: `get_permissions_assignable_to`, `get_users_with`, `assign_permission`,
   `remove_permission`, `assign_user`, `remove_user`, `remove_all_permissions` and `remove_all_users` of `crud_roles`,
   and `get_roles_assignable_to` and `get_roles_assigned_to` of `crud_permissions`, the latter not when the guard asks
-  it. So does an override of `crud_roles.delete` that reads the role with `session.get`, which gives the row of the
-  route's lookup: a relationship that it had there from `select_options` is an `InvalidRequestError` now. Load there
-  what they read, as with `await context.session.refresh(role, ["permissions"])`, or `["level"]` for a deferred column
-  of yours.
+  it. Load there what they read, as with `await context.session.refresh(role, ["permissions"])`, or `["level"]` for a
+  deferred column of yours. A `refresh` does not fill a `with_expression`: add it in an override of `get_if_exist`,
+  whose row these methods get.
 - **In a class that [leaves rows out][criteria]**, a `refresh` shows the hidden ones of a row that the session held
   before: read the row with `get` and the options, as shown there. A role that the session holds with the relationship
   loaded, as the caller's own roles may be, keeps what it has loaded, hidden rows too, even with `get`: your method then
@@ -320,9 +318,9 @@ them. The shorter lookups save statements, and may need a change of your classes
   show them without an option of `crud_permissions`. Now that is a `500`, a `ResponseValidationError` whose text names
   `Permission.roles`. A deferred column that only that lookup had loaded is a `500` too. A `with_expression` of that
   lookup raises nothing: its attribute is just not filled. Name them in the `list_options` or `select_options` of the
-  class whose rows are returned. The row that the request names can keep its `default_expr` whatever these name, as in
-  the answer of `DELETE /roles/{id}`: for that row, add the `with_expression` in an override of `get_if_exist`, as
-  above.
+  class whose rows are returned. The row that the request names can keep its `default_expr` whatever these name, as the
+  role of `GET /roles/{id}/permissions` does among the roles of its permissions: for that row, add the `with_expression`
+  in an override of `get_if_exist`, as above.
 
 The user of an API key is the one that `crud_users.get` finds, with options or without. If your class hides somebody in an
 override of it, their key is a 401 now, where it worked before. [Overriding Methods][overriding] says which
