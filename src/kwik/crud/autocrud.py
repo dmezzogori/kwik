@@ -310,23 +310,25 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
         """
         Refuse a criteria of the class that SQLAlchemy would leave out: here, as `_check_lists` does.
 
-        What is no collection yet is left to the calls that look for a row, since a property may go by what only a
+        What is no collection yet is left to the calls that use it, since a property may go by what only a
         request has. `create` and `create_from_values` read back the row that they have written, and raise nothing.
 
         Raises:
             ValueError: As `_refuse_unapplied`
 
         """
-        for attribute in ("select_options", "list_options"):
+        for attribute in ("select_options", "list_options", "update_options"):
             options = getattr_static(self, attribute)
             if isinstance(options, Collection):
                 self._refuse_unapplied(attribute, options)
 
     def _refuse_unapplied(self, attribute: str, options: Collection[ExecutableOption]) -> None:
         """
-        Refuse a criteria among `options` that limits the model, and that SQLAlchemy would not apply to a select of it.
+        Refuse a criteria among `options` that SQLAlchemy would not apply to a select of the model, which it limits.
 
-        Every call would show and change what it is meant to hide.
+        Every call would show and change what it is meant to hide. One for a class that is not mapped, as a mixin, is
+        refused whatever the model is: without ``include_aliases=True`` SQLAlchemy applies it to no class at all. One
+        for a mapped class from which the model is not derived passes, since SQLAlchemy applies it to that class.
 
         Raises:
             ValueError: If there is one. The text names the class and the `attribute`, and has what to write
@@ -334,7 +336,9 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
         """
         for criteria in criteria_of(tuple(options)):
             limited = limited_class(criteria)
-            if limited and limits(criteria, self.model) and not applies_to_select_of(criteria, self.model):
+            if limited is None or applies_to_select_of(criteria, self.model):
+                continue
+            if limits(criteria, self.model) or inspect(limited, raiseerr=False) is None:
                 written = f"with_loader_criteria({limited.__name__}, ..."
                 self._refuse_list(
                     attribute,
@@ -409,6 +413,12 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
             options = tuple_of_options(options)
             self._refuse_unapplied("list_options", options)
         return self._with_criteria(options)
+
+    def _options_before_update(self) -> tuple[ExecutableOption, ...]:
+        """Return the `update_options`, which an update has to look at each time, as `_with_criteria` does."""
+        options = tuple_of_options(self.update_options)
+        self._refuse_unapplied("update_options", options)
+        return options
 
     def _row_statement(self, primary_key: Sequence[object], options: Sequence[ExecutableOption]) -> Select[ModelType]:
         """
@@ -895,7 +905,7 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
         replaced = replaced_by(type(db_obj), names)
         if not replaced:
             return ()
-        options = (*self._with_criteria(None), *tuple_of_options(self.update_options))
+        options = (*self._with_criteria(None), *self._options_before_update())
         criteria = criteria_of(options)
         narrowed = {relationship for option in options for relationship in narrowed_by(option)}
         for name, relationship in replaced.items():
@@ -1049,7 +1059,7 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
                 ``select_options`` or ``update_options`` leaves rows out; nothing is changed then
 
         """
-        db_obj = await self._row_to_write(entity_id, context, tuple_of_options(self.update_options))
+        db_obj = await self._row_to_write(entity_id, context, self._options_before_update())
         # Check the class, not the object: reading an unloaded attribute of the object would load it, which an
         # async session cannot do implicitly. Setting it needs no load.
         mapped_class = type(db_obj)
@@ -1070,7 +1080,7 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
             DuplicatedEntityError: As `create`
 
         """
-        db_obj = await self._row_to_write(entity_id, context, tuple_of_options(self.update_options))
+        db_obj = await self._row_to_write(entity_id, context, self._options_before_update())
         unknown = sorted(name for name in values if not hasattr(type(db_obj), name))
         if unknown:
             msg = f"{type(db_obj).__name__} has no {', '.join(map(repr, unknown))}"

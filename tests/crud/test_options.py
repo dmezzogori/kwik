@@ -245,9 +245,20 @@ class Strap(Base):
 
 
 class Sack(Parcel):
-    """A sack, which is in the table of the parcels."""
+    """A sack, which is in the table of the parcels, and may be in a van."""
 
     __mapper_args__: ClassVar = {"polymorphic_identity": "sack"}
+
+    van_id: Mapped[int | None] = mapped_column(ForeignKey("kwik_test_options_van.id"))
+
+
+class Van(Base):
+    """A van with sacks, which go with it."""
+
+    __tablename__ = "kwik_test_options_van"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    sacks: Mapped[list[Sack]] = relationship(cascade="all, delete-orphan", lazy="raise")
 
 
 class NamedParcel(Base):
@@ -383,6 +394,10 @@ class Items(AutoCRUD[NoUserCtx, Item, NewBox, BoxChange, int]):
     """The items, without the hidden ones."""
 
     select_options = (with_loader_criteria(Item, Item.name != HIDDEN),)
+
+
+class Vans(AutoCRUD[NoUserCtx, Van, NewBox, BoxChange, int]):
+    """The vans."""
 
 
 class BoxesWithShownItems(Boxes):
@@ -1506,7 +1521,7 @@ def _the_refusal(crud: str, attribute: str, limited: type, model: type) -> str:
 class TestACriteriaBeyondTheClass:
     """One for a mixin or a base class of the model, which SQLAlchemy applies only with ``include_aliases=True``."""
 
-    @pytest.mark.parametrize("attribute", ["select_options", "list_options"])
+    @pytest.mark.parametrize("attribute", ["select_options", "list_options", "update_options"])
     @pytest.mark.parametrize("limited", BEYOND_THE_CLASS.values(), ids=BEYOND_THE_CLASS)
     def test_without_include_aliases_it_is_refused(self, limited: type, attribute: str) -> None:
         """When the object is made: every call would show and change what it is meant to hide."""
@@ -1539,11 +1554,23 @@ class TestACriteriaBeyondTheClass:
         """SQLAlchemy applies it as it is."""
         _crates_limited_by(Crate, include_aliases=False)()
 
-    def test_a_criteria_on_another_class_needs_none(self) -> None:
-        """Also one for a mixin that the model does not have."""
-        criteria = with_loader_criteria(Marked, lambda cls: cls.mark != HIDDEN)
+    @pytest.mark.parametrize("attribute", ["select_options", "list_options", "update_options"])
+    @pytest.mark.parametrize("limited", [Marked, Kept], ids=["a mixin", "a base without a table"])
+    def test_a_class_without_a_table_that_the_model_does_not_have(self, limited: type, attribute: str) -> None:
+        """SQLAlchemy applies such a criteria to no class at all, also not to that of a related row."""
+        criteria = with_loader_criteria(limited, lambda cls: cls.mark != HIDDEN)
+        crud = type("Limited", (Desks,), {attribute: (selectinload(Desk.tickets), criteria)})
 
-        type("Marks", (Boxes,), {"select_options": (criteria,), "list_options": (criteria,)})()
+        with pytest.raises(ValueError, match=_the_refusal("Limited", attribute, limited, Desk)):
+            crud()
+        criteria = with_loader_criteria(limited, lambda cls: cls.mark != HIDDEN, include_aliases=True)
+        type("Limited", (Desks,), {attribute: (criteria,)})()
+
+    def test_a_criteria_on_another_class_needs_none(self) -> None:
+        """Nor does one for a class with a table from which that of a related row is derived, as the page says."""
+        criteria = with_loader_criteria(Parcel, Parcel.mark != HIDDEN)
+
+        type("Marks", (Vans,), dict.fromkeys(("select_options", "list_options", "update_options"), (criteria,)))()
 
     @pytest.mark.parametrize(
         ("kwiks", "columns", "model", "limit"),
@@ -1602,6 +1629,24 @@ class TestACriteriaBeyondTheClass:
 
         with pytest.raises(ValueError, match=_the_refusal("SetLater", "list_options", Marked, Crate)):
             await SetLater().get_multi(context=context)
+
+    async def test_update_options_that_are_a_property_are_looked_at_in_the_calls(
+        self, context: NoUserCtx, box_id: int
+    ) -> None:
+        """Before the row is read."""
+
+        class ByRequest(Boxes):
+            @property
+            def update_options(self) -> tuple[ExecutableOption, ...]:
+                return (with_loader_criteria(Marked, lambda cls: cls.mark != HIDDEN),)
+
+        refused = pytest.raises(ValueError, match=_the_refusal("ByRequest", "update_options", Marked, Box))
+        with captured_statements(context.session) as sent:
+            with refused:
+                await ByRequest().update(entity_id=box_id, obj_in=BoxChange(name=NEW), context=context)
+            with refused:
+                await ByRequest().update_from_values(entity_id=box_id, values={"name": NEW}, context=context)
+        assert sent == []
 
     async def test_a_sign_in_looks_at_a_property_too(self, context: NoUserCtx) -> None:
         """`get_by_email` reads the criteria by itself."""
@@ -2149,22 +2194,22 @@ class TestAReplacedCollection:
     async def test_a_criteria_that_sqlalchemy_would_not_apply_there(
         self, session: KwikAsyncSession, context: NoUserCtx
     ) -> None:
-        """One for a mixin, without `include_aliases`, says what is hidden too. Nothing is flushed for the refusal."""
-        desk = Desk(name=SHOWN, tickets=[Ticket(mark=HIDDEN)])
-        session.add(desk)
+        """One for a base class, without `include_aliases`, says what is hidden too. Nothing is flushed for that."""
+        van = Van(sacks=[Sack(mark=HIDDEN)])
+        session.add(van)
         await session.flush()
 
-        class DesksWithMarks(Desks):
-            select_options = (with_loader_criteria(Marked, lambda cls: cls.mark != HIDDEN),)
+        class VansWithShownParcels(Vans):
+            select_options = (with_loader_criteria(Parcel, Parcel.mark != HIDDEN),)
 
-        waiting = Desk(name=NEW)
+        waiting = Van()
         with session.no_autoflush:
             session.add(waiting)
-            with pytest.raises(TypeError, match=r"cannot replace 'tickets'.* rows of Ticket,"):
-                await DesksWithMarks().update_from_values(entity_id=desk.id, values={"tickets": []}, context=context)
+            with pytest.raises(TypeError, match=r"cannot replace 'sacks'.* rows of Sack,"):
+                await VansWithShownParcels().update_from_values(entity_id=van.id, values={"sacks": []}, context=context)
 
         assert waiting in session.new
-        assert await _count(session, Ticket) == 1
+        assert await _count(session, Sack) == 1
 
     async def test_a_criteria_on_another_class_lets_it_be_replaced(
         self, session: KwikAsyncSession, context: NoUserCtx, box_id: int

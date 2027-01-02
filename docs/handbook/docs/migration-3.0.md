@@ -274,9 +274,10 @@ need a change of your classes:
   `DuplicatedEntityError`, and an application that has it as its `seed_db` does not start: let the criteria show that
   user.
 - **A `with_loader_criteria` for a mixin or a base class of the model needs `include_aliases=True`**, in the
-  `select_options` and `list_options`. Without it SQLAlchemy leaves it out of a select of the model, so such a class of
-  kwik 2.9 showed and changed the rows that it was meant to hide. Now it is a `ValueError` when the CRUD object is made.
-  With `include_aliases=True` these rows are gone from every call, so look at what still expects them.
+  `select_options` and `list_options`, and so does one for a mixin that only related rows have. Without it SQLAlchemy
+  leaves it out of a select of such a class, so a CRUD class of kwik 2.9 showed and changed the rows that it was meant to
+  hide. Now it is a `ValueError` when the CRUD object is made. With `include_aliases=True` these rows are gone from every
+  call, so look at what still expects them.
 - **`filtered` applies the `with_loader_criteria` of the class** for lists, where it showed every row that the search and
   the filters let pass. What a criteria says about the model is a condition in `WHERE`, so it holds inside of another
   statement too, and with an outer join to the model the rows without a partner go. A statement that does not select from
