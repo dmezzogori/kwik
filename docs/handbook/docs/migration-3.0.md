@@ -295,6 +295,8 @@ counts as before. This saves statements, and may need a change of your classes:
 - **Some methods of yours get such a row**: `get_permissions_assigned_to`, `get_permissions_assignable_to`,
   `get_users_with`, `assign_permission`, `remove_permission`, `assign_user`, `remove_user`, `remove_all_permissions` and
   `remove_all_users` of `crud_roles`, and `get_roles_assigned_to` and `get_roles_assignable_to` of `crud_permissions`.
+  So does an override of `crud_roles.delete` that reads the role with `session.get`, which gives the row of the route's
+  lookup: a relationship that it had there from `select_options` is an `InvalidRequestError` now.
   Load there what they read, as with `await context.session.refresh(role, ["permissions"])`, or `["level"]` for a
   deferred column of yours. The [escalation guard][escalation] asks `get_permissions_assigned_to` and
   `get_roles_assigned_to` too, and counts the stored assignments as well: an override can add to what the guard sees, and
@@ -308,8 +310,10 @@ counts as before. This saves statements, and may need a change of your classes:
   `selectinload(Role.permissions).selectinload(Permission.roles)` in `crud_roles`, the lookup of
   `GET /roles/{id}/permissions` loaded the roles of each permission on its way, and a profile of yours for permissions
   could show them without an option of `crud_permissions`. Now that is a `500`, a `ResponseValidationError` whose text
-  names `Permission.roles`. Name them in the `list_options` or `select_options` of that class, the one for the rows that
-  are returned.
+  names `Permission.roles`. A deferred column that only that lookup had loaded is a `500` too. Name them in the
+  `list_options` or `select_options` of that class, the one for the rows that are returned. An attribute that a
+  `with_expression` fills is no error: the answer has `null`, or its `default_expr`. An override of `get_if_exist` that
+  adds the `with_expression` to the options, as above, fills it for the row that is looked up.
 
 The user of an API key is the one that `crud_users.get` finds, with options or without. If your class hides somebody in an
 override of it, their key is a 401 now, where it worked before. [Overriding Methods][overriding] says which

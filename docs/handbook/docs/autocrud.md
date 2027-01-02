@@ -419,7 +419,7 @@ In a deletion SQLAlchemy takes two things as the session has them, whatever the 
 What `get()` does with an object that the session already holds depends on the options:
 
 - Without any, of the class or of the call, it returns the held object and sends no query.
-- With some it reads the row again. The object then has the current values of the row and the relationships that the options name; others that it had loaded are unloaded. Changes that you made to it are flushed first, so they stay. If the row is gone, or the options leave it out, the answer is `None`, and the object keeps what it had.
+- With some it reads the row again. The object then has the current values of the row and the relationships that the options name; others that it had loaded are unloaded. Changes that you made to it are flushed first, so they stay, except with autoflush off or inside of a flush, as in a `before_flush` handler: there they are lost. If the row is gone, or the options leave it out, the answer is `None`, and the object keeps what it had.
 - With `options=()` and a [`with_loader_criteria`](#criteria) in `select_options` it asks the database whether the row is there, and returns the held object as it is.
 
 `get()` and `update()` read only that one row again. The options may reach other rows that the session holds, such as the user in `product.creator`. These keep the relationships that they have loaded and the changes that are not saved yet. They also keep the values of their columns, when somebody else has changed the row since: `await context.session.refresh(product.creator)` reads one again, and unloads its relationships.
@@ -515,7 +515,7 @@ class OwnProductCRUD(ProductCRUD):
 
 An override of `get()` or `get_if_exist()` has to take the [`options`](#options) and hand them on, since the other methods give them. A class whose override does not is a `TypeError` when Python reads it, with the line to write. So is one for roles or permissions with a `delete()` that does not take them, because Kwik's routes give them there.
 
-Before a write, and where a route of Kwik only looks a row up, these options load less than `select_options`. An attribute that a `with_expression` of these fills is None then, without an error, and a rule that refuses by it lets the row through. So an override that reads a relationship of the row, or such an attribute, adds the option to what it hands on:
+Before a write, and where a route of Kwik only looks a row up, these options load less than `select_options`. An attribute that a `with_expression` of `select_options` fills is None then, or its `default_expr`, without an error, and a rule that refuses by it lets the row through. So an override that reads a relationship of the row, or such an attribute, adds the option to what it hands on:
 
 ```python
 class SoldProductCRUD(ProductCRUD):

@@ -479,9 +479,10 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
         Without any options an object the session already holds is returned without a query. With them, the
         row is selected with the options, and a held object is read again, so that it matches the row. A loaded
         relationship that the options do not name is unloaded, as `update` describes. With autoflush on, the held
-        object's pending changes are flushed first and survive; with autoflush off, the reload overwrites them. When no
-        row is found, the held object keeps what it had, pending changes too. With an empty tuple and a criteria the
-        database is asked whether the row is there, and a held object is returned as it is.
+        object's pending changes are flushed first and survive; with autoflush off, and inside of a flush, as in a
+        ``before_flush`` handler, the reload overwrites them. When no row is found, the held object keeps what it had,
+        pending changes too. With an empty tuple and a criteria the database is asked whether the row is there, and a
+        held object is returned as it is.
 
         Only this row is read again. Another object of the session keeps its columns, also when somebody else has
         changed its row since, and what it has loaded: ``await session.refresh(other)`` reads its columns again, and

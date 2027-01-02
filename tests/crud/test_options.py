@@ -16,6 +16,7 @@ import pytest
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import (
     Column,
+    ColumnElement,
     ForeignKey,
     String,
     Table,
@@ -426,6 +427,20 @@ class CratesByBase(Crates):
     """Leaves them out by a criteria for the base class, which has a table of its own."""
 
     select_options = (with_loader_criteria(Parcel, Parcel.mark != HIDDEN, include_aliases=True),)
+
+
+def _fails_for_the_crates(cls: type[Marked]) -> ColumnElement[bool]:
+    """Raise an error of its own where the condition is wanted for the crates, as a rule with a mistake in it does."""
+    if cls is Crate:
+        msg = "the rule of the application"
+        raise TypeError(msg)
+    return cls.mark != HIDDEN
+
+
+class CratesByRule(Crates):
+    """Has a criteria whose function fails once SQLAlchemy, or kwik, asks it about the crates."""
+
+    select_options = (with_loader_criteria(Marked, _fails_for_the_crates, include_aliases=True),)
 
 
 class CratesInLists(Crates):
@@ -924,6 +939,7 @@ TAKE_THE_IDS = {
     "a column": lambda filtered: filtered(select(Crate.id)),
     "in_": lambda filtered: select(Parcel.id).where(Parcel.id.in_(filtered(select(Crate.id)))),
     "a subquery": lambda filtered: select(filtered(select(Crate.id)).subquery()),
+    "a CTE": lambda filtered: select(filtered(select(Crate.id)).cte()),
     "a union": _a_union,
 }
 TAKE_THE_NUMBER = {
@@ -967,6 +983,13 @@ class TestFiltered:
         assert (await _ids_within(session, crud)).all() == [crate_ids[SHOWN]]
         crud.left_out = SHOWN
         assert (await _ids_within(session, crud)).all() == [crate_ids[HIDDEN]]
+
+    def test_filtered_lets_the_error_of_a_lambda_through(self) -> None:
+        """A `TypeError` that a function of the application raises is not taken for a change of SQLAlchemy."""
+        crud = CratesByRule()
+
+        with pytest.raises(TypeError, match=r"^the rule of the application$"):
+            crud.filtered(select(Crate.id))
 
     async def test_filtered_has_the_criteria_of_the_lists(
         self, session: KwikAsyncSession, crate_ids: dict[str, int]
