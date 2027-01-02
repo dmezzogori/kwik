@@ -250,6 +250,8 @@ class Plan(Base):
     state: Mapped[str] = mapped_column(String(100), default=NEW)
     more: Mapped[str | None] = mapped_column(String(100), deferred=True)
     version: Mapped[int] = mapped_column()
+    case_id: Mapped[int | None] = mapped_column(ForeignKey(Case.id))
+    case: Mapped[Case | None] = relationship(lazy="raise")
 
     __mapper_args__: ClassVar = {"version_id_col": version}
 
@@ -630,6 +632,20 @@ class TestARowThatIsNotFound:
         assert (case.name, case.label, case.boards[0]) == (UNSAVED, LABEL, board)
         assert await in_the_database(session, case, "name") == UNSAVED
 
+    async def test_a_change_that_only_removes_stays(
+        self, session: KwikAsyncSession, context: NoUserCtx, case: Case
+    ) -> None:
+        """A board that was taken away and not saved stays away, and the flush writes that."""
+        top, bottom = case.boards
+
+        with session.no_autoflush:
+            case.boards.remove(top)
+            assert await crud_of(Case, selectinload(Case.boards)).get(entity_id=case.id, context=context) is case
+
+        assert case.boards == [bottom]
+        await session.flush()
+        assert await in_the_database(session, top, "case_id") is None
+
     async def test_the_same_value_again_is_no_change(
         self, session: KwikAsyncSession, context: NoUserCtx, case: Case
     ) -> None:
@@ -664,6 +680,26 @@ class TestARowThatIsNotFound:
         plan.state = NEW
         with pytest.raises(StaleDataError) if name == UNSAVED else nullcontext():
             await session.flush()
+
+    async def test_an_unsaved_relationship_does_not_overwrite_a_newer_version(
+        self, session: KwikAsyncSession, context: NoUserCtx, case: Case
+    ) -> None:
+        """A many-to-one that was changed alone keeps the version too: the flush writes nothing over the other's."""
+        plan = Plan(name="A")
+        session.add(plan)
+        await session.commit()
+        await write_past(session, plan, name=PAST, version=plan.version + 1)
+        await session.commit()
+
+        with session.no_autoflush:
+            plan.case = case
+            assert await crud_of(Plan, undefer(Plan.more)).get(entity_id=plan.id, context=context) is plan
+
+        with pytest.raises(StaleDataError):
+            await session.flush()
+        await session.rollback()
+        assert await in_the_database(session, plan, "name") == PAST
+        assert await in_the_database(session, plan, "case_id") is None
 
     async def test_a_read_inside_of_a_read(self, context: NoUserCtx, case: Case) -> None:
         """An override may read the same row again, before or after the statement, also one that it does not find."""

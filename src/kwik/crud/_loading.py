@@ -463,7 +463,9 @@ async def read_again[M: Base](
 
     With autoflush on, what was not saved is flushed first. Where the session will not flush, as with autoflush off or
     inside of a flush, each attribute with such a change keeps it, and all others but the version are read again: a
-    method of the application that hides the row by what the options load has to see what the database has.
+    method of the application that hides the row by what the options load has to see what the database has. It sees an
+    attribute with such a change as the application has left it, and of a changed collection only what the object had
+    and what was changed: whoever has such a rule flushes before the call.
 
     It forgets what it has in the moment in which the session runs the statement, and not before: an override of `_all`
     may read the user of the context to make the statement, and that user can be `held`.
