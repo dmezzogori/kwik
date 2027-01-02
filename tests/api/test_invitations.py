@@ -55,10 +55,11 @@ from tests.app_models import User
 from tests.support import admin_headers_for, serving, until_one_waits
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Awaitable, Callable
+    from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 
     import httpx2
     from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+    from sqlalchemy.sql.base import ExecutableOption
     from sqlalchemy.sql.dml import UpdateBase
 
     from kwik.auth import InMemoryAuthSessionStore, LoginAttempt, PasswordReset, SignInEvent
@@ -127,18 +128,22 @@ class LenientUsers(CRUDUsers):
 class HidingUsers(CRUDUsers):
     """The users of an application whose `get` does not find everybody."""
 
-    async def get(self, *, entity_id: int, context: MaybeUserCtx) -> User | None:
+    async def get(
+        self, *, entity_id: int, context: MaybeUserCtx, options: Sequence[ExecutableOption] | None = None
+    ) -> User | None:
         """Leave out one name."""
-        user = await super().get(entity_id=entity_id, context=context)
+        user = await super().get(entity_id=entity_id, context=context, options=options)
         return None if user is None or user.surname == "Hidden" else user
 
 
 class DetachedUsers(CRUDUsers):
     """The users of an application whose `get` gives an object that is in no session, as one from a cache."""
 
-    async def get(self, *, entity_id: int, context: MaybeUserCtx) -> User | None:
+    async def get(
+        self, *, entity_id: int, context: MaybeUserCtx, options: Sequence[ExecutableOption] | None = None
+    ) -> User | None:
         """Take the object out of the session."""
-        user = await super().get(entity_id=entity_id, context=context)
+        user = await super().get(entity_id=entity_id, context=context, options=options)
         if user is not None:
             context.session.expunge(user)
         return user

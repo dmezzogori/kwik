@@ -13,15 +13,20 @@ would give that object the values of the database too, but it also reads every o
 and unloads what those have loaded. So the object forgets what it has loaded, by `loaded_of`, and the statement loads
 it like any other attribute that is missing.
 
-`options_of` gives the ``select_options`` of the class for the rows that another one reads: `crud_roles` lists users,
-and `crud_users` roles. They are asked for at each read, since a test may replace the object.
+`options_of` gives the options for lists of the class for the rows that another one reads: `crud_roles` lists users, and
+`crud_users` roles. They are asked for at each read, since a test may replace the object.
+
+`tuple_of_options` and `criteria_of` are for options that somebody has given, `forget_collections` and
+`criteria_count_in_relationships` for a deletion, which goes by the rows behind the relationships of its row.
 """
 
-from contextlib import suppress
+from collections.abc import Iterable
+from contextlib import contextmanager, suppress
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 from sqlalchemy import event, inspect
 from sqlalchemy.exc import MultipleResultsFound
+from sqlalchemy.orm import LoaderCriteriaOption, RelationshipDirection
 from sqlalchemy.orm.attributes import set_committed_value
 from sqlalchemy.orm.collections import collection_adapter
 
@@ -31,7 +36,7 @@ from kwik.database import _session_itself
 from kwik.models._registry import declared
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Sequence
+    from collections.abc import Awaitable, Callable, Generator, Sequence
 
     from sqlalchemy import Select
     from sqlalchemy.ext.asyncio import AsyncSession
@@ -43,6 +48,9 @@ if TYPE_CHECKING:
     from kwik.models.base import Base
 
 __all__ = [
+    "criteria_count_in_relationships",
+    "criteria_of",
+    "forget_collections",
     "held_object",
     "loaded_of",
     "one_or_none",
@@ -50,6 +58,7 @@ __all__ = [
     "read_again",
     "reload_loaded",
     "roles_with_user_count",
+    "tuple_of_options",
 ]
 
 _USER_COUNT = "user_count"
@@ -71,9 +80,33 @@ def one_or_none[T](objects: Sequence[T]) -> T | None:
     return objects[0] if objects else None
 
 
+def tuple_of_options(options: Iterable[ExecutableOption]) -> tuple[ExecutableOption, ...]:
+    """
+    Return loader options that a class or a call has given, whatever gives them one after the other.
+
+    Raises:
+        TypeError: If it is none of that, as an option alone
+
+    """
+    if not isinstance(options, Iterable):
+        got = type(options).__name__
+        msg = f"loader options come in a tuple, also a single one: (selectinload(...),), and this is a {got}"
+        raise TypeError(msg)
+    return tuple(options)
+
+
+def criteria_of(options: Sequence[ExecutableOption]) -> tuple[LoaderCriteriaOption, ...]:
+    """Return those of `options` that say which rows there are, as ``with_loader_criteria`` does, and load nothing."""
+    return tuple(option for option in options if isinstance(option, LoaderCriteriaOption))
+
+
 def options_of(part: str) -> tuple[ExecutableOption, ...]:
-    """Return the ``select_options`` of the object that is in use as `part`, as ``"crud_roles"``."""
-    return PARTS[part].current().select_options
+    """
+    Return the options for a list of the rows of the object that is in use as `part`, as ``"crud_roles"``.
+
+    These are its ``list_options``, or else its ``select_options``, and the criteria of the latter in any case.
+    """
+    return PARTS[part].current()._options_of_lists()  # noqa: SLF001
 
 
 async def roles_with_user_count[R: RoleColumns](session: AsyncSession, statement: Select[R]) -> list[R]:
@@ -112,6 +145,62 @@ def loaded_of(held: object) -> dict[str, Any]:
         elif name in state.mapper.column_attrs or name in relationships:
             loaded[name] = value
     return loaded
+
+
+async def forget_collections(session: AsyncSession, instance: Base) -> None:
+    """
+    Expire what `instance` has loaded of the rows that go with it when it is deleted, or that refer to it.
+
+    SQLAlchemy reads what is not loaded when it deletes a row, and goes by what is there otherwise. The session may hold
+    only some of these rows, and the others would stay, so that the database refuses the deletion. What the database
+    itself deletes, by ``passive_deletes``, and a ``viewonly`` relationship have no part in this, and stay loaded.
+
+    What was added to such a relationship or taken out of it is flushed first, since an expiry forgets it.
+    """
+    # An override may return an object of no session, which has nothing to expire.
+    if instance not in session:
+        return
+    state = inspect(instance)
+    relationships = state.mapper.relationships
+    names = [
+        name
+        for name in loaded_of(instance)
+        if name in relationships
+        and relationships[name].direction is not RelationshipDirection.MANYTOONE
+        and not relationships[name].viewonly
+        and not relationships[name].passive_deletes
+    ]
+    if any(state.attrs[name].history.has_changes() for name in names):
+        await session.flush()
+    if names:
+        session.expire(instance, names)
+
+
+@contextmanager
+def criteria_count_in_relationships(session: AsyncSession, criteria: Sequence[LoaderCriteriaOption]) -> Generator[None]:
+    """
+    Let `criteria` count in each relationship that `session` loads while the block runs.
+
+    For a deletion, which loads the rows that go along. SQLAlchemy hands the criteria of a statement on to these only
+    from an object that the statement has made, and not from one that the session held before. Then a row that the
+    criteria hide would be deleted without a word.
+    """
+    handed_on = [option for option in criteria if option.propagate_to_loaders]
+    if not handed_on:
+        yield
+        return
+    sync_session = _session_itself(session).sync_session
+
+    def add(state: ORMExecuteState) -> None:
+        """Add them to a statement that loads a relationship."""
+        if state.is_select and state.is_relationship_load:
+            state.statement = state.statement.options(*handed_on)
+
+    event.listen(sync_session, "do_orm_execute", add)
+    try:
+        yield
+    finally:
+        event.remove(sync_session, "do_orm_execute", add)
 
 
 def _as_in_a_key(value: object, column_type: TypeEngine[Any]) -> object:

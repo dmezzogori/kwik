@@ -104,7 +104,7 @@ async def export_items(page: ExportPage, context: UserContext) -> Page[MyModel]:
 
 ### A list of a statement of your own {#own-statement}
 
-`get_multi()` lists the whole table. For a list of some of its rows, write the select, and give it to `paginate()`. It returns the total and the page by the same rules: the filters are checked and converted, the sort is checked, and `select_options` are loaded.
+`get_multi()` lists the whole table. For a list of some of its rows, write the select, and give it to `paginate()`. It returns the total and the page by the same rules: the filters are checked and converted, the sort is checked, and the [options for lists](#options) are loaded.
 
 ```python
 from typing import Any
@@ -132,7 +132,7 @@ async def read_products(store_id: int, q: ListQuery, context: UserContext) -> Pa
 - **It has no `LIMIT`, `OFFSET` or `DISTINCT`**: these go into the `in_(...)` too. `paginate()` raises `TypeError` for them, and for a select of anything else than the model, such as an alias of it.
 - **It locks no rows.** A `with_for_update()` raises `TypeError`, since the count would lock every row that matches. Lock the rows of the page after you have read them.
 - **An order of the statement** counts when the client asks for none, before [`list_default_sort`](#expressions). The primary key comes last in any case.
-- **Loader options of the statement** stay beside `select_options`, so a list can load more than `get()` does. It cannot load the same relationship in another way: SQLAlchemy raises an error for that. A condition goes into `where()`: the total does not see a `with_loader_criteria()` of the statement, only one in `select_options`.
+- **Loader options of the statement** stay beside those of the class for lists, so a list can load more than the others do. It cannot load the same relationship in another way: SQLAlchemy raises an error for that. A condition goes into `where()`: the total does not see a `with_loader_criteria()` of the statement, only one of the class.
 - **Parameters of your method** come before a `/`, as `store_id` here. Without it a client could send `?filter_key=store_id`, and the request would end with an error 500.
 - **To leave a filter out, do not give it.** `status=None` finds the rows that have no status.
 - **`limit=None`** gives all rows, as for an export.
@@ -236,8 +236,8 @@ if sort:
 
 All of them but `filtered()` are coroutines. They take keyword arguments only, except for the statement of `paginate()` and `filtered()`.
 
-- `get(entity_id, context)` → Model | None: Fetch by id. No row has an id that is too large for its column, so that is `None` too, and not an error of PostgreSQL.
-- `get_if_exist(entity_id, context)` → Model: Fetch by id or raise `EntityNotFoundError`.
+- `get(entity_id, context, options=None)` → Model | None: Fetch by id, with [`options`](#options) for this call. No row has an id that is too large for its column, so that is `None` too, and not an error of PostgreSQL.
+- `get_if_exist(entity_id, context, options=None)` → Model: The same, or raise `EntityNotFoundError`.
 - `get_multi(context, skip=0, limit=100, sort=None, **filters)` → `(count, list[Model])`: List with pagination/sorting/filters.
 - `paginate(statement, context, skip=0, limit=100, sort=None, search=None, **filters)` → `(count, list[Model])`: The same for the rows that [a statement of your own](#own-statement) selects, with a [search](#search).
 - `filtered(statement, search=None, **filters)` → `Select`: The statement with the filters and the search of a list, [for every match without a page](#own-statement). No coroutine.
@@ -245,7 +245,7 @@ All of them but `filtered()` are coroutines. They take keyword arguments only, e
 - `create_if_not_exist(obj_in, context, filters: dict[str, str], raise_on_error=False)` → Model: Insert or return existing; raises `DuplicatedEntityError` if `raise_on_error=True` and a match exists. When another transaction creates the user, role or permission at the same time, `crud_users`, `crud_roles` and `crud_permissions` return that one. The names of roles and permissions are stored in lower case and without spaces around them, and the domain of an email in lower case. The three find a row here also by the name or the email as you wrote it, and so does `get_by_name`. `crud_users.get_by_email` compares exactly with the email that is stored.
 - `update(entity_id, obj_in, context)` → Model: Update a row with the fields that the client has sent; applies `last_modifier_user_id` if available. In its schema write `name: Given[str] = None`, with `Given` of `kwik.schemas`, for a column that needs a value: the client may leave the field out, and a null is a 422. With `str | None` a null reaches the column, and takes its value away if the column may be empty.
 - `create_from_values(values, context)` and `update_from_values(entity_id, values, context)` → Model: The same from a mapping of attributes to values, [for what the server decides](#server-values).
-- `delete(entity_id, context)` → Model: Delete and return the deleted object.
+- `delete(entity_id, context, options=())` → Model: Delete and return the deleted object, [without its relationships](#options) unless `options` name them.
 
 `create()` and `update()` flush the row and return it read again from the database, so the values that the database made, such as `id` and `creation_time`, can be read at once. None of the methods commits: the [request does](writing-endpoints.md#dependencies).
 
@@ -296,18 +296,78 @@ class ProductCRUD(AutoCRUD[UserCtx, Product, ProductCreate, ProductUpdate, int])
 
 `get()`, `get_if_exist()`, `get_multi()` and `create_if_not_exist()` read with the options, and `create()` and `update()` return the object with them loaded. The options also load deferred columns (`undefer`).
 
-The methods of Kwik that list users, roles or permissions by what they have to do with each other apply the options of the class for the rows that they return: `crud_roles.get_users_with()` and `get_users_without()` those of `crud_users`, `crud_users.get_roles()` those of `crud_roles`, and so on. So do the routes that answer with them, as `GET /roles/{id}/users`. Options that leave rows out, as `with_loader_criteria`, leave them out of these lists too. They do not change what somebody may do: `has_permissions()`, `has_roles()` and the [escalation guard](authentication.md#escalation-guard) count every row.
-
-`update()` reads the row again after the write and unloads every relationship of its object that `select_options` does not name, also one that a query of your own had loaded before. If a response contains it, name it in `select_options`, or load it again after the update with `await context.session.refresh(product, ["creator"])`. An update that replaces a whole collection needs that collection in `select_options` too.
+`update()` reads the row again after the write and unloads every relationship of its object that `select_options` does not name, also one that a query of your own had loaded before. If a response contains it, name it in `select_options`, or load it again after the update with `await context.session.refresh(product, ["creator"])`.
 
 What `get()` does with an object that the session already holds depends on the options:
 
-- Without `select_options` it returns the held object and sends no query.
-- With them it reads the row again. The object then has the current values of the row and the relationships that the options name; others that it had loaded are unloaded. Changes that you made to it are flushed first, so they stay. If the row is gone, or the options leave it out, the answer is `None`, and the object keeps what it had.
+- Without any, of the class or of the call, it returns the held object and sends no query.
+- With some it reads the row again. The object then has the current values of the row and the relationships that the options name; others that it had loaded are unloaded. Changes that you made to it are flushed first, so they stay. If the row is gone, or the options leave it out, the answer is `None`, and the object keeps what it had.
+- With `options=()` and a [`with_loader_criteria`](#criteria) in `select_options` it asks the database whether the row is there, and returns the held object as it is.
 
 `get()` and `update()` read only that one row again. The options may reach other rows that the session holds, such as the user in `product.creator`. These keep the relationships that they have loaded and the changes that are not saved yet. They also keep the values of their columns, when somebody else has changed the row since: `await context.session.refresh(product.creator)` reads one again, and unloads its relationships.
 
 A rule about rights may go by such rows, as a `permission_names` that reads `user.roles`. In a session that stays open for long it sees them as they were. Before you ask it again there, call [`authenticate_from_payload`](authentication.md#open-connections), which reads everything again that the options of `crud_users` reach, or take a new session. That check does not leave the other rows alone: it unloads from each row that it reads again the relationships that the options do not name, so that a rule which loads them itself finds the current ones.
+
+### Options for each purpose {#options}
+
+A list often shows less than the page about one row, and a deletion shows nothing at all. `list_options` are for lists, `update_options` for the row that an update is about to change, and each call of `get()`, `get_if_exist()` and `delete()` takes `options` of its own:
+
+```python
+from sqlalchemy.orm import joinedload, selectinload
+
+
+class ProductCRUD(AutoCRUD[UserCtx, Product, ProductCreate, ProductUpdate, int]):
+    select_options = (joinedload(Product.creator), selectinload(Product.reviews))
+    list_options = (joinedload(Product.creator),)
+
+
+crud_products = ProductCRUD()
+
+product = await crud_products.get_if_exist(entity_id=1, context=context, options=())  # its columns alone
+```
+
+| Call | Loads |
+|---|---|
+| `get()`, `get_if_exist()` | its `options`, or `select_options` without any |
+| `create_if_not_exist()`, and what `create()`, `update()`, `create_from_values()` and `update_from_values()` return | `select_options` |
+| `get_multi()`, `paginate()`, and the lists that Kwik makes itself | `list_options`, or `select_options` if the class has none |
+| `update()` and `update_from_values()`, before they write | `update_options` |
+| `delete()` | its `options`, by default nothing |
+| `crud_users.get_by_email()`, and so the login with a password, the link for a forgotten password and the reset | nothing |
+
+- **`options` take the place of those of the class**, and do not add to them. `options=()` loads nothing, and so does `list_options = ()` in every list.
+- **The lists that Kwik makes itself** are those of users, roles or permissions by what they have to do with each other. They apply the options of the class for the rows that they return: `crud_roles.get_users_with()` and `get_users_without()` those of `crud_users`, `crud_users.get_roles()` those of `crud_roles`, and so on. So do the routes that answer with them, as `GET /roles/{id}/users`.
+- **Name in `update_options`** a relationship that is read while the update sets the values, as by a `@validates` of the model, and a collection that it replaces as a whole. Without any, an update takes an object that the session holds as it is, and does not read it again before it writes.
+- **An answer with the deleted row** that shows a relationship needs `options=crud_products.select_options` in the call of `delete()`. Without it such a request usually ends with a [500](writing-endpoints.md#relationships), and the row stays.
+
+### Rows that the options leave out {#criteria}
+
+A `with_loader_criteria` in `select_options` says which rows there are, and not what is loaded. So it counts in every call of the table, whatever the other options are:
+
+```python
+from sqlalchemy.orm import with_loader_criteria
+
+
+class ProductCRUD(AutoCRUD[UserCtx, Product, ProductCreate, ProductUpdate, int]):
+    select_options = (with_loader_criteria(Product, Product.status != "withdrawn"),)
+```
+
+`get()` finds no product that is withdrawn, no list has one, and `update()` and `delete()` raise `EntityNotFoundError` for it. A user whom such an option of `crud_users` hides cannot sign in. One in `list_options` counts in the lists alone. An inner join, as `joinedload(Product.brand, innerjoin=True)`, leaves rows out too, but only in the calls that load it: write a criteria for a rule about which rows there are.
+
+It does not change what somebody may do: `has_permissions()`, `has_roles()` and the [escalation guard](authentication.md#escalation-guard) count every row.
+
+`delete()` takes along the rows that the mapping says, all of them, also when the session holds only some. But it deletes none unseen that a criteria hides, as a review that is withdrawn. PostgreSQL then refuses to delete the product, with an `IntegrityError`. If such rows should go too, let the database delete them: that takes an `ON DELETE` in the foreign key, and with `passive_deletes=True` SQLAlchemy leaves them to it and does not read them first:
+
+```python
+class Product(Base, RecordInfoMixin):
+    ...
+    reviews: Mapped[list[Review]] = relationship(cascade="all, delete-orphan", passive_deletes=True)
+
+
+class Review(Base):
+    ...
+    product_id: Mapped[int] = mapped_column(ForeignKey("products.id", ondelete="CASCADE"))
+```
 
 ## Allowed Fields for List Queries {#allowed-fields}
 
@@ -383,15 +443,40 @@ Use it in routes exactly like the Endpoints guide shows: inject `UserContext`, a
 Override a method to add a business rule, and call `super()` for the rest. Keep it a coroutine with the same name and keyword arguments, `context` included, because the other methods call it that way: `update()` and `delete()` fetch the row with `get_if_exist()`, which reads it with `get()`. A rule in `get()` therefore holds for all of them:
 
 ```python
+from collections.abc import Sequence
+
+from sqlalchemy.sql.base import ExecutableOption
+
+
 class OwnProductCRUD(ProductCRUD):
-    async def get(self, *, entity_id: int, context: UserCtx) -> Product | None:
-        product = await super().get(entity_id=entity_id, context=context)
+    async def get(
+        self, *, entity_id: int, context: UserCtx, options: Sequence[ExecutableOption] | None = None
+    ) -> Product | None:
+        product = await super().get(entity_id=entity_id, context=context, options=options)
         return product if product is not None and product.creator_user_id == context.user.id else None
+```
+
+An override of `get()` or `get_if_exist()` has to take the [`options`](#options) and hand them on, since the other methods give them. A class whose override does not is a `TypeError` when Python reads it, with the line to write. So is one for roles or permissions with a `delete()` that does not take them, because Kwik's routes give them there.
+
+Before a write these options load less than `select_options`. So an override that reads a relationship of the row adds it to what it hands on:
+
+```python
+class SoldProductCRUD(ProductCRUD):
+    async def get_if_exist(
+        self, *, entity_id: int, context: UserCtx, options: Sequence[ExecutableOption] | None = None
+    ) -> Product:
+        wanted = self.select_options if options is None else options
+        product = await super().get_if_exist(
+            entity_id=entity_id, context=context, options=(*wanted, joinedload(Product.creator))
+        )
+        if not product.creator.is_active:
+            raise self.not_found_error(entity_id)
+        return product
 ```
 
 `get_multi()` does not go through `get()`: a rule for lists needs an override of its own, which gives [a statement with the rule](#own-statement) to `paginate()`.
 
-The same holds for somebody whom a rule in `crud_users.get()` [hides](#parts), as an account that is suspended: a bearer token, an API key, a refresh, an impersonation, the link of an invitation and a [login through somebody else](authentication.md#linked-logins) ask it, and refuse whom it does not find. The login with a password and the link for a forgotten password go by `get_by_email()` and do not ask it. Put the rule into both methods, or such a user still gets a token, with which every request that needs the user is refused. With a bearer token or a key `get()` gets a context without a user, since nobody is signed in yet: a rule that reads `context.user.id` there is a `500`, and what the method raises is the answer.
+The same holds for somebody whom a rule in `crud_users.get()` [hides](#parts), as an account that is suspended: a bearer token, an API key, a refresh, an impersonation, the link of an invitation and a [login through somebody else](authentication.md#linked-logins) ask it, and refuse whom it does not find. The login with a password and the link for a forgotten password go by `get_by_email()` and do not ask it. Put the rule into both methods, or such a user still gets a token, with which every request that needs the user is refused. A [`with_loader_criteria`](#criteria) in the `select_options` counts in both. With a bearer token or a key `get()` gets a context without a user, since nobody is signed in yet: a rule that reads `context.user.id` there is a `500`, and what the method raises is the answer.
 
 For an error of your own when no row has the id, override `not_found_error()`, which is no coroutine. `get_if_exist()` raises what it returns, and so do `update()` and `delete()`:
 

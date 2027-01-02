@@ -93,7 +93,7 @@ crud_users = use_crud_users(AppUsers())
 
 People without a company are not colleagues of each other, so `of_company` finds nobody for an empty one.
 
-Kwik reads the user of a request through this object, so with these `select_options` each user has the departments loaded. That is one more statement for each request with a user, and two more for one with an API key, whose user is read again with the options. [The users, roles and permissions of Kwik](autocrud.md#parts) says more about `use_crud_users`, and `CRUDRoles[Role]`, `CRUDPermissions[Permission]` and `CRUDApiKeys[ApiKey]` work in the same way. Without a class in the brackets they work with yours too, and only a type checker does not know it.
+Kwik reads the user of a request through this object, so with these `select_options` each user has the departments loaded. That is one more statement for each request with a user, and two more for one with an API key, whose user is read again with the options. [`list_options`](autocrud.md#options) can load less for lists of users, and change nothing for the user of a request. [The users, roles and permissions of Kwik](autocrud.md#parts) says more about `use_crud_users`, and `CRUDRoles[Role]`, `CRUDPermissions[Permission]` and `CRUDApiKeys[ApiKey]` work in the same way. Without a class in the brackets they work with yours too, and only a type checker does not know it.
 
 ## Types for your endpoints {#types}
 

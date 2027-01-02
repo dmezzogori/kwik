@@ -195,8 +195,9 @@ the one has to catch the other now. For that they run in a savepoint, which is t
 with kwik's own rule.
 
 The `select_options` of `crud_users`, `crud_roles` and `crud_permissions` count in more places: for the user of an API key,
-and for the lists of users, roles and permissions [that belong to each other][select-options], as `GET /roles/{id}/users`.
-Each of these sends the statements that the options need. Options that leave rows out leave them out there too.
+and for the lists of users, roles and permissions [that belong to each other][options], as `GET /roles/{id}/users`, if
+the class has no `list_options`. Each of these sends the statements that the options need. Options that leave rows out
+leave them out there too.
 
 `get` with `select_options`, `create` and `update` read [only their own row][select-options] again. kwik 2.9 read every
 row again that the options reach, and unloaded the relationships of these rows that the options do not name. What changes
@@ -210,6 +211,36 @@ for a related row that the session holds already:
   session holds them. This matters where a session stays open for long, as in a stream: ask again through
   [`authenticate_from_payload`][open-connections], which reads them all again, or take a new session for each check.
   As in kwik 2.9, that check unloads from these rows the relationships that the options do not name.
+
+A CRUD class has [options for each purpose][options] now, and `select_options` no longer load before a write. This may
+need a change of your classes:
+
+- **An override of `get`, `get_if_exist` or `_get` needs the argument `options`**, and has to hand it on. Without it the
+  class is a `TypeError` that has the line to write. In a class for roles or permissions the same goes for `delete`,
+  whose default is an empty tuple. An override with `**kwargs` takes it already. A function that a test puts in the
+  place of one of these methods needs it too:
+
+    ```python
+    async def get(self, *, entity_id, context, options=None):
+        return await super().get(entity_id=entity_id, context=context, options=options)
+    ```
+
+- **An override of `get_if_exist` or `get` that reads a relationship after `super()`** raises in `update` and `delete`,
+  which ask for a row without the `select_options`. It [adds the relationship to the `options`][overriding] that it hands
+  on.
+- **`delete` returns the object without the relationships of `select_options`.** An answer that shows one needs
+  `options=crud_products.select_options` in the call.
+- **`update` and `update_from_values` load the `update_options` before they write**, where they loaded the
+  `select_options`. Name there a relationship that is read while the update sets the values, as by a `@validates`, and a
+  collection that it replaces as a whole. Without them an update takes an object that the session holds as it is, where
+  kwik 2.9 read it again first if the class had `select_options`. So if somebody else has changed a column since, and the
+  update sets the value that the object still has, nothing is written. `await session.refresh(product)` before the update
+  reads the row again.
+- **A `with_loader_criteria` in the `select_options` of `crud_users` keeps somebody from signing in.** The login with a
+  password, the link for a forgotten password and the reset found such a user before, though `get` did not.
+- **`list_options` and `update_options` have a meaning for kwik.** If a class of yours has an attribute of such a name
+  for something else, give it another one. In a mixin that stands behind `AutoCRUD` among the base classes it is hidden
+  by that of kwik: put the mixin first.
 
 The user of an API key is the one that `crud_users.get` finds, with options or without. If your class hides somebody in an
 override of it, their key is a 401 now, where it worked before. [Overriding Methods][overriding] says which
@@ -373,6 +404,7 @@ a class of its own, import that one and not the plain one, see [Models](#models)
 [inviting]: authentication.md#inviting
 [open-connections]: authentication.md#open-connections
 [overriding]: autocrud.md#overriding
+[options]: autocrud.md#options
 [own-models]: own-models.md
 [own-schemas]: writing-endpoints.md#own-schemas
 [own-types]: own-models.md#types

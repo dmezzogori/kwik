@@ -162,7 +162,7 @@ class ProjectCRUD(AutoCRUD[UserCtx, Project, ProjectDefinition, ProjectUpdate, i
     select_options = (joinedload(Project.creator),)
 ```
 
-Use `joinedload` for a single object and `selectinload` for a collection. A query of your own adds the options itself: in a method of the class with `.options(*self.select_options)`, as `get_by_name` in the [walkthrough](#example-projects) does.
+Use `joinedload` for a single object and `selectinload` for a collection. A query of your own adds the options itself: in a method of the class with `.options(*self.select_options)`, as `get_by_name` in the [walkthrough](#example-projects) does. [Other options for lists, for updates and for one call](autocrud.md#options) are possible too. `delete()` loads none by itself: where the answer shows a relationship of the deleted row, give it `options=crud_projects.select_options`.
 
 Without the option, FastAPI cannot build the response: the request fails with a `ResponseValidationError` that names the field, and the client gets a 500. It can go unnoticed at first: a `creator` that the session already holds, such as the current user, is found without a query. If the endpoint itself calls `ProjectProfile.model_validate(project)`, the client gets a 400 “Invalid request”, because Kwik maps `ValueError` to that and pydantic’s error is one. So an unexpected 400 can mean a relationship that was not loaded.
 
@@ -515,7 +515,7 @@ from kwik.exceptions import KwikError
 @projects_router.delete("/{project_id}", response_model=ProjectProfile)
 async def delete_project(project_id: int, context: UserContext) -> Project:
     try:
-        return await crud_projects.delete(entity_id=project_id, context=context)
+        return await crud_projects.delete(entity_id=project_id, context=context, options=crud_projects.select_options)
     except IntegrityError:
         raise KwikError(status.HTTP_409_CONFLICT, "The project still has tasks") from None
 ```
@@ -606,7 +606,8 @@ async def update_project(project_id: int, project_in: ProjectUpdate, context: Us
     dependencies=(has_permission(ProjectPermissions.project_delete),),
 )
 async def delete_project(project_id: int, context: UserContext) -> Project:
-    return await crud_projects.delete(entity_id=project_id, context=context)
+    # `ProjectProfile` contains the creator.
+    return await crud_projects.delete(entity_id=project_id, context=context, options=crud_projects.select_options)
 ```
 
 What you’d have around it, besides the [permissions](#defining-new-permissions):
@@ -933,7 +934,7 @@ Each is a class derived from the one of Kwik for its place, and what you leave o
 - **`self_update` is what an account may change about itself.** Leave out what an administrator should decide, such as a column that says what somebody may do or which rows they see. For the first there is a [guard](authentication.md#rights-by-column), for the second none. Each of its fields has to be in `update` too, because `crud_users.update` gets an object of that class from both routes, with only the sent fields set.
 - **A new email still needs the current password** in `PUT /users/me`. The email that would be written counts, whatever its field is called in the request.
 - **A column of yours on a role or a permission** needs `role_update` and `permission_update` together, when it is created and when it is changed: without both, a request that does so is a `403`. In a creation every column that the client sends counts, and a default that the schema fills in does not. In an update a column that comes back with the value that is stored is no change: a form can send back all that it was shown. For somebody without both permissions it is left out of the write, so a change that somebody else makes meanwhile stays. So somebody with the permission of the route alone can find out by trying what such a column holds, also where the profile leaves it out.
-- **A relationship in a profile** has to be loaded by the `select_options` of `crud_users`, `crud_roles` or `crud_permissions`, see [Relationships in Responses](#relationships). Every route with that profile loads them.
+- **A relationship in a profile** has to be loaded by the `select_options` of `crud_users`, `crud_roles` or `crud_permissions`, see [Relationships in Responses](#relationships). Every route with that profile loads them. A class with [`list_options`](autocrud.md#options) has to name it there too, for the lists.
 - **`exclude` and `only`** work as above.
 
 A schema that could write anything but the columns that it declares is an error when the router is built, and so is a profile that shows the hash of a password. The text names the schema, each field and what to write. All but the last line of the table are about the schemas that write:

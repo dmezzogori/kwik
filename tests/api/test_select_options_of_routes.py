@@ -2,8 +2,8 @@
 The routes whose statement is not that of a CRUD class load what the class for their rows asks for all the same.
 
 Ten routes of kwik list users, roles or permissions by what they have to do with each other. An application shows a
-relationship there as in the other routes, so they apply the `select_options` of `crud_users`, `crud_roles` or
-`crud_permissions`, whichever is in use when the request comes.
+relationship there as in the other routes, so they apply the `list_options` of `crud_users`, `crud_roles` or
+`crud_permissions`, whichever is in use when the request comes, or else its `select_options`.
 """
 
 from http import HTTPStatus
@@ -14,11 +14,14 @@ from sqlalchemy import inspect, select
 from sqlalchemy.orm import joinedload, selectinload, undefer, with_loader_criteria
 
 from kwik._access import ACCESS_ADMINISTRATION
+from kwik.api import PermissionSchemas, RoleSchemas, build_api_router
 from kwik.core.enum import Permissions
 from kwik.crud import CRUDPermissions, CRUDRoles, CRUDUsers, crud_permissions, crud_roles, crud_users
+from kwik.schemas import PermissionProfile, RoleProfile
 from kwik.seed import ADMIN_ROLE
 from kwik.testing import Scenario, captured_statements, using
 from tests.app_models import Permission, Role, User
+from tests.support import serving
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -27,6 +30,7 @@ if TYPE_CHECKING:
 
     from kwik.crud import UserCtx
     from kwik.database import KwikAsyncSession
+    from kwik.settings import BaseKwikSettings
     from kwik.testing import IdentityAwareTestClient
     from kwik.testing.fixtures.factories import PermissionFactory, RoleFactory, UserFactory
 
@@ -35,7 +39,8 @@ ROLE = "bakers"
 OTHER_ROLE = "millers"
 PERMISSION = "bread:bake"
 MEMBER = "baker"
-# One more for the rows of the answer, and one for the user who asks, whom kwik reads through `crud_users`.
+# One more for the rows of the answer, and one for the user who asks, whom kwik reads through `crud_users` and with its
+# `select_options`.
 ONE_MORE, TWO_MORE = 1, 2
 
 
@@ -46,6 +51,18 @@ def _with_options(*options: ExecutableOption) -> dict[type, Any]:
 
         class Own(kind):
             select_options: ClassVar[tuple[ExecutableOption, ...]] = options
+
+        made[kind] = Own()
+    return made
+
+
+def _with_list_options(*options: ExecutableOption) -> dict[type, Any]:
+    """Return an object of each CRUD class with the options for its lists alone, by the class."""
+    made = {}
+    for kind in (CRUDUsers, CRUDRoles, CRUDPermissions):
+
+        class Own(kind):
+            list_options: ClassVar[tuple[ExecutableOption, ...]] = options
 
         made[kind] = Own()
     return made
@@ -66,21 +83,23 @@ async def ids(
     return found
 
 
-@pytest.mark.parametrize(
-    ("path", "part", "options", "more"),
-    [
-        ("/roles/{role}/users", "crud_users", [selectinload(User.roles)], TWO_MORE),
-        ("/roles/{role}/available-users", "crud_users", [selectinload(User.roles)], TWO_MORE),
-        ("/roles/{role}/permissions", "crud_permissions", [selectinload(Permission.roles)], ONE_MORE),
-        ("/roles/{role}/available-permissions", "crud_permissions", [selectinload(Permission.roles)], ONE_MORE),
-        ("/users/{user}/roles", "crud_roles", [selectinload(Role.permissions)], ONE_MORE),
-        ("/users/{user}/permissions", "crud_permissions", [selectinload(Permission.roles)], ONE_MORE),
-        ("/users/me/roles", "crud_roles", [selectinload(Role.permissions)], ONE_MORE),
-        ("/users/me/permissions", "crud_permissions", [selectinload(Permission.roles)], ONE_MORE),
-        ("/permissions/{permission}/roles", "crud_roles", [selectinload(Role.permissions)], ONE_MORE),
-        ("/permissions/{permission}/available-roles", "crud_roles", [selectinload(Role.permissions)], ONE_MORE),
-    ],
-)
+# The ten routes, each with the object whose rows it lists, and an option for one of their relationships.
+LISTS = [
+    ("/roles/{role}/users", "crud_users", selectinload(User.roles)),
+    ("/roles/{role}/available-users", "crud_users", selectinload(User.roles)),
+    ("/roles/{role}/permissions", "crud_permissions", selectinload(Permission.roles)),
+    ("/roles/{role}/available-permissions", "crud_permissions", selectinload(Permission.roles)),
+    ("/users/{user}/roles", "crud_roles", selectinload(Role.permissions)),
+    ("/users/{user}/permissions", "crud_permissions", selectinload(Permission.roles)),
+    ("/users/me/roles", "crud_roles", selectinload(Role.permissions)),
+    ("/users/me/permissions", "crud_permissions", selectinload(Permission.roles)),
+    ("/permissions/{permission}/roles", "crud_roles", selectinload(Role.permissions)),
+    ("/permissions/{permission}/available-roles", "crud_roles", selectinload(Role.permissions)),
+]
+
+
+@pytest.mark.parametrize("is_for_lists", [False, True], ids=["select_options", "list_options"])
+@pytest.mark.parametrize(("path", "part", "option"), LISTS)
 async def test_a_route_sends_one_statement_more_for_a_relationship(  # noqa: PLR0913, PLR0917
     identity_aware_client: IdentityAwareTestClient,
     admin_user: User,
@@ -88,12 +107,14 @@ async def test_a_route_sends_one_statement_more_for_a_relationship(  # noqa: PLR
     ids: dict[str, int],
     path: str,
     part: str,
-    options: list[ExecutableOption],
-    more: int,
+    option: ExecutableOption,
+    *,
+    is_for_lists: bool,
 ) -> None:
     """The answer is the same, and the route asks the object that is in use at the request."""
     kinds = {"crud_users": CRUDUsers, "crud_roles": CRUDRoles, "crud_permissions": CRUDPermissions}
-    own = _with_options(*options)[kinds[part]]
+    own = (_with_list_options if is_for_lists else _with_options)(option)[kinds[part]]
+    more = TWO_MORE if part == "crud_users" and not is_for_lists else ONE_MORE
 
     with captured_statements(session) as before:
         plain = await identity_aware_client.get_as(admin_user, API + path.format(**ids))
@@ -142,6 +163,62 @@ async def test_the_rows_have_what_the_options_load(
             assert len({row.id for row in rows}) == len(rows)
             assert all(relationship not in inspect(row).unloaded for row in rows)
     assert [row.user_count for rows in lists["permissions"] for row in rows] == [1, 1, 1, 0]
+
+
+class _RoleShown(RoleProfile):
+    """A role with its permissions."""
+
+    permissions: list[PermissionProfile]
+
+
+class _PermissionShown(PermissionProfile):
+    """A permission with its roles."""
+
+    roles: list[RoleProfile]
+
+
+async def test_a_deleted_role_or_permission_is_shown_with_what_the_profile_names(
+    settings: BaseKwikSettings,
+    session: KwikAsyncSession,
+    admin_user: User,
+    ids: dict[str, int],
+    role_factory: RoleFactory,
+) -> None:
+    """Both are without any: a role that has some is not deleted, and a permission is taken from its roles first."""
+    empty_id = (await role_factory(name="empty")).id
+    router = build_api_router(
+        role_schemas=RoleSchemas(profile=_RoleShown), permission_schemas=PermissionSchemas(profile=_PermissionShown)
+    )
+    handed_on = []
+
+    class Roles(CRUDRoles):
+        select_options = (selectinload(Role.permissions),)
+
+        async def delete(self, **given: Any) -> Any:  # noqa: ANN401
+            handed_on.append(given["options"])
+            return await super().delete(**given)
+
+    class AllPermissions(CRUDPermissions):
+        select_options = (selectinload(Permission.roles).undefer(Role.user_count),)
+
+        async def delete(self, **given: Any) -> Any:  # noqa: ANN401
+            handed_on.append(given["options"])
+            return await super().delete(**given)
+
+    with using(crud_roles=Roles(), crud_permissions=AllPermissions()):
+        async with serving(router, settings, session) as client:
+            shown = (await client.get_as(admin_user, f"{API}/roles/{empty_id}")).json()
+            role = await client.delete_as(admin_user, f"{API}/roles/{empty_id}")
+            held = (await client.get_as(admin_user, f"{API}/permissions/{ids['permission']}")).json()
+            permission = await client.delete_as(admin_user, f"{API}/permissions/{ids['permission']}")
+
+    assert (role.status_code, permission.status_code) == (HTTPStatus.OK, HTTPStatus.OK)
+    # A deletion loads nothing by itself, though here the session holds both rows with what the profile names.
+    assert handed_on == [Roles.select_options, AllPermissions.select_options]
+    assert role.json() == shown
+    assert shown["permissions"] == []
+    assert [each["name"] for each in held["roles"]] == [ROLE]
+    assert permission.json() == held | {"roles": []}
 
 
 class TestWhatOptionsLeaveOut:

@@ -27,7 +27,7 @@ from tests.app_models import ApiKey, Permission, Role, User
 from tests.models.models_for_audit import Line, Memo
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Callable
+    from collections.abc import AsyncGenerator, Callable, Sequence
 
     from fastapi.requests import HTTPConnection
     from sqlalchemy.ext.asyncio import AsyncSession
@@ -194,10 +194,12 @@ class TestTheUserOfAKey:
             super().__init__()
             self.asked_for: list[int] = []
 
-        async def get(self, *, entity_id: int, context: MaybeUserCtx) -> UserColumns | None:
+        async def get(
+            self, *, entity_id: int, context: MaybeUserCtx, options: Sequence[ExecutableOption] | None = None
+        ) -> UserColumns | None:
             """Note the id."""
             self.asked_for.append(entity_id)
-            return await super().get(entity_id=entity_id, context=context)
+            return await super().get(entity_id=entity_id, context=context, options=options)
 
     class UsersWithRoles(Users):
         """It loads the roles of each user."""
@@ -212,9 +214,11 @@ class TestTheUserOfAKey:
     class KnownUsers(Users):
         """Its `get` hides the same user, and it has no options."""
 
-        async def get(self, *, entity_id: int, context: MaybeUserCtx) -> UserColumns | None:
+        async def get(
+            self, *, entity_id: int, context: MaybeUserCtx, options: Sequence[ExecutableOption] | None = None
+        ) -> UserColumns | None:
             """Find nobody of this name."""
-            user = await super().get(entity_id=entity_id, context=context)
+            user = await super().get(entity_id=entity_id, context=context, options=options)
             return None if user is None or user.name == "Test" else user
 
     async def _verified(self, session: KwikAsyncSession, users: Users) -> UserCtx:

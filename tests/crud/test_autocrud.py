@@ -24,7 +24,7 @@ from tests.app_models import User
 from tests.crud.models_for_tests import DEFAULT_NOTES, Book, Child, Parent, Seat, Shelf
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Sequence
 
     from sqlalchemy import Select
     from sqlalchemy.sql.base import ExecutableOption
@@ -42,8 +42,8 @@ NO_LIST = "UnlistedParentCRUD has no list_allowed_fields"
 NO_STATEMENTS = 0
 # `get_multi` counts the matching rows, then reads the page.
 PAGE_STATEMENTS = 2
-# `update` with options: the load through `get_if_exist` and its selectin, the UPDATE, the reload and its selectin.
-UPDATE_WITH_OPTIONS_STATEMENTS = 5
+# `update` with options of a held object: the UPDATE, the reload and its selectin.
+UPDATE_WITH_OPTIONS_STATEMENTS = 3
 EMPTY_LIMIT = 0
 LARGEST_SMALLINT = 2**15 - 1
 LARGEST_INTEGER = 2**31 - 1
@@ -119,9 +119,11 @@ class JoinedParentCRUD(AutoCRUD[NoUserCtx, Parent, ParentCreate, ParentUpdate, i
 class ScopedParentCRUD(AutoCRUD[NoUserCtx, Parent, ParentCreate, ParentUpdate, int]):
     """CRUD for parents that scopes its rows by overriding `get_if_exist`: only parents named `PARENT_NAME` exist."""
 
-    async def get_if_exist(self, *, entity_id: int, context: NoUserCtx) -> Parent:
+    async def get_if_exist(
+        self, *, entity_id: int, context: NoUserCtx, options: Sequence[ExecutableOption] | None = None
+    ) -> Parent:
         """Return the parent with `entity_id` when it is in scope, else raise as for an unknown id."""
-        parent = await super().get_if_exist(entity_id=entity_id, context=context)
+        parent = await super().get_if_exist(entity_id=entity_id, context=context, options=options)
         if parent.name != PARENT_NAME:
             raise self.not_found_error(entity_id)
         return parent
@@ -156,7 +158,12 @@ class ShelfCRUD(AutoCRUD[NoUserCtx, Shelf, ShelfCreate, ShelfUpdate, int]):
 class NumberedParentCRUD(AutoCRUD[NoUserCtx, Parent, ParentCreate, ParentUpdate, int]):
     """CRUD for parents that are read by a number that is their name, and not by their key."""
 
-    async def _get(self, entity_id: int, context: NoUserCtx) -> Parent | None:
+    async def _get(
+        self,
+        entity_id: int,
+        context: NoUserCtx,
+        options: Sequence[ExecutableOption] | None = None,  # noqa: ARG002
+    ) -> Parent | None:
         """Read the parent whose name is the number."""
         return await context.session.scalar(select(Parent).where(Parent.name == str(entity_id)))
 
@@ -373,10 +380,10 @@ async def test_update_sets_a_column_the_options_leave_deferred(context: NoUserCt
     assert await context.session.scalar(select(Parent.notes).where(Parent.id == created.id)) == NEW_NOTES
 
 
-async def test_update_with_options_loads_before_and_after(
+async def test_update_with_options_loads_after_the_write(
     context: NoUserCtx, count_statements: Callable[[], int]
 ) -> None:
-    """`update` on a held object loads it with the options through `get_if_exist`, updates it, and reloads it."""
+    """`update` takes a held object as it is, updates it, and reloads it with the options."""
     crud = LoadedParentCRUD()
     created = await crud.create(obj_in=ParentCreate(name=PARENT_NAME), context=context)
     before = count_statements()

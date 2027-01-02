@@ -211,7 +211,9 @@ async def delete_permission(permission_id: int, context: UserContext, settings: 
     """
     permission = await _forbid_taking(permission_id, context, settings)
     async with administrator_kept(permission=permission, settings=settings, context=context):
-        return await crud_permissions.delete(entity_id=permission_id, context=context)
+        return await crud_permissions.delete(
+            entity_id=permission_id, context=context, options=crud_permissions.select_options
+        )
 
 
 __all__ = ["permissions_router"]

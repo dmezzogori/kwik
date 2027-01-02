@@ -4,10 +4,16 @@ Complete CRUD operations class for database models.
 Every operation that touches the database is a coroutine. Objects are loaded explicitly: an object a write returns is
 reloaded with the class's ``select_options``, so what the options load (deferred columns they undefer, relationships
 they eager-load) and the database-generated columns are readable without another query.
+
+A list has the ``list_options`` in their place, if the class has any, and the read before an update the
+``update_options``. `get`, `get_if_exist` and `delete` take ``options`` for one call. A ``with_loader_criteria`` of the
+``select_options`` counts in all of them: it says which rows there are, and not what is loaded.
 """
 
 import re
+from annotationlib import Format
 from contextlib import asynccontextmanager, nullcontext
+from inspect import signature
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, ClassVar, NoReturn
 
@@ -27,7 +33,7 @@ from sqlalchemy import (
     type_coerce,
 )
 from sqlalchemy.exc import DataError, NoResultFound
-from sqlalchemy.orm import LoaderCriteriaOption, RelationshipProperty
+from sqlalchemy.orm import RelationshipProperty
 from sqlalchemy.types import NULLTYPE, NullType
 
 from kwik._removed_names import removed_names
@@ -57,7 +63,15 @@ from kwik.models._registry import declared_model
 
 from ._duplicates import refuse_duplicate
 from ._generics import ModelAttribute, resolved, types_for, types_given_to
-from ._loading import held_object, one_or_none, read_again
+from ._loading import (
+    criteria_count_in_relationships,
+    criteria_of,
+    forget_collections,
+    held_object,
+    one_or_none,
+    read_again,
+    tuple_of_options,
+)
 from ._values import who_writes
 from .context import Context
 
@@ -79,6 +93,20 @@ _NO_PARAMETERS = (
     "AutoCRUD[Context, Model, CreateSchema, UpdateSchema, PrimaryKeyType]"
 )
 
+# The methods to which kwik hands `options`, each with the parameters that an override of it has. `get` gives the first
+# two arguments of `_get` by position.
+_READS: Mapping[str, str] = MappingProxyType(
+    {
+        "get": "(self, *, entity_id, context, options=None)",
+        "get_if_exist": "(self, *, entity_id, context, options=None)",
+        "_get": "(self, entity_id, context, options=None)",
+    }
+)
+# The same for a class whose rows a route of kwik deletes with options.
+READS_AND_DELETION: Mapping[str, str] = MappingProxyType(
+    {**_READS, "delete": "(self, *, entity_id, context, options=())"}
+)
+
 
 def _always_has_a_user(context: object) -> bool:
     """Return whether the user of a context, given as its type, is one with the columns of kwik, and never None."""
@@ -89,6 +117,9 @@ def _always_has_a_user(context: object) -> bool:
 
 class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, UpdateSchemaType: BaseModel, PkType]:
     """Complete CRUD implementation combining create, read, update, and delete operations."""
+
+    # The methods that kwik gives ``options``, each with what an override of it takes.
+    _takes_options: ClassVar[Mapping[str, str]] = _READS
 
     if TYPE_CHECKING:
         model: type[ModelType]
@@ -109,13 +140,42 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
     # search. Whoever may list the rows can read such a field letter by letter, also when `list_allowed_fields` does
     # not name it, so name only what the response shows.
     list_search_fields: ClassVar[Sequence[str]] = ()
-    # Loader options applied to the read paths (get/get_if_exist/get_multi) and to the reload after
-    # create/update, e.g. undeferring column properties the read schema serializes.
+    # Loader options for a row: for `get`, `get_if_exist` and `create_if_not_exist`, and for the reload after a create
+    # or an update, e.g. undeferring column properties the read schema serializes. A `with_loader_criteria` among them
+    # says which rows there are, and counts in every call, whatever the options below or those of the call are.
     select_options: ClassVar[tuple[ExecutableOption, ...]] = ()
+    # Loader options for the rows of a list: for `get_multi` and `paginate`, and for the lists of users, roles and
+    # permissions that kwik makes itself. None is `select_options`, and an empty tuple loads nothing.
+    list_options: ClassVar[tuple[ExecutableOption, ...] | None] = None
+    # Loader options for the row that an update is about to change, such as a relationship that a validator of the model
+    # reads, or a collection that the update replaces. What `update` returns has `select_options`.
+    update_options: ClassVar[tuple[ExecutableOption, ...]] = ()
     # Whether create and update, also those from values, raise `DuplicatedEntityError` where a unique constraint or
     # unique index of the model refuses the row, as `refuse_duplicate` does. Off, the `IntegrityError` of the database
     # is raised, and ends the transaction. On, each write sends a savepoint.
     refuse_duplicates: ClassVar[bool] = False
+
+    def __init_subclass__(cls, **further: Any) -> None:  # noqa: ANN401 - what a class statement may give
+        """
+        Refuse an override that does not take the ``options`` that kwik gives it: here, and not at the first request.
+
+        Raises:
+            TypeError: If there is one, of the class itself or of a mixin. The text has the line to write
+
+        """
+        super().__init_subclass__(**further)
+        for name, parameters in cls._takes_options.items():
+            try:
+                taken = signature(getattr(cls, name), annotation_format=Format.FORWARDREF).parameters
+            except TypeError, ValueError:  # nothing that can be called, or nothing that says how
+                continue
+            if "options" not in taken and not any(each.kind is each.VAR_KEYWORD for each in taken.values()):
+                owner = next(each for each in cls.__mro__ if name in vars(each))
+                msg = (
+                    f"{owner.__name__}.{name} needs the argument options, and has to hand it on: "
+                    f"async def {name}{parameters}"
+                )
+                raise TypeError(msg)
 
     def __init__(self) -> None:
         """
@@ -251,6 +311,18 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
                 f"{self.model.__name__}, and is not in list_expressions",
             )
 
+    def _with_criteria(self, options: Sequence[ExecutableOption] | None) -> tuple[ExecutableOption, ...]:
+        """Return `options`, or `select_options` for None, with the criteria of `select_options`, none of them twice."""
+        own = tuple_of_options(self.select_options)
+        if options is None:
+            return own
+        given = tuple_of_options(options)
+        return (*given, *(each for each in criteria_of(own) if each not in given))
+
+    def _options_of_lists(self) -> tuple[ExecutableOption, ...]:
+        """Return the options for a list of the rows, which `options_of` gives to the other classes of kwik too."""
+        return self._with_criteria(self.list_options)
+
     def _row_statement(self, primary_key: Sequence[object], options: Sequence[ExecutableOption]) -> Select[ModelType]:
         """
         Return a select of the row with `primary_key` that applies `options`.
@@ -331,17 +403,23 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
             raise NoResultFound(msg)
         return reloaded
 
-    async def get(self, *, entity_id: PkType, context: Ctx) -> ModelType | None:
+    async def get(
+        self, *, entity_id: PkType, context: Ctx, options: Sequence[ExecutableOption] | None = None
+    ) -> ModelType | None:
         """
         Get single record by primary key entity ID.
 
         An ID that the column of the primary key cannot hold has no record: the answer is None, without a query.
 
-        Without ``select_options`` an object the session already holds is returned without a query. With them, the
+        ``options`` are loader options for this call, in place of ``select_options``. An empty tuple loads nothing but
+        the row. The criteria of ``select_options`` count all the same.
+
+        Without any options an object the session already holds is returned without a query. With them, the
         row is selected with the options, and a held object is read again, so that it matches the row. A loaded
         relationship that the options do not name is unloaded, as `update` describes. With autoflush on, the held
         object's pending changes are flushed first and survive; with autoflush off, the reload overwrites them. When no
-        row is found, the held object keeps what it had, pending changes too.
+        row is found, the held object keeps what it had, pending changes too. With an empty tuple and a criteria the
+        database is asked whether the row is there, and a held object is returned as it is.
 
         Only this row is read again. Another object of the session keeps its columns, also when somebody else has
         changed its row since, and what it has loaded: ``await session.refresh(other)`` reads its columns again, and
@@ -352,7 +430,7 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
         A subclass that reads the row another way overrides `_get`, and may differ from this: `CRUDRoles` leaves a held
         role as it is and refreshes only its ``user_count``.
         """
-        return await self._get(entity_id, context)
+        return await self._get(entity_id, context, options=options)
 
     def _key_values(self, entity_id: object) -> Sequence[object]:
         """
@@ -366,7 +444,9 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
             return [entity_id.get(mapper.get_property_by_column(column).key) for column in mapper.primary_key]
         return entity_id if isinstance(entity_id, (tuple, list)) else (entity_id,)
 
-    async def _get(self, entity_id: PkType, context: Ctx) -> ModelType | None:
+    async def _get(
+        self, entity_id: PkType, context: Ctx, options: Sequence[ExecutableOption] | None = None
+    ) -> ModelType | None:
         """Read the record with primary key `entity_id`, as `get` describes."""
         columns = inspect(self.model).primary_key
         # The session refuses a key with too many or too few values.
@@ -375,11 +455,14 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
             for value, column in zip(self._key_values(entity_id), columns, strict=False)
         ):
             return None
-        if not self.select_options:
+        given = None if options is None else tuple_of_options(options)
+        wanted = self._with_criteria(given)
+        if not wanted:
             return await context.session.get(self.model, entity_id)
         key = self._key_values(entity_id)
-        statement = self._row_statement(key, self.select_options)
-        held = held_object(context.session, self.model, key)
+        statement = self._row_statement(key, wanted)
+        # A call that asks for nothing wants the object as the session has it, if the criteria let the row pass.
+        held = None if given == () else held_object(context.session, self.model, key)
         return await read_again(context.session, held, statement, lambda each: self._all(each, context))
 
     async def get_multi(
@@ -430,9 +513,9 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
         condition on other rows with ``in_`` or ``exists()``.
 
         An order of the statement counts when there is no `sort`, before `list_default_sort`; the primary key comes
-        after either. Its loader options stay beside `select_options`, and can load what these do not. SQLAlchemy
-        refuses to load a relationship in two ways. The total does not see a ``with_loader_criteria`` of the statement,
-        only one of `select_options`: a condition goes into ``where``. Without a `limit` the page has every row.
+        after either. Its loader options stay beside those of the class for lists, and can load what these do not.
+        SQLAlchemy refuses to load a relationship in two ways. The total does not see a ``with_loader_criteria`` of the
+        statement, only one of the class: a condition goes into ``where``. Without a `limit` the page has every row.
 
         With a `search` the rows have its text in one of the `list_search_fields`, whatever the case. The spaces around
         it do not count, and when nothing is left there is no search. No character is a wildcard.
@@ -495,7 +578,8 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
 
         `get_multi` calls this and not `paginate`, which a class of an application may have had before kwik.
         """
-        matching = self._list_narrow(statement.options(*self.select_options), filters, search)
+        options = self._options_of_lists()
+        matching = self._list_narrow(statement.options(*options), filters, search)
         if sort:
             ordered = matching.order_by(None).order_by(*(self._list_order(*wanted) for wanted in sort))
         else:
@@ -506,8 +590,7 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
         await self._check_addresses(filters, context)
         total = select(func.count()).select_from(matching.order_by(None).subquery())
         # Of the options, only these change which rows there are, and a statement gives none to the one around it.
-        criteria = (option for option in self.select_options if isinstance(option, LoaderCriteriaOption))
-        count = await context.session.execute(total.options(*criteria))
+        count = await context.session.execute(total.options(*criteria_of(options)))
         return count.scalar() or 0, await self._all(ordered.offset(cap_rows(skip)).limit(cap_rows(limit)), context)
 
     async def _check_addresses(self, filters: Mapping[str, object], context: Ctx) -> None:
@@ -620,9 +703,11 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
             if not named or mapper.get_property_by_column(column).key not in named
         ]
 
-    async def get_if_exist(self, *, entity_id: PkType, context: Ctx) -> ModelType:
-        """Get record by entity ID or raise `EntityNotFoundError` if it doesn't exist."""
-        r = await self.get(entity_id=entity_id, context=context)
+    async def get_if_exist(
+        self, *, entity_id: PkType, context: Ctx, options: Sequence[ExecutableOption] | None = None
+    ) -> ModelType:
+        """Get record by entity ID, as `get` does, or raise `EntityNotFoundError` if it doesn't exist."""
+        r = await self.get(entity_id=entity_id, context=context, options=options)
         if r is None:
             raise self.not_found_error(entity_id)
         return r
@@ -749,8 +834,9 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
         Update existing record by entity ID, flush it, and return it reloaded with ``select_options``.
 
         The record is fetched through ``get_if_exist``, so a subclass that overrides it (to scope the rows, for
-        example) scopes ``update`` too; with ``select_options`` that fetch loads them, before the reload does again.
-        An update that replaces a whole collection needs that collection loaded first: name it in ``select_options``.
+        example) scopes ``update`` too. That fetch loads the ``update_options``, and without any it takes an object
+        that the session holds as it is. An update that replaces a whole collection needs that collection loaded first:
+        name it in ``update_options``.
 
         The reload unloads every relationship of the object that was loaded before, except those that
         ``select_options`` name or that the mapping itself loads. So name all that you read after the update in
@@ -765,7 +851,7 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
                 new values. The update is flushed then
 
         """
-        db_obj = await self.get_if_exist(entity_id=entity_id, context=context)
+        db_obj = await self.get_if_exist(entity_id=entity_id, context=context, options=self.update_options)
         # Check the class, not the object: reading an unloaded attribute of the object would load it, which an
         # async session cannot do implicitly. Setting it needs no load.
         mapped_class = type(db_obj)
@@ -786,17 +872,31 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
             DuplicatedEntityError: As `create`
 
         """
-        db_obj = await self.get_if_exist(entity_id=entity_id, context=context)
+        db_obj = await self.get_if_exist(entity_id=entity_id, context=context, options=self.update_options)
         unknown = sorted(name for name in values if not hasattr(type(db_obj), name))
         if unknown:
             msg = f"{type(db_obj).__name__} has no {', '.join(map(repr, unknown))}"
             raise TypeError(msg)
         return await self._change_row(db_obj, values, context)
 
-    async def delete(self, *, entity_id: PkType, context: Ctx) -> ModelType:
-        """Delete record by entity ID and return the deleted object."""
-        obj = await self.get_if_exist(entity_id=entity_id, context=context)
+    async def delete(self, *, entity_id: PkType, context: Ctx, options: Sequence[ExecutableOption] = ()) -> ModelType:
+        """
+        Delete record by entity ID and return the deleted object.
 
-        await context.session.delete(obj)
-        await context.session.flush()
+        The object has its columns, and what ``options`` load. Without any, no relationship is loaded for the caller:
+        an answer that shows one needs ``options=self.select_options``.
+
+        The mapping says which rows go along. All of them do, also when the session holds only some: without
+        ``options`` a collection that it has loaded is read again. But a row that a criteria of ``select_options``
+        hides is not deleted unseen. Unless the database deletes it itself, by its ``ON DELETE``, it refuses the
+        deletion then, with an ``IntegrityError``.
+        """
+        given = tuple_of_options(options)
+        obj = await self.get_if_exist(entity_id=entity_id, context=context, options=given)
+        # With options the row was read again just now, and what it has loaded is current.
+        if not given:
+            await forget_collections(context.session, obj)
+        with criteria_count_in_relationships(context.session, criteria_of(self.select_options)):
+            await context.session.delete(obj)
+            await context.session.flush()
         return obj

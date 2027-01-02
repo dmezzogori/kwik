@@ -237,6 +237,74 @@ blocking = false
 note = ""
 
 [[symbol]]
+name = "kwik.crud.autocrud.AutoCRUD.delete"
+kind = "method"
+fate = "coroutine"
+aliases = ["kwik.crud.AutoCRUD.delete"]
+instance_of = ""
+bases = []
+added_params = ["options"]
+optional_params = ["options"]
+replacement = ""
+context_manager = false
+blocking = false
+note = "Awaited; options are what this call loads, by default nothing; an override in a class for roles or permissions has to take them"
+
+[[symbol]]
+name = "kwik.crud.autocrud.AutoCRUD.get"
+kind = "method"
+fate = "coroutine"
+aliases = ["kwik.crud.AutoCRUD.get"]
+instance_of = ""
+bases = []
+added_params = ["options"]
+optional_params = ["options"]
+replacement = ""
+context_manager = false
+blocking = false
+note = "Awaited; options are what this call loads, by default select_options; an override has to take them"
+
+[[symbol]]
+name = "kwik.crud.autocrud.AutoCRUD.get_if_exist"
+kind = "method"
+fate = "coroutine"
+aliases = ["kwik.crud.AutoCRUD.get_if_exist"]
+instance_of = ""
+bases = []
+added_params = ["options"]
+optional_params = ["options"]
+replacement = ""
+context_manager = false
+blocking = false
+note = "Awaited; options are what this call loads, by default select_options; an override has to take them"
+
+[[symbol]]
+name = "kwik.crud.autocrud.AutoCRUD.list_options"
+kind = "attribute"
+fate = "new"
+aliases = ["kwik.crud.AutoCRUD.list_options"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Loader options for the rows of lists, in place of select_options"
+
+[[symbol]]
+name = "kwik.crud.autocrud.AutoCRUD.update_options"
+kind = "attribute"
+fate = "new"
+aliases = ["kwik.crud.AutoCRUD.update_options"]
+instance_of = ""
+bases = []
+added_params = []
+replacement = ""
+context_manager = false
+blocking = false
+note = "Loader options for the row that an update is about to change"
+
+[[symbol]]
 name = "kwik.crud.context.Context"
 kind = "class"
 fate = "retyped"
@@ -261,6 +329,20 @@ replacement = "kwik.crud.CRUDPermissions"
 context_manager = false
 blocking = false
 note = ""
+
+[[symbol]]
+name = "kwik.crud.permissions.CRUDPermissions.delete"
+kind = "method"
+fate = "coroutine"
+aliases = ["kwik.crud.CRUDPermissions.delete", "kwik.crud.crud_permissions.delete", "kwik.crud.permissions.crud_permissions.delete"]
+instance_of = ""
+bases = []
+added_params = ["options"]
+optional_params = ["options"]
+replacement = ""
+context_manager = false
+blocking = false
+note = "Awaited; options are what this call loads, by default nothing; an override has to take them"
 
 [[symbol]]
 name = "kwik.crud.roles.CRUDRole"

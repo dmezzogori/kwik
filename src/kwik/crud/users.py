@@ -60,7 +60,7 @@ from kwik.schemas import UserPasswordChange, UserProfileUpdate, UserRegistration
 from kwik.settings import _current_settings, _require_settings
 
 from ._duplicates import refuse_duplicate, savepoint
-from ._loading import loaded_of, one_or_none, options_of, roles_with_user_count
+from ._loading import criteria_of, loaded_of, one_or_none, options_of, roles_with_user_count
 from ._names import ExactName, by_each_spelling, email_spelling, exact_names, schema_spelling
 from ._query import is_out_of_range
 from ._values import values_from
@@ -524,8 +524,13 @@ class CRUDUsers[U: UserColumns = UserColumns](AutoCRUD[MaybeUserCtx, U, UserRegi
             return await super()._find_by_filters(filters, context)
 
     async def get_by_email(self, *, email: str, context: MaybeUserCtx) -> U | None:
-        """Get user by email address, which is compared exactly with the one that is stored."""
-        stmt = select(self.model).where(self.model.email == email)
+        """
+        Get user by email address, which is compared exactly with the one that is stored.
+
+        The login, the link for a forgotten password and the reset read the user with it, and show nothing that the
+        ``select_options`` load. So these do not apply, but for their criteria: a user whom these hide is not found.
+        """
+        stmt = select(self.model).where(self.model.email == email).options(*criteria_of(self.select_options))
         return (await context.session.execute(stmt)).scalar_one_or_none()
 
     def _values_of_schema(self, obj_in: BaseModel, *, exclude_unset: bool) -> dict[str, Any]:
@@ -1035,7 +1040,7 @@ class CRUDUsers[U: UserColumns = UserColumns](AutoCRUD[MaybeUserCtx, U, UserRegi
 
         One query: the permissions of each active role the user holds, role by role in assignment order. A class that
         overrides `permission_names` gets the rows with those names, in the order of the names; one that has no row is
-        held all the same, and not listed. They come with the ``select_options`` of `crud_permissions`, each of which
+        held all the same, and not listed. They come with the options of `crud_permissions` for lists, each of which
         may send another query.
         """
         if self._is_kwiks_own("permission_names"):
@@ -1063,8 +1068,8 @@ class CRUDUsers[U: UserColumns = UserColumns](AutoCRUD[MaybeUserCtx, U, UserRegi
 
         One query, which also loads each role's current ``user_count``, so the roles serialize as role profiles.
         A deactivated role is held by no one. ``user.roles`` stays the raw
-        assignment list, for screens that manage assignments. The roles come with the ``select_options`` of
-        `crud_roles`, each of which may send another query.
+        assignment list, for screens that manage assignments. The roles come with the options of
+        `crud_roles` for lists, each of which may send another query.
         """
         return await roles_with_user_count(context.session, self._roles_of(user).options(*options_of("crud_roles")))
 

@@ -36,12 +36,15 @@ from ._loading import one_or_none, options_of, reload_loaded, roles_with_user_co
 from ._names import by_each_spelling
 from ._query import is_out_of_range
 from ._values import values_from
-from .autocrud import AutoCRUD
+from .autocrud import READS_AND_DELETION, AutoCRUD
 from .context import UserCtx
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping, Sequence
+
     from pydantic import BaseModel
     from sqlalchemy import Select
+    from sqlalchemy.sql.base import ExecutableOption
 
     from kwik.models import PermissionColumns, UserColumns
 
@@ -55,6 +58,9 @@ class CRUDRoles[R: RoleColumns = RoleColumns](AutoCRUD[UserCtx, R, RoleDefinitio
     # Expose only safe/public fields for list filtering/sorting
     list_allowed_fields: ClassVar[set[str]] = {"id", "name", "is_active"}
 
+    # The routes of kwik call `delete` with options, for a profile that shows a relationship.
+    _takes_options: ClassVar[Mapping[str, str]] = READS_AND_DELETION
+
     # Role reads serialize ``RoleProfile.user_count``, a column property deferred at the model level. Every select of
     # roles the class runs goes through `_all`, which selects the current count next to each role, so no
     # ``select_options`` are needed for it.
@@ -63,19 +69,21 @@ class CRUDRoles[R: RoleColumns = RoleColumns](AutoCRUD[UserCtx, R, RoleDefinitio
         """Run `statement`, a select of roles, and return each role once, with its current ``user_count`` loaded."""
         return await roles_with_user_count(context.session, statement)
 
-    async def _get(self, entity_id: int, context: UserCtx) -> R | None:
+    async def _get(
+        self, entity_id: int, context: UserCtx, options: Sequence[ExecutableOption] | None = None
+    ) -> R | None:
         """
         Read the role with ID `entity_id`, with its current ``user_count`` loaded, in one query.
 
         `get` reads through it. The role is selected even when the session holds it, so the count is current; what
-        else it has loaded stays as it was. ``select_options`` apply to the select.
+        else it has loaded stays as it was. ``options`` apply to the select, or else ``select_options``.
         """
         if is_out_of_range(entity_id, self.model.id.type):
             return None
         statement = (
             select(self.model)
             .where(self.model.id == literal(entity_id, self.model.id.type))
-            .options(*self.select_options)
+            .options(*self._with_criteria(options))
         )
         return one_or_none(await self._all(statement, context))
 
@@ -135,7 +143,7 @@ class CRUDRoles[R: RoleColumns = RoleColumns](AutoCRUD[UserCtx, R, RoleDefinitio
         """
         Get all users associated with a specific role, in assignment order, in one query.
 
-        They come with the ``select_options`` of `crud_users`, each of which may send another one.
+        They come with the options of `crud_users` for lists, each of which may send another one.
         """
         stmt = (
             select(declared.User)
@@ -151,7 +159,7 @@ class CRUDRoles[R: RoleColumns = RoleColumns](AutoCRUD[UserCtx, R, RoleDefinitio
         Get all users not involved in the given role, each once, including users with no role.
 
         Nobody is involved in a role that does not exist, so then they are all users. They come with the
-        ``select_options`` of `crud_users`.
+        options of `crud_users` for lists.
         """
         stmt = select(declared.User).options(*options_of("crud_users"))
         if not is_out_of_range(role_id, UserRole.role_id.type):
@@ -173,7 +181,7 @@ class CRUDRoles[R: RoleColumns = RoleColumns](AutoCRUD[UserCtx, R, RoleDefinitio
         """
         Get all permissions assigned to a specific role, in assignment order, in one query.
 
-        They come with the ``select_options`` of `crud_permissions`, each of which may send another one.
+        They come with the options of `crud_permissions` for lists, each of which may send another one.
         """
         stmt = self._permissions_of(role).options(*options_of("crud_permissions"))
         return list((await context.session.scalars(stmt)).unique().all())
@@ -182,8 +190,8 @@ class CRUDRoles[R: RoleColumns = RoleColumns](AutoCRUD[UserCtx, R, RoleDefinitio
         """
         Return the names of the permissions that the role grants, for what kwik decides by them.
 
-        An override of `get_permissions_assigned_to` counts. But the ``select_options`` may leave rows out of its
-        answer, as a ``with_loader_criteria`` or an inner join does, and the role grants these all the same.
+        An override of `get_permissions_assigned_to` counts. But the options of `crud_permissions` may leave rows
+        out of its answer, as a ``with_loader_criteria`` or an inner join does, and the role grants these all the same.
         """
         granted = list(await self.get_permissions_assigned_to(role=role, context=context))
         if options_of("crud_permissions"):
@@ -191,7 +199,7 @@ class CRUDRoles[R: RoleColumns = RoleColumns](AutoCRUD[UserCtx, R, RoleDefinitio
         return {permission.name for permission in granted}
 
     async def get_permissions_assignable_to(self, *, role: R, context: UserCtx) -> list[PermissionColumns]:
-        """Get all permissions not assigned to the specified role, with the ``select_options`` of `crud_permissions`."""
+        """Get all permissions not assigned to the specified role, with the options of `crud_permissions` for lists."""
         # Get all permissions that are NOT assigned to this specific role
         assigned_permission_ids = select(RolePermission.permission_id).where(RolePermission.role_id == role.id)
         stmt = (

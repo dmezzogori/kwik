@@ -150,7 +150,7 @@ async def update_role(role_id: int, role_in: RoleUpdate, context: UserContext, s
 async def delete_role(role_id: int, context: UserContext) -> RoleColumns:
     """Delete a role."""
     role = await crud_roles.get_if_exist(entity_id=role_id, context=context)
-    return await crud_roles.delete(entity_id=role.id, context=context)
+    return await crud_roles.delete(entity_id=role.id, context=context, options=crud_roles.select_options)
 
 
 @roles_router.get(

@@ -29,12 +29,15 @@ from ._duplicates import refuse_duplicate
 from ._loading import options_of, reload_loaded, roles_with_user_count
 from ._names import by_each_spelling
 from ._values import values_from
-from .autocrud import AutoCRUD
+from .autocrud import READS_AND_DELETION, AutoCRUD
 from .context import UserCtx
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping, Sequence
+
     from pydantic import BaseModel
     from sqlalchemy import Select
+    from sqlalchemy.sql.base import ExecutableOption
 
     from kwik.models import RoleColumns
 
@@ -46,6 +49,9 @@ class CRUDPermissions[P: PermissionColumns = PermissionColumns](
 
     # Expose only safe/public fields for list filtering/sorting
     list_allowed_fields: ClassVar[set[str]] = {"id", "name"}
+
+    # The routes of kwik call `delete` with options, for a profile that shows a relationship.
+    _takes_options: ClassVar[Mapping[str, str]] = READS_AND_DELETION
 
     def _filters_to_try(self, filters: dict[str, str]) -> list[dict[str, str]]:
         """Look for a name as it was given, and then as the schemas write it."""
@@ -115,9 +121,9 @@ class CRUDPermissions[P: PermissionColumns = PermissionColumns](
                 await reload_loaded(context.session, obj, "permissions")
         return permission
 
-    async def delete(self, *, entity_id: int, context: UserCtx) -> P:
+    async def delete(self, *, entity_id: int, context: UserCtx, options: Sequence[ExecutableOption] = ()) -> P:
         """
-        Delete a permission by id.
+        Delete a permission by id, and return it with what ``options`` load, as `AutoCRUD.delete` does.
 
         Remove all the associations between the permission and the roles associated with it.
 
@@ -126,7 +132,7 @@ class CRUDPermissions[P: PermissionColumns = PermissionColumns](
 
         """
         await self.purge_all_roles(permission_id=entity_id, context=context)
-        return await super().delete(entity_id=entity_id, context=context)
+        return await super().delete(entity_id=entity_id, context=context, options=options)
 
     @staticmethod
     def _roles_of(permission: PermissionColumns) -> Select[RoleColumns]:
@@ -142,7 +148,7 @@ class CRUDPermissions[P: PermissionColumns = PermissionColumns](
         """
         Get all roles assigned to a specific permission, in assignment order, in one query.
 
-        They come with the ``select_options`` of `crud_roles`, each of which may send another one.
+        They come with the options of `crud_roles` for lists, each of which may send another one.
         """
         stmt = self._roles_of(permission).options(*options_of("crud_roles"))
         return await roles_with_user_count(context.session, stmt)
@@ -151,7 +157,8 @@ class CRUDPermissions[P: PermissionColumns = PermissionColumns](
         """
         Return whether a role has the permission, for what kwik decides by that.
 
-        An override of `get_roles_assigned_to` counts, and so does a role that the ``select_options`` leave out of it.
+        An override of `get_roles_assigned_to` counts, and so does a role that the options of `crud_roles` leave out of
+        it.
         """
         if await self.get_roles_assigned_to(permission=permission, context=context):
             return True
@@ -160,7 +167,7 @@ class CRUDPermissions[P: PermissionColumns = PermissionColumns](
         return (await context.session.scalars(self._roles_of(permission))).first() is not None
 
     async def get_roles_assignable_to(self, *, permission: P, context: UserCtx) -> list[RoleColumns]:
-        """Get all roles not assigned to the specified permission, with the ``select_options`` of `crud_roles`."""
+        """Get all roles not assigned to the specified permission, with the options of `crud_roles` for lists."""
         # Get all roles that do not have a role-permission association with this permission
         assigned_role_ids_subq = select(RolePermission.role_id).where(RolePermission.permission_id == permission.id)
         stmt = (
