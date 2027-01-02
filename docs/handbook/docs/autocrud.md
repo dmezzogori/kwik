@@ -385,6 +385,8 @@ A criteria for a mixin or a base class needs `include_aliases=True`, as in `with
 
 `get()` finds no product that is withdrawn, no list has one, and `update()` and `delete()` raise `EntityNotFoundError` for it. A user whom such an option of `crud_users` hides cannot sign in. One in `list_options` counts in the lists alone. An inner join, as `joinedload(Product.brand, innerjoin=True)`, leaves rows out too, but only in the calls that load it: write a criteria for a rule about which rows there are.
 
+An `update()` or `update_from_values()` that withdraws a product raises the `NoResultFound` of SQLAlchemy, since it reads the product again at its end. In a request that is a 500, and nothing is written. Make such a change on the row that `get_if_exist()` returns, as `product.status = "withdrawn"`. There you set `last_modifier_user_id` yourself, unless [`KWIK_RECORD_AUDIT_USER`](database.md#audit-user) is on.
+
 It does not change what somebody may do: `has_permissions()`, `has_roles()` and the [escalation guard](authentication.md#escalation-guard) count every row.
 
 A refresh of your own, `await context.session.refresh(product, ["reviews"])`, does not go by it when the session held the product before the class has read it. This does, and keeps what `select_options` load:
