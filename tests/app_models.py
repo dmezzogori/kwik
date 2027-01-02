@@ -2,8 +2,9 @@
 The classes for kwik's tables that the suite runs with, from which every test imports them.
 
 They are kwik's plain ones, or with `KWIK_TEST_MODELS=own` those of an application: under names of their own, each with
-a column more, and the user with a relationship. So whatever holds for the one has to hold for the other. A test run
-that a test starts in a process of its own has `kwik.models.plain`, unless it imports this module.
+a column more, the user with a relationship, and the user, the role and the permission with a `query_expression`. So
+whatever holds for the one has to hold for the other. A test run that a test starts in a process of its own has
+`kwik.models.plain`, unless it imports this module.
 """
 
 import os
@@ -16,7 +17,7 @@ if TYPE_CHECKING or not OWN_MODELS:
     from kwik.models.plain import ApiKey, Permission, Role, User
 else:
     from sqlalchemy import ForeignKey
-    from sqlalchemy.orm import Mapped, mapped_column, relationship
+    from sqlalchemy.orm import Mapped, mapped_column, query_expression, relationship
 
     from kwik.models import ApiKeyColumns, Base, PermissionColumns, RoleColumns, UserColumns
 
@@ -36,6 +37,7 @@ else:
         company: Mapped[str] = mapped_column(server_default="none")
         works_in_id: Mapped[int | None] = mapped_column(ForeignKey(Department.id))
         department: Mapped[Department | None] = relationship(lazy="raise")
+        suspended: Mapped[bool | None] = query_expression()
 
     class Group(RoleColumns, Base):
         """The application's role."""
@@ -43,6 +45,7 @@ else:
         __tablename__ = "roles"
 
         label: Mapped[str] = mapped_column(server_default="none")
+        suspended: Mapped[bool | None] = query_expression()
 
     class Right(PermissionColumns, Base):
         """The application's permission."""
@@ -50,6 +53,7 @@ else:
         __tablename__ = "permissions"
 
         label: Mapped[str] = mapped_column(server_default="none")
+        suspended: Mapped[bool | None] = query_expression()
 
     class Key(ApiKeyColumns, Base):
         """The application's API key."""

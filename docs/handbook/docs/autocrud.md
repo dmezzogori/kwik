@@ -515,7 +515,7 @@ class OwnProductCRUD(ProductCRUD):
 
 An override of `get()` or `get_if_exist()` has to take the [`options`](#options) and hand them on, since the other methods give them. A class whose override does not is a `TypeError` when Python reads it, with the line to write. So is one for roles or permissions with a `delete()` that does not take them, because Kwik's routes give them there.
 
-Before a write these options load less than `select_options`. So an override that reads a relationship of the row adds it to what it hands on:
+Before a write, and where a route of Kwik only looks a row up, these options load less than `select_options`. An attribute that a `with_expression` of these fills is None then, without an error, and a rule that refuses by it lets the row through. So an override that reads a relationship of the row, or such an attribute, adds the option to what it hands on:
 
 ```python
 class SoldProductCRUD(ProductCRUD):

@@ -41,7 +41,14 @@ from sqlalchemy import (
 )
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import async_sessionmaker
-from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, selectinload, with_loader_criteria
+from sqlalchemy.orm import (
+    DeclarativeBase,
+    Mapped,
+    Session,
+    mapped_column,
+    with_expression,
+    with_loader_criteria,
+)
 
 import kwik.auth.checked as checked_module
 from kwik.api.api import build_api_router
@@ -58,7 +65,7 @@ from kwik.auth import (
 from kwik.crud import Context, CRUDUsers, crud_api_keys, crud_users
 from kwik.database import KwikAsyncSession, set_audit_user
 from kwik.exceptions import AuthenticationFailedError, DuplicatedEntityError, LastLoginError, UserNotFoundError
-from kwik.models import Base, UserRole
+from kwik.models import Base
 from kwik.testing import IdentityAwareTestClient, KwikClient
 from kwik.testing.fixtures import bind_app_sessions
 from kwik.testing.query_counting import captured_statements
@@ -80,18 +87,19 @@ from tests.api.test_login_at_once import (
     use_store,
     write,
 )
-from tests.app_models import User
+from tests.app_models import OWN_MODELS, User
 from tests.support import running
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Awaitable, Callable
+    from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 
     from sqlalchemy import ColumnElement, Dialect, Engine, Table
     from sqlalchemy.orm import ORMExecuteState
+    from sqlalchemy.sql.base import ExecutableOption
     from sqlalchemy.types import TypeEngine
 
     from kwik.auth import SignInEvent
-    from kwik.crud import NoUserCtx
+    from kwik.crud import MaybeUserCtx, NoUserCtx
     from kwik.settings import BaseKwikSettings
     from kwik.testing.fixtures.factories import UserFactory
     from tests.shared import ReplaceCRUDUsers
@@ -1261,20 +1269,42 @@ class TestOpeningWithOneStore:
         replace_crud_users(StrictUsers)
         assert (await sign_in()).record.user_id == linked.id
 
-    async def test_the_look_whether_the_account_is_there_loads_nothing(
+    @pytest.mark.skipif(not OWN_MODELS, reason="needs KWIK_TEST_MODELS=own")
+    async def test_a_rule_of_get_goes_by_a_with_expression(
         self, sessions: Sessions, linked: User, sign_in: SignIn, replace_crud_users: ReplaceCRUDUsers
     ) -> None:
-        """`crud_users.get` is asked for the row alone, whatever the `select_options` name."""
+        """The account is read with the `select_options`, without which the value would be None and refuse nobody."""
 
-        class LoadingUsers(CRUDUsers):
-            select_options = (selectinload(User.roles),)
+        class SuspendingUsers(CRUDUsers):
+            select_options = (with_expression(User.suspended, User.surname == "Suspended"),)
 
-        replace_crud_users(LoadingUsers)
-        with captured_statements(sessions.kw["bind"].sync_engine) as statements:
-            assert (await sign_in()).record.user_id == linked.id
+            async def get(
+                self, *, entity_id: int, context: MaybeUserCtx, options: Sequence[ExecutableOption] | None = None
+            ) -> User | None:
+                user = await super().get(entity_id=entity_id, context=context, options=options)
+                return None if user is None or user.suspended else user
 
-        assert statements
-        assert not [statement for statement in statements if UserRole.__tablename__ in statement]
+        replace_crud_users(SuspendingUsers)
+        assert (await sign_in()).record.user_id == linked.id
+        await write(sessions, update(User).where(User.id == linked.id).values(surname="Suspended"))
+
+        with pytest.raises(AuthenticationFailedError) as refused:
+            await sign_in()
+        assert (refused.value.reason, refused.value.user_id) == ("inactive", linked.id)
+
+    async def test_an_account_that_a_criteria_hides(
+        self, linked: User, sign_in: SignIn, replace_crud_users: ReplaceCRUDUsers
+    ) -> None:
+        """A `with_loader_criteria` of the `select_options` keeps somebody from signing in."""
+
+        class HidingByCriteria(CRUDUsers):
+            select_options = (with_loader_criteria(User, User.surname != "Lovelace"),)
+
+        replace_crud_users(HidingByCriteria)
+
+        with pytest.raises(AuthenticationFailedError) as refused:
+            await sign_in()
+        assert (refused.value.reason, refused.value.user_id) == ("inactive", linked.id)
 
 
 class TestLinkOfTheReplica:

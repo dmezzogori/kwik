@@ -304,7 +304,8 @@ async def update_password(  # noqa: PLR0913, PLR0917
 ) -> UserColumns:
     """Update user's password (admin operation) and revoke the user's sessions."""
     about = acting_on(user_id, account_id=context.user.id, token=token)
-    # Only the limiter needs to know whose password it is, and it counts none of a user who does not exist.
+    # Only the limiter needs to know whose password it is, and it counts none of a user who does not exist. It reads
+    # with the `select_options`, so that it finds whom `change_password` finds.
     has_limiter = _limiter_of(request) is not None
     target = await crud_users.get(entity_id=user_id, context=context) if has_limiter else None
     username = "" if target is None else target.email

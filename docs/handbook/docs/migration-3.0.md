@@ -227,7 +227,8 @@ need a change of your classes:
 
 - **An override of `get_if_exist` or `get` that reads a relationship after `super()`** raises in `update` and `delete`,
   which ask for a row without the `select_options`. It [adds the relationship to the `options`][overriding] that it hands
-  on.
+  on. One that goes by an attribute that a `with_expression` fills does not raise: the attribute is None there, and the
+  override lets through what it refused, unless it adds the `with_expression` in the same way.
 - **`delete` returns the object without the relationships of `select_options`.** Where the answer
   [shows one][options], give the call `options=crud_products.select_options`.
 - **`update` and `update_from_values` load the `update_options` before they write**, where they loaded the
@@ -280,28 +281,33 @@ need a change of your classes:
   for something else, give it another one. In a mixin that stands behind `AutoCRUD` among the base classes it is hidden
   by that of kwik: put the mixin first.
 
-**kwik looks some rows up without loading anything related.** `GET /roles/{id}/permissions`, `/available-permissions` and
-`/users`, `GET /permissions/{id}/roles` and `/available-roles`, the `POST` and `DELETE` routes under
-`/roles/{id}/permissions` and `/roles/{id}/users`, `PUT /roles/{id}` and `PUT /permissions/{id}` read the role, the
-permission or the user that a request names with `options=()`, and so does [`open_linked_session`][linked-logins] with its
-user. Only the two `PUT` routes read with the `select_options`, when the client sends a column of yours. Such a lookup
-loads the columns of the row, but for those that the mapping defers, and no relationship. A row that the session holds
-already keeps what it has, and a `with_loader_criteria` counts as before. This saves statements, and may need a change of
-your classes:
+**kwik looks some rows up with `options=()`.** `GET /roles/{id}/permissions`, `/available-permissions` and `/users`,
+`GET /permissions/{id}/roles` and `/available-roles`, the `POST` and `DELETE` routes under `/roles/{id}/permissions` and
+`/roles/{id}/users`, `DELETE /roles/{id}`, `PUT /roles/{id}` and `PUT /permissions/{id}` read so the role, the permission
+or the user that a request names. Only the two `PUT` routes read with the `select_options`, when the client sends a column
+of yours. Such a lookup loads the columns of the row, but for those that the mapping defers, and of its relationships only
+those that the mapping loads itself. A row that the session holds already keeps what it has, and a `with_loader_criteria`
+counts as before. This saves statements, and may need a change of your classes:
 
 - **An override of `get_if_exist` or `get` gets `options=()` there.** One that reads a relationship of the row adds it to
-  the options that it hands on, [as before a write][overriding].
+  the options that it hands on, [as before a write][overriding]. An attribute that a `with_expression` fills is None
+  there, or its `default_expr`, without an error: an override that goes by it adds the `with_expression` too.
 - **Some methods of yours get such a row**: `get_permissions_assigned_to`, `get_permissions_assignable_to`,
   `get_users_with`, `assign_permission`, `remove_permission`, `assign_user`, `remove_user`, `remove_all_permissions` and
   `remove_all_users` of `crud_roles`, and `get_roles_assigned_to` and `get_roles_assignable_to` of `crud_permissions`.
   Load there what they read, as with `await context.session.refresh(role, ["permissions"])`, or `["level"]` for a
-  deferred column of yours. In a class that [leaves rows out][criteria], such a refresh shows the hidden ones of a row
-  that the session held before: read the row with `get` and the options, as shown there.
+  deferred column of yours. The [escalation guard][escalation] asks `get_permissions_assigned_to` too: an override that
+  passes over what is not loaded gives it less, and somebody may then give a role that grants more than they hold.
+- **In a class that [leaves rows out][criteria]**, a `refresh` shows the hidden ones of a row that the session held
+  before: read the row with `get` and the options, as shown there. A role that the session holds with the relationship
+  loaded, as the caller's own roles may be, keeps what it has loaded, hidden rows too, also with `get` and the options:
+  there the method selects the rows itself, with the `with_loader_criteria` among the options of its statement.
 - **The rows of an answer no longer get what the options of another class load.** With
   `selectinload(Role.permissions).selectinload(Permission.roles)` in `crud_roles`, the lookup of
   `GET /roles/{id}/permissions` loaded the roles of each permission on its way, and a profile of yours for permissions
-  could show them without an option of `crud_permissions`. Name them in the `list_options` or `select_options` of that
-  class, the one for the rows that are returned.
+  could show them without an option of `crud_permissions`. Now that is a `500`, a `ResponseValidationError` whose text
+  names `Permission.roles`. Name them in the `list_options` or `select_options` of that class, the one for the rows that
+  are returned.
 
 The user of an API key is the one that `crud_users.get` finds, with options or without. If your class hides somebody in an
 override of it, their key is a 401 now, where it worked before. [Overriding Methods][overriding] says which
@@ -478,5 +484,5 @@ a class of its own, import that one and not the plain one, see [Models](#models)
 [using]: autocrud.md#replacing-in-tests
 [without-a-password]: authentication.md#without-a-password
 [criteria]: autocrud.md#criteria
-[linked-logins]: authentication.md#linked-logins
+[escalation]: authentication.md#escalation-guard
 [changelog]: https://github.com/dmezzogori/kwik/blob/main/CHANGELOG.md

@@ -36,9 +36,11 @@ from sqlalchemy.orm import (
     aliased,
     joinedload,
     mapped_column,
+    query_expression,
     relationship,
     selectinload,
     synonym,
+    with_expression,
     with_loader_criteria,
     with_polymorphic,
 )
@@ -319,6 +321,16 @@ class Album(Base):
     leaves: Mapped[list[Leaf]] = relationship(cascade="all, delete-orphan", lazy="raise")
 
 
+class Tray(Base):
+    """A tray, with a value that only an option of a select fills."""
+
+    __tablename__ = "kwik_test_options_tray"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(String(100))
+    withdrawn: Mapped[bool | None] = query_expression()
+
+
 class NewBox(BaseModel):
     """What is needed for a box."""
 
@@ -438,6 +450,35 @@ class CratesByVariable(Crates):
         """Return the criteria with the mark of this moment, in a variable of the lambda."""
         mark = self.left_out
         return (with_loader_criteria(Crate, lambda cls: cls.mark != mark),)
+
+
+_WITHDRAWN = with_expression(Tray.withdrawn, Tray.name == HIDDEN)
+
+
+class Trays(AutoCRUD[NoUserCtx, Tray, NewBox, BoxChange, int]):
+    """The trays, of which an override does not find the withdrawn ones."""
+
+    select_options = (_WITHDRAWN,)
+
+    async def get_if_exist(
+        self, *, entity_id: int, context: NoUserCtx, options: Sequence[ExecutableOption] | None = None
+    ) -> Tray:
+        """Refuse a withdrawn tray."""
+        tray = await super().get_if_exist(entity_id=entity_id, context=context, options=options)
+        if tray.withdrawn:
+            raise self.not_found_error(entity_id)
+        return tray
+
+
+class TraysThatHandOn(Trays):
+    """The same, whose override adds the option to those that it hands on."""
+
+    async def get_if_exist(
+        self, *, entity_id: int, context: NoUserCtx, options: Sequence[ExecutableOption] | None = None
+    ) -> Tray:
+        """Hand on the options of the call, or else of the class, and the one for the value."""
+        wanted = self.select_options if options is None else options
+        return await super().get_if_exist(entity_id=entity_id, context=context, options=(*wanted, _WITHDRAWN))
 
 
 def _statements(sent: Sequence[str]) -> list[str]:
@@ -683,6 +724,31 @@ class TestOptionsOfACall:
         )
 
         assert gone.roles == []
+
+
+@pytest.mark.parametrize("is_held", [False, True])
+@pytest.mark.parametrize(
+    ("call", "given"),
+    [("update", {"obj_in": BoxChange(name=NEW)}), ("update_from_values", {"values": {"name": NEW}}), ("delete", {})],
+)
+async def test_a_write_goes_by_a_with_expression_that_the_override_hands_on(
+    session: KwikAsyncSession, context: NoUserCtx, call: str, given: dict[str, Any], *, is_held: bool
+) -> None:
+    """Without the option the value is None before a write, which raises nothing and lets the row through."""
+    trays = [Tray(name=HIDDEN), Tray(name=HIDDEN)]
+    session.add_all(trays)
+    await session.flush()
+    first_id, second_id = (tray.id for tray in trays)
+    session.expunge_all()
+    held = [await session.get_one(Tray, each) for each in (first_id, second_id)] if is_held else []
+
+    with pytest.raises(EntityNotFoundError):
+        await getattr(TraysThatHandOn(), call)(entity_id=first_id, context=context, **given)
+    await getattr(Trays(), call)(entity_id=second_id, context=context, **given)
+
+    assert await session.scalar(select(Tray.name).where(Tray.id == first_id)) == HIDDEN
+    assert await session.scalar(select(Tray.name).where(Tray.id == second_id)) != HIDDEN
+    del held
 
 
 class TestACriteria:

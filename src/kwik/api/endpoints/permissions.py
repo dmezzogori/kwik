@@ -121,10 +121,10 @@ async def update_permission(
         * `role_update`, to change the name
 
     """
-    options = options_to_compare(permission_in, crud_permissions.model)
+    sent = values_from(permission_in, crud_permissions.model, exclude_unset=True)
+    options = options_to_compare(sent, crud_permissions.model)
     permission = await crud_permissions.get_if_exist(entity_id=permission_id, context=context, options=options)
-    named = values_from(permission_in, crud_permissions.model, exclude_unset=True).get("name")
-    if named == schema_spelling(permission.name):
+    if sent.get("name") == schema_spelling(permission.name):
         permission_in = without_name(permission_in)
     permission_in = await without_unchanged_columns(
         permission_in, permission, model=crud_permissions.model, context=context

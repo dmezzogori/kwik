@@ -765,6 +765,7 @@ class CRUDUsers[U: UserColumns = UserColumns](AutoCRUD[MaybeUserCtx, U, UserRegi
         """
         # Before anything is read, so that no connection is held, and every reason for a refusal takes as long.
         hashed_password = await hash_password(password)
+        # With the `select_options`: this object is what the method returns.
         user_db = await self.get(entity_id=user_id, context=context)
         if user_db is None or not _passes_as_active(user_db, self):
             raise TokenValidationError

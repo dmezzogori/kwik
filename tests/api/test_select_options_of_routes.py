@@ -12,7 +12,7 @@ from unittest.mock import Mock
 
 import pytest
 from sqlalchemy import inspect, select
-from sqlalchemy.orm import joinedload, selectinload, undefer, with_loader_criteria
+from sqlalchemy.orm import joinedload, selectinload, undefer, with_expression, with_loader_criteria
 
 from kwik._access import ACCESS_ADMINISTRATION
 from kwik.api import PermissionSchemas, RoleSchemas, UserSchemas, build_api_router
@@ -27,7 +27,7 @@ from kwik.security import authenticate_from_payload, verify_invitation_token
 from kwik.seed import ADMIN_ROLE
 from kwik.testing import KwikClient, Scenario, captured_statements, using
 from kwik.testing.fixtures import bind_app_sessions
-from tests.app_models import Permission, Role, User
+from tests.app_models import OWN_MODELS, Permission, Role, User
 from tests.support import serving
 
 if TYPE_CHECKING:
@@ -436,16 +436,18 @@ async def more_ids(  # noqa: PLR0913, PLR0917
     await crud_roles.assign_user(role=held_by_caller, user=admin_user, context=admin_context)
     other = await user_factory(name="miller")
     permission_id = await session.scalar(select(Permission.id).where(Permission.name == OTHER_PERMISSION))
-    found = ids | {"second_user": other.id, "second_permission": permission_id}
+    empty_role_id = await session.scalar(select(Role.id).where(Role.name == OTHER_ROLE))
+    found = ids | {"second_user": other.id, "second_permission": permission_id, "empty_role": empty_role_id}
     session.expunge_all()
     return found
 
 
-# The routes that look a row up and answer with something else: the method, the path, what is sent, where a text names
-# an id, and the statements in an application whose three classes each have one `selectinload`.
+# The routes that only look a row up before they do something with it: the method, the path, what is sent, where a text
+# names an id, and the statements in an application whose three classes each have one `selectinload`.
 LOOKUPS = [
     ("PUT", "/roles/{role}", {"name": NEW_NAME}, 9),
     ("PUT", "/permissions/{permission}", {"name": NEW_NAME}, 8),
+    ("DELETE", "/roles/{empty_role}", None, 7),
     ("POST", "/roles/{role}/permissions", {"permission_id": "second_permission"}, 9),
     ("DELETE", "/roles/{role}/permissions/{permission}", None, 9),
     ("POST", "/roles/{role}/users", {"user_id": "second_user"}, 13),
@@ -537,7 +539,7 @@ async def test_the_answers_are_the_same(  # noqa: PLR0913, PLR0917
         role_schemas=RoleSchemas(profile=_RoleShown),
         permission_schemas=PermissionSchemas(profile=_PermissionShown),
     )
-    admin_id, answers = admin_user.id, []
+    admin_id, answers, numbers = admin_user.id, [], []
 
     for looks_up_with_options in (True, False):
         own = {
@@ -560,7 +562,9 @@ async def test_the_answers_are_the_same(  # noqa: PLR0913, PLR0917
         with using(**own):
             async with serving(router, settings, session) as client:
                 caller = await session.get_one(User, admin_id)
-                response = await _send(client, caller, more_ids, method, path, body)
+                with captured_statements(session) as sent:
+                    response = await _send(client, caller, more_ids, method, path, body)
+        numbers.append(len(sent))
         await changes.rollback()
         session.expunge_all()
         assert response.status_code == HTTPStatus.OK, response.text
@@ -569,9 +573,13 @@ async def test_the_answers_are_the_same(  # noqa: PLR0913, PLR0917
     before, now = answers
     assert now
     assert now == before
+    # The two requests did not go the same way: the one as before has loaded more.
+    assert numbers[0] > numbers[1]
 
 
-# Each route that looks a role, a permission or a user up by an id that the request names, by the row that is hidden.
+# The routes that look a role, a permission or a user up by an id that the request names, by the row that is hidden.
+# Not among them: `GET /roles/{id}/available-users`, of which the test below tells, `PUT /users/{id}/password`, which
+# goes by `get`, and `POST /login/impersonate`.
 FINDS = {
     "role": [
         ("GET", "/roles/{role}", None),
@@ -630,6 +638,27 @@ def _hiding_in_an_override(kind: type, hidden_id: int) -> Any:  # noqa: ANN401
     return Own()
 
 
+def _hiding_by_expression(kind: type, model: type, name: str) -> Any:  # noqa: ANN401
+    """
+    Return an object of a class of `kind` whose `get_if_exist` goes by a value that a `with_expression` fills.
+
+    The routes look rows up without the `select_options`, so the override adds the option to those that it hands on.
+    """
+    marked = with_expression(model.suspended, model.name == name)
+
+    class Own(kind):
+        select_options = (marked,)
+
+        async def get_if_exist(self, *, entity_id: int, context: UserCtx, options: Any = None) -> Any:  # noqa: ANN401
+            wanted = self.select_options if options is None else options
+            row = await super().get_if_exist(entity_id=entity_id, context=context, options=(*wanted, marked))
+            if row.suspended:
+                raise self.not_found_error(entity_id)
+            return row
+
+    return Own()
+
+
 HIDDEN = {
     "role": ("crud_roles", CRUDRoles, Role, ROLE),
     "permission": ("crud_permissions", CRUDPermissions, Permission, PERMISSION),
@@ -637,7 +666,10 @@ HIDDEN = {
 }
 
 
-@pytest.mark.parametrize("way", ["criteria", "override"])
+OWN_ALONE = pytest.mark.skipif(not OWN_MODELS, reason="needs KWIK_TEST_MODELS=own")
+
+
+@pytest.mark.parametrize("way", ["criteria", "override", pytest.param("expression", marks=OWN_ALONE)])
 @pytest.mark.parametrize("row", FINDS)
 async def test_a_hidden_row_is_not_found_by_any_route(
     identity_aware_client: IdentityAwareTestClient,
@@ -647,13 +679,16 @@ async def test_a_hidden_row_is_not_found_by_any_route(
     way: str,
 ) -> None:
     """
-    Whether a criteria hides it or an override of `get_if_exist`.
+    Whether a criteria hides it or an override of `get_if_exist`, also one that goes by a `with_expression`.
 
     One route is the exception: `GET /roles/{id}/available-users` looks up no role, and lists everybody who is not in
     the role with the id. So for a hidden role it shows who is in it.
     """
     part, kind, model, name = HIDDEN[row]
-    own = _hiding_by_criteria(kind, model, name) if way == "criteria" else _hiding_in_an_override(kind, more_ids[row])
+    if way == "override":
+        own = _hiding_in_an_override(kind, more_ids[row])
+    else:
+        own = (_hiding_by_criteria if way == "criteria" else _hiding_by_expression)(kind, model, name)
 
     with using(**{part: own}):
         answered = {

@@ -122,9 +122,10 @@ async def update_role(role_id: int, role_in: RoleUpdate, context: UserContext, s
             control.
 
     """
-    options = options_to_compare(role_in, crud_roles.model)
+    sent = values_from(role_in, crud_roles.model, exclude_unset=True)
+    options = options_to_compare(sent, crud_roles.model)
     role = await crud_roles.get_if_exist(entity_id=role_id, context=context, options=options)
-    if values_from(role_in, crud_roles.model, exclude_unset=True).get("name") == schema_spelling(role.name):
+    if sent.get("name") == schema_spelling(role.name):
         role_in = without_name(role_in)
     role_in = await without_unchanged_columns(role_in, role, model=crud_roles.model, context=context)
     written = values_from(role_in, crud_roles.model, exclude_unset=True)
@@ -150,8 +151,7 @@ async def update_role(role_id: int, role_in: RoleUpdate, context: UserContext, s
 )
 async def delete_role(role_id: int, context: UserContext) -> RoleColumns:
     """Delete a role."""
-    # With the `select_options`: this is the row of the answer, which `delete` returns.
-    role = await crud_roles.get_if_exist(entity_id=role_id, context=context)
+    role = await crud_roles.get_if_exist(entity_id=role_id, context=context, options=())
     return await crud_roles.delete(entity_id=role.id, context=context, options=crud_roles.select_options)
 
 

@@ -447,8 +447,9 @@ async def open_linked_session(  # noqa: PLR0913
         raise AuthenticationFailedError(reason="not_linked")
     user_id = link.user_id
     found = {"id": link.id, "user_id": user_id, "provider": provider, "subject": subject}
-    # As everywhere else: whom the application does not find does not sign in.
-    if await crud_users.get(entity_id=user_id, context=Context(session=session, user=None), options=()) is None:
+    # As everywhere else: whom the application does not find does not sign in. With the `select_options`, since a rule
+    # of `get` may go by a `with_expression` of theirs, which is None without them and refuses nobody.
+    if await crud_users.get(entity_id=user_id, context=Context(session=session, user=None)) is None:
         await session.rollback()
         raise AuthenticationFailedError(reason="inactive", user_id=user_id)
     row = _UserRow(user_id, session, risk="a session that is opened while the link is removed can stay open after that")
