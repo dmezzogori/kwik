@@ -8,6 +8,7 @@ relationship there as in the other routes, so they apply the `list_options` of `
 
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Any, ClassVar
+from unittest.mock import Mock
 
 import pytest
 from sqlalchemy import inspect, select
@@ -17,7 +18,7 @@ from kwik._access import ACCESS_ADMINISTRATION
 from kwik.api import PermissionSchemas, RoleSchemas, build_api_router
 from kwik.core.enum import Permissions
 from kwik.crud import CRUDPermissions, CRUDRoles, CRUDUsers, crud_permissions, crud_roles, crud_users
-from kwik.schemas import PermissionProfile, RoleProfile
+from kwik.schemas import PermissionProfile, RoleProfile, UserProfile
 from kwik.seed import ADMIN_ROLE
 from kwik.testing import Scenario, captured_statements, using
 from tests.app_models import Permission, Role, User
@@ -219,6 +220,107 @@ async def test_a_deleted_role_or_permission_is_shown_with_what_the_profile_names
     assert shown["permissions"] == []
     assert [each["name"] for each in held["roles"]] == [ROLE]
     assert permission.json() == held | {"roles": []}
+
+
+class _RoleWithUsers(RoleProfile):
+    """A role with the users who have it."""
+
+    users: list[UserProfile]
+
+
+@pytest.mark.parametrize("is_held", [True, False])
+@pytest.mark.parametrize("shown", ["permissions", "users"])
+async def test_a_changed_role_does_not_show_what_a_criteria_hides(  # noqa: PLR0913, PLR0917
+    settings: BaseKwikSettings,
+    session: KwikAsyncSession,
+    admin_user: User,
+    admin_context: UserCtx,
+    user_factory: UserFactory,
+    permission_factory: PermissionFactory,
+    ids: dict[str, int],
+    shown: str,
+    *,
+    is_held: bool,
+) -> None:
+    """Also when the session holds the role already, as one of the user who asks, and its rows are read again."""
+    role = await session.get_one(Role, ids["role"])
+    for user in (await session.get_one(User, admin_user.id), await user_factory(name="hidden")):
+        await crud_roles.assign_user(role=role, user=user, context=admin_context)
+    miller_id, mill_id = (await user_factory(name="miller")).id, (await permission_factory(name="corn:mill")).id
+    hidden = await permission_factory(name="hidden")
+    await crud_roles.assign_permission(role=role, permission=hidden, context=admin_context)
+    session.expunge_all()
+
+    class Users(CRUDUsers):
+        select_options = (selectinload(User.roles),) if is_held else ()
+
+    class Roles(CRUDRoles):
+        select_options = (
+            selectinload(getattr(Role, shown)),
+            with_loader_criteria(Permission, Permission.name != "hidden"),
+            with_loader_criteria(User, User.name != "hidden"),
+        )
+
+    profile = {"permissions": _RoleShown, "users": _RoleWithUsers}[shown]
+    router, path = build_api_router(role_schemas=RoleSchemas(profile=profile)), f"{API}/roles/{ids['role']}"
+    answers = []
+    with using(crud_users=Users(), crud_roles=Roles()):
+        async with serving(router, settings, session) as client:
+            answers.append(await client.post_as(admin_user, f"{path}/users", json={"user_id": miller_id}))
+            answers.append(await client.delete_as(admin_user, f"{path}/users/{miller_id}"))
+            answers.append(await client.post_as(admin_user, f"{path}/permissions", json={"permission_id": mill_id}))
+            answers.append(await client.delete_as(admin_user, f"{path}/permissions/{mill_id}"))
+            answers.append(await client.delete_as(admin_user, f"{path}/permissions"))
+            answers.append(await client.delete_as(admin_user, f"{path}/users"))
+
+    assert {answer.status_code for answer in answers} == {HTTPStatus.OK}
+    before, more = {"permissions": ([PERMISSION], "corn:mill"), "users": ([MEMBER, "admin"], "miller")}[shown]
+    names = [sorted(row["name"] for row in answer.json()[shown]) for answer in answers]
+    assert (
+        names
+        == {
+            "permissions": [before, before, sorted([*before, more]), before, [], []],
+            "users": [sorted([*before, more]), *[sorted(before)] * 4, []],
+        }[shown]
+    )
+
+
+async def test_what_is_loaded_again_goes_by_the_criteria_of_its_class(
+    session: KwikAsyncSession, admin_context: UserCtx, permission_factory: PermissionFactory, ids: dict[str, int]
+) -> None:
+    """A change of an assignment reads the collections of all three kinds of rows again, whoever has loaded them."""
+    role = await session.get_one(Role, ids["role"])
+    other = await session.scalar(select(Role).where(Role.name == OTHER_ROLE))
+    user, permission = await session.get_one(User, ids["user"]), await session.get_one(Permission, ids["permission"])
+    hidden = await permission_factory(name="hidden")
+    await crud_roles.assign_permission(role=role, permission=hidden, context=admin_context)
+    for row, name in ((role, "permissions"), (user, "roles"), (permission, "roles")):
+        await session.refresh(row, [name])
+    not_this_role = with_loader_criteria(Role, Role.name != ROLE)
+
+    with using(
+        crud_users=_with_options(not_this_role)[CRUDUsers],
+        crud_roles=_with_options(with_loader_criteria(Permission, Permission.name != "hidden"))[CRUDRoles],
+        crud_permissions=_with_options(not_this_role)[CRUDPermissions],
+    ):
+        await crud_roles.assign_user(role=other, user=user, context=admin_context)
+        await crud_roles.assign_permission(role=other, permission=permission, context=admin_context)
+        assert [[each.name for each in row.roles] for row in (user, permission)] == [[OTHER_ROLE], [OTHER_ROLE]]
+        await crud_permissions.purge_all_roles(permission_id=permission.id, context=admin_context)
+        assert role.permissions == []
+
+
+async def test_a_mock_in_the_place_of_the_users_has_no_criteria(
+    session: KwikAsyncSession, admin_context: UserCtx, ids: dict[str, int]
+) -> None:
+    """Its `select_options` are another mock, and the roles of a user are loaded again all the same."""
+    user = await session.get_one(User, ids["user"], options=[selectinload(User.roles)])
+    other = await session.scalar(select(Role).where(Role.name == OTHER_ROLE))
+
+    with using(crud_users=Mock(spec=CRUDUsers)):
+        await crud_roles.assign_user(role=other, user=user, context=admin_context)
+
+    assert {each.name for each in user.roles} == {ROLE, OTHER_ROLE}
 
 
 class TestWhatOptionsLeaveOut:

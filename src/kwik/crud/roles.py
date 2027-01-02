@@ -32,7 +32,14 @@ from kwik.models._registry import declared, refuse_other_model
 from kwik.schemas import RoleDefinition, RoleUpdate
 
 from ._duplicates import refuse_duplicate
-from ._loading import one_or_none, options_of, reload_loaded, roles_with_user_count
+from ._loading import (
+    criteria_count_in_relationships,
+    criteria_of,
+    one_or_none,
+    options_of,
+    reload_loaded,
+    roles_with_user_count,
+)
 from ._names import by_each_spelling
 from ._query import is_out_of_range
 from ._values import values_from
@@ -102,7 +109,8 @@ class CRUDRoles[R: RoleColumns = RoleColumns](AutoCRUD[UserCtx, R, RoleDefinitio
         loaded = [name for name in _ROLE_COLLECTIONS if name not in inspect(role).unloaded]
         reloaded = await self._reload(role, context)
         if loaded:
-            await context.session.refresh(reloaded, loaded)
+            with criteria_count_in_relationships(context.session, criteria_of(self.select_options)):
+                await context.session.refresh(reloaded, loaded)
         return reloaded
 
     def _values_of_schema(self, obj_in: BaseModel, *, exclude_unset: bool) -> dict[str, Any]:

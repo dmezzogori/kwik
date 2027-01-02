@@ -162,7 +162,7 @@ class ProjectCRUD(AutoCRUD[UserCtx, Project, ProjectDefinition, ProjectUpdate, i
     select_options = (joinedload(Project.creator),)
 ```
 
-Use `joinedload` for a single object and `selectinload` for a collection. A query of your own adds the options itself: in a method of the class with `.options(*self.select_options)`, as `get_by_name` in the [walkthrough](#example-projects) does. [Other options for lists, for updates and for one call](autocrud.md#options) are possible too. `delete()` loads none by itself: where the answer shows a relationship of the deleted row, give it `options=crud_projects.select_options`.
+Use `joinedload` for a single object and `selectinload` for a collection. A query of your own adds the options itself: in a method of the class with `.options(*self.select_options)`, as `get_by_name` in the [walkthrough](#example-projects) does. [Other options for lists, for updates and for one call](autocrud.md#options) are possible too. `delete()` does not read with them: where the answer shows a relationship of the deleted row, give it `options=crud_projects.select_options`.
 
 Without the option, FastAPI cannot build the response: the request fails with a `ResponseValidationError` that names the field, and the client gets a 500. It can go unnoticed at first: a `creator` that the session already holds, such as the current user, is found without a query. If the endpoint itself calls `ProjectProfile.model_validate(project)`, the client gets a 400 “Invalid request”, because Kwik maps `ValueError` to that and pydantic’s error is one. So an unexpected 400 can mean a relationship that was not loaded.
 

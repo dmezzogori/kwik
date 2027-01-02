@@ -13,7 +13,7 @@ A list has the ``list_options`` in their place, if the class has any, and the re
 import re
 from annotationlib import Format
 from contextlib import asynccontextmanager, nullcontext
-from inspect import signature
+from inspect import Parameter, signature
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, ClassVar, NoReturn
 
@@ -169,7 +169,11 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
                 taken = signature(getattr(cls, name), annotation_format=Format.FORWARDREF).parameters
             except TypeError, ValueError:  # nothing that can be called, or nothing that says how
                 continue
-            if "options" not in taken and not any(each.kind is each.VAR_KEYWORD for each in taken.values()):
+            by_name = {Parameter.POSITIONAL_OR_KEYWORD, Parameter.KEYWORD_ONLY}
+            if not any(
+                each.kind is Parameter.VAR_KEYWORD or (each.name == "options" and each.kind in by_name)
+                for each in taken.values()
+            ):
                 owner = next(each for each in cls.__mro__ if name in vars(each))
                 msg = (
                     f"{owner.__name__}.{name} needs the argument options, and has to hand it on: "

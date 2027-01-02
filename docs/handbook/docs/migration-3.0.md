@@ -199,7 +199,7 @@ and for the lists of users, roles and permissions [that belong to each other][op
 the class has no `list_options`. Each of these sends the statements that the options need. Options that leave rows out
 leave them out there too.
 
-`get` with `select_options`, `create` and `update` read [only their own row][select-options] again. kwik 2.9 read every
+`get` with `select_options`, `create` and `update` read [only their own row][held] again. kwik 2.9 read every
 row again that the options reach, and unloaded the relationships of these rows that the options do not name. What changes
 for a related row that the session holds already:
 
@@ -228,16 +228,25 @@ need a change of your classes:
 - **An override of `get_if_exist` or `get` that reads a relationship after `super()`** raises in `update` and `delete`,
   which ask for a row without the `select_options`. It [adds the relationship to the `options`][overriding] that it hands
   on.
-- **`delete` returns the object without the relationships of `select_options`.** An answer that shows one needs
-  `options=crud_products.select_options` in the call.
+- **`delete` returns the object without the relationships of `select_options`.** Where the answer
+  [shows one][options], give the call `options=crud_products.select_options`.
 - **`update` and `update_from_values` load the `update_options` before they write**, where they loaded the
   `select_options`. Name there a relationship that is read while the update sets the values, as by a `@validates`, and a
   collection that it replaces as a whole. Without them an update takes an object that the session holds as it is, where
-  kwik 2.9 read it again first if the class had `select_options`. So if somebody else has changed a column since, and the
-  update sets the value that the object still has, nothing is written. `await session.refresh(product)` before the update
-  reads the row again.
+  kwik 2.9 read it again first if the class had `select_options`. This matters if somebody else has written the row since,
+  and is what a class without options has always done:
+    - If the update sets the value that the object still has, nothing is written.
+    - If the row is gone, `update` raises the `StaleDataError` of SQLAlchemy, where it was `EntityNotFoundError`, and
+      `delete` returns the object, with a warning of SQLAlchemy.
+    - If the model has a `version_id_col` and the version has risen, `update` raises a `StaleDataError`.
+
+    `await session.refresh(product)` before the write reads the row again.
+
 - **A `with_loader_criteria` in the `select_options` of `crud_users` keeps somebody from signing in.** The login with a
-  password, the link for a forgotten password and the reset found such a user before, though `get` did not.
+  password, the link for a forgotten password and the reset found such a user before, though `get` did not. If it hides
+  the user with the email `FIRST_SUPERUSER`, and nobody else administers access control, `seed_admin_user` raises a
+  `DuplicatedEntityError`, and an application that has it as its `seed_db` does not start: let the criteria show that
+  user.
 - **`list_options` and `update_options` have a meaning for kwik.** If a class of yours has an attribute of such a name
   for something else, give it another one. In a mixin that stands behind `AutoCRUD` among the base classes it is hidden
   by that of kwik: put the mixin first.
@@ -401,6 +410,7 @@ a class of its own, import that one and not the plain one, see [Models](#models)
 
 [after-commit]: database.md#after-commit
 [declared-columns]: autocrud.md#declared-columns
+[held]: autocrud.md#held
 [inviting]: authentication.md#inviting
 [open-connections]: authentication.md#open-connections
 [overriding]: autocrud.md#overriding
@@ -410,7 +420,6 @@ a class of its own, import that one and not the plain one, see [Models](#models)
 [own-types]: own-models.md#types
 [permission-source]: autocrud.md#permission-source
 [rights-by-column]: authentication.md#rights-by-column
-[select-options]: autocrud.md#select-options
 [use-settings]: writing-endpoints.md#use-settings
 [using]: autocrud.md#replacing-in-tests
 [without-a-password]: authentication.md#without-a-password

@@ -6,6 +6,7 @@ A `with_loader_criteria` of `select_options` says which rows there are, so it co
 
 import re
 from functools import partial, partialmethod
+from http import HTTPStatus
 from types import new_class
 from typing import TYPE_CHECKING, Any, ClassVar
 from unittest.mock import AsyncMock
@@ -16,6 +17,7 @@ from sqlalchemy import Column, ForeignKey, String, Table, event, func, inspect, 
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Mapped, mapped_column, relationship, selectinload, with_loader_criteria
 
+from kwik.core.enum import Permissions
 from kwik.crud import (
     AutoCRUD,
     Context,
@@ -37,7 +39,7 @@ from kwik.exceptions import (
 from kwik.models import Base
 from kwik.schemas import UserRegistration
 from kwik.seed import seed_admin_user
-from kwik.testing import captured_statements, using
+from kwik.testing import Scenario, captured_statements, using
 from tests.app_models import Permission, Role, User
 
 if TYPE_CHECKING:
@@ -48,6 +50,7 @@ if TYPE_CHECKING:
 
     from kwik.database import KwikAsyncSession
     from kwik.settings import BaseKwikSettings
+    from kwik.testing import IdentityAwareTestClient
     from kwik.testing.fixtures.factories import RoleFactory, UserFactory
 
 HIDDEN = "hidden"
@@ -72,6 +75,26 @@ class Room(Base):
     __tablename__ = "kwik_test_options_room"
 
     id: Mapped[int] = mapped_column(primary_key=True)
+
+
+class JarLabel(Base):
+    """A label, which goes with the one jar that has it."""
+
+    __tablename__ = "kwik_test_options_label"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(String(100))
+
+
+class Jar(Base):
+    """A jar, which refers to its label."""
+
+    __tablename__ = "kwik_test_options_jar"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(String(100))
+    label_id: Mapped[int | None] = mapped_column(ForeignKey(JarLabel.id))
+    label: Mapped[JarLabel | None] = relationship(cascade="all, delete-orphan", single_parent=True, lazy="raise")
 
 
 class Box(Base):
@@ -521,26 +544,41 @@ class TestACriteria:
         await seed_admin_user(session, settings.model_copy(update={"FIRST_SUPERUSER": email}))
 
     async def test_a_grant_of_a_hidden_permission_is_still_refused(
-        self, session: KwikAsyncSession, admin_context: UserCtx, role_factory: RoleFactory
+        self,
+        session: KwikAsyncSession,
+        identity_aware_client: IdentityAwareTestClient,
+        admin_user: User,
+        role_factory: RoleFactory,
     ) -> None:
-        """What kwik decides by the permissions of a role counts those that its list leaves out."""
+        """What kwik decides by the permissions of a role counts those that its list leaves out, and the other way."""
 
         class ShownPermissions(CRUDPermissions[Permission]):
             select_options = (with_loader_criteria(Permission, Permission.name != "bread:bake"),)
             list_options = ()
 
-        class ShownRoles(CRUDRoles[Role]):
-            select_options = (with_loader_criteria(Role, Role.name != "bakers"),)
-            list_options = ()
+        class SomeInLists(CRUDRoles[Role]):
+            list_options = (with_loader_criteria(Role, Role.name != "bakers"),)
 
-        role = await role_factory(name="bakers", permissions=["bread:bake"])
-        permission = await session.scalar(select(Permission).where(Permission.name == "bread:bake"))
+        role_id = (await role_factory(name="bakers", permissions=["bread:bake"])).id
+        permission_id = await session.scalar(select(Permission.id).where(Permission.name == "bread:bake"))
+        rights = [Permissions.role_update, Permissions.user_update, Permissions.permission_delete]
+        scenario = Scenario().with_role("helpers", permissions=rights).with_user(name="helper", roles=["helpers"])
+        helper = (await scenario.build(session=session, admin_user=admin_user)).users["helper"]
+        path, body = f"/api/v1/roles/{role_id}/users", {"user_id": helper.id}
 
-        with using(crud_permissions=ShownPermissions(), crud_roles=ShownRoles()):
-            assert await crud_roles.get_permissions_assigned_to(role=role, context=admin_context) == []
-            assert await crud_roles._names_granted_by(role=role, context=admin_context) == {"bread:bake"}
-            assert await crud_permissions.get_roles_assigned_to(permission=permission, context=admin_context) == []
-            assert await crud_permissions._is_in_a_role(permission=permission, context=admin_context)
+        with using(crud_permissions=ShownPermissions()):
+            granted = await identity_aware_client.post_as(helper, path, json=body)
+        with using(crud_roles=SomeInLists()):
+            taken = await identity_aware_client.delete_as(helper, f"/api/v1/permissions/{permission_id}")
+
+        assert (granted.status_code, granted.json()["detail"]) == (
+            HTTPStatus.FORBIDDEN,
+            "The role grants permissions that you lack",
+        )
+        assert (taken.status_code, taken.json()["detail"]) == (
+            HTTPStatus.FORBIDDEN,
+            "Roles have the permission, and you lack it",
+        )
 
 
 WHOLE = [selectinload(getattr(Box, name)) for name in RELATIONSHIPS]
@@ -707,6 +745,29 @@ class TestADeletion:
         assert sorted(await session.scalars(select(Item.name))) == ["a", HIDDEN]
         assert not session.sync_session.dispatch.do_orm_execute
 
+    @pytest.mark.parametrize("options", [None, [], [selectinload(Jar.label)]], ids=["not at all", "bare", "whole"])
+    @pytest.mark.parametrize("name", [SHOWN, HIDDEN])
+    async def test_a_row_to_which_the_row_refers(
+        self, session: KwikAsyncSession, context: NoUserCtx, name: str, options: list[ExecutableOption] | None
+    ) -> None:
+        """It goes along when the cascade says so. One that is hidden stays, and the database lets the jar go."""
+
+        class Jars(AutoCRUD[NoUserCtx, Jar, NewBox, BoxChange, int]):
+            select_options = (with_loader_criteria(JarLabel, JarLabel.name != HIDDEN),)
+
+        jar = Jar(name=NEW, label=JarLabel(name=name))
+        session.add(jar)
+        await session.flush()
+        jar_id = jar.id
+        session.expunge_all()
+        held = None if options is None else await session.get_one(Jar, jar_id, options=options)
+
+        gone = await Jars().delete(entity_id=jar_id, context=context)
+
+        assert held is None or gone is held
+        assert await _count(session, Jar) == 0
+        assert (await session.scalars(select(JarLabel.name))).all() == ([HIDDEN] if name == HIDDEN else [])
+
     async def test_a_criteria_that_is_for_statements_alone(
         self, session: KwikAsyncSession, context: NoUserCtx, box_id: int
     ) -> None:
@@ -731,6 +792,10 @@ async def _without(*_args: object, entity_id: int, context: Context) -> None:
     """Take no `options`."""
 
 
+async def _by_position(_self: object, _entity_id: object, _context: object, options: object = None, /) -> None:
+    """Take `options`, which cannot be given by their name."""
+
+
 async def _with_any(*_args: object, **_given: object) -> None:
     """Take whatever comes."""
 
@@ -752,7 +817,7 @@ class TestAnOverride:
     def test_an_override_without_options_is_refused(self, bases: tuple[Any, ...], name: str, line: str) -> None:
         """One of the class itself, one of a mixin before it, and one that is no plain function."""
         refused = pytest.raises(TypeError, match=rf"^Own\.{name} needs the argument options.*: {line}$")
-        for override in (_without, staticmethod(_without), partial(_without), partialmethod(_without)):
+        for override in (_without, staticmethod(_without), partial(_without), partialmethod(_without), _by_position):
             with refused:
                 _class("Own", bases, {name: override})
         mixin = type("Own", (), {name: _without})

@@ -17,10 +17,11 @@ it like any other attribute that is missing.
 `crud_users` roles. They are asked for at each read, since a test may replace the object.
 
 `tuple_of_options` and `criteria_of` are for options that somebody has given, `forget_collections` and
-`criteria_count_in_relationships` for a deletion, which goes by the rows behind the relationships of its row.
+`criteria_count_in_relationships` for a deletion, which goes by the rows behind the relationships of its row. The latter
+is for each refresh of a relationship too.
 """
 
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable
 from contextlib import contextmanager, suppress
 from typing import TYPE_CHECKING, Any, NamedTuple
 
@@ -122,10 +123,25 @@ async def roles_with_user_count[R: RoleColumns](session: AsyncSession, statement
     return [role for role, _ in rows]
 
 
+def _criteria_for(instance: Base) -> tuple[LoaderCriteriaOption, ...]:
+    """Return the criteria of the object in use for the users, roles or permissions, of which `instance` is one."""
+    for model, part in (("User", "crud_users"), ("Role", "crud_roles"), ("Permission", "crud_permissions")):
+        if isinstance(instance, getattr(declared, model)):
+            options = PARTS[part].current().select_options
+            # A mock has another mock there, which says nothing.
+            return criteria_of(tuple(options)) if isinstance(options, Collection) else ()
+    return ()
+
+
 async def reload_loaded(session: AsyncSession, instance: Base, attribute: str) -> None:
-    """Load `attribute` of `instance` again when the session holds the instance with the attribute loaded."""
+    """
+    Load `attribute` of `instance` again when the session holds the instance with the attribute loaded.
+
+    What the ``select_options`` of its class hide is not loaded, whichever statement has brought the instance.
+    """
     if instance in session and attribute not in inspect(instance).unloaded:
-        await session.refresh(instance, [attribute])
+        with criteria_count_in_relationships(session, _criteria_for(instance)):
+            await session.refresh(instance, [attribute])
 
 
 def loaded_of(held: object) -> dict[str, Any]:
@@ -152,8 +168,12 @@ async def forget_collections(session: AsyncSession, instance: Base) -> None:
     Expire what `instance` has loaded of the rows that go with it when it is deleted, or that refer to it.
 
     SQLAlchemy reads what is not loaded when it deletes a row, and goes by what is there otherwise. The session may hold
-    only some of these rows, and the others would stay, so that the database refuses the deletion. What the database
-    itself deletes, by ``passive_deletes``, and a ``viewonly`` relationship have no part in this, and stay loaded.
+    only some of these rows, and the others would stay, so that the database refuses the deletion. Or it holds one that
+    a criteria hides, which would go along unseen: so a many-to-one is expired too, if its row goes along. What the
+    database itself deletes, by ``passive_deletes``, and a ``viewonly`` relationship have no part in this, and stay
+    loaded.
+
+    This is for the relationships of `instance` itself. What one of the rows behind them has loaded is taken as it is.
 
     What was added to such a relationship or taken out of it is flushed first, since an expiry forgets it.
     """
@@ -166,7 +186,7 @@ async def forget_collections(session: AsyncSession, instance: Base) -> None:
         name
         for name in loaded_of(instance)
         if name in relationships
-        and relationships[name].direction is not RelationshipDirection.MANYTOONE
+        and (relationships[name].direction is not RelationshipDirection.MANYTOONE or relationships[name].cascade.delete)
         and not relationships[name].viewonly
         and not relationships[name].passive_deletes
     ]
@@ -181,9 +201,12 @@ def criteria_count_in_relationships(session: AsyncSession, criteria: Sequence[Lo
     """
     Let `criteria` count in each relationship that `session` loads while the block runs.
 
-    For a deletion, which loads the rows that go along. SQLAlchemy hands the criteria of a statement on to these only
-    from an object that the statement has made, and not from one that the session held before. Then a row that the
-    criteria hide would be deleted without a word.
+    For a deletion, which loads the rows that go along, and for a refresh of a relationship. SQLAlchemy hands the
+    criteria of a statement on to these only from an object that the statement has made, and not from one that the
+    session held before. Then a row that the criteria hide would be deleted without a word, or be in an answer.
+
+    They count for the whole session. So a flush in the block goes by them also for another object, one that the
+    application has deleted and not flushed yet: what they hide behind that one is not deleted either.
     """
     handed_on = [option for option in criteria if option.propagate_to_loaders]
     if not handed_on:
