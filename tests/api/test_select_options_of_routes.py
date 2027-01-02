@@ -6,6 +6,7 @@ relationship there as in the other routes, so they apply the `list_options` of `
 `crud_permissions`, whichever is in use when the request comes, or else its `select_options`.
 """
 
+from functools import partial
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Any, ClassVar
 from unittest.mock import Mock
@@ -21,6 +22,7 @@ from kwik.auth import InMemoryAuthSessionStore, issue_session, refresh_session
 from kwik.core.enum import Permissions
 from kwik.crud import CRUDPermissions, CRUDRoles, CRUDUsers, crud_api_keys, crud_permissions, crud_roles, crud_users
 from kwik.dependencies import ApiKeyContext  # noqa: TC001 - FastAPI resolves annotations at runtime
+from kwik.models import RolePermission, UserRole
 from kwik.routers import ApiKeyRouter
 from kwik.schemas import PermissionProfile, RoleProfile, TokenPayload, UserProfile
 from kwik.security import authenticate_from_payload, verify_invitation_token
@@ -330,8 +332,41 @@ async def test_a_mock_in_the_place_of_the_users_has_no_criteria(
     assert {each.name for each in user.roles} == {ROLE, OTHER_ROLE}
 
 
+async def _permissions_if_loaded(*, role: Any, context: UserCtx) -> list[Any]:  # noqa: ANN401, ARG001
+    """Give the permissions of a role that has them loaded, and pass over one that has not."""
+    return [] if "permissions" in inspect(role).unloaded else list(role.permissions)
+
+
+async def _roles_if_loaded(*, permission: Any, context: UserCtx) -> list[Any]:  # noqa: ANN401, ARG001
+    """Give the roles of a permission that has them loaded, and pass over one that has not."""
+    return [] if "roles" in inspect(permission).unloaded else list(permission.roles)
+
+
+def _replacing(kind: type, name: str, method: Callable[..., Any], way: str) -> Any:  # noqa: ANN401
+    """Return an object of a class of `kind` whose method `name` is replaced by `method`, which takes no object."""
+    if way in {"instance", "partial"}:
+        own = kind()
+        setattr(own, name, method if way == "instance" else partial(method))
+        return own
+
+    async def in_the_class(self: object, **given: Any) -> Any:  # noqa: ANN401, ARG001
+        return await method(**given)
+
+    return type("Own", (kind,), {name: staticmethod(method) if way == "staticmethod" else in_the_class})()
+
+
+class _RolesWithPermissions(CRUDRoles):
+    """The roles of an application that loads their permissions, which the routes do not when they look one up."""
+
+    select_options = (selectinload(Role.permissions),)
+
+
+# The ways in which an application replaces a method.
+WAYS = ["class", "instance", "staticmethod", "partial"]
+
+
 class TestWhatOptionsLeaveOut:
-    """Options may leave rows out of an answer. What kwik decides by these rows does not go by that."""
+    """Options, and an override, may leave rows out of an answer. What kwik decides by these does not go by that."""
 
     @pytest.fixture
     async def helper(self, session: KwikAsyncSession, admin_user: User) -> User:
@@ -416,6 +451,112 @@ class TestWhatOptionsLeaveOut:
             )
 
         assert response.status_code == HTTPStatus.FORBIDDEN
+
+    @pytest.mark.parametrize("way", WAYS)
+    async def test_a_role_grants_what_an_override_passes_over(
+        self,
+        identity_aware_client: IdentityAwareTestClient,
+        session: KwikAsyncSession,
+        helper: User,
+        ids: dict[str, int],
+        way: str,
+    ) -> None:
+        """Also one that gives nothing for a role whose relationship the route has not loaded."""
+        own = _replacing(_RolesWithPermissions, "get_permissions_assigned_to", _permissions_if_loaded, way)
+        path, body = f"{API}/roles/{ids['role']}/users", {"user_id": helper.id}
+
+        with using(crud_roles=own):
+            response = await identity_aware_client.post_as(helper, path, json=body)
+
+        assert response.status_code == HTTPStatus.FORBIDDEN, response.text
+        assert response.json() == {"detail": "The role grants permissions that you lack"}
+        assigned = select(UserRole.id).where(UserRole.role_id == ids["role"], UserRole.user_id == helper.id)
+        assert await session.scalar(assigned) is None
+
+    @pytest.mark.parametrize("way", WAYS)
+    async def test_a_permission_is_in_a_role_that_an_override_passes_over(
+        self,
+        identity_aware_client: IdentityAwareTestClient,
+        session: KwikAsyncSession,
+        helper: User,
+        ids: dict[str, int],
+        way: str,
+    ) -> None:
+        """Also one that gives nothing, as here for a permission whose roles are not loaded."""
+        own = _replacing(CRUDPermissions, "get_roles_assigned_to", _roles_if_loaded, way)
+
+        with using(crud_permissions=own):
+            response = await identity_aware_client.delete_as(helper, f"{API}/permissions/{ids['permission']}")
+
+        assert response.status_code == HTTPStatus.FORBIDDEN, response.text
+        assert response.json() == {"detail": "Roles have the permission, and you lack it"}
+        assigned = select(RolePermission.role_id).where(RolePermission.permission_id == ids["permission"])
+        assert await session.scalar(assigned) == ids["role"]
+
+    async def test_an_override_may_put_a_permission_into_a_role(
+        self,
+        identity_aware_client: IdentityAwareTestClient,
+        helper: User,
+        role_factory: RoleFactory,
+        permission_factory: PermissionFactory,
+    ) -> None:
+        """A class may count a role for a permission that no row gives it, and the guard asks it as before."""
+        spare = await permission_factory(name="bread:sell")
+        implying = await role_factory(name="sellers")
+
+        class Own(CRUDPermissions):
+            async def get_roles_assigned_to(self, **given: Any) -> list[Any]:  # noqa: ANN401
+                return [*await super().get_roles_assigned_to(**given), implying]
+
+        with using(crud_permissions=Own()):
+            response = await identity_aware_client.delete_as(helper, f"{API}/permissions/{spare.id}")
+
+        assert response.status_code == HTTPStatus.FORBIDDEN, response.text
+
+    async def test_only_an_override_of_the_roles_has_the_stored_permissions_read_too(
+        self,
+        identity_aware_client: IdentityAwareTestClient,
+        session: KwikAsyncSession,
+        helper: User,
+        ids: dict[str, int],
+    ) -> None:
+        """Plain kwik reads the permissions of the role once."""
+
+        class Own(CRUDRoles):
+            async def get_permissions_assigned_to(self, **given: Any) -> list[Any]:  # noqa: ANN401
+                return await super().get_permissions_assigned_to(**given)
+
+        path, body = f"{API}/roles/{ids['role']}/users", {"user_id": helper.id}
+
+        with captured_statements(session) as plain:
+            refused = await identity_aware_client.post_as(helper, path, json=body)
+        with using(crud_roles=Own()), captured_statements(session) as overridden:
+            also_refused = await identity_aware_client.post_as(helper, path, json=body)
+
+        assert (refused.status_code, also_refused.status_code) == (HTTPStatus.FORBIDDEN, HTTPStatus.FORBIDDEN)
+        assert len(overridden) - len(plain) == ONE_MORE
+
+    async def test_only_an_override_of_the_permissions_has_the_stored_roles_read_too(
+        self,
+        identity_aware_client: IdentityAwareTestClient,
+        session: KwikAsyncSession,
+        helper: User,
+        permission_factory: PermissionFactory,
+    ) -> None:
+        """Plain kwik reads the roles of the permission once, here of one that no role has."""
+        spare_ids = [(await permission_factory(name=name)).id for name in ("bread:sell", "bread:slice")]
+
+        class Own(CRUDPermissions):
+            async def get_roles_assigned_to(self, **given: Any) -> list[Any]:  # noqa: ANN401
+                return await super().get_roles_assigned_to(**given)
+
+        with captured_statements(session) as plain:
+            deleted = await identity_aware_client.delete_as(helper, f"{API}/permissions/{spare_ids[0]}")
+        with using(crud_permissions=Own()), captured_statements(session) as overridden:
+            also_deleted = await identity_aware_client.delete_as(helper, f"{API}/permissions/{spare_ids[1]}")
+
+        assert (deleted.status_code, also_deleted.status_code) == (HTTPStatus.OK, HTTPStatus.OK)
+        assert len(overridden) - len(plain) == ONE_MORE
 
 
 OTHER_PERMISSION = "corn:mill"

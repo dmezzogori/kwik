@@ -296,8 +296,10 @@ counts as before. This saves statements, and may need a change of your classes:
   `get_users_with`, `assign_permission`, `remove_permission`, `assign_user`, `remove_user`, `remove_all_permissions` and
   `remove_all_users` of `crud_roles`, and `get_roles_assigned_to` and `get_roles_assignable_to` of `crud_permissions`.
   Load there what they read, as with `await context.session.refresh(role, ["permissions"])`, or `["level"]` for a
-  deferred column of yours. The [escalation guard][escalation] asks `get_permissions_assigned_to` too: an override that
-  passes over what is not loaded gives it less, and somebody may then give a role that grants more than they hold.
+  deferred column of yours. The [escalation guard][escalation] asks `get_permissions_assigned_to` and
+  `get_roles_assigned_to` too, and counts the stored assignments as well: an override can add to what the guard sees, and
+  not take from it. So where one leaves a permission or a role out on purpose, a caller who lacks the permission gets a
+  `403` where they got a `200`, since the role grants it all the same.
 - **In a class that [leaves rows out][criteria]**, a `refresh` shows the hidden ones of a row that the session held
   before: read the row with `get` and the options, as shown there. A role that the session holds with the relationship
   loaded, as the caller's own roles may be, keeps what it has loaded, hidden rows too, also with `get` and the options:

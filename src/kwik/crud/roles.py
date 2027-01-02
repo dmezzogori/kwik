@@ -20,7 +20,7 @@ name as it was given, and then as the schemas write it.
 
 from contextlib import suppress
 from functools import partial
-from typing import TYPE_CHECKING, Any, ClassVar, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Final, cast
 
 from sqlalchemy import inspect, literal, select
 
@@ -198,12 +198,15 @@ class CRUDRoles[R: RoleColumns = RoleColumns](AutoCRUD[UserCtx, R, RoleDefinitio
         """
         Return the names of the permissions that the role grants, for what kwik decides by them.
 
-        An override of `get_permissions_assigned_to` counts. But the options of `crud_permissions` may leave rows
-        out of its answer, as a ``with_loader_criteria`` or an inner join does, and the role grants these all the same.
+        An override of `get_permissions_assigned_to` counts, and so does every permission that the role has stored.
+        The options of `crud_permissions` may leave rows out of the answer, as a ``with_loader_criteria`` or an inner
+        join does, and so may an override, as one that passes over a relationship that is not loaded. The role grants
+        these all the same.
         """
         granted = list(await self.get_permissions_assigned_to(role=role, context=context))
-        if options_of("crud_permissions"):
-            granted.extend(await context.session.scalars(self._permissions_of(role)))
+        replaced = getattr(self.get_permissions_assigned_to, "__func__", None) is not _KWIKS_OWN
+        if replaced or options_of("crud_permissions"):
+            granted.extend((await context.session.scalars(self._permissions_of(role))).unique().all())
         return {permission.name for permission in granted}
 
     async def get_permissions_assignable_to(self, *, role: R, context: UserCtx) -> list[PermissionColumns]:
@@ -328,6 +331,9 @@ class CRUDRoles[R: RoleColumns = RoleColumns](AutoCRUD[UserCtx, R, RoleDefinitio
                 await reload_loaded(context.session, obj, "roles")
         return await self._reload_role(role, context)
 
+
+# As it is here: a function that somebody assigns to the class later is not kwik's own.
+_KWIKS_OWN: Final = vars(CRUDRoles)["get_permissions_assigned_to"]
 
 _part = Part[CRUDRoles]("crud_roles", kind=CRUDRoles, make=CRUDRoles, check=partial(refuse_other_model, "roles"))
 PARTS[_part.name] = _part

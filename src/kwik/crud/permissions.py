@@ -15,7 +15,7 @@ name as it was given, and then as the schemas write it.
 """
 
 from functools import partial
-from typing import TYPE_CHECKING, Any, ClassVar, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Final, cast
 
 from sqlalchemy import inspect, select
 
@@ -157,12 +157,14 @@ class CRUDPermissions[P: PermissionColumns = PermissionColumns](
         """
         Return whether a role has the permission, for what kwik decides by that.
 
-        An override of `get_roles_assigned_to` counts, and so does a role that the options of `crud_roles` leave out of
-        it.
+        An override of `get_roles_assigned_to` counts, and so does every role that has the permission stored. The
+        options of `crud_roles` may leave a role out of the answer, and so may an override, as one that passes over a
+        relationship that is not loaded.
         """
         if await self.get_roles_assigned_to(permission=permission, context=context):
             return True
-        if not options_of("crud_roles"):
+        replaced = getattr(self.get_roles_assigned_to, "__func__", None) is not _KWIKS_OWN
+        if not (replaced or options_of("crud_roles")):
             return False
         return (await context.session.scalars(self._roles_of(permission))).first() is not None
 
@@ -177,6 +179,9 @@ class CRUDPermissions[P: PermissionColumns = PermissionColumns](
         )
         return await roles_with_user_count(context.session, stmt)
 
+
+# As it is here: a function that somebody assigns to the class later is not kwik's own.
+_KWIKS_OWN: Final = vars(CRUDPermissions)["get_roles_assigned_to"]
 
 _part = Part[CRUDPermissions](
     "crud_permissions", kind=CRUDPermissions, make=CRUDPermissions, check=partial(refuse_other_model, "permissions")
