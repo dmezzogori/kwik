@@ -78,6 +78,8 @@ from ._loading import (
     limits,
     one_or_none,
     read_again,
+    read_whole,
+    replaced_by,
     tuple_of_options,
     with_conditions,
 )
@@ -157,7 +159,7 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
     # permissions that kwik makes itself. None is `select_options`, and an empty tuple loads nothing.
     list_options: ClassVar[tuple[ExecutableOption, ...] | None] = None
     # Loader options for the row that an update is about to change, such as a relationship that a validator of the model
-    # reads, or a collection that the update replaces. What `update` returns has `select_options`.
+    # reads. A collection that the update replaces needs none. What `update` returns has `select_options`.
     update_options: ClassVar[tuple[ExecutableOption, ...]] = ()
     # Whether create and update, also those from values, raise `DuplicatedEntityError` where a unique constraint or
     # unique index of the model refuses the row, as `refuse_duplicate` does. Off, the `IntegrityError` of the database
@@ -811,9 +813,34 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
 
         return await self._reload(db_obj, context)
 
+    async def _read_replaced(self, db_obj: ModelType, names: Collection[str], context: Ctx) -> None:
+        """
+        Read the rows of `db_obj` that setting `names` replaces, all of them, as `read_whole` does.
+
+        Raises:
+            TypeError: If a criteria of the class hides some of them. Nothing is flushed then, and none of them is read
+
+        """
+        replaced = replaced_by(type(db_obj), names)
+        if not replaced:
+            return
+        criteria = criteria_of(self._with_criteria(self.update_options))
+        for name, relationship in replaced.items():
+            target = relationship.property.mapper.class_
+            # Also one that SQLAlchemy would not apply there: what the class means to hide is not deleted unseen.
+            if any(limits(each, target) for each in criteria):
+                msg = (
+                    f"{type(self).__name__} cannot replace '{name}': a with_loader_criteria of its options hides rows "
+                    f"of {target.__name__}, which would stay behind or be deleted"
+                )
+                raise TypeError(msg)
+        await read_whole(context.session, db_obj, replaced.values())
+
     async def _change_row(self, db_obj: ModelType, values: Mapping[str, object], context: Ctx) -> ModelType:
         """Set `values` on a row, and who has changed it if the model keeps that, and return it reloaded."""
         data = dict(values) | who_writes("last_modifier_user_id", kept=self.record_modifier_user_id, context=context)
+        # Before `_write_row`, which may flush: a `TypeError` of this comes before anything is written.
+        await self._read_replaced(db_obj, data, context)
 
         async with self._write_row(context):
             for name, value in data.items():
@@ -914,8 +941,12 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
 
         The record is fetched through ``get_if_exist``, so a subclass that overrides it (to scope the rows, for
         example) scopes ``update`` too. That fetch loads the ``update_options``, and without any it takes an object
-        that the session holds as it is. An update that replaces a whole collection needs that collection loaded first:
-        name it in ``update_options``.
+        that the session holds as it is.
+
+        When the update sets a collection, or the object of a one-to-one, every old row behind it is read first and
+        then goes or loses its foreign key, as the mapping says, also when the session holds only some. What waits in
+        the session is flushed before that, also with autoflush off. What one of the old rows has loaded itself is
+        taken as the session has it.
 
         The reload unloads every relationship of the object that was loaded before, except those that
         ``select_options`` name or that the mapping itself loads. So name all that you read after the update in
@@ -927,7 +958,9 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
         Raises:
             DuplicatedEntityError: As `create`
             NoResultFound: If the options leave the row out after the update, as a ``with_loader_criteria`` may for the
-                new values. The update is flushed then
+                new values. The update is flushed then. Also if the update sets a collection and the row is gone
+            TypeError: If the update sets a collection of which a ``with_loader_criteria`` of ``select_options`` or
+                ``update_options`` hides rows; nothing is changed then
 
         """
         db_obj = await self.get_if_exist(entity_id=entity_id, context=context, options=self.update_options)
@@ -947,7 +980,7 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
         the caller here, where `update` passes over a field of the schema that is no column.
 
         Raises:
-            TypeError: If the model does not have one of the names; nothing is changed then
+            TypeError: If the model does not have one of the names, and as `update`; nothing is changed then
             DuplicatedEntityError: As `create`
 
         """

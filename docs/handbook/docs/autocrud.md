@@ -348,8 +348,25 @@ product = await crud_products.get_if_exist(entity_id=1, context=context, options
 
 - **`options` take the place of those of the class**, and do not add to them. `options=()` loads nothing, and so does `list_options = ()` in every list.
 - **The lists that Kwik makes itself** are those of users, roles or permissions by what they have to do with each other. They apply the options of the class for the rows that they return: `crud_roles.get_users_with()` and `get_users_without()` those of `crud_users`, `crud_users.get_roles()` those of `crud_roles`, and so on. So do the routes that answer with them, as `GET /roles/{id}/users`.
-- **Name in `update_options`** a relationship that is read while the update sets the values, as by a `@validates` of the model, and a collection that it replaces as a whole. Without any, an update takes an object that the session holds as it is, and does not read it again before it writes.
+- **Name in `update_options`** a relationship that is read while the update sets the values, as by a `@validates` of the model, and a many-to-one with `delete-orphan` that it sets. A [collection that it replaces](#replace) needs no option. Without any, an update takes an object that the session holds as it is, and does not read it again before it writes.
 - **An answer with the deleted row** that shows a relationship needs `options=crud_products.select_options` in the call of `delete()`. The deletion itself loads the collections whose rows go along or lose their foreign key, and the object of a many-to-one that goes along, so these would be there without it. For any other many-to-one, a `viewonly` relationship and one with `passive_deletes` the request ends with a [500](writing-endpoints.md#relationships), and the row stays.
+
+### An update that replaces a collection {#replace}
+
+An update can set a relationship, and then the new rows take the place of all the old ones:
+
+```python
+await crud_products.update_from_values(
+    entity_id=product_id, values={"reviews": [Review(text="The only one")]}, context=context
+)
+```
+
+SQLAlchemy deletes the old rows, or takes their foreign key away, as the mapping says. So that none stays behind, Kwik reads them all from the database first, whatever the session holds of them. The same goes for the object of a one-to-one, for a many-to-many, where the rows between the two go, and for a `synonym` or an `association_proxy` of one. A many-to-one changes only the product itself, and costs nothing more.
+
+- **It costs** one statement for the row, and one for each relationship that is replaced.
+- **Rows that an `and_()` leaves out go too**, as with `selectinload(Product.reviews.and_(Review.status != "withdrawn"))` in `select_options`. Behind a [`with_loader_criteria`](#criteria) they are safe: the update is a `TypeError`.
+- **What waits in the session is flushed first**, also with autoflush off. So do not add the new rows to the session yourself: they have no foreign key yet, and if that cannot be null, PostgreSQL refuses them with an `IntegrityError`. The update adds them.
+- **What an old row has loaded itself** is taken as the session has it, as the comments of a review. If such a collection is held in part, and its rows would go along, PostgreSQL refuses the update.
 
 ### Rows that the options leave out {#criteria}
 
@@ -392,7 +409,9 @@ class Review(Base):
     product_id: Mapped[int] = mapped_column(ForeignKey("products.id", ondelete="CASCADE"))
 ```
 
-SQLAlchemy takes two things as the session has them, whatever the criteria say. One is a collection that a row behind the product has loaded, as the comments of a review: if it is held in part, PostgreSQL refuses the deletion, and a hidden comment in it is deleted. The other is a row to which the product refers with a cascade that deletes it, if something else in your code still holds its object.
+An update that [replaces a collection](#replace) would leave the hidden rows behind or delete them unseen. So it is a `TypeError`, before the update writes anything, if a `with_loader_criteria` of `select_options` or `update_options` is for the class of these rows, or for a base class or a mixin of it: `ProductCRUD cannot replace 'reviews': a with_loader_criteria of its options hides rows of Review, which would stay behind or be deleted`. Add, change and delete the reviews one by one then, with the CRUD class for them.
+
+In a deletion SQLAlchemy takes two things as the session has them, whatever the criteria say. One is a collection that a row behind the product has loaded, as the comments of a review: if it is held in part, PostgreSQL refuses the deletion, and a hidden comment in it is deleted. The other is a row to which the product refers with a cascade that deletes it, if something else in your code still holds its object.
 
 ### An object that the session already holds {#held}
 

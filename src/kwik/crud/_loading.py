@@ -20,7 +20,7 @@ it like any other attribute that is missing.
 
 `tuple_of_options` and `criteria_of` are for options that somebody has given, `forget_collections` and
 `criteria_count_in_relationships` for a deletion, which goes by the rows behind the relationships of its row. The latter
-is for each refresh of a relationship too.
+is for each refresh of a relationship too. `replaced_by` and `read_whole` are for an update that replaces such rows.
 """
 
 from collections.abc import Collection, Iterable
@@ -29,7 +29,8 @@ from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
 from sqlalchemy import Select, event, inspect, literal, select
 from sqlalchemy.exc import MultipleResultsFound
-from sqlalchemy.orm import LoaderCriteriaOption, RelationshipDirection
+from sqlalchemy.ext.associationproxy import AssociationProxy
+from sqlalchemy.orm import LoaderCriteriaOption, RelationshipDirection, selectinload
 from sqlalchemy.orm.attributes import set_committed_value
 from sqlalchemy.orm.collections import collection_adapter
 from sqlalchemy.sql.selectable import FromGrouping, Join
@@ -44,7 +45,7 @@ if TYPE_CHECKING:
 
     from sqlalchemy import ColumnElement, FromClause
     from sqlalchemy.ext.asyncio import AsyncSession
-    from sqlalchemy.orm import ORMExecuteState, Session, SessionTransaction
+    from sqlalchemy.orm import InstrumentedAttribute, ORMExecuteState, Session, SessionTransaction
     from sqlalchemy.sql.base import ExecutableOption
     from sqlalchemy.types import TypeEngine
 
@@ -61,7 +62,9 @@ __all__ = [
     "one_or_none",
     "options_of",
     "read_again",
+    "read_whole",
     "reload_loaded",
+    "replaced_by",
     "roles_with_user_count",
     "tables_of",
     "tuple_of_options",
@@ -247,6 +250,70 @@ def loaded_of(held: object) -> dict[str, Any]:
         elif name in state.mapper.column_attrs or name in relationships:
             loaded[name] = value
     return loaded
+
+
+def replaced_by(model: type[Base], names: Iterable[str]) -> dict[str, InstrumentedAttribute[Any]]:
+    """
+    Return the relationships of `model` whose rows are replaced when somebody sets `names`, each by the name given.
+
+    A name may also be a synonym, or an association proxy, which sets the relationship that it goes through. A
+    many-to-one is not among them, since setting it changes the row itself. Nor is one that is ``viewonly``,
+    ``write_only`` or ``dynamic``: SQLAlchemy does not write the first, and never has the rows of the others loaded.
+    """
+    mapper = inspect(model)
+    replaced = {}
+    for name in names:
+        key = name
+        while key in mapper.synonyms:
+            key = mapper.synonyms[key].name
+        behind = mapper.all_orm_descriptors.get(key)
+        if isinstance(behind, AssociationProxy):
+            key = behind.target_collection
+        relationship = mapper.relationships.get(key)
+        if (
+            relationship is not None
+            and relationship.direction is not RelationshipDirection.MANYTOONE
+            and not relationship.viewonly
+            and relationship.lazy not in {"write_only", "dynamic"}
+        ):
+            replaced[name] = getattr(model, key)
+    return replaced
+
+
+async def read_whole(
+    session: AsyncSession, instance: Base, relationships: Collection[InstrumentedAttribute[Any]]
+) -> None:
+    """
+    Read from the database every row that `instance` has behind `relationships`, whatever it has loaded.
+
+    For an update that replaces them. SQLAlchemy deletes the old rows, or takes their foreign key away, and goes by
+    what the object has loaded: of a part, the rest would stay behind without a word. This is a statement of its own,
+    since `AsyncSession.refresh` reads with the criteria of whichever statement has read the row before.
+
+    What waits in the session is flushed first, also with autoflush off. An expiry forgets what was added to a
+    collection, and the database would not know of a row that refers to this one and is not saved yet.
+
+    Raises:
+        NoResultFound: If the row is gone
+
+    """
+    identity = inspect(instance).identity
+    if identity is None:  # a new object, which an override may return, has no rows yet
+        return
+    session.add(instance)  # an override may return an object of no session
+    await session.flush()
+    # The session alone does not keep an object, and what an option has loaded behind one of the rows would go with it.
+    kept = loaded_of(instance)
+    session.expire(instance, [relationship.key for relationship in relationships])
+    # The class of the object: the relationship may be one of a class that is derived from that of the CRUD class.
+    model = type(instance)
+    statement = (
+        select(model)
+        .where(*(column == value for column, value in zip(inspect(model).primary_key, identity, strict=True)))
+        .options(*map(selectinload, relationships))
+    )
+    (await session.scalars(statement)).unique().one()
+    del kept
 
 
 async def forget_collections(session: AsyncSession, instance: Base) -> None:

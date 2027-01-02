@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any, ClassVar
 from unittest.mock import AsyncMock
 
 import pytest
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 from sqlalchemy import (
     Column,
     ForeignKey,
@@ -29,7 +29,8 @@ from sqlalchemy import (
     union,
     update,
 )
-from sqlalchemy.exc import IntegrityError, InvalidRequestError
+from sqlalchemy.exc import IntegrityError, InvalidRequestError, NoResultFound, StatementError
+from sqlalchemy.ext.associationproxy import association_proxy
 from sqlalchemy.orm import (
     Mapped,
     aliased,
@@ -37,6 +38,7 @@ from sqlalchemy.orm import (
     mapped_column,
     relationship,
     selectinload,
+    synonym,
     with_loader_criteria,
     with_polymorphic,
 )
@@ -65,6 +67,7 @@ from kwik.schemas import UserRegistration
 from kwik.seed import seed_admin_user
 from kwik.testing import Scenario, captured_statements, using
 from tests.app_models import Permission, Role, User
+from tests.crud.models_for_tests import Folder
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -101,6 +104,7 @@ class Room(Base):
     __tablename__ = "kwik_test_options_room"
 
     id: Mapped[int] = mapped_column(primary_key=True)
+    boxes: Mapped[list[Box]] = relationship(back_populates="room", lazy="raise", order_by="Box.id")
 
 
 class JarLabel(Base):
@@ -131,13 +135,15 @@ class Box(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     name: Mapped[str] = mapped_column(String(100))
     room_id: Mapped[int | None] = mapped_column(ForeignKey(Room.id))
-    room: Mapped[Room | None] = relationship(lazy="raise")
+    room: Mapped[Room | None] = relationship(back_populates="boxes", lazy="raise")
     items: Mapped[list[Item]] = relationship(cascade="all, delete-orphan", lazy="raise", order_by="Item.id")
     slips: Mapped[list[Slip]] = relationship(lazy="raise", order_by="Slip.id")
     lid: Mapped[Lid | None] = relationship(cascade="all, delete-orphan", lazy="raise")
     tags: Mapped[list[Tag]] = relationship(secondary=_tags_of_boxes, lazy="raise", order_by="Tag.id")
     seen: Mapped[list[Item]] = relationship(viewonly=True, lazy="raise", order_by="Item.id")
     stamps: Mapped[list[Stamp]] = relationship(cascade="all, delete", passive_deletes=True, lazy="raise")
+    things = synonym("items")
+    tag_names = association_proxy("tags", "name", creator=lambda name: Tag(name=name))
 
 
 class Item(Base):
@@ -218,6 +224,16 @@ class Crate(Parcel):
 
     id: Mapped[int] = mapped_column(ForeignKey(Parcel.id), primary_key=True)
     lining: Mapped[str] = mapped_column(String(100))
+    straps: Mapped[list[Strap]] = relationship(cascade="all, delete-orphan", lazy="raise")
+
+
+class Strap(Base):
+    """A strap around a crate."""
+
+    __tablename__ = "kwik_test_options_strap"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    crate_id: Mapped[int] = mapped_column(ForeignKey(Crate.id))
 
 
 class Sack(Parcel):
@@ -232,6 +248,26 @@ class NamedParcel(Base):
     __table__ = select(Parcel.__table__).where(Parcel.__table__.c.kind != NEW).subquery("kwik_test_options_named")
 
 
+class Ticket(Marked, Base):
+    """A ticket of a desk."""
+
+    __tablename__ = "kwik_test_options_ticket"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    desk_id: Mapped[int] = mapped_column(ForeignKey("kwik_test_options_desk.id"))
+
+
+class Desk(Base):
+    """A desk with a name of its own, and its tickets twice: the mapping loads the second with a join."""
+
+    __tablename__ = "kwik_test_options_desk"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(String(100), unique=True)
+    tickets: Mapped[list[Ticket]] = relationship(cascade="all, delete-orphan", lazy="raise")
+    shown: Mapped[list[Ticket]] = relationship(viewonly=True, lazy="joined")
+
+
 class NewBox(BaseModel):
     """What is needed for a box."""
 
@@ -242,6 +278,14 @@ class BoxChange(BaseModel):
     """What an update may change."""
 
     name: str | None = None
+
+
+class BoxItems(BaseModel):
+    """An update that replaces the items, and says nothing else."""
+
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+
+    items: list[Item]
 
 
 class Boxes(AutoCRUD[NoUserCtx, Box, NewBox, BoxChange, int]):
@@ -1360,6 +1404,360 @@ class TestADeletion:
 
         assert await SomeBoxes().delete(entity_id=box_id, context=context) is held
         assert await _count(session, Item) == 0
+
+
+class Desks(AutoCRUD[NoUserCtx, Desk, NewBox, BoxChange, int]):
+    """The desks, two of which cannot have the same name."""
+
+    refuse_duplicates = True
+
+
+class BoxesByAnOverride(Boxes):
+    """The boxes, read with a statement of the application's own, which hands no options on."""
+
+    update_options = (selectinload(Box.items),)
+
+    async def get_if_exist(
+        self,
+        *,
+        entity_id: int,
+        context: NoUserCtx,
+        options: Sequence[ExecutableOption] | None = None,  # noqa: ARG002 - that is the point
+    ) -> Box:
+        """Read the box."""
+        return (await context.session.scalars(select(Box).where(Box.id == entity_id))).one()
+
+
+async def _items(session: KwikAsyncSession) -> list[str]:
+    """Return the names of the items that there are, in every box."""
+    return list(await session.scalars(select(Item.name).order_by(Item.id)))
+
+
+class TestAReplacedCollection:
+    """What an update does with the rows behind a relationship that it sets."""
+
+    @pytest.mark.parametrize("by", ["update", "update_from_values"])
+    @pytest.mark.parametrize(
+        ("options", "crud"),
+        [
+            pytest.param(None, Boxes, id="not held"),
+            pytest.param([], Boxes, id="not loaded"),
+            pytest.param(IN_PART, Boxes, id="in part"),
+            pytest.param(WHOLE, Boxes, id="whole"),
+            pytest.param(
+                IN_PART, type("Named", (Boxes,), {"update_options": (selectinload(Box.items),)}), id="in update_options"
+            ),
+            pytest.param(
+                [selectinload(Box.items), with_loader_criteria(Item, Item.name != "a")], Boxes, id="by a criteria"
+            ),
+            pytest.param(IN_PART, BoxesByAnOverride, id="by an override"),
+        ],
+    )
+    async def test_a_replaced_collection_has_only_the_new_rows(  # noqa: PLR0913, PLR0917
+        self,
+        session: KwikAsyncSession,
+        context: NoUserCtx,
+        box_id: int,
+        options: list[ExecutableOption] | None,
+        crud: type[Boxes],
+        by: str,
+    ) -> None:
+        """Whatever the session holds of it, and whoever has read that."""
+        held = None if options is None else await session.get_one(Box, box_id, options=options)
+        new = [Item(name=NEW)]
+        given = {"obj_in": BoxItems(items=new)} if by == "update" else {"values": {"items": new}}
+
+        updated = await getattr(crud(), by)(entity_id=box_id, context=context, **given)
+
+        assert held is None or updated is held
+        assert await _items(session) == [NEW]
+
+    @pytest.mark.parametrize("options", [[], IN_PART], ids=["not loaded", "in part"])
+    @pytest.mark.parametrize(
+        ("name", "value", "rows", "left"),
+        [
+            ("items", list, select(Item.name), []),
+            ("things", lambda: [Item(name=NEW)], select(Item.name), [NEW]),
+            ("slips", lambda: [Slip(name=NEW)], select(Slip.name).where(Slip.box_id.is_not(None)), [NEW]),
+            ("slips", list, select(Slip.name), ["a", "b"]),
+            ("tags", lambda: [Tag(name=NEW)], select(Tag.name).join(_tags_of_boxes), [NEW]),
+            ("tags", list, select(Tag.name), ["a", "b"]),
+            ("tag_names", lambda: [NEW], select(Tag.name).join(_tags_of_boxes), [NEW]),
+            ("lid", Lid, select(func.count(Lid.id)), [1]),
+            ("lid", lambda: None, select(Lid.id), []),
+        ],
+    )
+    async def test_each_kind_of_relationship(  # noqa: PLR0913, PLR0917
+        self,
+        session: KwikAsyncSession,
+        context: NoUserCtx,
+        box_id: int,
+        options: list[ExecutableOption],
+        name: str,
+        value: Callable[[], object],
+        rows: Select[Any],
+        left: list[object],
+    ) -> None:
+        """All the old rows go, or only refer to the box no longer, as the mapping says. A second name counts too."""
+        held = await session.get_one(Box, box_id, options=options)
+
+        assert await Boxes().update_from_values(entity_id=box_id, values={name: value()}, context=context) is held
+
+        assert sorted(await session.scalars(rows)) == left
+
+    async def test_what_waits_in_the_session_is_replaced_too(
+        self, session: KwikAsyncSession, context: NoUserCtx, box_id: int
+    ) -> None:
+        """Also with autoflush off: an item that was added to the collection, and one that names the box alone."""
+        box = await session.get_one(Box, box_id, options=[selectinload(Box.items)])
+
+        with session.no_autoflush:
+            box.items.append(Item(name=UNSAVED))
+            session.add(Item(name=UNSAVED, box_id=box_id))
+            await Boxes().update_from_values(entity_id=box_id, values={"items": [Item(name=NEW)]}, context=context)
+
+        assert await _items(session) == [NEW]
+
+    async def test_an_old_row_among_the_new_ones_stays(
+        self, session: KwikAsyncSession, context: NoUserCtx, box_id: int
+    ) -> None:
+        """It is the same object, with what was changed in it, and one of another box comes over."""
+        other_id = await _a_box(session, SHOWN, items=["c", "d"])
+        box = await session.get_one(Box, box_id, options=[selectinload(Box.items)])
+        kept = box.items[1]
+        taken = (await session.scalars(select(Item).where(Item.name == "c"))).one()
+
+        with session.no_autoflush:
+            kept.name = UNSAVED
+            await Boxes().update_from_values(entity_id=box_id, values={"items": [kept, taken]}, context=context)
+
+        assert {kept, taken} <= set(session)
+        rows = await session.execute(select(Item.id, Item.name, Item.box_id).order_by(Item.name))
+        assert [tuple(row) for row in rows] == [
+            (taken.id, "c", box_id),
+            (taken.id + 1, "d", other_id),
+            (kept.id, UNSAVED, box_id),
+        ]
+
+    async def test_the_statements_of_a_replacement(
+        self, session: KwikAsyncSession, context: NoUserCtx, box_id: int
+    ) -> None:
+        """One for the row and one for each relationship, before those that write."""
+        held = await session.get_one(Box, box_id)
+        values = {"items": [Item(name=NEW)], "things": [Item(name=NEW)], "lid": None}
+
+        with captured_statements(session) as sent:
+            assert await Boxes().update_from_values(entity_id=box_id, values=values, context=context) is held
+
+        read, written = _statements(sent)[:3], _statements(sent)[3:]
+        assert (read[0], sorted(read[1:])) == ("box", ["item", "lid"])
+        assert sorted(written) == ["DELETE item", "DELETE lid", "INSERT item", "box"]
+
+    async def test_a_many_to_one_is_set_without_a_statement_more(
+        self, session: KwikAsyncSession, context: NoUserCtx, box_id: int
+    ) -> None:
+        """It changes the row itself, so it costs what a column costs."""
+        room = Room()
+        session.add(room)
+        await session.flush()
+        box = await session.get_one(Box, box_id)
+
+        for values in ({"name": NEW}, {"room": room}):
+            with captured_statements(session) as sent:
+                await Boxes().update_from_values(entity_id=box_id, values=values, context=context)
+            assert _statements(sent) == ["UPDATE box", "box"]
+
+        assert box.room_id == room.id
+
+    @pytest.mark.parametrize(("model", "name"), [(Folder, "notes"), (Folder, "drafts"), (Box, "seen")])
+    async def test_what_sqlalchemy_does_not_replace(
+        self, session: KwikAsyncSession, context: NoUserCtx, model: type[Box | Folder], name: str
+    ) -> None:
+        """One that is write-only, dynamic or `viewonly` is left to SQLAlchemy, which raises without a read."""
+        row = model(name=SHOWN)
+        session.add(row)
+        await session.flush()
+        session.expunge(row)
+        held = await session.get_one(model, row.id)
+        crud = _class("OfTheRow", (AutoCRUD[NoUserCtx, model, NewBox, BoxChange, int],), {})()
+
+        with captured_statements(session) as sent, pytest.raises((InvalidRequestError, StatementError)):
+            await crud.update_from_values(entity_id=held.id, values={name: []}, context=context)
+
+        assert sent == []
+
+    @pytest.mark.parametrize("options", [None, [], WHOLE], ids=["not held", "bare", "whole"])
+    @pytest.mark.parametrize("attribute", ["select_options", "update_options"])
+    async def test_a_collection_with_hidden_rows_is_not_replaced(
+        self,
+        session: KwikAsyncSession,
+        context: NoUserCtx,
+        options: list[ExecutableOption] | None,
+        attribute: str,
+    ) -> None:
+        """They would stay behind, or be deleted unseen. Nothing is written, not even what waits in the session."""
+        crud = type("SomeBoxes", (Boxes,), {attribute: (with_loader_criteria(Item, Item.name != HIDDEN),)})
+        box_id = await _a_box(session, SHOWN, items=["a", HIDDEN])
+        _held = None if options is None else await session.get_one(Box, box_id, options=options)
+        refusal = (
+            "^SomeBoxes cannot replace 'things': a with_loader_criteria of its options hides rows of Item, which "
+            "would stay behind or be deleted$"
+        )
+
+        with session.no_autoflush:
+            session.add(Room())
+            with captured_statements(session) as sent, pytest.raises(TypeError, match=refusal):
+                await crud().update_from_values(
+                    entity_id=box_id, values={"name": NEW, "things": [Item(name=NEW)]}, context=context
+                )
+            assert set(_statements(sent)) <= {"box"}
+
+        assert await session.scalar(select(Box.name)) == SHOWN
+        assert await _items(session) == ["a", HIDDEN]
+
+    async def test_a_criteria_that_sqlalchemy_would_not_apply_there(
+        self, session: KwikAsyncSession, context: NoUserCtx
+    ) -> None:
+        """One for a mixin, without `include_aliases`, says what is hidden too. Nothing is flushed for the refusal."""
+        desk = Desk(name=SHOWN, tickets=[Ticket(mark=HIDDEN)])
+        session.add(desk)
+        await session.flush()
+
+        class DesksWithMarks(Desks):
+            select_options = (with_loader_criteria(Marked, lambda cls: cls.mark != HIDDEN),)
+
+        waiting = Desk(name=NEW)
+        with session.no_autoflush:
+            session.add(waiting)
+            with pytest.raises(TypeError, match=r"cannot replace 'tickets'.* rows of Ticket,"):
+                await DesksWithMarks().update_from_values(entity_id=desk.id, values={"tickets": []}, context=context)
+
+        assert waiting in session.new
+        assert await _count(session, Ticket) == 1
+
+    async def test_a_criteria_on_another_class_lets_it_be_replaced(
+        self, session: KwikAsyncSession, context: NoUserCtx, box_id: int
+    ) -> None:
+        """The boxes of `ShownBoxes` have hidden items, and no hidden slips."""
+        await ShownBoxes().update_from_values(entity_id=box_id, values={"slips": []}, context=context)
+
+        assert (await session.scalars(select(Slip.box_id))).all() == [None, None]
+
+    async def test_beside_a_collection_that_the_mapping_joins(
+        self, session: KwikAsyncSession, context: NoUserCtx
+    ) -> None:
+        """The row comes once for each ticket then, and is one desk."""
+        desk = Desk(name=SHOWN, tickets=[Ticket(mark=SHOWN), Ticket(mark=HIDDEN)])
+        session.add(desk)
+        await session.flush()
+
+        await Desks().update_from_values(entity_id=desk.id, values={"tickets": []}, context=context)
+
+        assert await _count(session, Ticket) == 0
+
+    async def test_a_duplicate_replaces_nothing(self, session: KwikAsyncSession, context: NoUserCtx) -> None:
+        """The refusal of the write is a `DuplicatedEntityError`, and the transaction goes on."""
+        desk = Desk(name=SHOWN, tickets=[Ticket(mark=SHOWN)])
+        session.add_all([desk, Desk(name=NEW)])
+        await session.flush()
+
+        with pytest.raises(DuplicatedEntityError):
+            await Desks().update_from_values(
+                entity_id=desk.id, values={"name": NEW, "tickets": [Ticket(mark=NEW)]}, context=context
+            )
+
+        assert (await session.scalars(select(Ticket.mark))).all() == [SHOWN]
+
+    async def test_a_refusal_of_what_waits_is_no_duplicate(self, session: KwikAsyncSession, context: NoUserCtx) -> None:
+        """The flush before the read writes what the update did not bring."""
+        desk = Desk(name=SHOWN)
+        session.add_all([desk, Desk(name=NEW)])
+        await session.flush()
+
+        with session.no_autoflush:
+            session.add(Desk(name=NEW))
+            with pytest.raises(IntegrityError):
+                await Desks().update_from_values(entity_id=desk.id, values={"tickets": []}, context=context)
+
+    async def test_a_relationship_of_a_class_below(
+        self, session: KwikAsyncSession, context: NoUserCtx, crate_ids: dict[str, int]
+    ) -> None:
+        """A class for parcels replaces the straps of one that is a crate."""
+        crate_id = crate_ids[SHOWN]
+        session.add(Strap(crate_id=crate_id))
+        await session.flush()
+
+        await Parcels().update_from_values(entity_id=crate_id, values={"straps": []}, context=context)
+
+        assert await _count(session, Strap) == 0
+
+    async def test_what_the_update_options_have_loaded_behind_the_old_rows(
+        self, session: KwikAsyncSession, context: NoUserCtx, box_id: int
+    ) -> None:
+        """A listener or a validator can still read it while the collection is replaced."""
+        room_id = await session.scalar(select(Room.id))
+        seen = {}
+
+        class Rooms(AutoCRUD[NoUserCtx, Room, NewBox, BoxChange, int]):
+            update_options = (selectinload(Room.boxes).selectinload(Box.items),)
+
+        def note(_room: Room, box: Box, *_: object) -> None:
+            seen[box.id] = [item.name for item in box.items]
+
+        event.listen(Room.boxes, "remove", note)
+        try:
+            await Rooms().update_from_values(entity_id=room_id, values={"boxes": []}, context=context)
+        finally:
+            event.remove(Room.boxes, "remove", note)
+
+        assert seen == {box_id: ["a", "b"]}
+        assert await session.scalar(select(Box.room_id).where(Box.id == box_id)) is None
+
+    @pytest.mark.parametrize("is_new", [True, False], ids=["new", "detached"])
+    async def test_an_object_that_the_session_does_not_have(
+        self, session: KwikAsyncSession, context: NoUserCtx, box_id: int, *, is_new: bool
+    ) -> None:
+        """An override may return one, as from a cache, or a new one where there is no row."""
+        given = Box() if is_new else await session.get_one(Box, box_id, options=IN_PART)
+        if not is_new:
+            session.expunge_all()
+
+        class Given(Boxes):
+            async def get_if_exist(self, **_: object) -> Box:
+                return given
+
+        values = {"name": NEW, "items": [Item(name=NEW)]}
+        updated = await Given().update_from_values(entity_id=box_id, values=values, context=context)
+
+        assert updated is given
+        assert (updated.id == box_id) is not is_new
+        assert await _items(session) == (["a", "b", NEW] if is_new else [NEW])
+
+    async def test_a_row_that_is_gone(self, session: KwikAsyncSession, context: NoUserCtx) -> None:
+        """Somebody else has deleted it, and the session still holds its object."""
+        box = Box(name=SHOWN)
+        session.add(box)
+        await session.flush()
+        box_id, boxes = box.id, Box.__table__
+        await session.execute(boxes.delete().where(boxes.c.id == box_id))
+
+        with pytest.raises(NoResultFound):
+            await Boxes().update_from_values(entity_id=box_id, values={"items": []}, context=context)
+
+    async def test_values_of_a_schema_that_are_no_objects(
+        self, session: KwikAsyncSession, context: NoUserCtx, box_id: int
+    ) -> None:
+        """SQLAlchemy refuses what a nested schema becomes in the dump, and the old rows stay."""
+
+        class NestedChange(BaseModel):
+            items: list[NewBox]
+
+        with captured_statements(session) as sent, pytest.raises(AttributeError, match="_sa_instance_state"):
+            await Boxes().update(entity_id=box_id, obj_in=NestedChange(items=[NewBox(name=NEW)]), context=context)
+
+        assert _statements(sent) == ["box", "box", "item"]
+        session.expunge_all()
+        assert await _items(session) == ["a", "b"]
 
 
 GET = r"async def get\(self, \*, entity_id, context, options=None\)"

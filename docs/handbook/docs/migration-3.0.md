@@ -232,8 +232,8 @@ need a change of your classes:
   [shows one][options], give the call `options=crud_products.select_options`.
 - **`update` and `update_from_values` load the `update_options` before they write**, where they loaded the
   `select_options`. Name there a relationship that is read while the update sets the values, as by a `@validates`, and a
-  collection that it replaces as a whole. Without them an update takes an object that the session holds as it is, where
-  kwik 2.9 read it again first if the class had `select_options`. `delete` does the same in a call without `options`;
+  many-to-one with `delete-orphan` that it sets. Without them an update takes an object that the session holds as it is,
+  where kwik 2.9 read it again first if the class had `select_options`. `delete` does the same in a call without `options`;
   with `options` that load something it reads the row again first, as kwik 2.9 did. This matters if somebody else has
   written the row since, and is what a class without options has always done:
     - If the update sets the value that the object still has, nothing is written, and for a row that is gone it raises
@@ -247,6 +247,18 @@ need a change of your classes:
     In a class with `select_options`, where your code may hold such an object, call
     `await crud_products.get_if_exist(entity_id=product.id, context=context)` before the write: that reads the row again
     with them, or raises `EntityNotFoundError`.
+
+- **An update that [replaces a collection][replace], or the object of a one-to-one, reads the old rows itself**, all of
+  them. kwik 2.9 went by what the object had loaded, so a collection had to be in the `select_options`, and rows that the
+  object did not have stayed behind. Look at each `update` and `update_from_values` that sets one:
+    - Rows that the options leave out with an `and_()`, as `selectinload(Product.reviews.and_(...))`, stayed, and are
+      deleted now or lose their foreign key, as the mapping says.
+    - With a `with_loader_criteria` for the class of these rows in the `select_options` or `update_options` it is a
+      `TypeError`. The hidden rows stayed behind before. Write the rows one by one, with the class for them.
+    - What waits in the session is flushed first, also with autoflush off. If your code adds the new rows to the session
+      itself, and their foreign key cannot be null, it is an `IntegrityError`, as it was before with autoflush on in a
+      class with `select_options`: leave it to the update to add them.
+    - If the row is gone, and the session still holds its object, it is the `NoResultFound` of SQLAlchemy.
 
 - **A `with_loader_criteria` in the `select_options` of `crud_users` keeps somebody from signing in.** The login with a
   password, the link for a forgotten password and the reset found such a user before, though `get` did not. If it hides
@@ -430,6 +442,7 @@ a class of its own, import that one and not the plain one, see [Models](#models)
 [overriding]: autocrud.md#overriding
 [own-statement]: autocrud.md#own-statement
 [options]: autocrud.md#options
+[replace]: autocrud.md#replace
 [own-models]: own-models.md
 [own-schemas]: writing-endpoints.md#own-schemas
 [own-types]: own-models.md#types
