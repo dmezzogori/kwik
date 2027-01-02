@@ -24,24 +24,12 @@ from kwik.schemas import (
 )
 
 from ._changes import options_to_compare, refuse_own_columns, switched_to, without_name, without_unchanged_columns
+from ._lookups import options_to_look_up
 
 if TYPE_CHECKING:
     from kwik.models import PermissionColumns, RoleColumns, UserColumns
 
 roles_router = AuthenticatedRouter(prefix="/roles")
-
-
-def _options_to_ask() -> tuple[()] | None:
-    """
-    Return the ``options`` for the lookup of a role of which `get_permissions_assigned_to` is asked what it grants.
-
-    The columns alone, unless an application has replaced the method. It may add a permission by something that the
-    `select_options` load, and without them it would add nothing, without an error: then they count. The routes ask it
-    themselves, or through `_forbid_granting`, `_forbid_changing` and `administrator_kept`. The assignment of a user to
-    a role and the removal of one look the user up with them too, since the `select_options` of `crud_users` may load
-    into the role what the method reads.
-    """
-    return () if crud_roles._is_kwiks_own("get_permissions_assigned_to") else None  # noqa: SLF001
 
 
 async def _forbid_granting(role: RoleColumns, context: UserContext, settings: Settings) -> None:
@@ -137,8 +125,6 @@ async def update_role(role_id: int, role_in: RoleUpdate, context: UserContext, s
     """
     sent = values_from(role_in, crud_roles.model, exclude_unset=True)
     options = options_to_compare(sent, crud_roles.model)
-    if options is not None:
-        options = _options_to_ask()
     role = await crud_roles.get_if_exist(entity_id=role_id, context=context, options=options)
     if sent.get("name") == schema_spelling(role.name):
         role_in = without_name(role_in)
@@ -184,7 +170,7 @@ async def delete_role(role_id: int, context: UserContext) -> RoleColumns:
 )
 async def read_permissions_by_role(role_id: int, context: UserContext) -> list[PermissionColumns]:
     """Get permissions associated to a role."""
-    role = await crud_roles.get_if_exist(entity_id=role_id, context=context, options=_options_to_ask())
+    role = await crud_roles.get_if_exist(entity_id=role_id, context=context, options=options_to_look_up())
     return await crud_roles.get_permissions_assigned_to(role=role, context=context)
 
 
@@ -200,7 +186,7 @@ async def read_permissions_by_role(role_id: int, context: UserContext) -> list[P
 )
 async def read_available_permissions_for_role(role_id: int, context: UserContext) -> list[PermissionColumns]:
     """Get all permissions available to assign to the given role."""
-    role = await crud_roles.get_if_exist(entity_id=role_id, context=context, options=())
+    role = await crud_roles.get_if_exist(entity_id=role_id, context=context, options=options_to_look_up())
     return await crud_roles.get_permissions_assignable_to(role=role, context=context)
 
 
@@ -216,7 +202,7 @@ async def read_available_permissions_for_role(role_id: int, context: UserContext
 )
 async def users_with_role(role_id: int, context: UserContext) -> list[UserColumns]:
     """Get users associated to a role."""
-    role = await crud_roles.get_if_exist(entity_id=role_id, context=context, options=())
+    role = await crud_roles.get_if_exist(entity_id=role_id, context=context, options=options_to_look_up())
     return await crud_roles.get_users_with(role=role, context=context)
 
 
@@ -263,8 +249,11 @@ async def assign_permission_to_role(
         * `permission_update`
 
     """
-    role = await crud_roles.get_if_exist(entity_id=role_id, context=context, options=())
-    permission = await crud_permissions.get_if_exist(entity_id=assignment.permission_id, context=context, options=())
+    options = options_to_look_up()
+    role = await crud_roles.get_if_exist(entity_id=role_id, context=context, options=options)
+    permission = await crud_permissions.get_if_exist(
+        entity_id=assignment.permission_id, context=context, options=options
+    )
     return await crud_roles.assign_permission(role=role, permission=permission, context=context)
 
 
@@ -297,8 +286,9 @@ async def remove_permission_from_role(
         * `permission_update`
 
     """
-    role = await crud_roles.get_if_exist(entity_id=role_id, context=context, options=())
-    permission = await crud_permissions.get_if_exist(entity_id=permission_id, context=context, options=())
+    options = options_to_look_up()
+    role = await crud_roles.get_if_exist(entity_id=role_id, context=context, options=options)
+    permission = await crud_permissions.get_if_exist(entity_id=permission_id, context=context, options=options)
     async with administrator_kept(permission=permission, settings=settings, context=context):
         return await crud_roles.remove_permission(role=role, permission=permission, context=context)
 
@@ -331,8 +321,9 @@ async def assign_user_to_role(
         * `user_update`
 
     """
-    role = await crud_roles.get_if_exist(entity_id=role_id, context=context, options=_options_to_ask())
-    user = await crud_users.get_if_exist(entity_id=assignment.user_id, context=context, options=_options_to_ask())
+    options = options_to_look_up()
+    role = await crud_roles.get_if_exist(entity_id=role_id, context=context, options=options)
+    user = await crud_users.get_if_exist(entity_id=assignment.user_id, context=context, options=options)
     await _forbid_granting(role, context, settings)
     await refuse_rights_to_come(role, settings=settings, context=context, action="assign")
     async with crud_users._rights_kept((user.id,), context=context):  # noqa: SLF001
@@ -363,8 +354,9 @@ async def remove_user_from_role(role_id: int, user_id: int, context: UserContext
         * `user_update`
 
     """
-    role = await crud_roles.get_if_exist(entity_id=role_id, context=context, options=_options_to_ask())
-    user = await crud_users.get_if_exist(entity_id=user_id, context=context, options=_options_to_ask())
+    options = options_to_look_up()
+    role = await crud_roles.get_if_exist(entity_id=role_id, context=context, options=options)
+    user = await crud_users.get_if_exist(entity_id=user_id, context=context, options=options)
     if user.id != context.user.id:
         await _forbid_changing(role, context, settings)
     async with (
@@ -400,7 +392,7 @@ async def remove_all_permissions_from_role(role_id: int, context: UserContext, s
         * `permission_delete`
 
     """
-    role = await crud_roles.get_if_exist(entity_id=role_id, context=context, options=_options_to_ask())
+    role = await crud_roles.get_if_exist(entity_id=role_id, context=context, options=options_to_look_up())
     await _forbid_changing(role, context, settings)
     async with administrator_kept(role=role, settings=settings, context=context):
         return await crud_roles.remove_all_permissions(role=role, context=context)
@@ -432,7 +424,7 @@ async def remove_all_users_from_role(role_id: int, context: UserContext, setting
         * `user_delete`
 
     """
-    role = await crud_roles.get_if_exist(entity_id=role_id, context=context, options=_options_to_ask())
+    role = await crud_roles.get_if_exist(entity_id=role_id, context=context, options=options_to_look_up())
     await _forbid_changing(role, context, settings)
     async with (
         administrator_kept(role=role, settings=settings, context=context),

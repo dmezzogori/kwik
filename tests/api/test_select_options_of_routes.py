@@ -6,8 +6,10 @@ relationship there as in the other routes, so they apply the `list_options` of `
 `crud_permissions`, whichever is in use when the request comes, or else its `select_options`.
 """
 
+from annotationlib import Format
 from functools import partial
 from http import HTTPStatus
+from inspect import getmembers_static, signature
 from typing import TYPE_CHECKING, Any, ClassVar
 from unittest.mock import Mock
 
@@ -17,6 +19,7 @@ from sqlalchemy.orm import joinedload, selectinload, undefer, with_expression, w
 
 from kwik._access import ACCESS_ADMINISTRATION
 from kwik.api import PermissionSchemas, RoleSchemas, UserSchemas, build_api_router
+from kwik.api.endpoints._lookups import options_to_look_up
 from kwik.applications import Kwik
 from kwik.auth import InMemoryAuthSessionStore, issue_session, refresh_session
 from kwik.core.enum import Permissions
@@ -33,7 +36,7 @@ from tests.app_models import OWN_MODELS, Permission, Role, User
 from tests.support import serving
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Collection
 
     from httpx2 import Response
     from sqlalchemy.sql.base import ExecutableOption
@@ -548,7 +551,7 @@ class TestWhatOptionsLeaveOut:
         monkeypatch: pytest.MonkeyPatch,
         way: str,
     ) -> None:
-        """Also one that gives nothing for a role whose relationship the route has not loaded."""
+        """Also one that gives nothing for a role whose relationship no option loads."""
         own = _replacing(CRUDRoles, "get_permissions_assigned_to", _permissions_if_loaded, way, monkeypatch)
         path, body = f"{API}/roles/{ids['role']}/users", {"user_id": helper.id}
 
@@ -731,21 +734,22 @@ async def more_ids(  # noqa: PLR0913, PLR0917
 
 
 # The routes that only look a row up before they do something with it: the method, the path, what is sent, where a text
-# names an id, and the statements in an application whose three classes each have one `selectinload`.
+# names an id, and the statements in an application whose three classes each have one `selectinload`: with no method of
+# kwik replaced, and with one.
 LOOKUPS = [
-    ("PUT", "/roles/{role}", {"name": NEW_NAME}, 9),
-    ("PUT", "/permissions/{permission}", {"name": NEW_NAME}, 8),
-    ("POST", "/roles/{role}/permissions", {"permission_id": "second_permission"}, 9),
-    ("DELETE", "/roles/{role}/permissions/{permission}", None, 9),
-    ("POST", "/roles/{role}/users", {"user_id": "second_user"}, 13),
-    ("DELETE", "/roles/{role}/users/{user}", None, 13),
-    ("DELETE", "/roles/{role}/permissions", None, 12),
-    ("DELETE", "/roles/{role}/users", None, 12),
-    ("GET", "/roles/{role}/permissions", None, 6),
-    ("GET", "/roles/{role}/available-permissions", None, 6),
-    ("GET", "/roles/{role}/users", None, 6),
-    ("GET", "/permissions/{permission}/roles", None, 6),
-    ("GET", "/permissions/{permission}/available-roles", None, 6),
+    ("PUT", "/roles/{role}", {"name": NEW_NAME}, 9, 10),
+    ("PUT", "/permissions/{permission}", {"name": NEW_NAME}, 8, 9),
+    ("POST", "/roles/{role}/permissions", {"permission_id": "second_permission"}, 9, 15),
+    ("DELETE", "/roles/{role}/permissions/{permission}", None, 9, 15),
+    ("POST", "/roles/{role}/users", {"user_id": "second_user"}, 13, 19),
+    ("DELETE", "/roles/{role}/users/{user}", None, 13, 19),
+    ("DELETE", "/roles/{role}/permissions", None, 12, 17),
+    ("DELETE", "/roles/{role}/users", None, 12, 15),
+    ("GET", "/roles/{role}/permissions", None, 6, 7),
+    ("GET", "/roles/{role}/available-permissions", None, 6, 7),
+    ("GET", "/roles/{role}/users", None, 6, 7),
+    ("GET", "/permissions/{permission}/roles", None, 6, 7),
+    ("GET", "/permissions/{permission}/available-roles", None, 6, 7),
 ]
 
 
@@ -766,10 +770,14 @@ async def _send(  # noqa: PLR0913, PLR0917
 def _loading_one_relationship_each() -> dict[str, Any]:
     """Return the application of `LOOKUPS`, whose three classes each have one `selectinload`."""
     return {
-        "crud_users": _with_options(selectinload(User.roles))[CRUDUsers],
+        "crud_users": _with_options(selectinload(User.roles).undefer(Role.user_count))[CRUDUsers],
         "crud_roles": _with_options(selectinload(Role.permissions))[CRUDRoles],
-        "crud_permissions": _with_options(selectinload(Permission.roles))[CRUDPermissions],
+        "crud_permissions": _with_options(selectinload(Permission.roles).undefer(Role.user_count))[CRUDPermissions],
     }
+
+
+def _of_an_application(*_given: object, **_named: object) -> None:
+    """Stand for what an application has put in the place of a method that no route here calls."""
 
 
 # The statements of `DELETE /roles/{id}` in that application.
@@ -790,7 +798,8 @@ async def test_the_deletion_of_a_role_reads_it_with_the_select_options(
     assert len(sent) == DELETING_A_ROLE
 
 
-@pytest.mark.parametrize(("method", "path", "body", "statements"), LOOKUPS)
+@pytest.mark.parametrize("is_replaced", [False, True])
+@pytest.mark.parametrize(("method", "path", "body", "plain", "with_an_override"), LOOKUPS)
 async def test_what_a_route_sends(  # noqa: PLR0913, PLR0917
     identity_aware_client: IdentityAwareTestClient,
     admin_user: User,
@@ -799,61 +808,132 @@ async def test_what_a_route_sends(  # noqa: PLR0913, PLR0917
     method: str,
     path: str,
     body: dict[str, str] | None,
-    statements: int,
+    plain: int,
+    with_an_override: int,
+    *,
+    is_replaced: bool,
 ) -> None:
-    """The row that a route looks up on its way is read without the relationships of the `select_options`."""
-    with using(**_loading_one_relationship_each()), captured_statements(session) as sent:
-        response = await _send(identity_aware_client, admin_user, more_ids, method, path, body)
-
-    assert response.status_code == HTTPStatus.OK, response.text
-    assert len(sent) == statements
-
-
-# The routes that ask `get_permissions_assigned_to`, themselves or through the guard, when an administrator sends the
-# request, and the statements with an override of it. Otherwise the application is the one of `LOOKUPS`.
-ASKING = [
-    ("GET", "/roles/{role}/permissions", None, 7),
-    ("PUT", "/roles/{role}", {"is_active": False}, 13),
-    ("POST", "/roles/{role}/users", {"user_id": "second_user"}, 19),
-    ("DELETE", "/roles/{role}/users/{user}", None, 19),
-    ("DELETE", "/roles/{role}/permissions", None, 17),
-    ("DELETE", "/roles/{role}/users", None, 15),
-]
-
-
-@pytest.mark.parametrize(("method", "path", "body", "statements"), ASKING)
-async def test_an_override_gets_the_role_with_what_the_options_load(  # noqa: PLR0913, PLR0917
-    identity_aware_client: IdentityAwareTestClient,
-    admin_user: User,
-    session: KwikAsyncSession,
-    more_ids: dict[str, int],
-    method: str,
-    path: str,
-    body: dict[str, Any] | None,
-    statements: int,
-) -> None:
-    """Each route that asks a replaced `get_permissions_assigned_to` reads the role once, with the `select_options`."""
-    was_loaded = []
-
-    class Roles(CRUDRoles):
-        select_options = (selectinload(Role.permissions),)
-
-        async def get_permissions_assigned_to(self, *, role: Any, context: UserCtx) -> list[Any]:  # noqa: ANN401
-            was_loaded.append("permissions" not in inspect(role).unloaded)
-            return await super().get_permissions_assigned_to(role=role, context=context)
-
-    own = {
-        "crud_users": _with_options(selectinload(User.roles))[CRUDUsers],
-        "crud_roles": Roles(),
-        "crud_permissions": _with_options(selectinload(Permission.roles))[CRUDPermissions],
-    }
+    """The rows that a route looks up are read without the relationships, unless a method of kwik is replaced."""
+    own = _loading_one_relationship_each()
+    if is_replaced:
+        own["crud_permissions"].create = _of_an_application
 
     with using(**own), captured_statements(session) as sent:
         response = await _send(identity_aware_client, admin_user, more_ids, method, path, body)
 
     assert response.status_code == HTTPStatus.OK, response.text
-    assert was_loaded == [True]
-    assert len(sent) == statements
+    assert len(sent) == (with_an_override if is_replaced else plain)
+
+
+def _methods_of(kind: type) -> list[str]:
+    """Return the names of the methods of a class of kwik, but for the special ones, as ``__init__``."""
+    return [name for name, _ in getmembers_static(kind, callable) if not name.startswith("__")]
+
+
+@pytest.mark.parametrize("kind", [CRUDUsers, CRUDRoles, CRUDPermissions])
+def test_every_method_that_is_replaced_brings_the_select_options_back(kind: type) -> None:
+    """Whichever it is, so that none is forgotten when a route gives it a row one day."""
+    part = {CRUDUsers: "crud_users", CRUDRoles: "crud_roles", CRUDPermissions: "crud_permissions"}[kind]
+    forgotten = []
+
+    for name in _methods_of(kind):
+        own = kind()
+        setattr(own, name, _of_an_application)
+        with using(**{part: own}):
+            if options_to_look_up() is not None:
+                forgotten.append(name)
+
+    assert forgotten == []
+    with using(**{part: _with_options(selectinload(User.roles))[kind]}):
+        assert options_to_look_up() == ()
+    # A mock says nothing about itself.
+    with using(**{part: Mock(spec=kind)}):
+        assert options_to_look_up() is None
+
+
+# What an override may read of a row, by the name of its argument, each loaded by the `select_options` alone.
+READ = {
+    "user": {"roles"},
+    "role": {"permissions"} | ({"suspended", "flagged"} if OWN_MODELS else set()),
+    "permission": {"roles"} | ({"suspended"} if OWN_MODELS else set()),
+}
+
+
+def _options_for(model: type, names: Collection[str]) -> tuple[ExecutableOption, ...]:
+    """Return the options that load these relationships, and fill these values of a `with_expression` with True."""
+    relationships = inspect(model).relationships
+    return tuple(
+        selectinload(getattr(model, name))
+        if name in relationships
+        else with_expression(getattr(model, name), model.id > 0)
+        for name in names
+    )
+
+
+def _noting(kind: type, options: tuple[ExecutableOption, ...], lacking: dict[str, set[str]]) -> Any:  # noqa: ANN401
+    """
+    Return an object of a class of `kind` that replaces each public method which gets a role, a permission or a user.
+
+    Each notes in `lacking`, by its name, what of `READ` the rows do not have, and goes on as kwik does.
+    """
+
+    def noting(name: str) -> Callable[..., Any]:
+        async def method(self: Any, **given: Any) -> Any:  # noqa: ANN401
+            for argument in READ.keys() & given.keys():
+                there = {name for name, value in vars(given[argument]).items() if value not in (None, False)}
+                lacking.setdefault(name, set()).update(READ[argument] - there)
+            return await getattr(super(own, self), name)(**given)
+
+        return method
+
+    public = {name: getattr(kind, name) for name in _methods_of(kind) if not name.startswith("_")}
+    with_a_row = [
+        name
+        for name, method in public.items()
+        if READ.keys() & signature(method, annotation_format=Format.FORWARDREF).parameters
+    ]
+    own = type("Own", (kind,), {"select_options": options} | {name: noting(name) for name in with_a_row})
+    return own()
+
+
+async def test_an_override_gets_a_row_with_what_the_options_load(
+    identity_aware_client: IdentityAwareTestClient,
+    admin_user: User,
+    session: KwikAsyncSession,
+    more_ids: dict[str, int],
+) -> None:
+    """In each of the routes, whether the route gives it the row or the guard, as with kwik 2.9."""
+    lacking: dict[str, set[str]] = {}
+    own = {
+        "crud_users": _with_options(*_options_for(User, READ["user"]))[CRUDUsers],
+        "crud_roles": _noting(CRUDRoles, _options_for(Role, READ["role"]), lacking),
+        "crud_permissions": _noting(CRUDPermissions, _options_for(Permission, READ["permission"]), lacking),
+    }
+    switched_off = ("PUT", "/roles/{role}", {"is_active": False}, 0, 0)
+
+    with using(**own):
+        for method, path, body, *_ in (*LOOKUPS, switched_off):
+            session.expunge_all()
+            response = await _send(identity_aware_client, admin_user, more_ids, method, path, body)
+            assert response.status_code == HTTPStatus.OK, (method, path, response.text)
+
+    # Every one of them: a new one needs a route above that calls it.
+    assert lacking == {
+        name: set()
+        for name in (
+            "get_users_with",
+            "get_permissions_assigned_to",
+            "get_permissions_assignable_to",
+            "get_roles_assigned_to",
+            "get_roles_assignable_to",
+            "assign_permission",
+            "remove_permission",
+            "remove_all_permissions",
+            "assign_user",
+            "remove_user",
+            "remove_all_users",
+        )
+    }
 
 
 class _UserShown(UserProfile):
@@ -862,22 +942,7 @@ class _UserShown(UserProfile):
     roles: list[RoleProfile]
 
 
-def _showing(kind: type, option: ExecutableOption, *, looks_up_with_options: bool) -> Any:  # noqa: ANN401
-    """Return an object of a class of `kind` whose rows the routes can show with their relationship."""
-
-    class Own(kind):
-        select_options = (option,)
-
-        async def get_if_exist(self, *, entity_id: int, context: UserCtx, options: Any = None) -> Any:  # noqa: ANN401
-            """Look up as the routes did before, with the `select_options`, where they ask for the columns alone."""
-            if looks_up_with_options and options == ():
-                options = None
-            return await super().get_if_exist(entity_id=entity_id, context=context, options=options)
-
-    return Own()
-
-
-@pytest.mark.parametrize(("method", "path", "body", "statements"), LOOKUPS)
+@pytest.mark.parametrize(("method", "path", "body", "plain", "with_an_override"), LOOKUPS)
 async def test_the_answers_are_the_same(  # noqa: PLR0913, PLR0917
     settings: BaseKwikSettings,
     session: KwikAsyncSession,
@@ -886,9 +951,10 @@ async def test_the_answers_are_the_same(  # noqa: PLR0913, PLR0917
     method: str,
     path: str,
     body: dict[str, str] | None,
-    statements: int,  # noqa: ARG001 - of the table
+    plain: int,  # noqa: ARG001 - of the table, as the next
+    with_an_override: int,  # noqa: ARG001
 ) -> None:
-    """Also in the profiles that show a relationship, as when the row was looked up with all that the class names."""
+    """Also in the profiles that show a relationship, whether the row was looked up with the `select_options` or not."""
     router = build_api_router(
         user_schemas=UserSchemas(profile=_UserShown),
         role_schemas=RoleSchemas(profile=_RoleShown),
@@ -896,22 +962,10 @@ async def test_the_answers_are_the_same(  # noqa: PLR0913, PLR0917
     )
     admin_id, answers, numbers = admin_user.id, [], []
 
-    for looks_up_with_options in (True, False):
-        own = {
-            "crud_users": _showing(
-                CRUDUsers,
-                selectinload(User.roles).undefer(Role.user_count),
-                looks_up_with_options=looks_up_with_options,
-            ),
-            "crud_roles": _showing(
-                CRUDRoles, selectinload(Role.permissions), looks_up_with_options=looks_up_with_options
-            ),
-            "crud_permissions": _showing(
-                CRUDPermissions,
-                selectinload(Permission.roles).undefer(Role.user_count),
-                looks_up_with_options=looks_up_with_options,
-            ),
-        }
+    for is_replaced in (False, True):
+        own = _loading_one_relationship_each()
+        if is_replaced:
+            own["crud_users"].create = _of_an_application
         # Each time from the same rows.
         changes = await session.begin_nested()
         with using(**own):
@@ -925,11 +979,10 @@ async def test_the_answers_are_the_same(  # noqa: PLR0913, PLR0917
         assert response.status_code == HTTPStatus.OK, response.text
         answers.append(response.json())
 
-    before, now = answers
-    assert now
-    assert now == before
-    # The two requests did not go the same way: the one as before has loaded more.
-    assert numbers[0] > numbers[1]
+    assert answers[0]
+    assert answers[0] == answers[1]
+    # The two requests did not go the same way.
+    assert numbers[0] < numbers[1]
 
 
 # The routes that look a role, a permission or a user up by an id that the request names, by the row that is hidden.
@@ -994,19 +1047,13 @@ def _hiding_in_an_override(kind: type, hidden_id: int) -> Any:  # noqa: ANN401
 
 
 def _hiding_by_expression(kind: type, model: type, name: str) -> Any:  # noqa: ANN401
-    """
-    Return an object of a class of `kind` whose `get_if_exist` goes by a value that a `with_expression` fills.
-
-    The routes look rows up without the `select_options`, so the override adds the option to those that it hands on.
-    """
-    marked = with_expression(model.suspended, model.name == name)
+    """Return an object of a class of `kind` whose `get_if_exist` goes by a value that a `with_expression` fills."""
 
     class Own(kind):
-        select_options = (marked,)
+        select_options = (with_expression(model.suspended, model.name == name),)
 
         async def get_if_exist(self, *, entity_id: int, context: UserCtx, options: Any = None) -> Any:  # noqa: ANN401
-            wanted = self.select_options if options is None else options
-            row = await super().get_if_exist(entity_id=entity_id, context=context, options=(*wanted, marked))
+            row = await super().get_if_exist(entity_id=entity_id, context=context, options=options)
             if row.suspended:
                 raise self.not_found_error(entity_id)
             return row

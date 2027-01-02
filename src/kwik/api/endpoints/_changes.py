@@ -14,6 +14,8 @@ from kwik._access import administers_access
 from kwik.crud._values import names_of, values_from
 from kwik.exceptions import AccessDeniedError
 
+from ._lookups import options_to_look_up
+
 if TYPE_CHECKING:
     from collections.abc import Collection, Mapping
 
@@ -177,11 +179,11 @@ def options_to_compare(sent: Mapping[str, object], model: type[Base]) -> tuple[(
     """
     Return the ``options`` for the lookup of the row that an update of a role or a permission is compared with.
 
-    `sent` are the values that the client has sent. Its columns alone, unless one of them is a column of the
-    application. The mapping may defer that one, and the `select_options` load it, without which
+    `sent` are the values that the client has sent. They are those of `options_to_look_up`, unless one of the values is
+    for a column of the application. The mapping may defer that one, and the `select_options` load it, without which
     `without_unchanged_columns` would take it for changed: then they count.
     """
-    return None if sent.keys() & names_of(model).added else ()
+    return None if sent.keys() & names_of(model).added else options_to_look_up()
 
 
 async def without_unchanged_columns[Update: BaseModel](

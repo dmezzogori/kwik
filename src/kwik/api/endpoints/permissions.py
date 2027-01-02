@@ -14,6 +14,7 @@ from kwik.routers import AuthenticatedRouter
 from kwik.schemas import Page, Paginated, PermissionDefinition, PermissionProfile, PermissionUpdate, RoleProfile
 
 from ._changes import options_to_compare, refuse_own_columns, without_name, without_unchanged_columns
+from ._lookups import options_to_look_up
 
 if TYPE_CHECKING:
     from kwik.models import PermissionColumns, RoleColumns
@@ -148,7 +149,8 @@ async def update_permission(
 )
 async def read_roles_by_permission(permission_id: int, context: UserContext) -> list[RoleColumns]:
     """Get roles associated to a permission."""
-    permission = await crud_permissions.get_if_exist(entity_id=permission_id, context=context, options=())
+    options = options_to_look_up()
+    permission = await crud_permissions.get_if_exist(entity_id=permission_id, context=context, options=options)
     return await crud_permissions.get_roles_assigned_to(permission=permission, context=context)
 
 
@@ -164,7 +166,8 @@ async def read_roles_by_permission(permission_id: int, context: UserContext) -> 
 )
 async def read_available_roles_for_permission(permission_id: int, context: UserContext) -> list[RoleColumns]:
     """Get all roles available to assign to the given permission."""
-    permission = await crud_permissions.get_if_exist(entity_id=permission_id, context=context, options=())
+    options = options_to_look_up()
+    permission = await crud_permissions.get_if_exist(entity_id=permission_id, context=context, options=options)
     return await crud_permissions.get_roles_assignable_to(permission=permission, context=context)
 
 

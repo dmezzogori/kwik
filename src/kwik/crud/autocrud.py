@@ -133,6 +133,11 @@ def note_kwiks_own(cls: type[AutoCRUD[Any, Any, Any, Any, Any]]) -> None:
     _KWIKS_OWN[cls] = MappingProxyType(dict(vars(cls)))
 
 
+def _first(places: Sequence[Mapping[str, object]], name: str) -> object:
+    """Return what the first of `places` that has `name` has for it."""
+    return next(place[name] for place in places if name in place)
+
+
 def _always_has_a_user(context: object) -> bool:
     """Return whether the user of a context, given as its type, is one with the columns of kwik, and never None."""
     ways = types_given_to(Context, resolved(context))
@@ -241,12 +246,15 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
         What an application does in a method of its own, kwik does not know. So where kwik takes a shorter way, it asks
         this first. A method is replaced by a class, a mixin, the object itself, or a class of kwik to which somebody
         has assigned another function, whether that is a plain function, a ``staticmethod`` or a ``partial``.
+
+        Without `names` these are all methods of kwik but the special ones, as ``__init__``.
         """
-        return all(
-            getattr(getattr(self, name), "__func__", None)
-            is next(_KWIKS_OWN[cls][name] for cls in type(self).__mro__ if name in _KWIKS_OWN.get(cls, ()))
-            for name in names
-        )
+        kwiks = [_KWIKS_OWN[cls] for cls in type(self).__mro__ if cls in _KWIKS_OWN]
+        places = [vars(self), *(vars(cls) for cls in type(self).__mro__)]
+        wanted = names or {
+            name for noted in kwiks for name, each in noted.items() if callable(each) and not name.startswith("__")
+        }
+        return all(_first(places, name) is _first(kwiks, name) for name in wanted)
 
     def _model_from(self, annotation: object) -> type[ModelType]:
         """

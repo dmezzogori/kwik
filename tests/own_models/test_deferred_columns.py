@@ -2,7 +2,7 @@
 A column of an application that its mapping defers, on a role and a permission, in kwik's routes.
 
 The routes look a row up with its columns alone, which a deferred one is not among. Where a form sends such a column
-back, they compare it with the row's all the same.
+back, they compare it with the row's all the same, and a method of the application gets the row with it.
 """
 
 from typing import TYPE_CHECKING
@@ -110,11 +110,32 @@ async def test_what_a_form_sends_back(identity_aware_client, session, admin_user
             assert (same.status_code, same.json().get("level")) == (200, "none"), same.text
             other = await send(caller, path, json={"name": row.name, "level": "top"})
             assert other.status_code == 403, other.text
+
+
+class ReadingRoles(Roles):
+    async def get_users_with(self, *, role, context):
+        assert role.level == "none"
+        return await super().get_users_with(role=role, context=context)
+
+
+class ReadingPermissions(Permissions):
+    async def get_roles_assignable_to(self, *, permission, context):
+        assert permission.level == "none"
+        return await super().get_roles_assignable_to(permission=permission, context=context)
+
+
+async def test_what_a_method_gets(identity_aware_client, session, admin_user, role_factory, permission_factory):
+    role_id, permission_id = (await role_factory(name="bakers")).id, (await permission_factory(name="bread:bake")).id
+    session.expunge_all()
+    with using(crud_roles=ReadingRoles(), crud_permissions=ReadingPermissions()):
+        for path in (f"roles/{role_id}/users", f"permissions/{permission_id}/available-roles"):
+            answer = await identity_aware_client.get_as(admin_user, f"/api/v1/{path}")
+            assert answer.status_code == 200, answer.text
 """
 
 
-def test_a_deferred_column_that_a_form_sends_back(empty_application: Application) -> None:
-    """The caller, who may not change it, needs no more than for the rest, and is refused for another value."""
+def test_a_deferred_column_in_the_routes(empty_application: Application) -> None:
+    """A caller who may not change it needs no more than for the rest, and is refused for another value."""
     empty_application.write("myapp/models.py", MODELS)
 
-    empty_application.test(1, {"conftest.py": CONFTEST, "test_form.py": THE_FORM})
+    empty_application.test(2, {"conftest.py": CONFTEST, "test_form.py": THE_FORM})
