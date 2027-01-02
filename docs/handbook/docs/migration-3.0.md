@@ -244,9 +244,6 @@ that of kwik: put the mixin first.
     session holds them. This matters where a session stays open for long, as in a stream: ask again through
     [`authenticate_from_payload`][open-connections], which reads them all again, or take a new session for each check.
 
-- **A change of the row itself that is not saved yet stays too** where the session does not flush it first, with
-  autoflush off or in a `before_flush` handler. kwik 2.9 dropped it there. An object with such a change is
-  [not read again][held], so its other values are those that it had.
 - **`delete` returns the object without the relationships of `select_options`.** Where the answer [shows one][options],
   give the call `options=crud_products.select_options`.
 - **An inner join**, as `joinedload(Product.brand, innerjoin=True)`, no longer keeps a row without a partner from a

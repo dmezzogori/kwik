@@ -47,6 +47,7 @@ from sqlalchemy.orm import (
     with_loader_criteria,
     with_polymorphic,
 )
+from sqlalchemy.util import await_
 
 from kwik.core.enum import Permissions
 from kwik.crud import (
@@ -343,6 +344,7 @@ class Tray(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     name: Mapped[str] = mapped_column(String(100))
     withdrawn: Mapped[bool | None] = query_expression()
+    lent: Mapped[bool | None] = query_expression(default_expr=false())
     inlay: Mapped[Inlay | None] = relationship(cascade="all, delete-orphan", lazy="raise")
 
 
@@ -921,6 +923,89 @@ class TestWhatHidesARowFromAWrite:
 
         assert _statements(sent) == ["box"]
         assert (held.room_id, _loaded(held)) == (room_id, {"items"})
+
+
+def _hiding(method: str, hides: Callable[[Any], bool], model: type[Base], option: ExecutableOption) -> Any:  # noqa: ANN401
+    """Return an object for the rows of `model` whose `method`, `get` or `_all`, leaves out those that `hides` names."""
+
+    class Rows(AutoCRUD[NoUserCtx, model, NewBox, BoxChange, int]):
+        select_options = (option,)
+
+    class ByGet(Rows):
+        async def get(self, **given: Any) -> Any:  # noqa: ANN401
+            row = await super().get(**given)
+            return None if row is None or hides(row) else row
+
+    class ByAll(Rows):
+        async def _all(self, statement: Select[Any], context: NoUserCtx) -> list[Any]:
+            return [row for row in await super()._all(statement, context) if not hides(row)]
+
+    return {"get": ByGet, "_all": ByAll}[method]()
+
+
+class TestWhatHidesAHeldRowWithAnUnsavedChange:
+    """In a session that will not flush, a method goes by what the database has, and the change stays."""
+
+    @pytest.mark.parametrize("where", ["no_autoflush", "before_flush"])
+    @pytest.mark.parametrize("name", [NEW, HIDDEN], ids=["changed", "the same value again"])
+    @pytest.mark.parametrize(
+        ("call", "given"), [("get", {}), ("update_from_values", {"values": {"name": SHOWN}}), ("delete", {})]
+    )
+    @pytest.mark.parametrize("method", ["get", "_all"])
+    @pytest.mark.parametrize(
+        ("model", "option", "held_with", "hides"),
+        [
+            (Tray, with_expression(Tray.lent, Tray.name == HIDDEN), (), lambda tray: tray.lent),
+            (
+                Tray,
+                with_expression(Tray.withdrawn, Tray.name == HIDDEN),
+                (with_expression(Tray.withdrawn, false()),),
+                lambda tray: tray.withdrawn,
+            ),
+            (
+                Box,
+                selectinload(Box.items),
+                (selectinload(Box.items.and_(Item.name != HIDDEN)),),
+                lambda box: HIDDEN in {item.name for item in box.items},
+            ),
+        ],
+        ids=["an expression with a default", "an expression with another value", "a collection in part"],
+    )
+    async def test_it_is_not_found(  # noqa: PLR0913, PLR0917
+        self,
+        session: KwikAsyncSession,
+        context: NoUserCtx,
+        model: type[Tray | Box],
+        option: ExecutableOption,
+        held_with: tuple[ExecutableOption, ...],
+        hides: Callable[[Any], bool],
+        method: str,
+        call: str,
+        given: dict[str, Any],
+        name: str,
+        where: str,
+    ) -> None:
+        """Whatever the object had: the default, a value of another statement, or only some of the related rows."""
+        row = Tray(name=HIDDEN) if model is Tray else Box(name=HIDDEN, items=[Item(name=SHOWN), Item(name=HIDDEN)])
+        (row_id,) = await _ids_of(session, row)
+        held = await session.get_one(model, row_id, options=held_with)
+        crud = _hiding(method, hides, model, option)
+
+        async def ask() -> None:
+            with nullcontext() if call == "get" else pytest.raises(EntityNotFoundError):
+                assert await getattr(crud, call)(entity_id=row_id, context=context, **given) is None
+
+        if where == "before_flush":
+            event.listen(session.sync_session, where, lambda *_: await_(ask()), once=True)
+            held.name = name
+        else:
+            with session.no_autoflush:
+                held.name = name
+                await ask()
+        await session.flush()
+
+        assert held.name == name
+        assert list(await session.scalars(select(model.name))) == [name]
 
 
 _SOME_ITEMS = selectinload(Box.items.and_(Item.name == "a"))

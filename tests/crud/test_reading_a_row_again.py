@@ -6,6 +6,7 @@ what nobody has saved yet stay. A row that is not found leaves its object as it 
 """
 
 import asyncio
+from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any, ClassVar
 from uuid import UUID, uuid4
 
@@ -41,6 +42,7 @@ from sqlalchemy.orm import (
     validates,
     with_loader_criteria,
 )
+from sqlalchemy.orm.exc import StaleDataError
 from sqlalchemy.util import await_
 
 from kwik.crud import AutoCRUD, Context, CRUDUsers, NoUserCtx, crud_roles
@@ -236,6 +238,20 @@ class Word(Base):
 
     id: Mapped[str] = mapped_column(String(100), primary_key=True)
     name: Mapped[str] = mapped_column(String(100))
+
+
+class Plan(Base):
+    """A plan, of which the database counts the versions."""
+
+    __tablename__ = "kwik_test_again_plan"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(String(100))
+    state: Mapped[str] = mapped_column(String(100), default=NEW)
+    more: Mapped[str | None] = mapped_column(String(100), deferred=True)
+    version: Mapped[int] = mapped_column()
+
+    __mapper_args__: ClassVar = {"version_id_col": version}
 
 
 class New(BaseModel):
@@ -463,7 +479,11 @@ class TestARowThatIsNotFound:
     async def test_every_kind_of_unsaved_change_stays(
         self, session: KwikAsyncSession, context: NoUserCtx, case: Case, other_case: Case, state: str
     ) -> None:
-        """Each one as it was made: nothing is there twice, no validator runs again, and the flush writes it."""
+        """
+        Each one as it was made: nothing is there twice, no validator runs again, and the flush writes it.
+
+        The other values are those of the database, or, if the row is not found, those that the object had.
+        """
         top, bottom = case.boards
         spare = Board(name="spare", case=other_case)
         session.add(spare)
@@ -486,8 +506,7 @@ class TestARowThatIsNotFound:
             assert await crud.get(entity_id=case.id, context=context) is found[0]
             assert await boards.get(entity_id=bottom.id, context=context) is found[1]
 
-        # The object is not read again, so it also has the other values that it had.
-        assert (case.state, bottom.name) == (NEW, "bottom")
+        assert (case.state, bottom.name) == ((NEW, "bottom") if state == HIDDEN else (PAST, PAST))
         assert case.code == f"{PREFIX}7"
         assert case.boards == [spare]
         assert other_case.boards == [bottom]
@@ -610,6 +629,41 @@ class TestARowThatIsNotFound:
 
         assert (case.name, case.label, case.boards[0]) == (UNSAVED, LABEL, board)
         assert await in_the_database(session, case, "name") == UNSAVED
+
+    async def test_the_same_value_again_is_no_change(
+        self, session: KwikAsyncSession, context: NoUserCtx, case: Case
+    ) -> None:
+        """An object with nothing to save is read again whole, and the flush writes nothing over the row."""
+        await write_past(session, case, name=PAST, state=PAST)
+
+        with session.no_autoflush:
+            case.name = case.name
+            case.boards = list(case.boards)
+            assert case in session.dirty
+            await crud_of(Case, selectinload(Case.boards)).get(entity_id=case.id, context=context)
+
+        assert (case.name, case.state) == (PAST, PAST)
+        await session.flush()
+        assert await in_the_database(session, case, "name") == PAST
+
+    @pytest.mark.parametrize("name", [UNSAVED, "A"], ids=["a change", "the same value again"])
+    async def test_an_unsaved_change_does_not_overwrite_a_newer_version(
+        self, session: KwikAsyncSession, context: NoUserCtx, name: str
+    ) -> None:
+        """The object keeps the version on which the change was made, so the flush refuses it. Only with one."""
+        plan = Plan(name="A")
+        session.add(plan)
+        await session.flush()
+        await write_past(session, plan, name=PAST, state=PAST, version=plan.version + 1)
+
+        with session.no_autoflush:
+            plan.name = name
+            assert await crud_of(Plan, undefer(Plan.more)).get(entity_id=plan.id, context=context) is plan
+
+        assert (plan.name, plan.state) == (UNSAVED if name == UNSAVED else PAST, PAST)
+        plan.state = NEW
+        with pytest.raises(StaleDataError) if name == UNSAVED else nullcontext():
+            await session.flush()
 
     async def test_a_read_inside_of_a_read(self, context: NoUserCtx, case: Case) -> None:
         """An override may read the same row again, before or after the statement, also one that it does not find."""

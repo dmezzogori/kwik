@@ -420,12 +420,24 @@ class _Forgotten(NamedTuple):
 
 def _forget(held: object, session: Session) -> _Forgotten:
     """
-    Expire all that `held` has loaded, and return it.
+    Expire what `held` has loaded, and return it. An attribute with an unsaved change keeps it.
 
-    By name: an expiry of the whole object goes on to those behind a relationship with ``cascade="all"``.
+    By name: an expiry of the whole object goes on to those behind a relationship with ``cascade="all"``. The history
+    of an attribute loads nothing, and the same value set again is no change.
+
+    With such a change an object also keeps the version of its row, if the model has one (``version_id_col``). The
+    change was made on that version, and with the one of the database it would overwrite, without a `StaleDataError`,
+    what somebody else has written since.
     """
-    forgotten = _Forgotten(loaded_of(held), session.get_transaction())
-    session.expire(held, list(forgotten.loaded))
+    state = inspect(held)
+    changed = {attribute.key for attribute in state.attrs if attribute.history.has_changes()}
+    version = state.mapper.version_id_col
+    if changed and version is not None:
+        changed.add(state.mapper.get_property_by_column(version).key)
+    loaded = {name: value for name, value in loaded_of(held).items() if name not in changed}
+    forgotten = _Forgotten(loaded, session.get_transaction())
+    if loaded:  # without names, all of it would expire
+        session.expire(held, list(loaded))
     return forgotten
 
 
@@ -450,8 +462,8 @@ async def read_again[M: Base](
     again what it had.
 
     With autoflush on, what was not saved is flushed first. Where the session will not flush, as with autoflush off or
-    inside of a flush, an object with such a change forgets nothing, so that the change is not lost: the statement says
-    whether the row is there, and loads what the object does not have.
+    inside of a flush, each attribute with such a change keeps it, and all others but the version are read again: a
+    method of the application that hides the row by what the options load has to see what the database has.
 
     It forgets what it has in the moment in which the session runs the statement, and not before: an override of `_all`
     may read the user of the context to make the statement, and that user can be `held`.
@@ -473,7 +485,7 @@ async def read_again[M: Base](
         # The session itself flushes only after this, and not at all in a handler of a flush.
         if sync_session.autoflush and not is_flushing(sync_session):
             sync_session.flush()
-        if held in sync_session and held not in sync_session.dirty:
+        if held in sync_session:
             forgotten.append(_forget(held, sync_session))
 
     found: M | None = None
