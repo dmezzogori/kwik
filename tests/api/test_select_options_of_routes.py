@@ -320,6 +320,21 @@ async def test_what_is_loaded_again_goes_by_the_criteria_of_its_class(
         assert role.permissions == []
 
 
+async def test_the_role_that_a_change_returns_goes_by_the_criteria_too(
+    session: KwikAsyncSession, admin_context: UserCtx, permission_factory: PermissionFactory, ids: dict[str, int]
+) -> None:
+    """A collection that it had loaded before is loaded again, and then without what the class of the roles hides."""
+    role, permission = await session.get_one(Role, ids["role"]), await session.get_one(Permission, ids["permission"])
+    hidden = await permission_factory(name="hidden")
+    await crud_roles.assign_permission(role=role, permission=hidden, context=admin_context)
+    await session.refresh(role, ["permissions"])
+
+    with using(crud_roles=_with_options(with_loader_criteria(Permission, Permission.name != "hidden"))[CRUDRoles]):
+        returned = await crud_roles.assign_permission(role=role, permission=permission, context=admin_context)
+
+    assert [each.name for each in returned.permissions] == [PERMISSION]
+
+
 async def test_a_mock_in_the_place_of_the_users_has_no_criteria(
     session: KwikAsyncSession, admin_context: UserCtx, ids: dict[str, int]
 ) -> None:

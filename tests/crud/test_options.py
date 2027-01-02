@@ -449,6 +449,15 @@ class CratesInLists(Crates):
     list_options = (with_loader_criteria(Crate, Crate.lining != HIDDEN),)
 
 
+class CratesByTwo(Crates):
+    """Leaves out the hidden crates and the new ones, by two criteria for their class."""
+
+    select_options = (
+        with_loader_criteria(Crate, Crate.lining != HIDDEN),
+        with_loader_criteria(Crate, Crate.mark != NEW),
+    )
+
+
 class NoCrates(Crates):
     """Leaves out every crate, by a criteria that names no table."""
 
@@ -996,6 +1005,15 @@ class TestFiltered:
     ) -> None:
         """Also one that ``select_options`` do not have."""
         assert (await _ids_within(session, CratesInLists())).all() == [crate_ids[SHOWN]]
+
+    async def test_filtered_has_each_criteria_of_the_model(
+        self, session: KwikAsyncSession, crate_ids: dict[str, int]
+    ) -> None:
+        """Not the first one alone."""
+        session.add(Crate(mark=NEW, lining=SHOWN))
+        await session.flush()
+
+        assert (await _ids_within(session, CratesByTwo())).all() == [crate_ids[SHOWN]]
 
     async def test_a_criteria_with_a_subquery_of_the_class_itself(
         self, session: KwikAsyncSession, crate_ids: dict[str, int]
