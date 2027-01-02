@@ -41,7 +41,7 @@ def _options_to_ask() -> tuple[()] | None:
     a role and the removal of one look the user up with them too, since the `select_options` of `crud_users` may load
     into the role what the method reads.
     """
-    return None if crud_roles._has_a_rule_of_its_own() else ()  # noqa: SLF001
+    return () if crud_roles._is_kwiks_own("get_permissions_assigned_to") else None  # noqa: SLF001
 
 
 async def _forbid_granting(role: RoleColumns, context: UserContext, settings: Settings) -> None:

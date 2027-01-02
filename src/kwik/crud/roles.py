@@ -20,7 +20,7 @@ name as it was given, and then as the schemas write it.
 
 from contextlib import suppress
 from functools import partial
-from typing import TYPE_CHECKING, Any, ClassVar, Final, cast
+from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 from sqlalchemy import inspect, literal, select
 
@@ -43,7 +43,7 @@ from ._loading import (
 from ._names import by_each_spelling
 from ._query import is_out_of_range
 from ._values import values_from
-from .autocrud import READS_AND_DELETION, AutoCRUD
+from .autocrud import READS_AND_DELETION, AutoCRUD, note_kwiks_own
 from .context import UserCtx
 
 if TYPE_CHECKING:
@@ -194,15 +194,6 @@ class CRUDRoles[R: RoleColumns = RoleColumns](AutoCRUD[UserCtx, R, RoleDefinitio
         stmt = self._permissions_of(role).options(*options_of("crud_permissions"))
         return list((await context.session.scalars(stmt)).unique().all())
 
-    def _has_a_rule_of_its_own(self) -> bool:
-        """
-        Return whether an application has replaced `get_permissions_assigned_to`.
-
-        Such a method may give a permission that no row says, by something of the role. So the routes that ask it look
-        the role up with the `select_options`.
-        """
-        return getattr(self.get_permissions_assigned_to, "__func__", None) is not _KWIKS_OWN
-
     async def _names_granted_by(self, *, role: R, context: UserCtx) -> set[str]:
         """
         Return the names of the permissions that the role grants, for what kwik decides by them.
@@ -213,7 +204,7 @@ class CRUDRoles[R: RoleColumns = RoleColumns](AutoCRUD[UserCtx, R, RoleDefinitio
         these all the same.
         """
         granted = list(await self.get_permissions_assigned_to(role=role, context=context))
-        if self._has_a_rule_of_its_own() or options_of("crud_permissions"):
+        if not self._is_kwiks_own("get_permissions_assigned_to") or options_of("crud_permissions"):
             granted.extend((await context.session.scalars(self._permissions_of(role))).unique().all())
         return {permission.name for permission in granted}
 
@@ -340,8 +331,7 @@ class CRUDRoles[R: RoleColumns = RoleColumns](AutoCRUD[UserCtx, R, RoleDefinitio
         return await self._reload_role(role, context)
 
 
-# As it is here: a function that somebody assigns to the class later is not kwik's own.
-_KWIKS_OWN: Final = vars(CRUDRoles)["get_permissions_assigned_to"]
+note_kwiks_own(CRUDRoles)
 
 _part = Part[CRUDRoles]("crud_roles", kind=CRUDRoles, make=CRUDRoles, check=partial(refuse_other_model, "roles"))
 PARTS[_part.name] = _part

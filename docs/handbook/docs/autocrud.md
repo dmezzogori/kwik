@@ -342,13 +342,13 @@ product = await crud_products.get_if_exist(entity_id=1, context=context, options
 | `get()`, `get_if_exist()` | its `options`, or `select_options` without any |
 | `create_if_not_exist()`, and what `create()`, `update()`, `create_from_values()` and `update_from_values()` return | `select_options` |
 | `get_multi()`, `paginate()`, and the lists that Kwik makes itself | `list_options`, or `select_options` if the class has none |
-| `update()` and `update_from_values()`, before they write | `update_options` |
-| `delete()` | its `options`, by default nothing |
+| `update()` and `update_from_values()`, before they write | `update_options`, and the `select_options` first in a class that [replaces `get()`](#overriding) |
+| `delete()` | its `options`, by default nothing, and the `select_options` first in such a class |
 | `crud_users.get_by_email()`, and so the login with a password, the link for a forgotten password and the reset | nothing |
 
 - **`options` take the place of those of the class**, and do not add to them. `options=()` loads nothing, and so does `list_options = ()` in every list.
 - **The lists that Kwik makes itself** are those of users, roles or permissions by what they have to do with each other. They apply the options of the class for the rows that they return: `crud_roles.get_users_with()` and `get_users_without()` those of `crud_users`, `crud_users.get_roles()` those of `crud_roles`, and so on. So do the routes that answer with them, as `GET /roles/{id}/users`.
-- **Name in `update_options`** a relationship that is read while the update sets the values, as by a `@validates` of the model, and a many-to-one with `delete-orphan` that it sets. A [collection that it replaces](#replace) needs no option. Without any, an update takes an object that the session holds as it is, and does not read it again before it writes.
+- **Name in `update_options`** a relationship that is read while the update sets the values, as by a `@validates` of the model, and a many-to-one with `delete-orphan` that it sets. A [collection that it replaces](#replace) needs no option. Without any, an update takes an object that the session holds as it is, and does not read it again before it writes, unless the class replaces `get()`.
 - **An answer with the deleted row** that shows a relationship needs `options=crud_products.select_options` in the call of `delete()`. The deletion itself loads the collections whose rows go along or lose their foreign key, and the object of a many-to-one that goes along, so these would be there without it. For any other many-to-one, a `viewonly` relationship and one with `passive_deletes` the request ends with a [500](writing-endpoints.md#relationships), and the row stays.
 
 ### An update that replaces a collection {#replace}
@@ -383,7 +383,7 @@ class ProductCRUD(AutoCRUD[UserCtx, Product, ProductCreate, ProductUpdate, int])
 
 A criteria for a mixin or a base class needs `include_aliases=True`, as in `with_loader_criteria(Withdrawable, lambda cls: cls.status != "withdrawn", include_aliases=True)`. Without it SQLAlchemy leaves the criteria out of a select of a class that has the mixin or is derived from the base. Where that is the model of the CRUD class, Kwik raises `ValueError` when the object is made, or, where the options are a property, in the calls that look for a row; for the class of a related row nothing says so. With `include_aliases=True` the criteria hides rows of the model too. If it is meant for related rows alone, write it where they are loaded: `selectinload(Product.reviews.and_(Review.status != "withdrawn"))`. Either way an update cannot [replace the reviews](#replace).
 
-`get()` finds no product that is withdrawn, no list has one, and `update()` and `delete()` raise `EntityNotFoundError` for it. A user whom such an option of `crud_users` hides cannot sign in. One in `list_options` counts in the lists alone. An inner join, as `joinedload(Product.brand, innerjoin=True)`, leaves rows out too, but only in the calls that load it: write a criteria for a rule about which rows there are.
+`get()` finds no product that is withdrawn, no list has one, and `update()` and `delete()` raise `EntityNotFoundError` for it. A user whom such an option of `crud_users` hides cannot sign in. One in `list_options` counts in the lists alone. An inner join, as `joinedload(Product.brand, innerjoin=True)`, leaves rows out too, but only in the calls that load it. Kwik cannot tell, and so `delete()` deletes a product without a brand, and `update()` changes it and then raises `NoResultFound`: write a criteria for a rule about which rows there are.
 
 An `update()` or `update_from_values()` that withdraws a product raises the `NoResultFound` of SQLAlchemy, since it reads the product again at its end, and so does a `create()`, `create_from_values()` or `create_if_not_exist()` that writes a product as withdrawn. In a request that is a 500, and nothing is written. To withdraw a product, change the row that `get_if_exist()` returns, as `product.status = "withdrawn"`. There you set `last_modifier_user_id` yourself, unless [`KWIK_RECORD_AUDIT_USER`](database.md#audit-user) is on.
 
@@ -519,7 +519,7 @@ class OwnProductCRUD(ProductCRUD):
 
 An override of `get()` or `get_if_exist()` has to take the [`options`](#options) and hand them on, since the other methods give them. A class whose override does not is a `TypeError` when Python reads it, with the line to write. So is one for roles or permissions with a `delete()` that does not take them, because Kwik's routes give them there.
 
-Before a write, and where a route of Kwik only looks a row up, these options load less than `select_options`. An attribute that a `with_expression` of `select_options` fills is None then, or its `default_expr`, without an error, and a rule that refuses by it lets the row through. So an override that reads a relationship of the row, or such an attribute, adds the option to what it hands on:
+What keeps a row from `get()` in such a class keeps it from a write too: `update()` and `delete()` ask for the row with the `select_options`, as `get()` does, and read it a second time if the `update_options`, or the `options` of `delete()`, name something else. But a call with `options` of its own, as where a route of Kwik only looks a row up, may load less. An attribute that a `with_expression` of `select_options` fills is None then, or its `default_expr`, without an error, and a rule that refuses by it lets the row through. So an override that reads a relationship of the row, or such an attribute, adds the option to what it hands on:
 
 ```python
 class SoldProductCRUD(ProductCRUD):

@@ -65,7 +65,7 @@ from ._names import ExactName, by_each_spelling, email_spelling, exact_names, sc
 from ._query import is_out_of_range
 from ._values import values_from
 from ._written_rows import ReadParts, WrittenRow, named, read_parts
-from .autocrud import AutoCRUD
+from .autocrud import AutoCRUD, note_kwiks_own
 from .context import Context, MaybeUserCtx
 
 if TYPE_CHECKING:
@@ -841,13 +841,9 @@ class CRUDUsers[U: UserColumns = UserColumns](AutoCRUD[MaybeUserCtx, U, UserRegi
         """
         return frozenset(await context.session.scalars(_grants(user).where(declared.Role.is_active.is_(False))))
 
-    def _is_kwiks_own(self, name: str) -> bool:
-        """Return whether nobody has replaced the method `name`, in a class or on the instance."""
-        return getattr(getattr(self, name), "__func__", None) is _KWIKS_OWN[name]
-
     def _goes_by_roles(self) -> bool:
         """Return whether the roles alone say what a user may do, so that a query can find everybody with a right."""
-        return self._is_kwiks_own("permission_names") and self._is_kwiks_own("has_permissions")
+        return self._is_kwiks_own("permission_names", "has_permissions")
 
     async def _names_that_protect(self, *, user: U, context: MaybeUserCtx) -> tuple[set[str], set[str]]:
         """
@@ -876,7 +872,7 @@ class CRUDUsers[U: UserColumns = UserColumns](AutoCRUD[MaybeUserCtx, U, UserRegi
 
     def _has_a_rule_of_its_own(self) -> bool:
         """Return whether a class has replaced what says what a user may do, so that a column may decide about it."""
-        return not all(self._is_kwiks_own(name) for name in _RULES)
+        return not self._is_kwiks_own(*_RULES)
 
     def _with_the_rule(self) -> CRUDUsers[Any]:
         """
@@ -994,7 +990,7 @@ class CRUDUsers[U: UserColumns = UserColumns](AutoCRUD[MaybeUserCtx, U, UserRegi
         A class with a `has_permissions` of its own, or with a `get_permissions`, which that does not go by, is asked as
         the other guards ask it. That is after the write, since only then the names are known.
         """
-        if self._is_kwiks_own("has_permissions") and self._is_kwiks_own("get_permissions"):
+        if self._is_kwiks_own("has_permissions", "get_permissions"):
             return names <= own
         return not names or await self.has_permissions(user=caller, permissions=exact_names(names), context=context)
 
@@ -1088,20 +1084,7 @@ class CRUDUsers[U: UserColumns = UserColumns](AutoCRUD[MaybeUserCtx, U, UserRegi
 
 
 _guard_writes(CRUDUsers)
-
-# As they are here: a function that somebody assigns to the class later is not kwik's own.
-_KWIKS_OWN: Final = {
-    name: vars(CRUDUsers)[name]
-    for name in (
-        "permission_names",
-        "dormant_permission_names",
-        "has_permissions",
-        "get_permissions",
-        "get_roles",
-        "authenticate",
-        "change_password",
-    )
-}
+note_kwiks_own(CRUDUsers)
 
 _part = Part[CRUDUsers]("crud_users", kind=CRUDUsers, make=CRUDUsers, check=partial(refuse_other_model, "users"))
 PARTS[_part.name] = _part

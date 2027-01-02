@@ -44,7 +44,7 @@ async def limited_password(  # noqa: PLR0913
     same reason it gives no event, of which anybody could cause as many as they like. But where the application has
     replaced one of the methods, it may check passwords in another way.
     """
-    if not _can_be_hashed(password) and all(crud_users._is_kwiks_own(name) for name in methods):  # noqa: SLF001 - kwik's own
+    if not _can_be_hashed(password) and crud_users._is_kwiks_own(*methods):  # noqa: SLF001 - kwik's own
         yield
         return
     try:

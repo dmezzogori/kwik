@@ -119,6 +119,17 @@ _READS: Mapping[str, str] = MappingProxyType(
 READS_AND_DELETION: Mapping[str, str] = MappingProxyType(
     {**_READS, "delete": "(self, *, entity_id, context, options=())"}
 )
+# The methods of each class of kwik, by their names, as `note_kwiks_own` has found them.
+_KWIKS_OWN: dict[type, Mapping[str, object]] = {}
+
+
+def note_kwiks_own(cls: type[AutoCRUD[Any, Any, Any, Any, Any]]) -> None:
+    """
+    Let `AutoCRUD._is_kwiks_own` know the methods of `cls`, a class of kwik, as they are now.
+
+    Its module calls this once, after the class. So a function that somebody assigns to the class later is not kwik's.
+    """
+    _KWIKS_OWN[cls] = MappingProxyType(dict(vars(cls)))
 
 
 def _always_has_a_user(context: object) -> bool:
@@ -221,6 +232,20 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
             self._list_allowed_fields = set(self.list_allowed_fields or ())
         self._check_lists()
         self._check_criteria()
+
+    def _is_kwiks_own(self, *names: str) -> bool:
+        """
+        Return whether the object has each of the methods `names` as kwik has made it, in `AutoCRUD` or a class below.
+
+        What an application does in a method of its own, kwik does not know. So where kwik takes a shorter way, it asks
+        this first. A method is replaced by a class, a mixin, the object itself, or a class of kwik to which somebody
+        has assigned another function, whether that is a plain function, a ``staticmethod`` or a ``partial``.
+        """
+        return all(
+            getattr(getattr(self, name), "__func__", None)
+            is next(_KWIKS_OWN[cls][name] for cls in type(self).__mro__ if name in _KWIKS_OWN.get(cls, ()))
+            for name in names
+        )
 
     def _model_from(self, annotation: object) -> type[ModelType]:
         """
@@ -443,8 +468,10 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
         Run `statement`, a select of the model's rows, and return each row's object once.
 
         Every select of whole rows the class runs goes through it, so a subclass can override it to load what the
-        objects need with the same statement. Not the one that reads what an update replaces: none of these rows may be
-        missing.
+        objects need with the same statement, or to narrow it. Then each call that reads a row goes through it, also
+        one that wants the object as the session has it, and a row that it leaves out is not found. Not the one that
+        reads what an update replaces: none of these rows may be missing. Before a write the statement has the
+        ``update_options`` or none, so an override that looks at what the ``select_options`` load adds these.
 
         An override may read ``context.user`` before its statement, to narrow it. When `get` or `update` reads the row
         of that very user, its object has nothing loaded from the statement on, until the row has come. So an override
@@ -453,13 +480,19 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
         """
         return list((await context.session.scalars(statement)).unique().all())
 
-    async def _reload(self, db_obj: ModelType, context: Ctx) -> ModelType:
-        """Reload a flushed object with `select_options`, loading its database-generated columns."""
-        identity = inspect(db_obj).identity  # set by the flush
-        statement = self._row_statement(identity, self.select_options)  # type: ignore[arg-type]
+    async def _read_with(
+        self, db_obj: ModelType, options: Sequence[ExecutableOption], context: Ctx
+    ) -> ModelType | None:
+        """Read the row of an object that has one again, with `options`, or return None if no row comes."""
+        identity = inspect(db_obj).identity
+        statement = self._row_statement(identity, options)  # type: ignore[arg-type]
         # Not `db_obj` itself, which may be of another session: this one reads its own object of the row.
         held = held_object(context.session, self.model, identity)  # type: ignore[arg-type]
-        reloaded = await read_again(context.session, held, statement, lambda each: self._all(each, context))
+        return await read_again(context.session, held, statement, lambda each: self._all(each, context))
+
+    async def _reload(self, db_obj: ModelType, context: Ctx) -> ModelType:
+        """Reload a flushed object with `select_options`, loading its database-generated columns."""
+        reloaded = await self._read_with(db_obj, self.select_options, context)
         if reloaded is None:
             msg = "No row was found when one was required"
             raise NoResultFound(msg)
@@ -476,9 +509,10 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
         ``options`` are loader options for this call, in place of ``select_options``. An empty tuple loads nothing but
         the row. The criteria of ``select_options`` count all the same.
 
-        Without any options an object the session already holds is returned without a query. With them, the
-        row is selected with the options, and a held object is read again, so that it matches the row. A loaded
-        relationship that the options do not name is unloaded, as `update` describes. With autoflush on, the held
+        Without any options an object the session already holds is returned without a query, unless a class has replaced
+        `_all`, which then says whether the row is there. With them, the row is selected with the options, and a held
+        object is read again, so that it matches the row. A loaded relationship that the options do not name is
+        unloaded, as `update` describes. With autoflush on, the held
         object's pending changes are flushed first and survive; with autoflush off, and inside of a flush, as in a
         ``before_flush`` handler, the reload overwrites them. When no row is found, the held object keeps what it had,
         pending changes too. With an empty tuple and a criteria the database is asked whether the row is there, and a
@@ -520,12 +554,14 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
             return None
         given = None if options is None else tuple_of_options(options)
         wanted = self._with_criteria(given)
-        if not wanted:
+        # An `_all` of the application may leave rows out, and the session alone does not ask it.
+        if not wanted and self._is_kwiks_own("_all"):
             return await context.session.get(self.model, entity_id)
         key = self._key_values(entity_id)
         statement = self._row_statement(key, wanted)
-        # A call that asks for nothing wants the object as the session has it, if the criteria let the row pass.
-        held = None if given == () else held_object(context.session, self.model, key)
+        # A call that asks for nothing wants the object as the session has it, if the criteria and `_all` let the row
+        # pass.
+        held = None if given == () or not wanted else held_object(context.session, self.model, key)
         return await read_again(context.session, held, statement, lambda each: self._all(each, context))
 
     async def get_multi(
@@ -797,6 +833,30 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
             raise self.not_found_error(entity_id)
         return r
 
+    async def _row_to_write(self, entity_id: PkType, context: Ctx, needed: Sequence[ExecutableOption]) -> ModelType:
+        """
+        Return the row that a write is for, found as `get_if_exist` finds it, with what the options `needed` load.
+
+        Where an application has replaced a method that finds it, the method may refuse the row by something that the
+        ``select_options`` load. Without them it would see nothing there, and let the row through without an error. So
+        it gets the row with them, and with them alone: `needed` may name the same relationship with another
+        condition, or in another way, which SQLAlchemy refuses in one statement. They are read after it, then.
+
+        Raises:
+            KwikError: That of `not_found_error`, if there is no such row
+
+        """
+        if self._is_kwiks_own("get", "get_if_exist", "_get"):
+            return await self.get_if_exist(entity_id=entity_id, context=context, options=needed)
+        found = await self.get_if_exist(entity_id=entity_id, context=context)
+        # Such a method may also return a new object, which has no row to read.
+        if all(each in self.select_options for each in needed) or not inspect(found).has_identity:
+            return found
+        row = await self._read_with(found, self._with_criteria(needed), context)
+        if row is None:
+            raise self.not_found_error(entity_id)
+        return row
+
     @asynccontextmanager
     async def _write_row(self, context: Ctx) -> AsyncGenerator[None]:
         """Run the block, which writes a row, and flush the session at its end, as `refuse_duplicates` says."""
@@ -963,7 +1023,8 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
 
         The record is fetched through ``get_if_exist``, so a subclass that overrides it (to scope the rows, for
         example) scopes ``update`` too. That fetch loads the ``update_options``, and without any it takes an object
-        that the session holds as it is.
+        that the session holds as it is. Where a subclass has replaced `get`, `get_if_exist` or `_get`, it loads the
+        ``select_options``, as `get` does, and a second one the ``update_options``.
 
         When the update sets a collection, or the object of a one-to-one, every old row behind it is read first and
         then goes or loses its foreign key, as the mapping says, also when the session holds only some. What waits in
@@ -987,7 +1048,7 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
                 ``select_options`` or ``update_options`` leaves rows out; nothing is changed then
 
         """
-        db_obj = await self.get_if_exist(entity_id=entity_id, context=context, options=self.update_options)
+        db_obj = await self._row_to_write(entity_id, context, tuple_of_options(self.update_options))
         # Check the class, not the object: reading an unloaded attribute of the object would load it, which an
         # async session cannot do implicitly. Setting it needs no load.
         mapped_class = type(db_obj)
@@ -1008,7 +1069,7 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
             DuplicatedEntityError: As `create`
 
         """
-        db_obj = await self.get_if_exist(entity_id=entity_id, context=context, options=self.update_options)
+        db_obj = await self._row_to_write(entity_id, context, tuple_of_options(self.update_options))
         unknown = sorted(name for name in values if not hasattr(type(db_obj), name))
         if unknown:
             msg = f"{type(db_obj).__name__} has no {', '.join(map(repr, unknown))}"
@@ -1020,7 +1081,7 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
         Delete record by entity ID and return the deleted object.
 
         The object has its columns, and what ``options`` load. Without any, no relationship is loaded for the caller:
-        an answer that shows one needs ``options=self.select_options``.
+        an answer that shows one needs ``options=self.select_options``. The row is found as `update` finds it.
 
         The mapping says which rows go along. Behind the relationships of the row itself all of them do, also when the
         session holds only some: without ``options`` a collection that the object has loaded is read again, and so is a
@@ -1032,7 +1093,7 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
         ``IntegrityError``.
         """
         given = tuple_of_options(options)
-        obj = await self.get_if_exist(entity_id=entity_id, context=context, options=given)
+        obj = await self._row_to_write(entity_id, context, given)
         # With options the row was read again just now, and what it has loaded is current.
         if not given:
             await forget_collections(context.session, obj)
@@ -1040,3 +1101,6 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
             await context.session.delete(obj)
             await context.session.flush()
         return obj
+
+
+note_kwiks_own(AutoCRUD)

@@ -225,15 +225,19 @@ need a change of your classes:
         return await super().get(entity_id=entity_id, context=context, options=options)
     ```
 
-- **An override of `get_if_exist` or `get` that reads a relationship after `super()`** raises in `update` and `delete`,
-  which ask for a row without the `select_options`. It [adds the relationship to the `options`][overriding] that it hands
-  on. One that goes by an attribute that a `with_expression` fills does not raise: the attribute is None there, and the
-  override lets through what it refused, unless it adds the `with_expression` in the same way.
+- **An inner join in the `select_options`**, as `joinedload(Product.brand, innerjoin=True)`, no longer keeps a row without
+  a partner from a write: `delete` deletes it, and `update` changes it and then raises the `NoResultFound` of SQLAlchemy.
+  kwik cannot tell that the option leaves rows out. Add a [`with_loader_criteria`][criteria] that says which rows there
+  are. In a class that has replaced `get`, `get_if_exist` or `_get` the join still counts, since its writes ask for the
+  row with the `select_options`.
+- **An override of `_all` that leaves rows out** counts in every call now, also in a class without `select_options`, where
+  `get`, `update` and `delete` did not ask it.
 - **`delete` returns the object without the relationships of `select_options`.** Where the answer
   [shows one][options], give the call `options=crud_products.select_options`.
 - **`update` and `update_from_values` load the `update_options` before they write**, where they loaded the
-  `select_options`. Name there a relationship that is read while the update sets the values, as by a `@validates`, and a
-  many-to-one with `delete-orphan` that it sets. Without them an update takes an object that the session holds as it is,
+  `select_options`. A class that has replaced `get`, `get_if_exist` or `_get` still loads the latter, and has nothing to
+  change here. In another one, name there a relationship that is read while the update sets the values, as by a
+  `@validates`, and a many-to-one with `delete-orphan` that it sets. Without them an update takes an object that the session holds as it is,
   where kwik 2.9 read it again first if the class had `select_options`. `delete` does the same in a call without `options`;
   with `options` that load something it reads the row again first, as kwik 2.9 did. This matters if somebody else has
   written the row since, and is what a class without options has always done:

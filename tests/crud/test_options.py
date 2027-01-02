@@ -6,6 +6,7 @@ Also in the statement that `filtered` gives back, which an application may run i
 """
 
 import re
+from contextlib import nullcontext
 from functools import partial, partialmethod
 from http import HTTPStatus
 from types import new_class
@@ -41,6 +42,7 @@ from sqlalchemy.orm import (
     relationship,
     selectinload,
     synonym,
+    undefer,
     with_expression,
     with_loader_criteria,
     with_polymorphic,
@@ -476,13 +478,14 @@ class CratesByVariable(Crates):
         return (with_loader_criteria(Crate, lambda cls: cls.mark != mark),)
 
 
-_WITHDRAWN = with_expression(Tray.withdrawn, Tray.name == HIDDEN)
-
-
 class Trays(AutoCRUD[NoUserCtx, Tray, NewBox, BoxChange, int]):
-    """The trays, of which an override does not find the withdrawn ones."""
+    """The trays, with a value by which an override refuses some of them."""
 
-    select_options = (_WITHDRAWN,)
+    select_options = (with_expression(Tray.withdrawn, Tray.name == HIDDEN),)
+
+
+class TraysByIfExist(Trays):
+    """An override of `get_if_exist` does not find those that are withdrawn."""
 
     async def get_if_exist(
         self, *, entity_id: int, context: NoUserCtx, options: Sequence[ExecutableOption] | None = None
@@ -494,15 +497,43 @@ class Trays(AutoCRUD[NoUserCtx, Tray, NewBox, BoxChange, int]):
         return tray
 
 
-class TraysThatHandOn(Trays):
-    """The same, whose override adds the option to those that it hands on."""
+class TraysByGet(Trays):
+    """An override of `get` does not find them."""
 
-    async def get_if_exist(
+    async def get(
         self, *, entity_id: int, context: NoUserCtx, options: Sequence[ExecutableOption] | None = None
-    ) -> Tray:
-        """Hand on the options of the call, or else of the class, and the one for the value."""
-        wanted = self.select_options if options is None else options
-        return await super().get_if_exist(entity_id=entity_id, context=context, options=(*wanted, _WITHDRAWN))
+    ) -> Tray | None:
+        """Return no withdrawn tray."""
+        tray = await super().get(entity_id=entity_id, context=context, options=options)
+        return None if tray is None or tray.withdrawn else tray
+
+
+class TraysByRead(Trays):
+    """An override of `_get` does not find them."""
+
+    async def _get(
+        self, entity_id: int, context: NoUserCtx, options: Sequence[ExecutableOption] | None = None
+    ) -> Tray | None:
+        """Read no withdrawn tray."""
+        tray = await super()._get(entity_id, context, options)
+        return None if tray is None or tray.withdrawn else tray
+
+
+class ShownInAll:
+    """A mixin whose `_all` leaves out the rows with the hidden name."""
+
+    async def _all(self, statement: Select[Any], context: NoUserCtx) -> list[Any]:
+        """Narrow the statement."""
+        model = self.model
+        return await super()._all(statement.where(model.name != HIDDEN), context)
+
+
+class TraysByAll(ShownInAll, Trays):
+    """The statement of every read leaves them out."""
+
+
+class BareTraysByAll(ShownInAll, AutoCRUD[NoUserCtx, Tray, NewBox, BoxChange, int]):
+    """The same in a class without options."""
 
 
 def _statements(sent: Sequence[str]) -> list[str]:
@@ -513,6 +544,20 @@ def _statements(sent: Sequence[str]) -> list[str]:
         (table, *_) = re.findall(r"(?:FROM|UPDATE|INSERT INTO) kwik_test_options_(\w+)", statement)
         found.append(table if verb == "SELECT" else f"{verb} {table}")
     return found
+
+
+async def _ids_of(session: KwikAsyncSession, *rows: Box | Tray) -> list[int]:
+    """Add the rows, and return their ids; the session holds none of them."""
+    session.add_all(rows)
+    await session.flush()
+    found = [row.id for row in rows]
+    session.expunge_all()
+    return found
+
+
+async def _names(session: KwikAsyncSession) -> list[str]:
+    """Return the names of the trays as the database has them."""
+    return list(await session.scalars(select(Tray.name).order_by(Tray.id)))
 
 
 def _loaded(held: object) -> set[str]:
@@ -750,29 +795,236 @@ class TestOptionsOfACall:
         assert gone.roles == []
 
 
-@pytest.mark.parametrize("is_held", [False, True])
-@pytest.mark.parametrize(
+EACH_WRITE = pytest.mark.parametrize(
     ("call", "given"),
-    [("update", {"obj_in": BoxChange(name=NEW)}), ("update_from_values", {"values": {"name": NEW}}), ("delete", {})],
+    [
+        ("update", {"obj_in": BoxChange(name=NEW)}),
+        ("update_from_values", {"values": {"name": NEW}}),
+        ("delete", {}),
+        ("delete", {"options": (undefer(Tray.name),)}),
+    ],
+    ids=["update", "update_from_values", "delete", "delete with options"],
 )
-async def test_a_write_goes_by_a_with_expression_that_the_override_hands_on(
-    session: KwikAsyncSession, context: NoUserCtx, call: str, given: dict[str, Any], *, is_held: bool
-) -> None:
-    """Without the option the value is None before a write, which raises nothing and lets the row through."""
-    trays = [Tray(name=HIDDEN), Tray(name=HIDDEN)]
-    session.add_all(trays)
-    await session.flush()
-    first_id, second_id = (tray.id for tray in trays)
-    session.expunge_all()
-    held = [await session.get_one(Tray, each) for each in (first_id, second_id)] if is_held else []
 
-    with pytest.raises(EntityNotFoundError):
-        await getattr(TraysThatHandOn(), call)(entity_id=first_id, context=context, **given)
-    await getattr(Trays(), call)(entity_id=second_id, context=context, **given)
 
-    assert await session.scalar(select(Tray.name).where(Tray.id == first_id)) == HIDDEN
-    assert await session.scalar(select(Tray.name).where(Tray.id == second_id)) != HIDDEN
-    del held
+class TestWhatHidesARowFromAWrite:
+    """What keeps a row from `get` keeps it from a write, and nothing has to be written for that."""
+
+    @pytest.mark.parametrize("is_held", [False, True], ids=["not held", "held"])
+    @EACH_WRITE
+    @pytest.mark.parametrize("crud", [TraysByAll, BareTraysByAll, TraysByIfExist, TraysByGet, TraysByRead])
+    async def test_a_row_that_a_method_hides(  # noqa: PLR0913
+        self,
+        session: KwikAsyncSession,
+        context: NoUserCtx,
+        crud: type[Trays],
+        call: str,
+        given: dict[str, Any],
+        *,
+        is_held: bool,
+    ) -> None:
+        """By a narrower statement, or by what only the `select_options` load. The other row is written."""
+        shown_id, hidden_id = await _ids_of(session, Tray(name=SHOWN), Tray(name=HIDDEN))
+        held = [await session.get_one(Tray, each) for each in (shown_id, hidden_id)] if is_held else []
+
+        with pytest.raises(EntityNotFoundError):
+            await getattr(crud(), call)(entity_id=hidden_id, context=context, **given)
+        with pytest.raises(EntityNotFoundError):
+            await crud().get_if_exist(entity_id=hidden_id, context=context)
+        assert await _names(session) == [SHOWN, HIDDEN]
+
+        await getattr(crud(), call)(entity_id=shown_id, context=context, **given)
+        assert await _names(session) == ([HIDDEN] if call == "delete" else [NEW, HIDDEN])
+        del held
+
+    @pytest.mark.parametrize("is_held", [False, True], ids=["not held", "held"])
+    @EACH_WRITE
+    async def test_a_row_that_an_inner_join_leaves_out(
+        self, session: KwikAsyncSession, context: NoUserCtx, call: str, given: dict[str, Any], *, is_held: bool
+    ) -> None:
+        """It is left out of a write in a class with an override, and otherwise only where the join is loaded."""
+
+        class InARoom(Boxes):
+            select_options = (joinedload(Box.room, innerjoin=True),)
+
+        class InARoomByGet(InARoom):
+            async def get(self, **given: Any) -> Box | None:  # noqa: ANN401
+                return await super().get(**given)
+
+        given = {} if call == "delete" else given
+        (box_id,) = await _ids_of(session, Box(name=SHOWN))
+        held = await session.get_one(Box, box_id) if is_held else None
+
+        assert await InARoom().get(entity_id=box_id, context=context) is None
+        with pytest.raises(EntityNotFoundError):
+            await getattr(InARoomByGet(), call)(entity_id=box_id, context=context, **given)
+        assert (await session.scalars(select(Box.name))).all() == [SHOWN]
+
+        # As the page says: nothing tells kwik that the option leaves rows out.
+        with nullcontext() if call == "delete" else pytest.raises(NoResultFound):
+            await getattr(InARoom(), call)(entity_id=box_id, context=context, **given)
+        assert (await session.scalars(select(Box.name))).all() == ([] if call == "delete" else [NEW])
+        del held
+
+    @pytest.mark.parametrize("given", [{}, {"options": ()}], ids=["plain", "with options=()"])
+    async def test_a_held_row_that_passes_is_returned_as_it_is(
+        self, session: KwikAsyncSession, context: NoUserCtx, box_id: int, given: dict[str, Any]
+    ) -> None:
+        """A call that loads nothing asks `_all` for the row, and the object keeps its values and what it has loaded."""
+
+        class ShownBoxesByAll(ShownInAll, Boxes):
+            pass
+
+        held = await session.get_one(Box, box_id, options=[selectinload(Box.items)])
+        await session.execute(
+            update(Box).where(Box.id == box_id).values(room_id=None), execution_options={"synchronize_session": False}
+        )
+        room_id = held.room_id
+
+        with captured_statements(session) as sent:
+            assert await ShownBoxesByAll().get(entity_id=box_id, context=context, **given) is held
+
+        assert _statements(sent) == ["box"]
+        assert (held.room_id, _loaded(held)) == (room_id, {"items"})
+
+
+_SOME_ITEMS = selectinload(Box.items.and_(Item.name == "a"))
+
+
+class TestWhatAWriteNeedsBesides:
+    """A class with an override gets the row of `select_options`, and then what the call itself asks for."""
+
+    @pytest.mark.parametrize(
+        ("of_the_class", "of_the_call", "seen", "found", "statements"),
+        [
+            (joinedload(Box.items), (selectinload(Box.items),), ["a", "b"], ["a", "b"], ["box", "box", "item"]),
+            (_SOME_ITEMS, (selectinload(Box.items),), ["a"], ["a", "b"], [*READ, *READ]),
+            (selectinload(Box.items), (_SOME_ITEMS,), ["a", "b"], ["a"], [*READ, *READ]),
+            (_SOME_ITEMS, (_SOME_ITEMS,), ["a"], ["a"], READ),
+            (_SOME_ITEMS, (), ["a"], ["a"], READ),
+        ],
+        ids=["in another way", "narrowed by the class", "narrowed by the call", "the same", "nothing"],
+    )
+    @pytest.mark.parametrize("is_held", [False, True], ids=["not held", "held"])
+    async def test_a_relationship_that_both_name(  # noqa: PLR0913, PLR0917
+        self,
+        session: KwikAsyncSession,
+        context: NoUserCtx,
+        box_id: int,
+        of_the_class: ExecutableOption,
+        of_the_call: tuple[ExecutableOption, ...],
+        seen: list[str],
+        found: list[str],
+        statements: list[str],
+        *,
+        is_held: bool,
+    ) -> None:
+        """The override sees what the class loads, as in `get`, and the write has what it has asked for."""
+        by_get = []
+
+        class ByGet(Boxes):
+            select_options = (of_the_class,)
+            update_options = of_the_call
+
+            async def get(self, **given: Any) -> Box | None:  # noqa: ANN401
+                box = await super().get(**given)
+                by_get.extend(item.name for item in box.items)
+                return box
+
+        held = await session.get_one(Box, box_id) if is_held else None
+
+        with captured_statements(session) as sent:
+            row = await ByGet()._row_to_write(box_id, context, of_the_call)
+
+        assert held in {None, row}
+        assert (by_get, [item.name for item in row.items]) == (seen, found)
+        assert _statements(sent) == statements
+        updated = await ByGet().update_from_values(entity_id=box_id, values={"name": NEW}, context=context)
+        assert updated.name == NEW
+        await ByGet().delete(entity_id=box_id, context=context, options=(selectinload(Box.items),))
+        assert await _count(session, Box) == 0
+
+    async def test_a_criteria_of_the_update_options(self, context: NoUserCtx, box_id: int) -> None:
+        """A row that it hides is not there for an update, as in a class without an override."""
+
+        class ByGet(Boxes):
+            update_options = (with_loader_criteria(Box, Box.name != SHOWN),)
+
+            async def get(self, **given: Any) -> Box | None:  # noqa: ANN401
+                return await super().get(**given)
+
+        with pytest.raises(EntityNotFoundError):
+            await ByGet().update_from_values(entity_id=box_id, values={"name": NEW}, context=context)
+        assert (await ByGet().get_if_exist(entity_id=box_id, context=context)).name == SHOWN
+
+    async def test_a_criteria_of_the_class_counts_for_it_too(
+        self, session: KwikAsyncSession, context: NoUserCtx
+    ) -> None:
+        """What the write asks for itself is read without the rows that the class hides."""
+        box_id = await _a_box(session, SHOWN, items=["a", HIDDEN])
+
+        class ByGet(BoxesWithShownItems):
+            async def get(self, **given: Any) -> Box | None:  # noqa: ANN401
+                return await super().get(**given)
+
+        row = await ByGet()._row_to_write(box_id, context, (selectinload(Box.items),))
+
+        assert [item.name for item in row.items] == ["a"]
+
+    async def test_a_new_object_of_an_override(self, context: NoUserCtx) -> None:
+        """It has no row that could be read with the options, and the update adds it."""
+
+        class Making(Boxes):
+            update_options = (selectinload(Box.items),)
+
+            async def get(self, **_: Any) -> Box | None:  # noqa: ANN401
+                return Box(name=SHOWN)
+
+        made = await Making().update_from_values(entity_id=MANY, values={"name": NEW}, context=context)
+
+        assert (made.name, inspect(made).persistent) == (NEW, True)
+
+
+async def _get_of_an_application(*_: object, options: object = None, **__: object) -> None:
+    """Find nothing."""
+
+
+class TestWhatIsKwiksOwn:
+    """Kwik takes a shorter way only where nobody has replaced the method that it goes by."""
+
+    def test_the_classes_of_kwik(self) -> None:
+        """Each has its own methods and those of `AutoCRUD`, and so has an empty class below it."""
+        for kind in (Boxes, CRUDUsers[User], CRUDRoles[Role], CRUDPermissions[Permission]):
+            crud = _class("Empty", (kind,), {})()
+            assert crud._is_kwiks_own("get", "get_if_exist", "_get", "_all", "update", "delete")
+        assert crud_roles._is_kwiks_own("get_permissions_assigned_to")
+        assert crud_permissions._is_kwiks_own("get_roles_assigned_to")
+
+    @pytest.mark.parametrize("kind", [Boxes, CRUDUsers[User], CRUDRoles[Role]])
+    @pytest.mark.parametrize("name", ["get", "_get"])
+    def test_a_replaced_method(self, kind: Any, name: str, monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: ANN401
+        """In a class, in a mixin before it, on the object, as each kind of callable, and by one assigned later."""
+        mixin, override = type("Mixin", (), {name: _get_of_an_application}), _get_of_an_application
+        on_the_object, before = _class("Own", (kind,), {})(), _class("Own", (kind,), {})()
+        setattr(on_the_object, name, override)
+        replaced = [
+            on_the_object,
+            _class("Own", (mixin, kind), {})(),
+            *(
+                _class("Own", (kind,), {name: each})()
+                for each in (override, staticmethod(override), partial(override), partialmethod(override))
+            ),
+        ]
+
+        for crud in replaced:
+            assert not crud._is_kwiks_own(name)
+            assert not crud._is_kwiks_own("get_if_exist", name)
+            assert crud._is_kwiks_own("get_if_exist")
+        assert _class("Own", (kind, mixin), {})()._is_kwiks_own(name)
+        assert before._is_kwiks_own(name)
+        monkeypatch.setattr(AutoCRUD, name, override)
+        # `CRUDRoles` has a `_get` of its own, which hides the other.
+        assert before._is_kwiks_own(name) is (name in vars(getattr(kind, "__origin__", kind)))
 
 
 class TestACriteria:
@@ -2130,7 +2382,7 @@ class TestAnOverride:
         await Noting().get_if_exist(entity_id=box_id, context=context)
         await Noting().update(entity_id=box_id, obj_in=BoxChange(name=NEW), context=context)
 
-        assert seen == [(name, options) for options in (None, ()) for name in ("get_if_exist", "get", "_get")]
+        assert seen == [(name, options) for options in (None, None) for name in ("get_if_exist", "get", "_get")]
 
 
 def _class(name: str, bases: tuple[Any, ...], namespace: dict[str, Any]) -> Any:  # noqa: ANN401

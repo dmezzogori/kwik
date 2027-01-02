@@ -15,7 +15,7 @@ name as it was given, and then as the schemas write it.
 """
 
 from functools import partial
-from typing import TYPE_CHECKING, Any, ClassVar, Final, cast
+from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 from sqlalchemy import inspect, select
 
@@ -29,7 +29,7 @@ from ._duplicates import refuse_duplicate
 from ._loading import options_of, reload_loaded, roles_with_user_count
 from ._names import by_each_spelling
 from ._values import values_from
-from .autocrud import READS_AND_DELETION, AutoCRUD
+from .autocrud import READS_AND_DELETION, AutoCRUD, note_kwiks_own
 from .context import UserCtx
 
 if TYPE_CHECKING:
@@ -163,8 +163,7 @@ class CRUDPermissions[P: PermissionColumns = PermissionColumns](
         """
         if await self.get_roles_assigned_to(permission=permission, context=context):
             return True
-        replaced = getattr(self.get_roles_assigned_to, "__func__", None) is not _KWIKS_OWN
-        if not (replaced or options_of("crud_roles")):
+        if self._is_kwiks_own("get_roles_assigned_to") and not options_of("crud_roles"):
             return False
         return (await context.session.scalars(self._roles_of(permission))).first() is not None
 
@@ -180,8 +179,7 @@ class CRUDPermissions[P: PermissionColumns = PermissionColumns](
         return await roles_with_user_count(context.session, stmt)
 
 
-# As it is here: a function that somebody assigns to the class later is not kwik's own.
-_KWIKS_OWN: Final = vars(CRUDPermissions)["get_roles_assigned_to"]
+note_kwiks_own(CRUDPermissions)
 
 _part = Part[CRUDPermissions](
     "crud_permissions", kind=CRUDPermissions, make=CRUDPermissions, check=partial(refuse_other_model, "permissions")
