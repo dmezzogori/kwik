@@ -335,8 +335,10 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
         Refuse a criteria among `options` that SQLAlchemy would not apply to a select of the model, which it limits.
 
         Every call would show and change what it is meant to hide. One for a class that is not mapped, as a mixin, is
-        refused whatever the model is: without ``include_aliases=True`` SQLAlchemy applies it to no class at all. One
-        for a mapped class from which the model is not derived passes, since SQLAlchemy applies it to that class.
+        refused whatever the model is: without ``include_aliases=True`` SQLAlchemy applies it to related rows that come
+        by a join, as with ``joinedload``, and to nothing else. So a deletion, or the same relationship loaded in
+        another way, would not go by it. One for a mapped class from which the model is not derived passes, since
+        SQLAlchemy applies it to that class.
 
         Raises:
             ValueError: If there is one. The text names the class and the `attribute`, and has what to write
@@ -346,13 +348,15 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
             limited = limited_class(criteria)
             if limited is None or applies_to_select_of(criteria, self.model):
                 continue
-            if limits(criteria, self.model) or inspect(limited, raiseerr=False) is None:
+            is_for_the_model = limits(criteria, self.model)
+            if is_for_the_model or inspect(limited, raiseerr=False) is None:
                 written = f"with_loader_criteria({limited.__name__}, ..."
+                applied_to = f"{self.model.__name__} only" if is_for_the_model else "related rows only in a join or"
                 self._refuse_list(
                     attribute,
-                    f"has a {written}), which SQLAlchemy applies to {self.model.__name__} only with "
-                    f"include_aliases=True: write {written}, include_aliases=True), or, if it is for the rows of a "
-                    f"relationship alone, selectinload({self.model.__name__}.<relationship>.and_(...))",
+                    f"has a {written}), which SQLAlchemy applies to {applied_to} with include_aliases=True: write "
+                    f"{written}, include_aliases=True), or, if it is for the rows of a relationship alone, "
+                    f"selectinload({self.model.__name__}.<relationship>.and_(...))",
                 )
 
     def _refuse_list(self, attribute: str, problem: str) -> NoReturn:
@@ -495,7 +499,8 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
         else, does not have them, and neither has a call with ``options`` of its own: an override that looks at what
         they load adds them to the statement.
 
-        An override may read ``context.user`` before its statement, to narrow it. When `get` or `update` reads the row
+        An override may read ``context.user`` before its statement, to narrow it. There may be none: kwik reads the
+        account with a context without a user where it authenticates somebody. When `get` or `update` reads the row
         of that very user, its object has nothing loaded from the statement on, until the row has come. So an override
         that reads the user **after** its statement fails when that user is the row and no row has come: take what you
         need of the user into a variable before.

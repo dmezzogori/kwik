@@ -936,9 +936,17 @@ class TestWhatAWriteNeedsBesides:
             (_SOME_ITEMS, (selectinload(Box.items),), ["a"], ["a", "b"], [*READ, *READ]),
             (selectinload(Box.items), (_SOME_ITEMS,), ["a", "b"], ["a"], [*READ, *READ]),
             (_SOME_ITEMS, (_SOME_ITEMS,), ["a"], ["a"], READ),
+            (_SOME_ITEMS, (_SOME_ITEMS, undefer(Box.name)), ["a"], ["a"], [*READ, *READ]),
             (_SOME_ITEMS, (), ["a"], ["a"], READ),
         ],
-        ids=["in another way", "narrowed by the class", "narrowed by the call", "the same", "nothing"],
+        ids=[
+            "in another way",
+            "narrowed by the class",
+            "narrowed by the call",
+            "the same",
+            "the same and more",
+            "nothing",
+        ],
     )
     @pytest.mark.parametrize("is_held", [False, True], ids=["not held", "held"])
     async def test_a_relationship_that_both_name(  # noqa: PLR0913, PLR0917
@@ -1558,10 +1566,11 @@ def _crates_limited_by(limited: type, attribute: str = "select_options", *, incl
 def _the_refusal(crud: str, attribute: str, limited: type, model: type) -> str:
     """Return the pattern of the error for a criteria that SQLAlchemy would leave out."""
     written = f"with_loader_criteria({limited.__name__}, ..."
+    applied_to = f"{model.__name__} only" if issubclass(model, limited) else "related rows only in a join or"
     message = (
-        f"{crud}.{attribute} has a {written}), which SQLAlchemy applies to {model.__name__} only with "
-        f"include_aliases=True: write {written}, include_aliases=True), or, if it is for the rows of a relationship "
-        f"alone, selectinload({model.__name__}.<relationship>.and_(...))"
+        f"{crud}.{attribute} has a {written}), which SQLAlchemy applies to {applied_to} with include_aliases=True: "
+        f"write {written}, include_aliases=True), or, if it is for the rows of a relationship alone, "
+        f"selectinload({model.__name__}.<relationship>.and_(...))"
     )
     return f"^{re.escape(message)}$"
 
@@ -1605,7 +1614,7 @@ class TestACriteriaBeyondTheClass:
     @pytest.mark.parametrize("attribute", ["select_options", "list_options", "update_options"])
     @pytest.mark.parametrize("limited", [Marked, Kept], ids=["a mixin", "a base without a table"])
     def test_a_class_without_a_table_that_the_model_does_not_have(self, limited: type, attribute: str) -> None:
-        """SQLAlchemy applies such a criteria to no class at all, also not to that of a related row."""
+        """SQLAlchemy applies such a criteria where a join loads the related rows, and not with a `selectinload`."""
         criteria = with_loader_criteria(limited, lambda cls: cls.mark != HIDDEN)
         crud = type("Limited", (Desks,), {attribute: (selectinload(Desk.tickets), criteria)})
 

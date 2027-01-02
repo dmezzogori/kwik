@@ -294,11 +294,14 @@ that of kwik: put the mixin first.
   email `FIRST_SUPERUSER`, and nobody else administers access control, `seed_admin_user` raises a
   `DuplicatedEntityError`, and an application that has it as its `seed_db` does not start: let the criteria show that
   user.
-- **One for a mixin or a base class of the model needs `include_aliases=True`**, in the `select_options` and
-  `list_options`, and so does one for a mixin that only related rows have. Without it SQLAlchemy leaves it out of a
-  select of such a class, so a CRUD class of kwik 2.9 showed and changed the rows that it was meant to hide. Now it is a
-  `ValueError` when the CRUD object is made. With `include_aliases=True` these rows are gone from every call, so look at
-  what still expects them.
+- **One for a mixin or a base class of the model needs `include_aliases=True`**, in the `select_options`, the
+  `list_options` and the `update_options`, and so does one for a mixin that only related rows have. Without it
+  SQLAlchemy leaves it out of a select of such a class, so a CRUD class of kwik 2.9 showed and changed the rows of the
+  model that it was meant to hide. Now it is a `ValueError` when the CRUD object is made. With `include_aliases=True`
+  these rows are gone from every call, so look at what still expects them.
+- **A class whose criteria for a mixin worked through a join gets this error too**: SQLAlchemy does apply it to related
+  rows that a `joinedload` or a `lazy="joined"` loads. Write `include_aliases=True` there as well, or, for one
+  relationship alone, `joinedload(Product.reviews.and_(Review.status != "withdrawn"))`.
 - **One for related rows does not count for a related row that the session holds**, since that keeps what it has loaded.
   If your code has read a review with all its comments, a product of the same session shows the hidden ones too, where
   kwik 2.9 read the review again. [Let the row forget them][criteria] before the call, or take a new session.
@@ -319,8 +322,10 @@ that of kwik: put the mixin first.
         return await super().get(entity_id=entity_id, context=context, options=options)
     ```
 
-- **An override of `_all` that leaves rows out** counts in every call now, also in a class without `select_options`,
-  where `get`, `update` and `delete` did not ask it.
+- **An override of `_all`** counts in every call now, also in a class without `select_options`, where `get`, `update`
+  and `delete` did not ask it. A row that it leaves out is not found there, and one that only loads more sends its
+  statement in every `get`, also for an object that the session holds. In a class for users it is asked where kwik
+  authenticates somebody too, with a context without a user: one that reads `context.user` has to take None.
 - **An override of `crud_users.get` that hides somebody** counts for their API keys too: a key is a 401 now, where it
   worked before. [Overriding Methods][overriding] says which ways to sign in ask `get`. Your `get` has
   a context without a user there, as with a bearer token: a rule in it that reads `context.user.id` is a 500, and what
