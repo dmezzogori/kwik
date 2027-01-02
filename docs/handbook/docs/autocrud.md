@@ -365,13 +365,21 @@ SQLAlchemy deletes the old rows, or takes their foreign key away, as the mapping
 
 - **It costs** one statement for the row, and one for each relationship that is replaced.
 - **Rows that the class leaves out are safe.** With `selectinload(Product.reviews.and_(Review.status != "withdrawn"))` in `select_options` or `update_options` an update that sets the reviews is a `TypeError`, before it writes anything: `ProductCRUD cannot replace 'reviews': an and_() in its options leaves out rows of Review, which would be deleted unseen`. So it is with a [`with_loader_criteria`](#criteria) for them. Add, change and delete the reviews one by one then, with the CRUD class for them, or replace them through a class whose options do not leave any out. An `and_()` in `list_options`, in the `options` of a call or in a statement of your own does not count: all the old rows go.
+- **The object of a one-to-one may take two steps.** Where its foreign key has a unique constraint, as it usually has, and the mapping deletes the old object, the update is an `IntegrityError`: SQLAlchemy writes the new object before it deletes the old one, and PostgreSQL refuses two for one product. So take the old one away first, which also works with a foreign key that cannot be null:
+
+    ```python
+    new = Detail(text="The new one")
+    await crud_products.update_from_values(entity_id=product_id, values={"detail": None}, context=context)
+    await crud_products.update_from_values(entity_id=product_id, values={"detail": new}, context=context)
+    ```
+
 - **What waits in the session is flushed first**, also with autoflush off. So do not add the new rows to the session yourself: they have no foreign key yet, and if that cannot be null, PostgreSQL refuses them with an `IntegrityError`. The update adds them.
 - **Rows behind the old ones**, as the comments of a review, go along if the mapping says so. But the update deletes none of them unseen that a `with_loader_criteria` of `select_options` or `update_options` hides. If such a row refers to an old one, PostgreSQL then refuses the update, with an `IntegrityError`, unless it deletes these rows itself by an `ON DELETE`, as [for a deletion](#criteria). An `and_()` for the comments does not keep them. A hidden row to which an old one refers, and that would go along, as by a many-to-one with `cascade="all"`, is left where it is, and the update goes through.
 - **What an old row has loaded itself** is taken as the session has it, whatever the criteria say. If its comments are held in part, and would go along, PostgreSQL refuses the update, and a hidden comment that is held goes too.
 
 ### Rows that the options leave out {#criteria}
 
-A `with_loader_criteria` in `select_options` says which rows there are, and not what is loaded. So it counts in every call of the table, whatever the other options are:
+A `with_loader_criteria` in `select_options` says which rows there are, and not what is loaded. So one for the model itself counts in every call of the table, whatever the other options are:
 
 ```python
 from sqlalchemy.orm import with_loader_criteria
@@ -397,6 +405,13 @@ product = await crud_products.get(
     context=context,
     options=(*crud_products.select_options, selectinload(Product.reviews)),
 )
+```
+
+A criteria for related rows, as one for the comments of a review, counts for what a call loads. `get()` and `update()` read [only their own row](#held) again, and a list none that the session holds. Such a row keeps what it has loaded, hidden rows too: if your code has read a review with all its comments, each product of the same session shows the withdrawn ones behind it, whatever the criteria say. A role that the session holds keeps its rows also in `crud_roles.get()`. Let the row forget the relationship before the call, and it is loaded by the criteria, or take a new session:
+
+```python
+context.session.expire(review, ["comments"])
+product = await crud_products.get(entity_id=product.id, context=context)
 ```
 
 `delete()` takes along the rows behind the relationships of the product that the mapping says, all of them, also when the session holds only some, or the `options` of the call load only some. But it deletes none of these unseen that a criteria hides, as a review that is withdrawn. PostgreSQL then refuses to delete the product, with an `IntegrityError`. If such rows should go too, let the database delete them: that takes an `ON DELETE` in the foreign key, and with `passive_deletes=True` SQLAlchemy leaves them to it and does not read them first:

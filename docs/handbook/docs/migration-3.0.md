@@ -194,30 +194,120 @@ somebody has, as `create` and `update` do. It was an `IntegrityError`, which end
 the one has to catch the other now. For that they run in a savepoint, which is two statements more for each call, also
 with kwik's own rule.
 
-The `select_options` of `crud_users`, `crud_roles` and `crud_permissions` count in more places: for the user of an API key,
-and for the lists of users, roles and permissions [that belong to each other][options], as `GET /roles/{id}/users`, if
-the class has no `list_options`. Each of these sends the statements that the options need. Options that leave rows out
-leave them out there too.
+## What the CRUD classes load {#loading}
 
-`get` with `select_options`, `create` and `update` read [only their own row][held] again. kwik 2.9 read every
-row again that the options reach, and unloaded the relationships of these rows that the options do not name. What changes
-for a related row that the session holds already:
+A CRUD class has [loader options for each purpose][options] now, and its `select_options` count in other places than
+before. Who has to read what:
 
-- **It keeps what it has loaded**, and a change that is not saved yet, also with autoflush off. A `refresh` that loads
-  such a relationship again after an update still works, and is no longer needed.
-- **It keeps the values of its columns too**, when somebody else has written them since. Where your code calls `get` to
-  see the current values of a related row, write `await session.refresh(row)` for that row, which unloads its relationships.
-- **A rule about rights that reads related rows**, as a `permission_names` that goes by `user.roles`, sees them as the
-  session holds them. This matters where a session stays open for long, as in a stream: ask again through
-  [`authenticate_from_payload`][open-connections], which reads them all again, or take a new session for each check.
-  As in kwik 2.9, that check unloads from these rows the relationships that the options do not name.
+- every application: [updates that replace rows, and two names](#loading-every);
+- one that has a class with `select_options`: [what they load](#loading-select-options);
+- one that has a `with_loader_criteria` in them: also [which rows it hides](#loading-criteria);
+- one that has replaced methods of kwik's CRUD classes, or patches them in tests: also
+  [your own methods](#loading-overrides).
 
-A change of the row itself that is not saved yet stays too where the session does not flush it first, with autoflush off
-or in a `before_flush` handler. kwik 2.9 dropped it there. An object with such a change is [not read again][held], so its
-other values are those that it had.
+### In every application {#loading-every}
 
-A CRUD class has [options for each purpose][options] now, and `select_options` no longer load before a write. This may
-need a change of your classes:
+An update that [replaces a collection][replace], or the object of a one-to-one, reads the old rows itself, all of them.
+kwik 2.9 went by what the object had loaded, so a collection had to be in the `select_options`, and rows that the object
+did not have stayed behind. Look at each `update` and `update_from_values` that sets one:
+
+- If the `select_options` or `update_options` leave some of these rows out, with a `with_loader_criteria` for their
+  class or with an `and_()`, as `selectinload(Product.reviews.and_(...))`, it is a `TypeError`. The rows that were left
+  out stayed behind before. Write the rows one by one, with the class for them, or replace them through a class whose
+  options do not leave any out.
+- A row **behind** the old ones that a `with_loader_criteria` of these options hides, as a comment of a review, is not
+  deleted unseen with it. If such a row refers to the old one, PostgreSQL then refuses the update, with an
+  `IntegrityError`, unless the database deletes such rows itself by an `ON DELETE`.
+- What waits in the session is flushed first, also with autoflush off. If your code adds the new rows to the session
+  itself, and their foreign key cannot be null, it is an `IntegrityError`, as it was before with autoflush on in a class
+  with `select_options`: leave it to the update to add them.
+- If the row is gone, and the session still holds its object, it is the `NoResultFound` of SQLAlchemy.
+
+**`list_options` and `update_options` have a meaning for kwik.** If a class of yours has an attribute of such a name for
+something else, give it another one. In a mixin that stands behind `AutoCRUD` among the base classes it is hidden by
+that of kwik: put the mixin first.
+
+### What `select_options` load {#loading-select-options}
+
+- **Those of `crud_users`, `crud_roles` and `crud_permissions` count in more places**: for the user of an API key, and
+  for the lists of users, roles and permissions [that belong to each other][options], as `GET /roles/{id}/users`, if the
+  class has no `list_options`. Each of these sends the statements that the options need. Options that leave rows out
+  leave them out there too.
+- **`get`, `create` and `update` read [only their own row][held] again.** kwik 2.9 read every row again that the options
+  reach, and unloaded the relationships of these rows that the options do not name. Now a related row that the session
+  holds keeps three things:
+    - What it has loaded, and a change that is not saved yet, also with autoflush off.
+    - The values of its columns, when somebody else has written them since. Where your code calls `get` to see the
+      current values of a related row, write `await session.refresh(row)` for that row, which unloads its relationships.
+    - What a rule about rights reads, as a `permission_names` that goes by `user.roles`. This matters where a session
+      stays open for long, as in a stream: ask again through [`authenticate_from_payload`][open-connections], which
+      reads them all again, or take a new session for each check.
+- **A change of the row itself that is not saved yet stays too** where the session does not flush it first, with
+  autoflush off or in a `before_flush` handler. kwik 2.9 dropped it there. An object with such a change is
+  [not read again][held], so its other values are those that it had.
+- **`delete` returns the object without the relationships of `select_options`.** Where the answer [shows one][options],
+  give the call `options=crud_products.select_options`.
+- **An inner join**, as `joinedload(Product.brand, innerjoin=True)`, no longer keeps a row without a partner from a
+  write: `delete` deletes it, and `update` changes it and then raises the `NoResultFound` of SQLAlchemy. kwik cannot
+  tell that the option leaves rows out. Add a [`with_loader_criteria`][criteria] that says which rows there are. In a
+  class that has replaced `get`, `get_if_exist`, `_get` or `_all` the join still counts, since its writes ask for the
+  row with the `select_options`.
+- **`update` and `update_from_values` load the `update_options` before they write**, where they loaded the
+  `select_options`. A class that has replaced one of these four methods still loads the latter, and has nothing to
+  change here. In another one, name in the `update_options` a relationship that is read while the update sets the
+  values, as by a `@validates`, and a many-to-one with `delete-orphan` that it sets.
+- **A write takes an object that the session holds as it is**, where kwik 2.9 read the row again first. It still reads
+  it if the class has replaced one of the four methods, or if the `update_options`, or the `options` of `delete`, load
+  something. This matters if somebody else has written the row since:
+    - An update that sets the value that the object still has writes nothing. For a row that is gone it raises the
+      `NoResultFound` of SQLAlchemy, or `EntityNotFoundError` with a `with_loader_criteria` in the `select_options`.
+    - Otherwise, if the version of a model with a `version_id_col` has risen, update and deletion raise the
+      `StaleDataError` of SQLAlchemy. An update that only replaces a collection, or the object of a one-to-one, does
+      not: it writes no row of the model, so nothing compares the version.
+    - Otherwise, if the row is gone, `update` raises a `StaleDataError`, where it was `EntityNotFoundError`. `delete`
+      raises one for a model with a `version_id_col`, and for another one returns the object, with a warning of
+      SQLAlchemy. With a `with_loader_criteria` in the `select_options` both still raise `EntityNotFoundError`.
+
+    Where your code may hold such an object, call
+    `await crud_products.get_if_exist(entity_id=product.id, context=context)` before the write: that reads the row again
+    with the `select_options`, or raises `EntityNotFoundError`.
+
+- **Some routes look a row up without them**, and send fewer statements, if you have replaced no method of `crud_users`,
+  `crud_roles` and `crud_permissions`: `GET /permissions/{id}/roles` and `/available-roles`, those below `/roles/{id}`,
+  as `GET /roles/{id}/users`, and `PUT /roles/{id}` and `PUT /permissions/{id}`, unless the client sends a column of
+  yours. With an override, whichever it is, they read the rows as before.
+
+    An answer can lack what only such a lookup had loaded. With
+    `selectinload(Role.permissions).selectinload(Permission.roles)` in `crud_roles`, the lookup of
+    `GET /roles/{id}/permissions` loaded the roles of each permission on its way, so your profile of a permission could
+    show them without an option of `crud_permissions`. Now that is a `500`, a `ResponseValidationError` whose text names
+    `Permission.roles`, and so it is with a deferred column. An attribute that a `with_expression` fills is None or its
+    `default_expr`, without an error. Name these in the `list_options` or `select_options` of the class whose rows are
+    returned. That does not replace a `default_expr` in the one row that the request names, as the role of
+    `GET /roles/{id}/permissions` among the roles of its permissions. For that row write an override of `get_if_exist`
+    that only calls `super()`: it brings the `select_options` back.
+
+### Which rows a `with_loader_criteria` hides {#loading-criteria}
+
+- **One in the `select_options` of `crud_users` keeps somebody from signing in.** The login with a password, the link
+  for a forgotten password and the reset found such a user before, though `get` did not. If it hides the user with the
+  email `FIRST_SUPERUSER`, and nobody else administers access control, `seed_admin_user` raises a
+  `DuplicatedEntityError`, and an application that has it as its `seed_db` does not start: let the criteria show that
+  user.
+- **One for a mixin or a base class of the model needs `include_aliases=True`**, in the `select_options` and
+  `list_options`, and so does one for a mixin that only related rows have. Without it SQLAlchemy leaves it out of a
+  select of such a class, so a CRUD class of kwik 2.9 showed and changed the rows that it was meant to hide. Now it is a
+  `ValueError` when the CRUD object is made. With `include_aliases=True` these rows are gone from every call, so look at
+  what still expects them.
+- **One for related rows does not count for a related row that the session holds**, since that keeps what it has loaded.
+  If your code has read a review with all its comments, a product of the same session shows the hidden ones too, where
+  kwik 2.9 read the review again. [Let the row forget them][criteria] before the call, or take a new session.
+- **`filtered` applies those of the class for lists**, where it showed every row that the search and the filters let
+  pass. What a criteria says about the model is a condition in `WHERE`, so it holds inside of another statement too, and
+  with an outer join to the model the rows without a partner go. A statement that does not select from the model itself,
+  as one with an alias of it alone, is a `TypeError` then: [select from the model][own-statement].
+
+### Your own methods {#loading-overrides}
 
 - **An override of `get`, `get_if_exist` or `_get` needs the argument `options`**, and has to hand it on. Without it the
   class is a `TypeError` that has the line to write. In a class for roles or permissions the same goes for `delete`,
@@ -229,94 +319,19 @@ need a change of your classes:
         return await super().get(entity_id=entity_id, context=context, options=options)
     ```
 
-- **An inner join in the `select_options`**, as `joinedload(Product.brand, innerjoin=True)`, no longer keeps a row without
-  a partner from a write: `delete` deletes it, and `update` changes it and then raises the `NoResultFound` of SQLAlchemy.
-  kwik cannot tell that the option leaves rows out. Add a [`with_loader_criteria`][criteria] that says which rows there
-  are. In a class that has replaced `get`, `get_if_exist`, `_get` or `_all` the join still counts, since its writes ask
-  for the row with the `select_options`.
-- **An override of `_all` that leaves rows out** counts in every call now, also in a class without `select_options`, where
-  `get`, `update` and `delete` did not ask it.
-- **`delete` returns the object without the relationships of `select_options`.** Where the answer
-  [shows one][options], give the call `options=crud_products.select_options`.
-- **`update` and `update_from_values` load the `update_options` before they write**, where they loaded the
-  `select_options`. A class that has replaced `get`, `get_if_exist`, `_get` or `_all` still loads the latter, and has
-  nothing to change here. In another one, name there a relationship that is read while the update sets the values, as by a
-  `@validates`, and a many-to-one with `delete-orphan` that it sets. Without them an update takes an object that the
-  session holds as it is, where kwik 2.9 read it again first if the class had `select_options`. `delete` does the same
-  in a call without `options`; with `options` that load something it reads the row again first, as kwik 2.9 did. This
-  matters if somebody else has written the row since, and is what a class without options has always done:
-    - If the update sets the value that the object still has, nothing is written, and for a row that is gone it raises
-      the `NoResultFound` of SQLAlchemy, or `EntityNotFoundError` with a `with_loader_criteria` in the `select_options`.
-    - Otherwise, if the version of a model with a `version_id_col` has risen, both raise the `StaleDataError` of
-      SQLAlchemy.
-    - Otherwise, if the row is gone, `update` raises a `StaleDataError`, where it was `EntityNotFoundError`. `delete`
-      raises one for a model with a `version_id_col`, and for another one returns the object, with a warning of
-      SQLAlchemy. With a `with_loader_criteria` in the `select_options` both still raise `EntityNotFoundError`.
-
-    In a class with `select_options`, where your code may hold such an object, call
-    `await crud_products.get_if_exist(entity_id=product.id, context=context)` before the write: that reads the row again
-    with them, or raises `EntityNotFoundError`.
-
-- **An update that [replaces a collection][replace], or the object of a one-to-one, reads the old rows itself**, all of
-  them. kwik 2.9 went by what the object had loaded, so a collection had to be in the `select_options`, and rows that the
-  object did not have stayed behind. Look at each `update` and `update_from_values` that sets one:
-    - If the `select_options` or `update_options` leave some of these rows out, with a `with_loader_criteria` for their
-      class or with an `and_()`, as `selectinload(Product.reviews.and_(...))`, it is a `TypeError`. The rows that were
-      left out stayed behind before. Write the rows one by one, with the class for them, or replace them through a class
-      whose options do not leave any out.
-    - A row **behind** the old ones that a `with_loader_criteria` of these options hides, as a comment of a review, is not
-      deleted unseen with it. If such a row refers to the old one, PostgreSQL then refuses the update, with an
-      `IntegrityError`, unless the database deletes such rows itself by an `ON DELETE`.
-    - What waits in the session is flushed first, also with autoflush off. If your code adds the new rows to the session
-      itself, and their foreign key cannot be null, it is an `IntegrityError`, as it was before with autoflush on in a
-      class with `select_options`: leave it to the update to add them.
-    - If the row is gone, and the session still holds its object, it is the `NoResultFound` of SQLAlchemy.
-
-- **A `with_loader_criteria` in the `select_options` of `crud_users` keeps somebody from signing in.** The login with a
-  password, the link for a forgotten password and the reset found such a user before, though `get` did not. If it hides
-  the user with the email `FIRST_SUPERUSER`, and nobody else administers access control, `seed_admin_user` raises a
-  `DuplicatedEntityError`, and an application that has it as its `seed_db` does not start: let the criteria show that
-  user.
-- **A `with_loader_criteria` for a mixin or a base class of the model needs `include_aliases=True`**, in the
-  `select_options` and `list_options`, and so does one for a mixin that only related rows have. Without it SQLAlchemy
-  leaves it out of a select of such a class, so a CRUD class of kwik 2.9 showed and changed the rows that it was meant to
-  hide. Now it is a `ValueError` when the CRUD object is made. With `include_aliases=True` these rows are gone from every
-  call, so look at what still expects them.
-- **`filtered` applies the `with_loader_criteria` of the class** for lists, where it showed every row that the search and
-  the filters let pass. What a criteria says about the model is a condition in `WHERE`, so it holds inside of another
-  statement too, and with an outer join to the model the rows without a partner go. A statement that does not select from
-  the model itself, as one with an alias of it alone, is a `TypeError` then: [select from the model][own-statement].
-- **`list_options` and `update_options` have a meaning for kwik.** If a class of yours has an attribute of such a name
-  for something else, give it another one. In a mixin that stands behind `AutoCRUD` among the base classes it is hidden
-  by that of kwik: put the mixin first.
-
-**If you have replaced no method of `crud_users`, `crud_roles` and `crud_permissions`, some routes look a row up without
-the `select_options`**, and send fewer statements: `GET /permissions/{id}/roles` and `/available-roles`, those below
-`/roles/{id}`, as `GET /roles/{id}/users`, and `PUT /roles/{id}` and `PUT /permissions/{id}`, unless the client sends a
-column of yours. With an override, whichever it is, they read the rows as before.
-
-An answer can lack what only such a lookup had loaded. With
-`selectinload(Role.permissions).selectinload(Permission.roles)` in `crud_roles`, the lookup of
-`GET /roles/{id}/permissions` loaded the roles of each permission on its way, so your profile of a permission could show
-them without an option of `crud_permissions`. Now that is a `500`, a `ResponseValidationError` whose text names
-`Permission.roles`, and so it is with a deferred column. An attribute that a `with_expression` fills is None or its
-`default_expr`, without an error. Name these in the `list_options` or `select_options` of the class whose rows are
-returned. That does not replace a `default_expr` in the one row that the request names, as the role of
-`GET /roles/{id}/permissions` among the roles of its permissions. For that row write an override of `get_if_exist` that
-only calls `super()`: it brings the `select_options` back.
-
-**The [escalation guard][escalation] counts the stored assignments** besides what an override of
-`get_permissions_assigned_to` or `get_roles_assigned_to` gives. You have to change something only if yours leaves a
-permission or a role out on purpose: a caller who lacks the permission can get a `403` now where they got a `200`. One
-who holds `role_update` and `permission_update` gets it only when they put a user into the role or activate it. If your
-`get_permissions_assigned_to` left out `role_update` or `permission_update`, a request that would leave nobody who can
-administer access control can be a `409` now. Short of `PRIVILEGE_ESCALATION_GUARD=False`, which switches the whole
-guard off, nothing makes it pass over a stored assignment: remove the assignment.
-
-The user of an API key is the one that `crud_users.get` finds, with options or without. If your class hides somebody in an
-override of it, their key is a 401 now, where it worked before. [Overriding Methods][overriding] says which
-ways to sign in ask `get`. It gets a context without a user there, as with a bearer token: a rule in it that reads
-`context.user.id` is a 500, and what it raises is the answer.
+- **An override of `_all` that leaves rows out** counts in every call now, also in a class without `select_options`,
+  where `get`, `update` and `delete` did not ask it.
+- **An override of `crud_users.get` that hides somebody** counts for their API keys too: a key is a 401 now, where it
+  worked before. [Overriding Methods][overriding] says which ways to sign in ask `get`. Your `get` has
+  a context without a user there, as with a bearer token: a rule in it that reads `context.user.id` is a 500, and what
+  it raises is the answer.
+- **The [escalation guard][escalation] counts the stored assignments** besides what an override of
+  `get_permissions_assigned_to` or `get_roles_assigned_to` gives. You have to change something only if yours leaves a
+  permission or a role out on purpose: a caller who lacks the permission can get a `403` now where they got a `200`. One
+  who holds `role_update` and `permission_update` gets it only when they put a user into the role or activate it. If
+  your `get_permissions_assigned_to` left out `role_update` or `permission_update`, a request that would leave nobody
+  who can administer access control can be a `409` now. Short of `PRIVILEGE_ESCALATION_GUARD=False`, which switches the
+  whole guard off, nothing makes it pass over a stored assignment: remove the assignment.
 
 ## Accounts without a password {#without-a-password}
 

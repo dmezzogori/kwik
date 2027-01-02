@@ -343,6 +343,16 @@ class Tray(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     name: Mapped[str] = mapped_column(String(100))
     withdrawn: Mapped[bool | None] = query_expression()
+    inlay: Mapped[Inlay | None] = relationship(cascade="all, delete-orphan", lazy="raise")
+
+
+class Inlay(Base):
+    """The inlay of a tray, which has one at the most."""
+
+    __tablename__ = "kwik_test_options_inlay"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    tray_id: Mapped[int] = mapped_column(ForeignKey(Tray.id), unique=True)
 
 
 class NewBox(BaseModel):
@@ -1093,6 +1103,34 @@ class TestACriteria:
 
         assert held is None or held.name == HIDDEN
         assert await session.scalar(select(Box.name).where(Box.id == hidden_id)) == HIDDEN
+
+    @pytest.mark.parametrize("call", ["get", "get_multi"])
+    async def test_a_related_row_that_is_held_keeps_what_it_has(
+        self, session: KwikAsyncSession, context: NoUserCtx, call: str
+    ) -> None:
+        """Also what a criteria hides, until the row forgets it. As the page says."""
+
+        class Desks(AutoCRUD[NoUserCtx, Desk, NewBox, BoxChange, int]):
+            select_options = (
+                selectinload(Desk.tickets).selectinload(Ticket.stubs),
+                with_loader_criteria(Stub, Stub.mark != HIDDEN),
+            )
+
+        async def marks() -> list[str]:
+            found = await getattr(Desks(), call)(**given, context=context)
+            desk = found if call == "get" else found[1][0]
+            return sorted(stub.mark for stub in desk.tickets[0].stubs)
+
+        desk = Desk(name=SHOWN, tickets=[Ticket(mark=SHOWN, stubs=[Stub(mark=SHOWN), Stub(mark=HIDDEN)])])
+        session.add(desk)
+        await session.flush()
+        given = {"entity_id": desk.id} if call == "get" else {}
+        session.expunge_all()
+        ticket = (await session.scalars(select(Ticket).options(selectinload(Ticket.stubs)))).one()
+
+        assert await marks() == sorted([SHOWN, HIDDEN])
+        session.expire(ticket, ["stubs"])
+        assert await marks() == [SHOWN]
 
     async def test_a_held_row_is_asked_for_and_not_read_again(
         self, session: KwikAsyncSession, context: NoUserCtx, box_id: int
@@ -1996,6 +2034,22 @@ class TestAReplacedCollection:
         assert await Boxes().update_from_values(entity_id=box_id, values={name: value()}, context=context) is held
 
         assert sorted(await session.scalars(rows)) == left
+
+    async def test_the_object_of_a_unique_foreign_key_takes_two_steps(
+        self, session: KwikAsyncSession, context: NoUserCtx
+    ) -> None:
+        """SQLAlchemy writes the new one before it deletes the old one. As the page says, None comes first."""
+        (tray_id,) = await _ids_of(session, Tray(name=SHOWN, inlay=Inlay()))
+        old_id = await session.scalar(select(Inlay.id))
+
+        with pytest.raises(IntegrityError):
+            async with session.begin_nested():
+                await Trays().update_from_values(entity_id=tray_id, values={"inlay": Inlay()}, context=context)
+        for inlay in (None, Inlay()):
+            await Trays().update_from_values(entity_id=tray_id, values={"inlay": inlay}, context=context)
+
+        assert (await session.scalars(select(Inlay.tray_id).where(Inlay.id != old_id))).all() == [tray_id]
+        assert await _count(session, Inlay) == 1
 
     async def test_what_waits_in_the_session_is_replaced_too(
         self, session: KwikAsyncSession, context: NoUserCtx, box_id: int
