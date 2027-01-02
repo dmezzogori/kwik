@@ -166,7 +166,9 @@ stock_on_sale = select(Stock).where(Stock.product_id.in_(crud_products.filtered(
 
 - **The statement has to select from `Product` itself.** With an alias of it alone, or with `Product` in a subquery alone, `filtered()` raises `TypeError`: the condition would say nothing about the rows that are selected, and only join the table of `Product` to them. An alias beside `Product` is fine.
 - **The condition is in `WHERE`**, also when `Product` is outer-joined: a row that has no product goes then.
-- **A criteria on another class** stays an option. It counts where SQLAlchemy puts it, as in a join or a subquery of a statement that you run as it is, and not inside of another statement. Write the condition there yourself: `Product.reviews.any(Review.status != "withdrawn")` instead of `Product.reviews.any()`. For an alias of `Product` write it yourself too, and for a subquery of your own on `Product`.
+- **A criteria on another class** stays an option, and a subclass of `Product` is another class too. It counts where SQLAlchemy puts it, as in a join or a subquery of a statement that you run as it is, and not inside of another statement. Write the condition there yourself: `Product.reviews.any(Review.status != "withdrawn")` instead of `Product.reviews.any()`.
+- **An alias beside `Product`, or a subquery of your own on `Product`,** needs a condition of its own, since `filtered()` adds one for `Product` itself alone. SQLAlchemy applies the criteria to the subquery, and with `include_aliases=True` to the alias, but only in a statement that you run as it is: inside of another one the same statement gives other rows.
+- **A model with two tables**, as a `Book` that has one of its own beside that of `Product`, may need `crud_books.filtered(select(Book.id).correlate(None))` inside of a statement that selects from `Book` too: without it SQLAlchemy raises an error about "auto-correlation".
 
 ### Fields that are no column {#expressions}
 
@@ -361,7 +363,7 @@ class ProductCRUD(AutoCRUD[UserCtx, Product, ProductCreate, ProductUpdate, int])
     select_options = (with_loader_criteria(Product, Product.status != "withdrawn"),)
 ```
 
-A criteria for a mixin or a base class needs `include_aliases=True`, as in `with_loader_criteria(Withdrawable, lambda cls: cls.status != "withdrawn", include_aliases=True)`. Without it SQLAlchemy leaves the criteria out of a select of a class that has the mixin or is derived from the base. Where that is the model of the CRUD class, Kwik raises `ValueError` when the object is made; for the class of a related row nothing says so.
+A criteria for a mixin or a base class needs `include_aliases=True`, as in `with_loader_criteria(Withdrawable, lambda cls: cls.status != "withdrawn", include_aliases=True)`. Without it SQLAlchemy leaves the criteria out of a select of a class that has the mixin or is derived from the base. Where that is the model of the CRUD class, Kwik raises `ValueError` when the object is made, or, where the options are a property, in the calls that look for a row; for the class of a related row nothing says so. With `include_aliases=True` the criteria hides rows of the model too. If it is meant for related rows alone, write it where they are loaded: `selectinload(Product.reviews.and_(Review.status != "withdrawn"))`.
 
 `get()` finds no product that is withdrawn, no list has one, and `update()` and `delete()` raise `EntityNotFoundError` for it. A user whom such an option of `crud_users` hides cannot sign in. One in `list_options` counts in the lists alone. An inner join, as `joinedload(Product.brand, innerjoin=True)`, leaves rows out too, but only in the calls that load it: write a criteria for a rule about which rows there are.
 

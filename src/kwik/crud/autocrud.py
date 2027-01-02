@@ -280,7 +280,8 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
         """
         Refuse a criteria of the class that SQLAlchemy would leave out: here, as `_check_lists` does.
 
-        What is no collection yet is left to the calls: a property may go by what only a request has.
+        What is no collection yet is left to the calls that look for a row, since a property may go by what only a
+        request has. `create` and `create_from_values` read back the row that they have written, and raise nothing.
 
         Raises:
             ValueError: As `_refuse_unapplied`
@@ -308,7 +309,8 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
                 self._refuse_list(
                     attribute,
                     f"has a {written}), which SQLAlchemy applies to {self.model.__name__} only with "
-                    f"include_aliases=True: write {written}, include_aliases=True)",
+                    f"include_aliases=True: write {written}, include_aliases=True), or, if it is for the rows of a "
+                    f"relationship alone, selectinload({self.model.__name__}.<relationship>.and_(...))",
                 )
 
     def _refuse_list(self, attribute: str, problem: str) -> NoReturn:
@@ -614,6 +616,10 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
         The ``with_loader_criteria`` of the class for lists go with the statement, also into another one, which takes
         the options of a statement inside of it away: what those for the model say is a condition in ``WHERE`` too. A
         criteria on another class is an option alone.
+
+        For a model with two tables, as a subclass with one of its own has them, SQLAlchemy may refuse the statement
+        inside of one that selects from the model too, "due to auto-correlation". Then say that it takes nothing from
+        that one: ``filtered(select(Crate.id).correlate(None))``.
 
         Raises:
             BadRequestError: As `paginate`, for the search and the filters

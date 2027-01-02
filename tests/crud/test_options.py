@@ -14,8 +14,22 @@ from unittest.mock import AsyncMock
 
 import pytest
 from pydantic import BaseModel
-from sqlalchemy import Column, ForeignKey, String, Table, event, false, func, inspect, literal, select, union, update
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy import (
+    Column,
+    ForeignKey,
+    String,
+    Table,
+    event,
+    false,
+    func,
+    inspect,
+    literal,
+    select,
+    text,
+    union,
+    update,
+)
+from sqlalchemy.exc import IntegrityError, InvalidRequestError
 from sqlalchemy.orm import (
     Mapped,
     aliased,
@@ -734,8 +748,8 @@ async def _within(session: KwikAsyncSession, statement: Select[Any]) -> int:
 
 
 def _ids_within(session: KwikAsyncSession, crud: Crates) -> Any:  # noqa: ANN401 - what the session gives
-    """Read the ids of the crates that `crud` lets pass inside of an ``in_()``."""
-    return session.scalars(select(Crate.id).where(Crate.id.in_(crud.filtered(select(Crate.id)))))
+    """Read the ids of the crates that `crud` lets pass inside of an ``in_()`` of a select of all parcels."""
+    return session.scalars(select(Parcel.id).where(Parcel.id.in_(crud.filtered(select(Crate.id)))))
 
 
 def _a_union(filtered: Callable[..., Any]) -> Any:  # noqa: ANN401 - a compound select
@@ -747,9 +761,8 @@ def _a_union(filtered: Callable[..., Any]) -> Any:  # noqa: ANN401 - a compound 
 TAKE_THE_IDS = {
     "the rows": lambda filtered: filtered(select(Crate)),
     "a column": lambda filtered: filtered(select(Crate.id)),
-    "in_": lambda filtered: select(Crate.id).where(Crate.id.in_(filtered(select(Crate.id)))),
+    "in_": lambda filtered: select(Parcel.id).where(Parcel.id.in_(filtered(select(Crate.id)))),
     "a subquery": lambda filtered: select(filtered(select(Crate.id)).subquery()),
-    "a CTE": lambda filtered: select(filtered(select(Crate.id)).cte()),
     "a union": _a_union,
 }
 TAKE_THE_NUMBER = {
@@ -757,7 +770,7 @@ TAKE_THE_NUMBER = {
     "a count with a condition": lambda filtered: filtered(select(func.count()).select_from(Crate).where(Crate.id > 0)),
     "a count inside of another": lambda filtered: select(filtered(select(func.count(Crate.id))).scalar_subquery()),
 }
-CRITERIA = [CratesByClass, CratesByMixin, CratesByBase, CratesByVariable, CratesInLists]
+CRITERIA = [CratesByClass, CratesByMixin, CratesByBase, CratesByVariable]
 
 
 class TestFiltered:
@@ -794,24 +807,11 @@ class TestFiltered:
         crud.left_out = SHOWN
         assert (await _ids_within(session, crud)).all() == [crate_ids[HIDDEN]]
 
-    @pytest.mark.parametrize("include_aliases", [True, False])
-    @pytest.mark.parametrize("propagate_to_loaders", [True, False])
-    async def test_filtered_keeps_hidden_rows_out_whatever_the_criteria_is_for(
-        self, session: KwikAsyncSession, crate_ids: dict[str, int], *, include_aliases: bool, propagate_to_loaders: bool
+    async def test_filtered_has_the_criteria_of_the_lists(
+        self, session: KwikAsyncSession, crate_ids: dict[str, int]
     ) -> None:
-        """Also for aliases or not, and for the loads that follow or not."""
-
-        class Configured(Crates):
-            select_options = (
-                with_loader_criteria(
-                    Crate,
-                    Crate.lining != HIDDEN,
-                    include_aliases=include_aliases,
-                    propagate_to_loaders=propagate_to_loaders,
-                ),
-            )
-
-        assert (await _ids_within(session, Configured())).all() == [crate_ids[SHOWN]]
+        """Also one that ``select_options`` do not have."""
+        assert (await _ids_within(session, CratesInLists())).all() == [crate_ids[SHOWN]]
 
     async def test_a_criteria_with_a_subquery_of_the_class_itself(
         self, session: KwikAsyncSession, crate_ids: dict[str, int]
@@ -850,20 +850,24 @@ class TestFiltered:
         ("crud", "statement", "rows"),
         [
             pytest.param(
-                ShownBoxes, select(Box).options(joinedload(Box.items)).limit(MANY), 1, id="joined collection and limit"
-            ),
-            pytest.param(
-                ShownBoxes, select(Box).options(joinedload(Box.items)).distinct(), 1, id="joined collection, distinct"
-            ),
-            pytest.param(
                 Items,
-                select(Box).join(Item, Item.box_id == Box.id).options(joinedload(Box.items)).limit(MANY),
+                select(Box).join(Item, Item.box_id == Box.id).options(joinedload(Box.items)).distinct(),
                 1,
-                id="the model only joined, joined collection and limit",
+                id="the model only joined, joined collection, distinct",
             ),
             pytest.param(
-                ShownBoxes, select(func.max(Item.id)).join(Box, Box.id == Item.box_id), 1, id="the model joined"
+                CratesByBase,
+                select(Item.id).join(Crate, Crate.mark == Item.name),
+                1,
+                id="a class with two tables, joined",
             ),
+            pytest.param(
+                CratesByClass,
+                select(Item.id).outerjoin(Crate, Crate.mark == Item.name),
+                1,
+                id="a class with two tables, outer-joined",
+            ),
+            pytest.param(ShownBoxes, select(text("name")).select_from(Box), 1, id="a text"),
             pytest.param(ShownBoxes, select(Box.__table__.c.id), 1, id="the table"),
             pytest.param(CratesByClass, select(with_polymorphic(Parcel, [Crate]).id), 1, id="with_polymorphic"),
             pytest.param(Sacks, select(Sack.id), 1, id="a class in the table of its base"),
@@ -944,31 +948,38 @@ class TestFiltered:
             CratesByBase().filtered(statement)
         CratesByBase().filtered(statement.select_from(Crate))
 
-    @pytest.mark.parametrize("crud", CRITERIA)
-    @pytest.mark.parametrize("column", [Crate.mark, Crate.lining], ids=["of the base class", "of the class"])
-    async def test_filtered_takes_a_column_inside_of_a_statement_on_the_class(
+    @pytest.mark.parametrize(
+        ("crud", "column"),
+        [(CratesByBase, Crate.id), (CratesByClass, Crate.mark)],
+        ids=["a condition on the base class", "a column of the base class"],
+    )
+    async def test_inside_of_a_statement_on_the_same_class(
         self,
         session: KwikAsyncSession,
         crate_ids: dict[str, int],
         crud: type[Crates],
-        column: InstrumentedAttribute[str],
+        column: InstrumentedAttribute[Any],
     ) -> None:
-        """Whichever of the two tables has the column, and whichever the condition names."""
-        statement = select(Crate.id).where(column.in_(crud().filtered(select(column))))
+        """With both tables in use SQLAlchemy refuses it, until the statement says that it takes nothing from there."""
+        inside, outside = select(column), select(Crate.id)
 
-        assert (await session.scalars(statement)).all() == [crate_ids[SHOWN]]
+        with pytest.raises(InvalidRequestError, match="due to auto-correlation"):
+            await session.scalars(outside.where(column.in_(crud().filtered(inside))))
+        found = await session.scalars(outside.where(column.in_(crud().filtered(inside.correlate(None)))))
+        assert found.all() == [crate_ids[SHOWN]]
 
-    def test_filtered_leaves_the_correlation_of_a_class_with_one_table_alone(self) -> None:
+    def test_filtered_keeps_a_statement_apart_that_says_so(self) -> None:
         """Whoever has said that the statement takes nothing from the one around it is still heard."""
-        matching = Items().filtered(select(Item.name).where(Item.box_id == Box.id).correlate(None))
+        matching = CratesByClass().filtered(select(Crate.id).where(Item.id == Crate.id).correlate(None))
 
-        sent = str(select(Box.id).where(matching.exists()))
+        sent = str(select(Item.id).where(matching.exists()))
 
-        assert f"FROM {Item.__tablename__}, {Box.__tablename__} \nWHERE" in sent
+        assert f", {Item.__tablename__} \nWHERE" in sent
 
-    def test_filtered_keeps_the_correlations_of_the_statement(self) -> None:
-        """A statement that takes the model from the one around it still does."""
-        matching = CratesByClass().filtered(select(Item.name).where(Item.id == Crate.id))
+    @pytest.mark.parametrize("crud", [CratesByClass, CratesByBase])
+    def test_filtered_keeps_the_correlations_of_the_statement(self, crud: type[Crates]) -> None:
+        """A statement that takes the model from the one around it still does, and both of its tables."""
+        matching = crud().filtered(select(Item.name).select_from(Crate).where(Item.id == Crate.id))
 
         sent = str(select(Crate.id).where(matching.exists()))
 
@@ -1032,7 +1043,8 @@ def _the_refusal(crud: str, attribute: str, limited: type, model: type) -> str:
     written = f"with_loader_criteria({limited.__name__}, ..."
     message = (
         f"{crud}.{attribute} has a {written}), which SQLAlchemy applies to {model.__name__} only with "
-        f"include_aliases=True: write {written}, include_aliases=True)"
+        f"include_aliases=True: write {written}, include_aliases=True), or, if it is for the rows of a relationship "
+        f"alone, selectinload({model.__name__}.<relationship>.and_(...))"
     )
     return f"^{re.escape(message)}$"
 

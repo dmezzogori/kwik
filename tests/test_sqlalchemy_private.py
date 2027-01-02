@@ -570,8 +570,12 @@ def test_the_condition_of_a_criteria_for_a_class(criteria: LoaderCriteriaOption)
 
 @pytest.mark.parametrize(
     "changed",
-    [SimpleNamespace(), SimpleNamespace(_resolve_where_criteria=lambda _mapper: None)],
-    ids=["gone", "another answer"],
+    [
+        SimpleNamespace(),
+        SimpleNamespace(_resolve_where_criteria=lambda _mapper: None),
+        SimpleNamespace(_resolve_where_criteria=lambda _mapper, _more: None),
+    ],
+    ids=["gone", "another answer", "another signature"],
 )
 def test_condition_of_names_the_version_when_sqlalchemy_has_changed(changed: SimpleNamespace) -> None:
     """A criteria without its condition would limit nothing."""

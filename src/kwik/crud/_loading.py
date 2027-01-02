@@ -32,7 +32,7 @@ from sqlalchemy.exc import MultipleResultsFound
 from sqlalchemy.orm import LoaderCriteriaOption, RelationshipDirection
 from sqlalchemy.orm.attributes import set_committed_value
 from sqlalchemy.orm.collections import collection_adapter
-from sqlalchemy.sql.selectable import Join
+from sqlalchemy.sql.selectable import FromGrouping, Join
 
 from kwik._parts import PARTS
 from kwik._sqlalchemy_private import is_flushing, limited_class, note_unsaved, unsaved_changes
@@ -125,6 +125,8 @@ def _sides_of(from_clauses: Iterable[FromClause]) -> set[FromClause]:
         each = waiting.pop()
         if isinstance(each, Join):
             waiting += [each.left, each.right]
+        elif isinstance(each, FromGrouping):  # the join of a class with two tables, as a side of another join
+            waiting.append(each.element)
         else:
             found.add(each)
     return found
@@ -137,12 +139,11 @@ def tables_of(statement: Select[*tuple[Any, ...]]) -> set[FromClause]:
     What is behind an alias or a subquery is not among them. A class may be mapped to a subquery, which is then one of
     them as a table would be.
 
-    With a collection that is loaded by a join, SQLAlchemy puts a statement with a ``LIMIT`` or an ``OFFSET`` into a
-    subquery of itself, so these are taken off for the look. It does the same for a ``DISTINCT`` and a ``GROUP BY``,
-    where only the columns of the statement still say what it selects from.
+    For a collection that is loaded by a join, SQLAlchemy may put the statement into a subquery of itself, as with a
+    ``LIMIT`` or a ``DISTINCT``. So the look is at a select of the columns alone, which loads no collection, and of a
+    ``1``, since a text is no column.
     """
-    unlimited = statement.limit(None).offset(None)
-    return _sides_of([*unlimited.get_final_froms(), *statement.columns_clause_froms])
+    return _sides_of(statement.with_only_columns(literal(1), *statement.selected_columns).get_final_froms())
 
 
 def with_conditions[*Selected](
@@ -166,9 +167,8 @@ def with_conditions[*Selected](
             "union of what it returns"
         )
         raise TypeError(msg)
-    mapper, name = inspect(model), model.__name__
-    tables = tables_of(statement)
-    if not _sides_of([mapper.local_table]) <= tables:
+    name, tables = model.__name__, tables_of(statement)
+    if not _sides_of([inspect(model).local_table]) <= tables:
         msg = (
             f"{caller} needs a statement that selects from {name} itself, and this one has it only behind an alias or "
             f"in a subquery, or not at all: select from {name} itself, or, without filtered, write the condition for "
@@ -184,14 +184,7 @@ def with_conditions[*Selected](
             f"of a base class of {name}: select from {name} itself, as with select_from({name})"
         )
         raise TypeError(msg)
-    limited = statement.where(*conditions)
-    # A class with a table of its own and a base class with one has two. Inside of a statement on the same class,
-    # SQLAlchemy raises when what is selected is in one of them and a condition names the other: it takes both for those
-    # of the outer statement. A statement that selects from the model alone does not mean that.
-    selected = _sides_of(statement.columns_clause_froms)
-    if selected and selected <= _sides_of([mapper.persist_selectable]) and len(selected | named) > 1:
-        return limited.correlate_except(model)
-    return limited
+    return statement.where(*conditions)
 
 
 def options_of(part: str) -> tuple[ExecutableOption, ...]:

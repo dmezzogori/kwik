@@ -13,6 +13,7 @@ row that the session holds, and the others are for the testing plugin.
 
 from contextlib import contextmanager
 from functools import cache, wraps
+from inspect import signature
 from typing import TYPE_CHECKING, Any, NoReturn
 
 import sqlalchemy
@@ -195,10 +196,14 @@ def condition_of(criteria: LoaderCriteriaOption, model: type) -> ColumnElement[b
     a subquery in it once more. Public is only the option, which a statement loses inside of another one.
     """
     name = "LoaderCriteriaOption._resolve_where_criteria"
-    resolve = getattr(criteria, "_resolve_where_criteria", None)
-    if resolve is None:
+    resolve: Any = getattr(criteria, "_resolve_where_criteria", None)
+    mapper: Mapper[Any] = inspect(model)
+    try:
+        # Apart from the call, in which a lambda of the application runs, with errors of its own.
+        signature(resolve).bind(mapper)
+    except TypeError:
         _fail_changed(name)
-    condition = resolve(inspect(model))
+    condition = resolve(mapper)
     if not isinstance(condition, ColumnElement):
         _fail_changed(name)
     return condition
