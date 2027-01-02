@@ -672,24 +672,33 @@ class TestWhatOptionsLeaveOut:
         assigned = select(UserRole.id).where(UserRole.role_id == ids["role"], UserRole.user_id == helper.id)
         assert await session.scalar(assigned) is None
 
-    async def test_a_user_keeps_a_role_that_an_override_adds_to(
+    @pytest.mark.parametrize(
+        ("method", "path", "body"),
+        [
+            ("DELETE", "/roles/{role}/users/{user}", None),
+            ("POST", "/roles/{role}/users", {"user_id": "user"}),
+        ],
+    )
+    async def test_a_user_keeps_a_role_that_an_override_adds_to(  # noqa: PLR0913, PLR0917
         self,
         identity_aware_client: IdentityAwareTestClient,
         session: KwikAsyncSession,
         admin_user: User,
         ids: dict[str, int],
         permission_factory: PermissionFactory,
+        method: str,
+        path: str,
+        body: dict[str, str] | None,
     ) -> None:
         """Also when only the `select_options` of the users load into the role what the override reads."""
         implied = await permission_factory(name=OTHER_PERMISSION)
         rights = [Permissions.role_update, Permissions.user_update, PERMISSION]
         scenario = Scenario().with_role("helpers", permissions=rights).with_user(name="helper", roles=["helpers"])
         helper = (await scenario.build(session=session, admin_user=admin_user)).users["helper"]
-        path = f"{API}/roles/{ids['role']}/users/{ids['user']}"
         users = _with_options(selectinload(User.roles).selectinload(Role.permissions))[CRUDUsers]
 
         with using(crud_users=users, crud_roles=_Adding(implied, (), _has_the_permission)):
-            response = await identity_aware_client.delete_as(helper, path)
+            response = await _send(identity_aware_client, helper, ids, method, path, body)
 
         assert response.status_code == HTTPStatus.FORBIDDEN, response.text
         assert response.json() == {"detail": "The role grants permissions that you lack"}
@@ -805,7 +814,7 @@ async def test_what_a_route_sends(  # noqa: PLR0913, PLR0917
 ASKING = [
     ("GET", "/roles/{role}/permissions", None, 7),
     ("PUT", "/roles/{role}", {"is_active": False}, 13),
-    ("POST", "/roles/{role}/users", {"user_id": "second_user"}, 16),
+    ("POST", "/roles/{role}/users", {"user_id": "second_user"}, 19),
     ("DELETE", "/roles/{role}/users/{user}", None, 19),
     ("DELETE", "/roles/{role}/permissions", None, 17),
     ("DELETE", "/roles/{role}/users", None, 15),

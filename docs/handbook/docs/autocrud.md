@@ -385,7 +385,7 @@ A criteria for a mixin or a base class needs `include_aliases=True`, as in `with
 
 `get()` finds no product that is withdrawn, no list has one, and `update()` and `delete()` raise `EntityNotFoundError` for it. A user whom such an option of `crud_users` hides cannot sign in. One in `list_options` counts in the lists alone. An inner join, as `joinedload(Product.brand, innerjoin=True)`, leaves rows out too, but only in the calls that load it: write a criteria for a rule about which rows there are.
 
-An `update()` or `update_from_values()` that withdraws a product raises the `NoResultFound` of SQLAlchemy, since it reads the product again at its end, and so does a `create()`, `create_from_values()` or `create_if_not_exist()` of a withdrawn one. In a request that is a 500, and nothing is written. To withdraw a product, change the row that `get_if_exist()` returns, as `product.status = "withdrawn"`. There you set `last_modifier_user_id` yourself, unless [`KWIK_RECORD_AUDIT_USER`](database.md#audit-user) is on.
+An `update()` or `update_from_values()` that withdraws a product raises the `NoResultFound` of SQLAlchemy, since it reads the product again at its end, and so does a `create()`, `create_from_values()` or `create_if_not_exist()` that writes a product as withdrawn. In a request that is a 500, and nothing is written. To withdraw a product, change the row that `get_if_exist()` returns, as `product.status = "withdrawn"`. There you set `last_modifier_user_id` yourself, unless [`KWIK_RECORD_AUDIT_USER`](database.md#audit-user) is on.
 
 It does not change what somebody may do: `has_permissions()`, `has_roles()` and the [escalation guard](authentication.md#escalation-guard) count every row.
 
@@ -426,7 +426,7 @@ What `get()` does with an object that the session already holds depends on the o
 
 A role is different: `crud_roles.get()` always selects it, for the current `user_count`, but leaves a role that the session holds as it is. Its values and what it has loaded stay, also when somebody else has changed the row since, and only what the options name and it had not loaded is loaded.
 
-`get()` and `update()` read only that one row again. The options may reach other rows that the session holds, such as the user in `product.creator`. These keep the relationships that they have loaded and the changes that are not saved yet. They also keep the values of their columns, when somebody else has changed the row since: `await context.session.refresh(product.creator)` reads one again, and unloads its relationships.
+`get()` and `update()` read no other row again. The options may reach other rows that the session holds, such as the user in `product.creator`. These keep the relationships that they have loaded and the changes that are not saved yet. They also keep the values of their columns, when somebody else has changed the row since: `await context.session.refresh(product.creator)` reads one again, and unloads its relationships.
 
 A rule about rights may go by such rows, as a `permission_names` that reads `user.roles`. In a session that stays open for long it sees them as they were. Before you ask it again there, call [`authenticate_from_payload`](authentication.md#open-connections), which reads everything again that the options of `crud_users` reach, or take a new session. That check does not leave the other rows alone: it unloads from each row that it reads again the relationships that the options do not name, so that a rule which loads them itself finds the current ones.
 

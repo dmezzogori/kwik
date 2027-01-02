@@ -290,11 +290,13 @@ that the session holds already keeps what it has, and a `with_loader_criteria` c
 
 The two `PUT` routes read with the `select_options` as before when the client sends a column of yours. Where you have
 replaced `get_permissions_assigned_to`, the routes that ask it, themselves or through the
-[escalation guard][escalation], read the role with them too, and `DELETE /roles/{id}/users/{id}` reads the user with
-them. The shorter lookups save statements, and may need a change of your classes:
+[escalation guard][escalation], read the role with them too, and `POST /roles/{id}/users` and
+`DELETE /roles/{id}/users/{id}` read the user with them.
 
-- **An override of `get_if_exist` or `get` gets `options=()` from them.** One that reads a relationship of the row, or
-  goes by a `with_expression`, adds it to the options that it hands on, [as before a write][overriding].
+The shorter lookups save statements. These points may need a change of your classes:
+
+- **An override of `get_if_exist` or `get` gets `options=()` from them.** One that reads a relationship or a deferred
+  column of the row, or goes by a `with_expression`, adds it to the options that it hands on, [as before a write][overriding].
 - **Some methods of yours get such a row**: `get_permissions_assignable_to`, `get_users_with`, `assign_permission`,
   `remove_permission`, `assign_user`, `remove_user`, `remove_all_permissions` and `remove_all_users` of `crud_roles`,
   and `get_roles_assignable_to` and `get_roles_assigned_to` of `crud_permissions`, the latter not when the guard asks
