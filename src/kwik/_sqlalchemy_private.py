@@ -22,6 +22,7 @@ from sqlalchemy.orm import (
     ClassManager,
     Load,
     Mapper,
+    MapperProperty,
     RelationshipProperty,
     SessionTransaction,
     attributes,
@@ -227,8 +228,9 @@ def narrowed_by(option: ExecutableOption) -> set[RelationshipProperty[Any]]:
 
     Reads `Load.context`, whose elements stand for the calls of the chain, or for the options in one ``options()``, and
     of each element `_extra_criteria`, which has the conditions of an ``and_()``, and `path`, which has the
-    relationships that lead to it. SQLAlchemy documents none of them, and has nothing public that tells what an option
-    loads.
+    relationships that lead to it, and the column at its end if it is for one. The first has the expression of a
+    `with_expression` too, which is for a column and leaves no row out. SQLAlchemy documents none of them, and has
+    nothing public that tells what an option loads.
     """
     if not isinstance(option, Load):  # a criteria, or what is for every relationship, as ``raiseload("*")``
         return set()
@@ -243,11 +245,12 @@ def narrowed_by(option: ExecutableOption) -> set[RelationshipProperty[Any]]:
         if not conditions:
             continue
         path = getattr(getattr(element, "path", None), "path", ())
-        relationships = [each for each in path if isinstance(each, RelationshipProperty)]
-        if not relationships:
+        attributes_on_it = [each for each in path if isinstance(each, MapperProperty)]
+        if not attributes_on_it:
             _fail_changed("_LoadElement.path")
-        if len(relationships) == 1:
-            narrowed.add(relationships[0])
+        first, *further = attributes_on_it
+        if not further and isinstance(first, RelationshipProperty):
+            narrowed.add(first)
     return narrowed
 
 

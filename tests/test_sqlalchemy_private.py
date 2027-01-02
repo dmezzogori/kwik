@@ -34,6 +34,7 @@ from sqlalchemy.orm import (
     relationship,
     selectinload,
     subqueryload,
+    with_expression,
     with_loader_criteria,
 )
 from sqlalchemy.pool import AsyncAdaptedQueuePool, NullPool, QueuePool, StaticPool
@@ -83,6 +84,7 @@ class Part(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     thing_id: Mapped[int] = mapped_column(ForeignKey(Thing.id))
     thing: Mapped[Thing] = relationship(back_populates="parts")
+    score: Mapped[int | None] = query_expression()
 
 
 class Gadget(Thing):
@@ -663,10 +665,13 @@ def test_a_relationship_that_an_option_narrows(option: ExecutableOption) -> None
         selectinload(Thing.parts),
         selectinload(Thing.parts).joinedload(Part.thing.and_(Thing.id > 0)),
         defer(Thing.kind),
+        with_expression(Item.score, Item.id + 1),
+        selectinload(Thing.parts).with_expression(Part.score, Part.id + 1),
+        selectinload(Thing.parts).options(with_expression(Part.score, Part.id + 1)),
         raiseload("*"),
         with_loader_criteria(Part, Part.id > 0),
     ],
-    ids=["whole", "behind it", "a column", "all", "a criteria"],
+    ids=["whole", "behind it", "a column", "an expression", "one behind it", "one in options", "all", "a criteria"],
 )
 def test_an_option_that_narrows_no_relationship_of_the_class(option: ExecutableOption) -> None:
     """One that narrows what is behind the rows says nothing about which rows these are."""

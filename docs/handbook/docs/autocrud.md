@@ -264,7 +264,7 @@ All of them but `filtered()` are coroutines. They take keyword arguments only, e
 - `filtered(statement, search=None, **filters)` → `Select`: The statement with the filters and the search of a list, [for every match without a page](#own-statement). No coroutine.
 - `create(obj_in, context)` → Model: Insert a new row; applies `creator_user_id` if available.
 - `create_if_not_exist(obj_in, context, filters: dict[str, str], raise_on_error=False)` → Model: Insert or return existing; raises `DuplicatedEntityError` if `raise_on_error=True` and a match exists. When another transaction creates the user, role or permission at the same time, `crud_users`, `crud_roles` and `crud_permissions` return that one. The names of roles and permissions are stored in lower case and without spaces around them, and the domain of an email in lower case. The three find a row here also by the name or the email as you wrote it, and so does `get_by_name`. `crud_users.get_by_email` compares exactly with the email that is stored.
-- `update(entity_id, obj_in, context)` → Model: Update a row with the fields that the client has sent; applies `last_modifier_user_id` if available. In its schema write `name: Given[str] = None`, with `Given` of `kwik.schemas`, for a column that needs a value: the client may leave the field out, and a null is a 422. With `str | None` a null reaches the column, and takes its value away if the column may be empty.
+- `update(entity_id, obj_in, context)` → Model: Update a row with the fields that the client has sent; applies `last_modifier_user_id` if available. In its schema write `name: Given[str] = None`, with `Given` of `kwik.schemas`, for a column that needs a value: the client may leave the field out, and a null is a 422. With `str | None` a null reaches the column, and takes its value away if the column may be empty. An update can also [replace a collection](#replace).
 - `create_from_values(values, context)` and `update_from_values(entity_id, values, context)` → Model: The same from a mapping of attributes to values, [for what the server decides](#server-values).
 - `delete(entity_id, context, options=())` → Model: Delete and return the deleted object, [without its relationships](#options) unless `options` name them.
 
@@ -353,7 +353,7 @@ product = await crud_products.get_if_exist(entity_id=1, context=context, options
 
 ### An update that replaces a collection {#replace}
 
-An update can set a relationship, and then the new rows take the place of all the old ones:
+An update can set a relationship, and then the new rows take the place of all the old ones. They are objects of the model: a nested schema in `obj_in` becomes dicts, which SQLAlchemy refuses with an `AttributeError`.
 
 ```python
 await crud_products.update_from_values(
@@ -366,7 +366,8 @@ SQLAlchemy deletes the old rows, or takes their foreign key away, as the mapping
 - **It costs** one statement for the row, and one for each relationship that is replaced.
 - **Rows that the class leaves out are safe.** With `selectinload(Product.reviews.and_(Review.status != "withdrawn"))` in `select_options` or `update_options` an update that sets the reviews is a `TypeError`, before it writes anything: `ProductCRUD cannot replace 'reviews': an and_() in its options leaves out rows of Review, which would be deleted unseen`. So it is with a [`with_loader_criteria`](#criteria) for them. Add, change and delete the reviews one by one then, with the CRUD class for them, or replace them through a class whose options do not leave any out. An `and_()` in `list_options`, in the `options` of a call or in a statement of your own does not count: all the old rows go.
 - **What waits in the session is flushed first**, also with autoflush off. So do not add the new rows to the session yourself: they have no foreign key yet, and if that cannot be null, PostgreSQL refuses them with an `IntegrityError`. The update adds them.
-- **What an old row has loaded itself** is taken as the session has it, as the comments of a review. If such a collection is held in part, and its rows would go along, PostgreSQL refuses the update.
+- **Rows behind the old ones**, as the comments of a review, go along if the mapping says so. But the update deletes none of them unseen that a `with_loader_criteria` of `select_options` or `update_options` hides. PostgreSQL then refuses the update, with an `IntegrityError`, unless it deletes these rows itself by an `ON DELETE`, as [for a deletion](#criteria). An `and_()` for the comments does not keep them.
+- **What an old row has loaded itself** is taken as the session has it, whatever the criteria say. If its comments are held in part, and would go along, PostgreSQL refuses the update, and a hidden comment that is held goes too.
 
 ### Rows that the options leave out {#criteria}
 

@@ -20,7 +20,8 @@ it like any other attribute that is missing.
 
 `tuple_of_options` and `criteria_of` are for options that somebody has given, `forget_collections` and
 `criteria_count_in_relationships` for a deletion, which goes by the rows behind the relationships of its row. The latter
-is for each refresh of a relationship too. `replaced_by` and `read_whole` are for an update that replaces such rows.
+is for each refresh of a relationship too, and with `replaced_by` and `read_whole` for an update that replaces such
+rows.
 """
 
 from collections.abc import Collection, Iterable
@@ -297,8 +298,8 @@ async def read_whole(
         NoResultFound: If the row is gone
 
     """
-    identity = inspect(instance).identity
-    if identity is None:  # a new object, which an override may return, has no rows yet
+    state = inspect(instance)
+    if not state.has_identity:  # a new object, which an override may return, has no rows yet
         return
     session.add(instance)  # an override may return an object of no session
     await session.flush()
@@ -309,7 +310,7 @@ async def read_whole(
     model = type(instance)
     statement = (
         select(model)
-        .where(*(column == value for column, value in zip(inspect(model).primary_key, identity, strict=True)))
+        .where(*(column == value for column, value in zip(state.mapper.primary_key, state.identity or (), strict=True)))
         .options(*map(selectinload, relationships))
     )
     (await session.scalars(statement)).unique().one()
@@ -354,7 +355,8 @@ def criteria_count_in_relationships(session: AsyncSession, criteria: Sequence[Lo
     """
     Let `criteria` count in each relationship that `session` loads while the block runs.
 
-    For a deletion, which loads the rows that go along, and for a refresh of a relationship. SQLAlchemy hands the
+    For a deletion, or an update that replaces rows, which load the rows that go along, and for a refresh of a
+    relationship. SQLAlchemy hands the
     criteria of a statement on to these only from an object that the statement has made, and not from one that the
     session held before. Then a row that the criteria hide would be deleted without a word, or be in an answer.
 

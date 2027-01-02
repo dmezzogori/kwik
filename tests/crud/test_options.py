@@ -98,6 +98,9 @@ _tags_of_boxes = Table(
 )
 
 
+_IN_NO_BOX = _tags_of_boxes.c.box_id.is_(None)
+
+
 class Room(Base):
     """A room, in which boxes are."""
 
@@ -255,6 +258,16 @@ class Ticket(Marked, Base):
 
     id: Mapped[int] = mapped_column(primary_key=True)
     desk_id: Mapped[int] = mapped_column(ForeignKey("kwik_test_options_desk.id"))
+    stubs: Mapped[list[Stub]] = relationship(cascade="all, delete-orphan", lazy="raise")
+
+
+class Stub(Marked, Base):
+    """What is left of a ticket, which goes with it."""
+
+    __tablename__ = "kwik_test_options_stub"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    stub_of_id: Mapped[int] = mapped_column(ForeignKey(Ticket.id))
 
 
 class Desk(Base):
@@ -1479,9 +1492,9 @@ class TestAReplacedCollection:
             ("items", list, select(Item.name), []),
             ("things", lambda: [Item(name=NEW)], select(Item.name), [NEW]),
             ("slips", lambda: [Slip(name=NEW)], select(Slip.name).where(Slip.box_id.is_not(None)), [NEW]),
-            ("slips", list, select(Slip.name), ["a", "b"]),
+            ("slips", list, select(Slip.name).where(Slip.box_id.is_(None)), ["a", "b"]),
             ("tags", lambda: [Tag(name=NEW)], select(Tag.name).join(_tags_of_boxes), [NEW]),
-            ("tags", list, select(Tag.name), ["a", "b"]),
+            ("tags", list, select(Tag.name).outerjoin(_tags_of_boxes).where(_IN_NO_BOX), ["a", "b"]),
             ("tag_names", lambda: [NEW], select(Tag.name).join(_tags_of_boxes), [NEW]),
             ("lid", Lid, select(func.count(Lid.id)), [1]),
             ("lid", lambda: None, select(Lid.id), []),
@@ -1653,6 +1666,31 @@ class TestAReplacedCollection:
 
         assert await session.scalar(select(Box.room_id).where(Box.id == box_id)) is None
 
+    @pytest.mark.parametrize("options", [None, [], [selectinload(Desk.tickets)]], ids=["not held", "bare", "whole"])
+    @pytest.mark.parametrize("attribute", ["select_options", "update_options"])
+    async def test_a_hidden_row_behind_the_old_ones_stops_the_update(
+        self,
+        session: KwikAsyncSession,
+        context: NoUserCtx,
+        options: list[ExecutableOption] | None,
+        attribute: str,
+    ) -> None:
+        """It is not deleted unseen with its ticket, so the database refuses, as it does in a deletion."""
+        crud = type("SomeDesks", (Desks,), {attribute: (with_loader_criteria(Stub, Stub.mark != HIDDEN),)})()
+        desk = Desk(name=SHOWN, tickets=[Ticket(mark=SHOWN, stubs=[Stub(mark=SHOWN), Stub(mark=HIDDEN)])])
+        session.add(desk)
+        await session.flush()
+        desk_id = desk.id
+        session.expunge_all()
+        held = None if options is None else await session.get_one(Desk, desk_id, options=options)
+
+        with pytest.raises(IntegrityError):
+            await crud.update_from_values(entity_id=desk_id, values={"tickets": []}, context=context)
+
+        assert held is None or held in session
+        assert sorted(await session.scalars(select(Stub.mark))) == [HIDDEN, SHOWN]
+        assert not session.sync_session.dispatch.do_orm_execute
+
     async def test_a_criteria_that_sqlalchemy_would_not_apply_there(
         self, session: KwikAsyncSession, context: NoUserCtx
     ) -> None:
@@ -1751,6 +1789,22 @@ class TestAReplacedCollection:
         assert seen == {box_id: ["a", "b"]}
         assert await session.scalar(select(Box.room_id).where(Box.id == box_id)) is None
 
+    async def test_what_else_the_update_options_have_loaded(self, context: NoUserCtx, box_id: int) -> None:
+        """Only the collection that is replaced is read again: a validator can read another one of the row."""
+        crud = type("Named", (Boxes,), {"update_options": (selectinload(Box.slips),)})()
+        seen: list[str] = []
+
+        def note(box: Box, *_: object) -> None:
+            seen.extend(slip.name for slip in box.slips)
+
+        event.listen(Box.items, "append", note)
+        try:
+            await crud.update_from_values(entity_id=box_id, values={"items": [Item(name=NEW)]}, context=context)
+        finally:
+            event.remove(Box.items, "append", note)
+
+        assert seen == ["a", "b"]
+
     @pytest.mark.parametrize("is_new", [True, False], ids=["new", "detached"])
     async def test_an_object_that_the_session_does_not_have(
         self, session: KwikAsyncSession, context: NoUserCtx, box_id: int, *, is_new: bool
@@ -1770,6 +1824,22 @@ class TestAReplacedCollection:
         assert updated is given
         assert (updated.id == box_id) is not is_new
         assert await _items(session) == (["a", "b", NEW] if is_new else [NEW])
+
+    async def test_a_row_whose_key_was_changed(self, session: KwikAsyncSession, context: NoUserCtx) -> None:
+        """The flush before the read writes the new key, by which the row is found then."""
+        desk = Desk(name=SHOWN)
+        session.add(desk)
+        await session.flush()
+        before, after = desk.id, desk.id + MANY
+
+        with session.no_autoflush:
+            desk.id = after
+            updated = await Desks().update_from_values(
+                entity_id=before, values={"tickets": [Ticket(mark=NEW)]}, context=context
+            )
+
+        assert updated is desk
+        assert (await session.scalars(select(Ticket.desk_id))).all() == [after]
 
     async def test_a_row_that_is_gone(self, session: KwikAsyncSession, context: NoUserCtx) -> None:
         """Somebody else has deleted it, and the session still holds its object."""

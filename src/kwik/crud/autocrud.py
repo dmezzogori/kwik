@@ -90,6 +90,7 @@ from .context import Context
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Sequence
 
+    from sqlalchemy.orm import LoaderCriteriaOption
     from sqlalchemy.sql.base import ExecutableOption
 
     from kwik.dependencies.sorting_query import ParsedSortingQuery
@@ -442,7 +443,8 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
         Run `statement`, a select of the model's rows, and return each row's object once.
 
         Every select of whole rows the class runs goes through it, so a subclass can override it to load what the
-        objects need with the same statement.
+        objects need with the same statement. Not the one that reads what an update replaces: none of these rows may be
+        missing.
 
         An override may read ``context.user`` before its statement, to narrow it. When `get` or `update` reads the row
         of that very user, its object has nothing loaded from the statement on, until the row has come. So an override
@@ -814,9 +816,14 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
 
         return await self._reload(db_obj, context)
 
-    async def _read_replaced(self, db_obj: ModelType, names: Collection[str], context: Ctx) -> None:
+    async def _read_replaced(
+        self, db_obj: ModelType, names: Collection[str], context: Ctx
+    ) -> tuple[LoaderCriteriaOption, ...]:
         """
         Read the rows of `db_obj` that setting `names` replaces, all of them, as `read_whole` does.
+
+        Return the criteria that have to count while they are replaced, for the rows behind them. Without any such rows
+        nothing is read, and there are none.
 
         Raises:
             TypeError: If the options of the class hide some of them or leave them out. Nothing is flushed then, and
@@ -825,7 +832,7 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
         """
         replaced = replaced_by(type(db_obj), names)
         if not replaced:
-            return
+            return ()
         options = (*self._with_criteria(None), *tuple_of_options(self.update_options))
         criteria = criteria_of(options)
         narrowed = {relationship for option in options for relationship in narrowed_by(option)}
@@ -845,17 +852,19 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
                 )
                 raise TypeError(msg)
         await read_whole(context.session, db_obj, replaced.values())
+        return criteria
 
     async def _change_row(self, db_obj: ModelType, values: Mapping[str, object], context: Ctx) -> ModelType:
         """Set `values` on a row, and who has changed it if the model keeps that, and return it reloaded."""
         data = dict(values) | who_writes("last_modifier_user_id", kept=self.record_modifier_user_id, context=context)
         # Before `_write_row`, which may flush: a `TypeError` of this comes before anything is written.
-        await self._read_replaced(db_obj, data, context)
+        criteria = await self._read_replaced(db_obj, data, context)
 
-        async with self._write_row(context):
-            for name, value in data.items():
-                setattr(db_obj, name, value)
-            context.session.add(db_obj)
+        with criteria_count_in_relationships(context.session, criteria):
+            async with self._write_row(context):
+                for name, value in data.items():
+                    setattr(db_obj, name, value)
+                context.session.add(db_obj)
 
         return await self._reload(db_obj, context)
 
@@ -956,7 +965,9 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
         When the update sets a collection, or the object of a one-to-one, every old row behind it is read first and
         then goes or loses its foreign key, as the mapping says, also when the session holds only some. What waits in
         the session is flushed before that, also with autoflush off. What one of the old rows has loaded itself is
-        taken as the session has it.
+        taken as the session has it. A row behind them that a criteria of ``select_options`` or ``update_options``
+        hides is not deleted unseen: if it refers to one that goes, and the database does not delete it by an
+        ``ON DELETE``, the database refuses the update, with an ``IntegrityError``.
 
         The reload unloads every relationship of the object that was loaded before, except those that
         ``select_options`` name or that the mapping itself loads. So name all that you read after the update in
