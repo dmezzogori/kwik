@@ -46,7 +46,7 @@ from kwik.exceptions import (
     EntityNotFoundError,
     UserNotFoundError,
 )
-from kwik.models import Base
+from kwik.models import Base, PermissionColumns, RoleColumns, UserColumns
 from kwik.schemas import UserRegistration
 from kwik.seed import seed_admin_user
 from kwik.testing import Scenario, captured_statements, using
@@ -180,7 +180,13 @@ class Marked:
     mark: Mapped[str] = mapped_column(String(100), default=SHOWN)
 
 
-class Parcel(Marked, Base):
+class Kept(Marked, Base):
+    """What is kept: a base class without a table."""
+
+    __abstract__ = True
+
+
+class Parcel(Kept):
     """A parcel, of one of several kinds."""
 
     __tablename__ = "kwik_test_options_parcel"
@@ -270,7 +276,7 @@ class Parcels(AutoCRUD[NoUserCtx, Parcel, NewBox, BoxChange, int]):
 class Sacks(AutoCRUD[NoUserCtx, Sack, NewBox, BoxChange, int]):
     """The sacks, without the hidden ones, by a criteria for all parcels."""
 
-    select_options = (with_loader_criteria(Parcel, Parcel.mark != HIDDEN),)
+    select_options = (with_loader_criteria(Parcel, Parcel.mark != HIDDEN, include_aliases=True),)
 
 
 class NamedParcels(AutoCRUD[NoUserCtx, NamedParcel, NewBox, BoxChange, int]):
@@ -292,13 +298,13 @@ class CratesByClass(Crates):
 class CratesByMixin(Crates):
     """Leaves them out by a criteria for a mixin of the class."""
 
-    select_options = (with_loader_criteria(Marked, lambda cls: cls.mark != HIDDEN),)
+    select_options = (with_loader_criteria(Marked, lambda cls: cls.mark != HIDDEN, include_aliases=True),)
 
 
 class CratesByBase(Crates):
     """Leaves them out by a criteria for the base class, which has a table of its own."""
 
-    select_options = (with_loader_criteria(Parcel, Parcel.mark != HIDDEN),)
+    select_options = (with_loader_criteria(Parcel, Parcel.mark != HIDDEN, include_aliases=True),)
 
 
 class CratesInLists(Crates):
@@ -897,20 +903,46 @@ class TestFiltered:
                 CratesByClass, select(literal(1)).where(select(Crate.id).exists()), id="the model in a subquery alone"
             ),
             pytest.param(CratesByClass, select(Parcel.id), id="its base class"),
-            pytest.param(CratesByClass, union(select(Crate.id), select(Crate.id)), id="a union"),
-            pytest.param(CratesByBase, select(Crate.__table__.c.id), id="one table of two"),
-            pytest.param(CratesByBase, select(func.count()).where(Crate.id > 0), id="a count of one table of two"),
         ],
     )
     def test_filtered_refuses_an_alias(self, crud: type[Crates], statement: Select[Any]) -> None:
         """And whatever else does not select from the model itself: its criteria would not count there."""
         message = (
-            f"{crud.__name__}.filtered needs a statement that selects from Crate itself, and not from an alias of it: "
-            "its with_loader_criteria would not count there"
+            f"{crud.__name__}.filtered needs a statement that selects from Crate itself, and this one has it only "
+            "behind an alias or in a subquery, or not at all: select from Crate itself, or, without filtered, "
+            "write the condition for the alias into where"
         )
 
         with pytest.raises(TypeError, match=f"^{re.escape(message)}$"):
             crud().filtered(statement)
+
+    def test_filtered_refuses_a_union(self) -> None:
+        """It has no ``WHERE`` for the condition."""
+        message = (
+            "CratesByClass.filtered needs a select, and not for example a union: give it each select of the union, and "
+            "make the union of what it returns"
+        )
+
+        with pytest.raises(TypeError, match=f"^{re.escape(message)}$"):
+            CratesByClass().filtered(union(select(Crate.id), select(Crate.id)))
+
+    @pytest.mark.parametrize(
+        "statement",
+        [
+            pytest.param(select(Crate.__table__.c.id), id="one table of two"),
+            pytest.param(select(func.count()).where(Crate.id > 0), id="a count of one table of two"),
+        ],
+    )
+    def test_filtered_refuses_a_statement_without_the_table_of_a_condition(self, statement: Select[Any]) -> None:
+        """The condition would join that table crosswise."""
+        message = (
+            f"CratesByBase.filtered has a criteria on the table {Parcel.__tablename__}, which the statement does not "  # noqa: S608 - a message, no SQL
+            "select from, as that of a base class of Crate: select from Crate itself, as with select_from(Crate)"
+        )
+
+        with pytest.raises(TypeError, match=f"^{re.escape(message)}$"):
+            CratesByBase().filtered(statement)
+        CratesByBase().filtered(statement.select_from(Crate))
 
     @pytest.mark.parametrize("crud", CRITERIA)
     @pytest.mark.parametrize("column", [Crate.mark, Crate.lining], ids=["of the base class", "of the class"])
@@ -983,6 +1015,138 @@ class TestFiltered:
 
         assert (await session.scalars(matching)).all() == [SHOWN]
         assert await _within(session, matching) == len((SHOWN, HIDDEN))
+
+
+# What a crate also is, each with a mark.
+BEYOND_THE_CLASS = {"a mixin": Marked, "a base without a table": Kept, "a base with a table of its own": Parcel}
+
+
+def _crates_limited_by(limited: type, attribute: str = "select_options", *, include_aliases: bool) -> type[Crates]:
+    """Return a class for crates whose `attribute` leaves out what is hidden by a criteria for `limited`."""
+    criteria = with_loader_criteria(limited, lambda cls: cls.mark != HIDDEN, include_aliases=include_aliases)
+    return type("Limited", (Crates,), {attribute: (criteria,)})
+
+
+def _the_refusal(crud: str, attribute: str, limited: type, model: type) -> str:
+    """Return the pattern of the error for a criteria that SQLAlchemy would leave out."""
+    written = f"with_loader_criteria({limited.__name__}, ..."
+    message = (
+        f"{crud}.{attribute} has a {written}), which SQLAlchemy applies to {model.__name__} only with "
+        f"include_aliases=True: write {written}, include_aliases=True)"
+    )
+    return f"^{re.escape(message)}$"
+
+
+class TestACriteriaBeyondTheClass:
+    """One for a mixin or a base class of the model, which SQLAlchemy applies only with ``include_aliases=True``."""
+
+    @pytest.mark.parametrize("attribute", ["select_options", "list_options"])
+    @pytest.mark.parametrize("limited", BEYOND_THE_CLASS.values(), ids=BEYOND_THE_CLASS)
+    def test_without_include_aliases_it_is_refused(self, limited: type, attribute: str) -> None:
+        """When the object is made: every call would show and change what it is meant to hide."""
+        crud = _crates_limited_by(limited, attribute, include_aliases=False)
+
+        with pytest.raises(ValueError, match=_the_refusal("Limited", attribute, limited, Crate)):
+            crud()
+
+    @pytest.mark.parametrize("limited", BEYOND_THE_CLASS.values(), ids=BEYOND_THE_CLASS)
+    async def test_with_include_aliases_it_limits_every_call(
+        self, session: KwikAsyncSession, context: NoUserCtx, crate_ids: dict[str, int], limited: type
+    ) -> None:
+        """The hidden row is not found, not listed, and nothing happens to it."""
+        crud, hidden = _crates_limited_by(limited, include_aliases=True)(), crate_ids[HIDDEN]
+
+        assert await crud.get(entity_id=hidden, context=context) is None
+        for total, rows in (
+            await crud.get_multi(context=context),
+            await crud.paginate(select(Crate), context=context),
+        ):
+            assert (total, [row.id for row in rows]) == (len(rows), [crate_ids[SHOWN]])
+        with pytest.raises(EntityNotFoundError):
+            await crud.update_from_values(entity_id=hidden, values={"lining": NEW}, context=context)
+        with pytest.raises(EntityNotFoundError):
+            await crud.delete(entity_id=hidden, context=context)
+        assert (await _ids_within(session, crud)).all() == [crate_ids[SHOWN]]
+        assert await session.scalar(select(Crate.lining).where(Crate.id == hidden)) == HIDDEN
+
+    def test_a_criteria_for_the_class_itself_needs_none(self) -> None:
+        """SQLAlchemy applies it as it is."""
+        _crates_limited_by(Crate, include_aliases=False)()
+
+    def test_a_criteria_on_another_class_needs_none(self) -> None:
+        """Also one for a mixin that the model does not have."""
+        criteria = with_loader_criteria(Marked, lambda cls: cls.mark != HIDDEN)
+
+        type("Marks", (Boxes,), {"select_options": (criteria,), "list_options": (criteria,)})()
+
+    @pytest.mark.parametrize(
+        ("kwiks", "columns", "model", "limit"),
+        [
+            pytest.param(CRUDUsers, UserColumns, User, lambda cls: cls.surname != HIDDEN, id="users"),
+            pytest.param(CRUDRoles, RoleColumns, Role, lambda cls: cls.name != HIDDEN, id="roles"),
+            pytest.param(CRUDPermissions, PermissionColumns, Permission, lambda cls: cls.name != HIDDEN, id="rights"),
+        ],
+    )
+    def test_the_classes_of_kwik(
+        self, kwiks: type[AutoCRUD], columns: type, model: type, limit: Callable[[type], Any]
+    ) -> None:
+        """For their columns alone it has to say so, and for the class of the application not."""
+
+        def made(limited: type, **given: bool) -> AutoCRUD:
+            options = (with_loader_criteria(limited, limit, **given),)
+            return type("Limited", (kwiks,), {"select_options": options})()
+
+        with pytest.raises(ValueError, match=_the_refusal("Limited", "select_options", columns, model)):
+            made(columns)
+        made(columns, include_aliases=True)
+        made(model)
+
+    async def test_a_property_is_looked_at_in_the_calls(self, context: NoUserCtx, box_id: int) -> None:
+        """What it returns may need a request, so it is not read when the object is made."""
+        of_the_request: list[type] = []
+
+        class ByRequest(Crates):
+            @property
+            def select_options(self) -> tuple[ExecutableOption, ...]:
+                return (with_loader_criteria(of_the_request[0], lambda cls: cls.mark != HIDDEN),)
+
+        crud = ByRequest()
+        of_the_request.append(Marked)
+        refusal = _the_refusal("ByRequest", "select_options", Marked, Crate)
+        calls = (
+            partial(crud.get, entity_id=box_id, context=context),
+            partial(crud.get_multi, context=context),
+            partial(crud.delete, entity_id=box_id, context=context),
+            partial(crud.create_if_not_exist, obj_in=NewBox(name=NEW), context=context, filters={"mark": NEW}),
+        )
+
+        with pytest.raises(ValueError, match=refusal):
+            crud.filtered(select(Crate.id))
+        for call in calls:
+            with pytest.raises(ValueError, match=refusal):
+                await call()
+
+    async def test_options_that_an_init_sets_for_lists_are_looked_at_in_the_calls(self, context: NoUserCtx) -> None:
+        """They were not there when the class was looked at."""
+
+        class SetLater(Crates):
+            def __init__(self) -> None:
+                super().__init__()
+                self.list_options = (with_loader_criteria(Marked, lambda cls: cls.mark != HIDDEN),)
+
+        with pytest.raises(ValueError, match=_the_refusal("SetLater", "list_options", Marked, Crate)):
+            await SetLater().get_multi(context=context)
+
+    async def test_a_sign_in_looks_at_a_property_too(self, context: NoUserCtx) -> None:
+        """`get_by_email` reads the criteria by itself."""
+
+        class ByRequest(CRUDUsers[User]):
+            @property
+            def select_options(self) -> tuple[ExecutableOption, ...]:
+                return (with_loader_criteria(UserColumns, lambda cls: cls.surname != HIDDEN),)
+
+        with pytest.raises(ValueError, match=_the_refusal("ByRequest", "select_options", UserColumns, User)):
+            await ByRequest().get_by_email(email="somebody@example.com", context=context)
 
 
 WHOLE = [selectinload(getattr(Box, name)) for name in RELATIONSHIPS]

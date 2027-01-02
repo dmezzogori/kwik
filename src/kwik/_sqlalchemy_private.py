@@ -6,9 +6,9 @@ what it knows raises `RuntimeError`, which names the versions and says what to d
 
 `is_flushing` is for `kwik.bridge`, `where_a_flush_writes` and `connection_of_a_flush` for the login and the links to
 external logins, `has_free_connection` for the login limiter and the cookie sessions, `has_begun_to_map` for the columns
-of kwik's tables, `cuts_or_merges_rows` and `locks_rows` for the lists of the CRUD classes, `limited_class` and
-`condition_of` for the criteria of their `filtered`, `unsaved_changes` and `note_unsaved` for the reads of a row that
-the session holds, and the others are for the testing plugin.
+of kwik's tables, `cuts_or_merges_rows` and `locks_rows` for the lists of the CRUD classes, `limited_class`,
+`applies_to_select_of` and `condition_of` for their criteria, `unsaved_changes` and `note_unsaved` for the reads of a
+row that the session holds, and the others are for the testing plugin.
 """
 
 from contextlib import contextmanager
@@ -169,6 +169,21 @@ def limited_class(criteria: LoaderCriteriaOption) -> type | None:
         if getattr(entity, "is_aliased_class", False) is True:
             return None
     _fail_changed("LoaderCriteriaOption.entity")
+
+
+def applies_to_select_of(criteria: LoaderCriteriaOption, model: type) -> bool:
+    """
+    Return whether SQLAlchemy applies `criteria`, as an option, to a select of `model`, a class that they limit.
+
+    Reads `LoaderCriteriaOption.include_aliases` and `entity`. SQLAlchemy applies a criteria to a class of a statement
+    if the first is set, or if the second is the mapper of that very class. So without ``include_aliases=True`` it
+    leaves out one for a base class or a mixin, without a word. It documents neither attribute, nor this.
+    """
+    include_aliases, missing = getattr(criteria, "include_aliases", None), object()
+    entity = getattr(criteria, "entity", missing)
+    if not isinstance(include_aliases, bool) or entity is missing:
+        _fail_changed("LoaderCriteriaOption.include_aliases")
+    return include_aliases or entity is inspect(model)
 
 
 def condition_of(criteria: LoaderCriteriaOption, model: type) -> ColumnElement[bool]:

@@ -146,24 +146,44 @@ def tables_of(statement: Select[*tuple[Any, ...]]) -> set[FromClause]:
 
 
 def with_conditions[*Selected](
-    statement: Select[*Selected], model: type[Base], conditions: Sequence[ColumnElement[bool]]
-) -> Select[*Selected] | None:
+    statement: Select[*Selected], model: type[Base], conditions: Sequence[ColumnElement[bool]], *, caller: str
+) -> Select[*Selected]:
     """
-    Return `statement` with `conditions`, on the rows of `model`, in ``WHERE``, or None if it cannot have them.
+    Return `statement` with `conditions`, which are on the rows of `model`, in ``WHERE``.
 
     It has to select from `model` itself. With an alias of it alone, or with the model in a subquery alone, a condition
     would join the table of the model crosswise, and every row of what is selected would pass or none. The same holds
     for a condition on a table of a base class that the statement does not select from.
+
+    Raises:
+        TypeError: If it cannot have them. The text begins with `caller`, and says what to write
+
     """
     # Not, for example, a union of two of them, which has no ``WHERE``. As an object, or mypy forgets what is selected.
     if not isinstance(cast("object", statement), Select):
-        return None
-    mapper = inspect(model)
+        msg = (
+            f"{caller} needs a select, and not for example a union: give it each select of the union, and make the "
+            "union of what it returns"
+        )
+        raise TypeError(msg)
+    mapper, name = inspect(model), model.__name__
     tables = tables_of(statement)
+    if not _sides_of([mapper.local_table]) <= tables:
+        msg = (
+            f"{caller} needs a statement that selects from {name} itself, and this one has it only behind an alias or "
+            f"in a subquery, or not at all: select from {name} itself, or, without filtered, write the condition for "
+            "the alias into where"
+        )
+        raise TypeError(msg)
     # What the conditions alone would select from, and so join to a statement that does not have it.
     named = tables_of(select(literal(1)).where(*conditions))
-    if not _sides_of([mapper.local_table]) | named <= tables:
-        return None
+    if missing := named - tables:
+        tables_named = ", ".join(sorted(map(str, missing)))
+        msg = (
+            f"{caller} has a criteria on the table {tables_named}, which the statement does not select from, as that "  # noqa: S608 - a message, no SQL
+            f"of a base class of {name}: select from {name} itself, as with select_from({name})"
+        )
+        raise TypeError(msg)
     limited = statement.where(*conditions)
     # A class with a table of its own and a base class with one has two. Inside of a statement on the same class,
     # SQLAlchemy raises when what is selected is in one of them and a condition names the other: it takes both for those

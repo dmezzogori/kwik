@@ -530,7 +530,7 @@ class CRUDUsers[U: UserColumns = UserColumns](AutoCRUD[MaybeUserCtx, U, UserRegi
         The login, the link for a forgotten password and the reset read the user with it, and show nothing that the
         ``select_options`` load. So these do not apply, but for their criteria: a user whom these hide is not found.
         """
-        stmt = select(self.model).where(self.model.email == email).options(*criteria_of(self.select_options))
+        stmt = select(self.model).where(self.model.email == email).options(*criteria_of(self._with_criteria(None)))
         return (await context.session.execute(stmt)).scalar_one_or_none()
 
     def _values_of_schema(self, obj_in: BaseModel, *, exclude_unset: bool) -> dict[str, Any]:

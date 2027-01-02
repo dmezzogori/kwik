@@ -361,6 +361,8 @@ class ProductCRUD(AutoCRUD[UserCtx, Product, ProductCreate, ProductUpdate, int])
     select_options = (with_loader_criteria(Product, Product.status != "withdrawn"),)
 ```
 
+A criteria for a mixin or a base class needs `include_aliases=True`, as in `with_loader_criteria(Withdrawable, lambda cls: cls.status != "withdrawn", include_aliases=True)`. Without it SQLAlchemy leaves the criteria out of a select of a class that has the mixin or is derived from the base. Where that is the model of the CRUD class, Kwik raises `ValueError` when the object is made; for the class of a related row nothing says so.
+
 `get()` finds no product that is withdrawn, no list has one, and `update()` and `delete()` raise `EntityNotFoundError` for it. A user whom such an option of `crud_users` hides cannot sign in. One in `list_options` counts in the lists alone. An inner join, as `joinedload(Product.brand, innerjoin=True)`, leaves rows out too, but only in the calls that load it: write a criteria for a rule about which rows there are.
 
 It does not change what somebody may do: `has_permissions()`, `has_roles()` and the [escalation guard](authentication.md#escalation-guard) count every row.

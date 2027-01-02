@@ -9,7 +9,7 @@ import re
 import tomllib
 from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, ClassVar
 
 import pytest
 import sqlalchemy
@@ -53,6 +53,22 @@ class Numbered:
     """A mixin that no class is mapped with, for a criteria to name."""
 
     number: Mapped[int] = mapped_column()
+
+
+class Thing(Numbered, Base):
+    """A row with the columns of the mixin, and of a kind."""
+
+    __tablename__ = "kwik_test_private_thing"
+    __mapper_args__: ClassVar = {"polymorphic_on": "kind", "polymorphic_identity": "thing"}
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    kind: Mapped[str] = mapped_column()
+
+
+class Gadget(Thing):
+    """A thing of another kind, in the same table."""
+
+    __mapper_args__: ClassVar = {"polymorphic_identity": "gadget"}
 
 
 class Item(Base):
@@ -561,3 +577,36 @@ def test_condition_of_names_the_version_when_sqlalchemy_has_changed(changed: Sim
     """A criteria without its condition would limit nothing."""
     with pytest.raises(RuntimeError, match=has_changed("LoaderCriteriaOption._resolve_where_criteria")):
         private.condition_of(changed, Item)
+
+
+@pytest.mark.parametrize("include_aliases", [True, False])
+@pytest.mark.parametrize(
+    ("limited", "model"),
+    [(Thing, Thing), (Gadget, Gadget), (Thing, Gadget), (Numbered, Thing), (Numbered, Gadget)],
+    ids=["the class", "the subclass", "a base", "a mixin", "a mixin of the base"],
+)
+def test_which_criteria_sqlalchemy_applies_to_a_select_of_a_class(
+    limited: type, model: type[Thing], *, include_aliases: bool
+) -> None:
+    """Those for the class itself, and any with ``include_aliases``: it leaves the others out without a word."""
+    criteria = with_loader_criteria(limited, lambda cls: cls.number > 0, include_aliases=include_aliases)
+
+    applied = private.applies_to_select_of(criteria, model)
+
+    assert applied == (include_aliases or limited is model)
+    assert applied == ("number >" in str(select(model.id).options(criteria)))
+
+
+@pytest.mark.parametrize(
+    "changed",
+    [
+        SimpleNamespace(entity=None),
+        SimpleNamespace(include_aliases=False),
+        SimpleNamespace(entity=None, include_aliases=None),
+    ],
+    ids=["no include_aliases", "no entity", "another value"],
+)
+def test_applies_to_select_of_names_the_version_when_sqlalchemy_has_changed(changed: SimpleNamespace) -> None:
+    """A criteria that is taken for applied would leave the rows of a class unlimited."""
+    with pytest.raises(RuntimeError, match=has_changed("LoaderCriteriaOption.include_aliases")):
+        private.applies_to_select_of(changed, Item)

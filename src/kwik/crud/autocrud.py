@@ -12,8 +12,9 @@ A list has the ``list_options`` in their place, if the class has any, and the re
 
 import re
 from annotationlib import Format
+from collections.abc import Collection, Mapping
 from contextlib import asynccontextmanager, nullcontext
-from inspect import Parameter, signature
+from inspect import Parameter, getattr_static, signature
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, ClassVar, NoReturn
 
@@ -37,7 +38,13 @@ from sqlalchemy.orm import RelationshipProperty
 from sqlalchemy.types import NULLTYPE, NullType
 
 from kwik._removed_names import removed_names
-from kwik._sqlalchemy_private import condition_of, cuts_or_merges_rows, locks_rows
+from kwik._sqlalchemy_private import (
+    applies_to_select_of,
+    condition_of,
+    cuts_or_merges_rows,
+    limited_class,
+    locks_rows,
+)
 
 # The query helpers live in a module of their own; they stay importable from here.
 from kwik.crud._query import (  # noqa: F401
@@ -78,7 +85,7 @@ from ._values import who_writes
 from .context import Context
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Mapping, Sequence
+    from collections.abc import AsyncGenerator, Sequence
 
     from sqlalchemy.sql.base import ExecutableOption
 
@@ -209,6 +216,7 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
         else:
             self._list_allowed_fields = set(self.list_allowed_fields or ())
         self._check_lists()
+        self._check_criteria()
 
     def _model_from(self, annotation: object) -> type[ModelType]:
         """
@@ -268,8 +276,43 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
                     f"names '{name}', which is no text: give a cast(..., String) of it a name in list_expressions",
                 )
 
+    def _check_criteria(self) -> None:
+        """
+        Refuse a criteria of the class that SQLAlchemy would leave out: here, as `_check_lists` does.
+
+        What is no collection yet is left to the calls: a property may go by what only a request has.
+
+        Raises:
+            ValueError: As `_refuse_unapplied`
+
+        """
+        for attribute in ("select_options", "list_options"):
+            options = getattr_static(self, attribute)
+            if isinstance(options, Collection):
+                self._refuse_unapplied(attribute, options)
+
+    def _refuse_unapplied(self, attribute: str, options: Collection[ExecutableOption]) -> None:
+        """
+        Refuse a criteria among `options` that limits the model, and that SQLAlchemy would not apply to a select of it.
+
+        Every call would show and change what it is meant to hide.
+
+        Raises:
+            ValueError: If there is one. The text names the class and the `attribute`, and has what to write
+
+        """
+        for criteria in criteria_of(tuple(options)):
+            limited = limited_class(criteria)
+            if limited and limits(criteria, self.model) and not applies_to_select_of(criteria, self.model):
+                written = f"with_loader_criteria({limited.__name__}, ..."
+                self._refuse_list(
+                    attribute,
+                    f"has a {written}), which SQLAlchemy applies to {self.model.__name__} only with "
+                    f"include_aliases=True: write {written}, include_aliases=True)",
+                )
+
     def _refuse_list(self, attribute: str, problem: str) -> NoReturn:
-        """Raise the error for an `attribute` that says something wrong about the lists of the class."""
+        """Raise the error for an `attribute` that says something wrong: about the lists, or about which rows."""
         msg = f"{type(self).__name__}.{attribute} {problem}"
         raise ValueError(msg)
 
@@ -320,6 +363,8 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
     def _with_criteria(self, options: Sequence[ExecutableOption] | None) -> tuple[ExecutableOption, ...]:
         """Return `options`, or `select_options` for None, with the criteria of `select_options`, none of them twice."""
         own = tuple_of_options(self.select_options)
+        # Once more, for a property and for what an `__init__` has set: the object was not looked at with these.
+        self._refuse_unapplied("select_options", own)
         if options is None:
             return own
         given = tuple_of_options(options)
@@ -327,7 +372,11 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
 
     def _options_of_lists(self) -> tuple[ExecutableOption, ...]:
         """Return the options for a list of the rows, which `options_of` gives to the other classes of kwik too."""
-        return self._with_criteria(self.list_options)
+        options = self.list_options
+        if options is not None:
+            options = tuple_of_options(options)
+            self._refuse_unapplied("list_options", options)
+        return self._with_criteria(options)
 
     def _row_statement(self, primary_key: Sequence[object], options: Sequence[ExecutableOption]) -> Select[ModelType]:
         """
@@ -568,8 +617,8 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
 
         Raises:
             BadRequestError: As `paginate`, for the search and the filters
-            TypeError: If a criteria limits the model, and the statement does not select from the model itself, as
-                with an alias of it
+            TypeError: If a criteria limits the model, and the statement is no select, does not select from the model
+                itself, as with an alias of it, or does not select from a table that the criteria name
 
         """
         return self._list_narrow(self._with_limits(statement), filters, search)
@@ -583,13 +632,7 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
         # The options are for the other classes of the statement, which a condition would join to it crosswise.
         if not conditions:
             return statement.options(*criteria)
-        limited = with_conditions(statement, self.model, conditions)
-        if limited is None:
-            msg = (
-                f"{type(self).__name__}.filtered needs a statement that selects from {self.model.__name__} itself, and "
-                "not from an alias of it: its with_loader_criteria would not count there"
-            )
-            raise TypeError(msg)
+        limited = with_conditions(statement, self.model, conditions, caller=f"{type(self).__name__}.filtered")
         return limited.options(*criteria)
 
     async def _list_page(  # noqa: PLR0913
@@ -815,7 +858,7 @@ class AutoCRUD[Ctx: Context, ModelType: Base, CreateSchemaType: BaseModel, Updat
     async def _find_by_filters(self, filters: dict[str, str], context: Ctx) -> ModelType | None:
         """Return the row that `filters` find, as `create_if_not_exist` describes, or None when there is none."""
         for wanted in self._filters_to_try(filters):
-            stmt = select(self.model).options(*self.select_options)
+            stmt = select(self.model).options(*self._with_criteria(None))
             for key, value in wanted.items():
                 attribute = getattr(self.model, key)
                 stmt = stmt.where(attribute == _coerce_filter_value(attribute, value))

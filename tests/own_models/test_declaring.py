@@ -1255,6 +1255,22 @@ class ApiKey(ApiKeyColumns, Base):
 class TestTheCrudClasses:
     """Which class kwik's four CRUD classes work with, and which objects the application can give."""
 
+    def test_a_criteria_is_looked_at_when_the_object_is_made(self) -> None:
+        """Not with the class statement, and not before the model is declared."""
+        text = run_python(f"""
+from sqlalchemy.orm import with_loader_criteria
+from kwik.crud import CRUDUsers
+
+class AppUsers(CRUDUsers):
+    select_options = (with_loader_criteria(UserColumns, lambda cls: cls.surname != "x"),)
+
+refusal(ModelNotDeclaredError, AppUsers)
+{USER}{ROLE}{PERMISSION}
+print(refusal(ValueError, AppUsers))
+""")
+
+        assert text.startswith("AppUsers.select_options has a with_loader_criteria(UserColumns, ...)")
+
     def test_without_a_parameter(self) -> None:
         """They work with the noted class, also where the class of the application says as little."""
         run_python(f"""
