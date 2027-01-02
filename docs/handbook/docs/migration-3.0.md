@@ -233,16 +233,20 @@ need a change of your classes:
 - **`update` and `update_from_values` load the `update_options` before they write**, where they loaded the
   `select_options`. Name there a relationship that is read while the update sets the values, as by a `@validates`, and a
   collection that it replaces as a whole. Without them an update takes an object that the session holds as it is, where
-  kwik 2.9 read it again first if the class had `select_options`. `delete` does the same. This matters if somebody else
-  has written the row since, and is what a class without options has always done:
-    - If the update sets the value that the object still has, nothing is written.
-    - If the version of a model with a `version_id_col` has risen, both raise the `StaleDataError` of SQLAlchemy.
-    - If the row is gone, `update` raises a `StaleDataError`, where it was `EntityNotFoundError`. `delete` raises one
-      for a model with a `version_id_col`, and for another one returns the object, with a warning of SQLAlchemy. With a
-      `with_loader_criteria` in the `select_options` both still raise `EntityNotFoundError`.
+  kwik 2.9 read it again first if the class had `select_options`. `delete` does the same in a call without `options`;
+  with `options` that load something it reads the row again first, as kwik 2.9 did. This matters if somebody else has
+  written the row since, and is what a class without options has always done:
+    - If the update sets the value that the object still has, nothing is written, and for a row that is gone it raises
+      the `NoResultFound` of SQLAlchemy, or `EntityNotFoundError` with a `with_loader_criteria` in the `select_options`.
+    - Otherwise, if the version of a model with a `version_id_col` has risen, both raise the `StaleDataError` of
+      SQLAlchemy.
+    - Otherwise, if the row is gone, `update` raises a `StaleDataError`, where it was `EntityNotFoundError`. `delete`
+      raises one for a model with a `version_id_col`, and for another one returns the object, with a warning of
+      SQLAlchemy. With a `with_loader_criteria` in the `select_options` both still raise `EntityNotFoundError`.
 
-    Where your code may hold such an object, call `await crud_products.get_if_exist(entity_id=product.id, context=context)`
-    before the write: that reads the row again with the `select_options`, or raises `EntityNotFoundError`.
+    In a class with `select_options`, where your code may hold such an object, call
+    `await crud_products.get_if_exist(entity_id=product.id, context=context)` before the write: that reads the row again
+    with them, or raises `EntityNotFoundError`.
 
 - **A `with_loader_criteria` in the `select_options` of `crud_users` keeps somebody from signing in.** The login with a
   password, the link for a forgotten password and the reset found such a user before, though `get` did not. If it hides
